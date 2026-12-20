@@ -8,7 +8,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
 
@@ -323,17 +323,38 @@ pub struct SStroke {
 }
 
 /// A slot for something a renderer derives from a scene value, such as a
-/// measured path: computed once on first use and shared by every clone, so
-/// all frames and workers reuse it. It is not part of the value: it compares
-/// equal to every other slot and prints the same.
+/// measured path: computed on first use and shared by every clone, so all
+/// frames and workers reuse it. The slot remembers the source it was derived
+/// from and derives again when asked with another one, so a clone whose
+/// source was changed never reads a stale value. It is not part of the
+/// value: it compares equal to every other slot and prints the same.
 #[derive(Clone, Default)]
-pub struct Derived(Arc<OnceLock<Box<dyn Any + Send + Sync>>>);
+pub struct Derived(Arc<RwLock<Option<Entry>>>);
+
+type Entry = (String, Arc<dyn Any + Send + Sync>);
 
 impl Derived {
-    /// The value in the slot, computing it with `init` if it is empty; `None`
-    /// if the slot already holds a value of another type.
-    pub fn get_or_init<T: Any + Send + Sync>(&self, init: impl FnOnce() -> T) -> Option<&T> {
-        self.0.get_or_init(|| Box::new(init())).downcast_ref()
+    /// The value derived from `source`, computing it with `init` unless the
+    /// slot already holds a value of type `T` derived from the same source.
+    pub fn get_or_init<T: Any + Send + Sync>(
+        &self,
+        source: &str,
+        init: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        {
+            let held = self.0.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some((key, value)) = held.as_ref() {
+                if key == source {
+                    if let Ok(v) = Arc::clone(value).downcast::<T>() {
+                        return v;
+                    }
+                }
+            }
+        }
+        let value = Arc::new(init());
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) =
+            Some((source.to_string(), value.clone()));
+        value
     }
 }
 
@@ -599,4 +620,31 @@ pub struct SAudio {
     pub fade_in: Ticks,
     pub fade_out: Ticks,
     pub source_duration: Option<Ticks>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_values_follow_their_source() {
+        let slot = Derived::default();
+        let copy = slot.clone();
+        let mut calls = 0;
+        let mut get = |d: &Derived, source: &str| {
+            *d.get_or_init(source, || {
+                calls += 1;
+                source.len()
+            })
+        };
+        assert_eq!(get(&slot, "abc"), 3);
+        // Shared by clones, and kept for the same source.
+        assert_eq!(get(&copy, "abc"), 3);
+        // Another source derives again instead of reading the old value.
+        assert_eq!(get(&copy, "abcdef"), 6);
+        assert_eq!(get(&slot, "abcdef"), 6);
+        assert_eq!(calls, 2);
+        // A request for another type derives again too.
+        assert_eq!(*slot.get_or_init("abcdef", || "text"), "text");
+    }
 }

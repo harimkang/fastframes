@@ -12,12 +12,13 @@ use crate::stroke::{Measured, TOLERANCE};
 /// `None` when the path data holds no point at all.
 ///
 /// The path is parsed and measured once, on first use, and kept in the
-/// scene for every later frame and every worker.
+/// scene for every later frame and every worker (measured again only if the
+/// path changes).
 pub(crate) fn motion_point(motion: &SMotion, progress: f32) -> Option<([f32; 2], f32)> {
-    let m = motion
+    let held = motion
         .measured
-        .get_or_init(|| measure(&motion.path))?
-        .as_ref()?;
+        .get_or_init(&motion.path, || measure(&motion.path));
+    let m = held.as_ref().as_ref()?;
     let p = if progress.is_nan() {
         0.0
     } else {
@@ -60,6 +61,18 @@ mod tests {
             assert_eq!(motion_point(&copy, k as f32 / 60.0), Some(p));
         }
         assert_eq!(MEASURED.with(Cell::get) - before, 1);
+        // A clone given another path shares the slot but never reads the
+        // old measure: it measures its own path.
+        let other = SMotion {
+            path: "M0 0 L0 50".into(),
+            ..motion.clone()
+        };
+        let (p, angle) = motion_point(&other, 1.0).unwrap();
+        assert_eq!((p, angle), ([0.0, 50.0], 90.0));
+        assert_eq!(MEASURED.with(Cell::get) - before, 2);
+        // And the original still gets its own.
+        let end = motion_point(&motion, 1.0).unwrap().0;
+        assert!((end[0] - 200.0).abs() < 1e-3, "{end:?}");
         let end = motion_point(&motion, 1.0).unwrap().0;
         assert!((end[0] - 200.0).abs() < 1e-3 && (end[1] - 100.0).abs() < 1e-3);
     }
