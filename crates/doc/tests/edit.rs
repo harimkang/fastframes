@@ -200,6 +200,25 @@ fn add_node_into_a_repeat() {
 }
 
 #[test]
+fn add_node_into_a_stack() {
+    let sized = |id: &str, at: f64| {
+        let mut r = rect(id, json!(at), 1.0);
+        r["box"] = json!({"w": 10, "h": 10});
+        r
+    };
+    let raw = doc1(vec![json!({
+        "type": "stack", "id": "st", "at": 0, "dur": 4,
+        "children": [sized("c1", 0.0)]
+    })]);
+    let out = run(
+        &raw,
+        vec![json!({"op": "add_node", "parent": "st", "node": sized("c2", 1.0)})],
+    )
+    .unwrap();
+    assert_eq!(out.changed, vec!["/tracks/0/clips/0/children/1"]);
+}
+
+#[test]
 fn move_node_to_another_track_at_index_zero() {
     let raw = base();
     let out = run(

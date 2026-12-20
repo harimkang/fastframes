@@ -1,0 +1,578 @@
+{
+  "0": [
+    {
+      "id": "card",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        15.0,
+        40.0,
+        255.0,
+        257.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "header",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        52.0,
+        243.0,
+        78.4000015258789
+      ],
+      "text": null
+    },
+    {
+      "id": "title",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        26.580078125,
+        52.0,
+        127.138671875,
+        78.4000015258789
+      ],
+      "text": {
+        "lines": 1,
+        "size": 22.0,
+        "rendered_size": 22.0,
+        "content": [
+          27.0,
+          52.0,
+          127.138671875,
+          78.4000015258789
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "pill",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        190.84375,
+        52.79999923706055,
+        243.0,
+        77.5999984741211
+      ],
+      "text": null
+    },
+    {
+      "id": "pill_text",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        200.677734375,
+        56.79999923706055,
+        233.78125,
+        73.5999984741211
+      ],
+      "text": {
+        "lines": 1,
+        "size": 14.0,
+        "rendered_size": 14.0,
+        "content": [
+          200.84375,
+          56.79999923706055,
+          233.0,
+          73.5999984741211
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "body",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        26.5625,
+        88.4000015258789,
+        243.0,
+        165.20001220703125
+      ],
+      "text": {
+        "lines": 4,
+        "size": 16.0,
+        "rendered_size": 16.0,
+        "content": [
+          27.0,
+          88.4000015258789,
+          226.8671875,
+          165.20001220703125
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "chips",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        175.20001220703125,
+        243.0,
+        245.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c0",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        175.20001220703125,
+        87.0,
+        199.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c1",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        93.0,
+        175.20001220703125,
+        173.0,
+        199.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c2",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        179.0,
+        175.20001220703125,
+        229.0,
+        199.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c3",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        205.20001220703125,
+        97.0,
+        229.20001220703125
+      ],
+      "text": null
+    }
+  ],
+  "15": [
+    {
+      "id": "card",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        15.0,
+        40.0,
+        255.0,
+        257.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "header",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        52.0,
+        243.0,
+        78.4000015258789
+      ],
+      "text": null
+    },
+    {
+      "id": "title",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        26.580078125,
+        52.0,
+        127.138671875,
+        78.4000015258789
+      ],
+      "text": {
+        "lines": 1,
+        "size": 22.0,
+        "rendered_size": 22.0,
+        "content": [
+          27.0,
+          52.0,
+          127.138671875,
+          78.4000015258789
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "pill",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        190.84375,
+        52.79999923706055,
+        243.0,
+        77.5999984741211
+      ],
+      "text": null
+    },
+    {
+      "id": "pill_text",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        200.677734375,
+        56.79999923706055,
+        233.78125,
+        73.5999984741211
+      ],
+      "text": {
+        "lines": 1,
+        "size": 14.0,
+        "rendered_size": 14.0,
+        "content": [
+          200.84375,
+          56.79999923706055,
+          233.0,
+          73.5999984741211
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "body",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        26.5625,
+        88.4000015258789,
+        243.0,
+        165.20001220703125
+      ],
+      "text": {
+        "lines": 4,
+        "size": 16.0,
+        "rendered_size": 16.0,
+        "content": [
+          27.0,
+          88.4000015258789,
+          226.8671875,
+          165.20001220703125
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "chips",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        175.20001220703125,
+        243.0,
+        245.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c0",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        175.20001220703125,
+        87.0,
+        199.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c1",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        98.0,
+        175.20001220703125,
+        178.0,
+        199.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c2",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        210.20001220703125,
+        97.0,
+        234.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c3",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        108.0,
+        210.20001220703125,
+        178.0,
+        234.20001220703125
+      ],
+      "text": null
+    }
+  ],
+  "30": [
+    {
+      "id": "card",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        15.0,
+        40.0,
+        255.0,
+        257.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "header",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        52.0,
+        243.0,
+        78.4000015258789
+      ],
+      "text": null
+    },
+    {
+      "id": "title",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        26.580078125,
+        52.0,
+        127.138671875,
+        78.4000015258789
+      ],
+      "text": {
+        "lines": 1,
+        "size": 22.0,
+        "rendered_size": 22.0,
+        "content": [
+          27.0,
+          52.0,
+          127.138671875,
+          78.4000015258789
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "pill",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        190.84375,
+        52.79999923706055,
+        243.0,
+        77.5999984741211
+      ],
+      "text": null
+    },
+    {
+      "id": "pill_text",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        200.677734375,
+        56.79999923706055,
+        233.78125,
+        73.5999984741211
+      ],
+      "text": {
+        "lines": 1,
+        "size": 14.0,
+        "rendered_size": 14.0,
+        "content": [
+          200.84375,
+          56.79999923706055,
+          233.0,
+          73.5999984741211
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "body",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        26.5625,
+        88.4000015258789,
+        243.0,
+        165.20001220703125
+      ],
+      "text": {
+        "lines": 4,
+        "size": 16.0,
+        "rendered_size": 16.0,
+        "content": [
+          27.0,
+          88.4000015258789,
+          226.8671875,
+          165.20001220703125
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "chips",
+      "kind": "stack",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        175.20001220703125,
+        243.0,
+        245.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c0",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        175.20001220703125,
+        87.0,
+        199.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c1",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        103.0,
+        175.20001220703125,
+        183.0,
+        199.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c2",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        27.0,
+        215.20001220703125,
+        117.0,
+        239.20001220703125
+      ],
+      "text": null
+    },
+    {
+      "id": "c3",
+      "kind": "rect",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        133.0,
+        215.20001220703125,
+        203.0,
+        239.20001220703125
+      ],
+      "text": null
+    }
+  ]
+}

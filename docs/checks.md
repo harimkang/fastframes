@@ -71,8 +71,9 @@ other node lies entirely outside the canvas.
   canvas on that axis. A fix is only offered when applying it makes the node
   fully inside on both axes; a node that is larger than the canvas gets none, and
   `next` says so. No fix is offered for nodes inside component instances
-  (ids containing `/`), inside repeats (one `box` places every copy), or
-  inside groups that move, scale or rotate their children.
+  (ids containing `/`), inside repeats (one `box` places every copy), inside
+  stacks (the stack places its children), or inside groups that move, scale
+  or rotate their children.
 - Inside a repeat every copy is checked; the first copy that is outside is
   reported, named with its copy suffix (`dot#3`) in the message.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
@@ -93,13 +94,26 @@ carry onto the canvas is left out and the blur may end in a hard edge.
 
 ### `dash_too_dense` (layout)
 
-A `rect`, `ellipse` or `path` has a stroke `dash` pattern so fine that it is
+A `rect`, `ellipse`, `path` or `stack` has a stroke `dash` pattern so fine that it is
 drawn as a solid line.
 
 - Threshold: at the settled frame, the dashes and gaps would cut what the
   trim leaves of the stroke into more than 100,000 pieces.
 - How to fix: lengthen the dashes and gaps in `stroke.dash`, or remove
   `stroke.dash` for a solid stroke.
+
+### `stack_overflow` (layout)
+
+The children of a `stack` with a fixed main size (`box.w` in a row, `box.h`
+in a column) and no `wrap` need more room than it has, so the last ones reach
+past its end.
+
+- Threshold: at the settled frame, the children's main sizes plus the gaps
+  exceed the stack's inner main size (its box minus padding) by more than
+  0.01 px. Inside a repeat, the first copy that overflows is reported.
+- How to fix: set `wrap: true`, enlarge or remove the stack's main-axis box
+  size (a stack without one grows with its children), or make the children
+  or the `gap` smaller.
 
 ### `text_overlap` (layout)
 

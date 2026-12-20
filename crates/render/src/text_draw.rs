@@ -13,10 +13,11 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Shader, Strok
 
 use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
-use crate::eval::{node_state, value_at, NodeState};
+use crate::eval::{explicit_size, node_state, value_at, NodeState};
 use crate::layout::{rect_bounds, TextBox};
 use crate::paint::{color, shader, Target};
 use crate::raster::rect_path;
+use crate::stack::ChildBox;
 use crate::text_prep::{node_runs, Block, TextEngine};
 
 /// One glyph ready to paint.
@@ -136,36 +137,35 @@ fn props_of(node: &SNode) -> Option<&STextProps> {
 }
 
 /// Evaluates a text or captions node at scene time `t` inside a parent of
-/// `parent` size. The state's height is the text block's height when the box
-/// has none. The frame is `None` when nothing is shown (no active cue, or no
-/// prepared layout).
+/// `parent` size. A box side the node does not give is as long as the laid
+/// out text. Inside a stack, `over` is the box the stack gives it. The frame
+/// is `None` when nothing is shown (no active cue, or no prepared layout).
 pub(crate) fn text_state(
     engine: &TextEngine,
     node: &SNode,
     t: Ticks,
     parent: [f32; 2],
+    over: Option<&ChildBox>,
 ) -> (NodeState, Option<TextFrame>) {
-    let s0 = node_state(node, t, parent, None);
-    let Some(frame) = frame(engine, node, t, &s0) else {
+    let s0 = node_state(node, t, parent, over, None);
+    let width = over.and_then(|o| o.text_width);
+    let Some(frame) = frame(engine, node, t, &s0, width) else {
         return (s0, None);
     };
-    let s = if s0.auto_h {
-        node_state(node, t, parent, Some(frame.block.layout.height))
+    let l = &frame.block.layout;
+    let s = if over.is_none() {
+        node_state(node, t, parent, None, Some([l.width, l.height]))
     } else {
         s0
     };
     (s, Some(frame))
 }
 
-fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<TextFrame> {
-    let props = props_of(node)?;
-    let prepared = engine.prepared(&node.id)?;
-    let local = Ticks(t.0 - node.start.0);
-    let anims = &node.common.anims;
-
-    // The block shown now, and the active word of a cue.
-    let (index, active_word) = match &node.kind {
-        SKind::Text(_) => (0, None),
+/// The index of the block shown at `local` (the cue of captions) and the
+/// active word of a cue; `None` between cues.
+fn shown(node: &SNode, local: Ticks) -> Option<(usize, Option<usize>)> {
+    match &node.kind {
+        SKind::Text(_) => Some((0, None)),
         SKind::Captions(c) => {
             let k = c
                 .cues
@@ -176,19 +176,56 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
                 .words
                 .iter()
                 .position(|w| w.start <= local && local < w.end);
-            (k, word)
+            Some((k, word))
         }
-        _ => return None,
-    };
-    let block = if prepared.dynamic {
-        let size = num(anims, Prop::Size, local, props.size);
-        let h = if s.auto_h { None } else { Some(s.h) };
-        let pieces = node_runs(node, &prepared.fonts);
-        let (_, runs) = pieces.get(index)?;
-        engine.relayout(runs, props, size, s.w, h)?
-    } else {
-        prepared.blocks.get(index)?.clone()
-    };
+        _ => None,
+    }
+}
+
+/// The laid-out block a text or captions node shows at scene time `t`,
+/// laid out in `width` (`None`: as wide as its widest line) and fitted to
+/// `height` when given. `None` when nothing is shown.
+pub(crate) fn text_block(
+    engine: &TextEngine,
+    node: &SNode,
+    t: Ticks,
+    width: Option<f32>,
+    height: Option<f32>,
+) -> Option<Block> {
+    let props = props_of(node)?;
+    let prepared = engine.prepared(&node.id)?;
+    let local = Ticks(t.0 - node.start.0);
+    let (index, _) = shown(node, local)?;
+    if !prepared.dynamic && width == prepared.width {
+        return prepared.blocks.get(index).cloned();
+    }
+    let size = num(&node.common.anims, Prop::Size, local, props.size);
+    let pieces = node_runs(node, &prepared.fonts);
+    let (_, runs) = pieces.get(index)?;
+    engine.relayout(&node.id, index, runs, props, size, width, height)
+}
+
+/// The width text is laid out in at `t`: the stack's when it stretches the
+/// text, else the node's own `box.w`, else none.
+pub(crate) fn layout_width(node: &SNode, t: Ticks, stretched: Option<f32>) -> Option<f32> {
+    stretched.or(explicit_size(node, t)[0])
+}
+
+fn frame(
+    engine: &TextEngine,
+    node: &SNode,
+    t: Ticks,
+    s: &NodeState,
+    stretched: Option<f32>,
+) -> Option<TextFrame> {
+    let props = props_of(node)?;
+    let prepared = engine.prepared(&node.id)?;
+    let local = Ticks(t.0 - node.start.0);
+
+    // The block shown now, and the active word of a cue.
+    let (_, active_word) = shown(node, local)?;
+    let height = explicit_size(node, t)[1];
+    let block = text_block(engine, node, t, layout_width(node, t, stretched), height)?;
     let l = &block.layout;
     // Per run: color, whether it follows the node fill, decorations, and the
     // primary font.

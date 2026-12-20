@@ -6,7 +6,7 @@
 //! reports.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fastframes_doc::{
     Align as DocAlign, AnimValue, BreakMode as DocBreak, Category, Diagnostic, Fps, Overflow, Prop,
@@ -45,7 +45,24 @@ pub(crate) struct Prepared {
     pub blocks: Vec<Block>,
     /// `size` or `box.w` is animated: lay out again at each frame.
     pub dynamic: bool,
+    /// The width the blocks are laid out in: `box.w`, or `None` for text
+    /// as wide as its widest line.
+    pub width: Option<f32>,
 }
+
+/// Layouts made while rendering (animated sizes, text stretched by a stack),
+/// by node id, block index and the bits of size, width and height. Only a
+/// cache: a block is a pure function of its key.
+#[derive(Default)]
+struct Relayouts {
+    blocks: BTreeMap<RelayoutKey, Block>,
+}
+
+/// Node id, block index and the bits of size, width and height.
+type RelayoutKey = (String, usize, u32, Option<u32>, Option<u32>);
+
+/// Most layouts kept in [`Relayouts`] before it is emptied.
+const MAX_RELAYOUTS: usize = 512;
 
 /// Fonts, glyph outlines and the prepared text of every node of a scene.
 pub(crate) struct TextEngine {
@@ -60,6 +77,9 @@ pub(crate) struct TextEngine {
     bitmaps: BTreeMap<(u32, u16, u16), BitmapState>,
     bitmap_bytes: usize,
     nodes: BTreeMap<String, Prepared>,
+    relayouts: Mutex<Relayouts>,
+    /// Natural sizes of stack children, a cache like `relayouts`.
+    pub(crate) naturals: Mutex<crate::stack::Naturals>,
 }
 
 impl TextEngine {
@@ -156,19 +176,49 @@ impl TextEngine {
             .map(|i| i.layers.as_slice())
     }
 
-    /// Lays out `runs` for a frame of a node whose size or width is animated.
+    /// Lays out `runs`, block `index` of node `id`, for a frame where its
+    /// size or width differs from the prepared layout.
+    #[allow(clippy::too_many_arguments)]
     pub fn relayout(
         &self,
+        id: &str,
+        index: usize,
         runs: &[RunIn<'_>],
         props: &STextProps,
         size: f32,
-        w: f32,
+        w: Option<f32>,
         h: Option<f32>,
     ) -> Option<Block> {
-        match fit_text(self, runs, props, size, w, h) {
-            Fitted::Fits(b) | Fitted::Shrunk(b) | Fitted::Overflows(b) => Some(b),
-            Fitted::Failed(_) => None,
+        let key = (
+            id.to_string(),
+            index,
+            size.to_bits(),
+            w.map(f32::to_bits),
+            h.map(f32::to_bits),
+        );
+        let memo = |m: &Mutex<Relayouts>| {
+            m.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .blocks
+                .get(&key)
+                .cloned()
+        };
+        if let Some(b) = memo(&self.relayouts) {
+            return Some(b);
         }
+        let b = match fit_text(self, runs, props, size, w, h) {
+            Fitted::Fits(b) | Fitted::Shrunk(b) | Fitted::Overflows(b) => b,
+            Fitted::Failed(_) => return None,
+        };
+        let mut memo = self
+            .relayouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if memo.blocks.len() >= MAX_RELAYOUTS {
+            memo.blocks.clear();
+        }
+        memo.blocks.insert(key, b.clone());
+        Some(b)
     }
 }
 
@@ -314,12 +364,14 @@ pub(crate) fn prepare(
         bitmaps: BTreeMap::new(),
         bitmap_bytes: 0,
         nodes: BTreeMap::new(),
+        relayouts: Mutex::new(Relayouts::default()),
+        naturals: Mutex::new(crate::stack::Naturals::default()),
     };
     let fonts_ok = !diags.iter().any(|d| d.severity == Severity::Error);
     let fps = scene.canvas.fps;
     for track in &scene.tracks {
         for node in &track.nodes {
-            prepare_node(&mut engine, node, fps, fonts_ok, diags, skipped);
+            prepare_node(&mut engine, node, fps, fonts_ok, false, diags, skipped);
         }
     }
     // Outlines of every glyph the prepared layouts use (with the layers of color
@@ -357,23 +409,35 @@ fn pointer_escape(s: &str) -> String {
     s.replace('~', "~0").replace('/', "~1")
 }
 
+/// Prepares the text of `node` and everything inside it. `stretched` says
+/// that a stack gives the node its width (a column stack with
+/// `align: "stretch"`).
 fn prepare_node(
     engine: &mut TextEngine,
     node: &SNode,
     fps: Fps,
     fonts_ok: bool,
+    stretched: bool,
     diags: &mut Vec<Diagnostic>,
     skipped: &mut Vec<Skipped>,
 ) {
     if let Some(mask) = &node.common.mask {
         for m in &mask.nodes {
-            prepare_node(engine, m, fps, fonts_ok, diags, skipped);
+            prepare_node(engine, m, fps, fonts_ok, false, diags, skipped);
         }
     }
     let props = match &node.kind {
         SKind::Group { children, .. } | SKind::Repeat(fastframes_doc::SRepeat { children, .. }) => {
             for child in children {
-                prepare_node(engine, child, fps, fonts_ok, diags, skipped);
+                prepare_node(engine, child, fps, fonts_ok, false, diags, skipped);
+            }
+            return;
+        }
+        SKind::Stack(st) => {
+            let gives_width = st.direction == fastframes_doc::StackDirection::Column
+                && st.align == fastframes_doc::StackAlign::Stretch;
+            for child in &st.children {
+                prepare_node(engine, child, fps, fonts_ok, gives_width, diags, skipped);
             }
             return;
         }
@@ -382,19 +446,54 @@ fn prepare_node(
         _ => return,
     };
     let d = Diags { node };
-    let Some(w) = node.common.boxx.w else {
-        diags.push(d.make(
-            "missing_box_width",
-            Severity::Error,
-            "/box",
-            format!(
-                "{} \"{}\" has no `box.w`; text needs a width to wrap in",
-                kind_word(node),
-                node.id
-            ),
-            vec!["Give the node a `box.w`.".into()],
-        ));
-        return;
+    let animated_w = node
+        .common
+        .anims
+        .iter()
+        .any(|a| a.prop == Prop::BoxW && !a.keys.is_empty());
+    let w = node.common.boxx.w;
+    if w.is_none() && !animated_w {
+        if matches!(node.kind, SKind::Captions(_)) {
+            diags.push(d.make(
+                "missing_box_width",
+                Severity::Error,
+                "/box",
+                format!(
+                    "captions \"{}\" have no `box.w`; captions need a width to wrap in",
+                    node.id
+                ),
+                vec!["Give the node a `box.w`.".into()],
+            ));
+            return;
+        }
+        if props.overflow == Overflow::Shrink && !stretched {
+            let mut diag = d.make(
+                "shrink_needs_width",
+                Severity::Error,
+                "/overflow",
+                format!(
+                    "text \"{}\" has `overflow: \"shrink\"` but no width to shrink into: without `box.w` it is as wide as its text",
+                    node.id
+                ),
+                vec![
+                    "Give the node a `box.w` to shrink the text into.".into(),
+                    "Or remove `overflow` so the text keeps its size.".into(),
+                ],
+            );
+            if !d.in_component() {
+                diag.fix = Some(vec![json!({
+                    "op": "set", "id": node.id, "path": "overflow", "value": null
+                })]);
+            }
+            diags.push(diag);
+            return;
+        }
+    }
+    // An animated width without a static one starts from its first value.
+    let w = match (w, animated_w) {
+        (Some(w), _) => Some(w),
+        (None, true) => Some(anim_num(&node.common.anims, Prop::BoxW, Ticks(0), 0.0)),
+        (None, false) => None,
     };
     if !fonts_ok {
         // The font problems are already reported; laying out would only
@@ -580,6 +679,7 @@ fn prepare_node(
                 fonts,
                 blocks,
                 dynamic,
+                width: w,
             },
         );
     }
@@ -683,7 +783,7 @@ fn dynamic_overflow(
     node: &SNode,
     props: &STextProps,
     texts: &[(String, Vec<RunIn<'_>>)],
-    w: f32,
+    w: Option<f32>,
     h: Option<f32>,
     samples: &[Ticks],
     d: &Diags<'_>,
@@ -712,13 +812,18 @@ fn dynamic_overflow(
             continue;
         };
         let size = anim_num(anims, Prop::Size, local, props.size);
-        let w_t = anim_num(anims, Prop::BoxW, local, w);
+        let w_t = w.map(|w| anim_num(anims, Prop::BoxW, local, w));
         let h_t = if h.is_some() || animated_h {
             Some(anim_num(anims, Prop::BoxH, local, h.unwrap_or(0.0)))
         } else {
             None
         };
-        if !seen.insert((k, size.to_bits(), w_t.to_bits(), h_t.map(f32::to_bits))) {
+        if !seen.insert((
+            k,
+            size.to_bits(),
+            w_t.map(f32::to_bits),
+            h_t.map(f32::to_bits),
+        )) {
             continue;
         }
         let at = Some((node.start.0 + local.0) as f64 / TICKS_PER_SECOND as f64);
@@ -860,7 +965,7 @@ impl Diags<'_> {
         &self,
         props: &STextProps,
         b: &Block,
-        w: f32,
+        w: Option<f32>,
         h: Option<f32>,
         cue: Option<usize>,
     ) -> Diagnostic {
@@ -871,7 +976,7 @@ impl Diags<'_> {
         };
         let widest = l.lines.iter().fold(0.0f32, |m, ln| m.max(ln.width));
         let mut why = Vec::new();
-        if widest > w + FIT_EPS {
+        if let Some(w) = w.filter(|w| widest > w + FIT_EPS) {
             why.push(format!(
                 "a line is {widest:.1} px wide but the box is {w} px wide"
             ));
@@ -1032,8 +1137,9 @@ pub(crate) enum Fitted {
     Failed(TextError),
 }
 
-fn fits(l: &TextLayout, w: f32, h: Option<f32>) -> bool {
-    l.lines.iter().all(|ln| ln.width <= w + FIT_EPS) && h.is_none_or(|h| l.height <= h + FIT_EPS)
+fn fits(l: &TextLayout, w: Option<f32>, h: Option<f32>) -> bool {
+    w.is_none_or(|w| l.lines.iter().all(|ln| ln.width <= w + FIT_EPS))
+        && h.is_none_or(|h| l.height <= h + FIT_EPS)
 }
 
 /// Lays out `text` at `size` in width `w` and applies the overflow mode:
@@ -1044,7 +1150,7 @@ pub(crate) fn fit_text(
     runs: &[RunIn<'_>],
     props: &STextProps,
     size: f32,
-    w: f32,
+    w: Option<f32>,
     h: Option<f32>,
 ) -> Fitted {
     let para = ParaStyle {
@@ -1091,7 +1197,7 @@ pub(crate) fn fit_text(
                 },
             })
             .collect();
-        let l = layout_runs(&engine.db, &styled, &para, Some(w))?;
+        let l = layout_runs(&engine.db, &styled, &para, w)?;
         let mut k = Fnv::new();
         k.u128(engine.fonts_key);
         for (r, s) in runs.iter().zip(&sizes) {
@@ -1104,9 +1210,11 @@ pub(crate) fn fit_text(
             k.f32(r.letter_spacing);
             k.u8(r.ligatures as u8);
         }
-        for v in [size, props.line_height, w] {
+        for v in [size, props.line_height] {
             k.f32(v);
         }
+        // A missing width hashes as NaN, which no real width is.
+        k.f32(w.unwrap_or(f32::NAN));
         k.u8(para.align as u8);
         k.u8(para.break_mode as u8);
         k.u8(para.direction as u8);

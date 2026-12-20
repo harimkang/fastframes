@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fastframes_doc::{Category, Prop, SAnim, SKind};
+use fastframes_doc::{Category, Prop, SAnim, SKind, StackDirection};
 use serde_json::{json, Value};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -13,8 +13,9 @@ use super::{
 };
 use crate::effects::MAX_EFFECT_SPREAD;
 use crate::eval::node_state;
-use crate::layout::frame_time;
+use crate::layout::{frame_time, BoxFacts};
 use crate::raster::{ellipse_path, rect_path, svg_path};
+use crate::stack::ChildBox;
 use crate::stroke::{dash_too_dense, MAX_DASH_PIECES};
 
 /// What to do at one sampled frame.
@@ -31,6 +32,8 @@ struct FramePlan {
     effects: Vec<usize>,
     /// Shapes with dashed strokes: `dash_too_dense`.
     dashes: Vec<usize>,
+    /// Stacks with a fixed main size that do not wrap: `stack_overflow`.
+    stacks: Vec<usize>,
 }
 
 /// What a text probe could do at its frame.
@@ -67,10 +70,23 @@ impl Cx<'_> {
             }
             | SKind::Path {
                 stroke: Some(st), ..
-            } = &node.kind
+            }
+            | SKind::Stack(fastframes_doc::SStack {
+                stroke: Some(st), ..
+            }) = &node.kind
             {
                 if !st.dash.is_empty() {
                     plan.entry(self.settled(node)).or_default().dashes.push(i);
+                }
+            }
+            if let SKind::Stack(st) = &node.kind {
+                let main = match st.direction {
+                    StackDirection::Row => (node.common.boxx.w, Prop::BoxW),
+                    StackDirection::Column => (node.common.boxx.h, Prop::BoxH),
+                };
+                let animated = node.common.anims.iter().any(|a| a.prop == main.1);
+                if !st.wrap && (main.0.is_some() || animated) {
+                    plan.entry(self.settled(node)).or_default().stacks.push(i);
                 }
             }
             match &node.kind {
@@ -97,7 +113,7 @@ impl Cx<'_> {
         // One layout at a time, in time order.
         let mut hidden: BTreeSet<(usize, Option<usize>)> = BTreeSet::new();
         for (frame, fp) in plan {
-            let boxes = self.renderer.layout_at(frame);
+            let (boxes, facts) = self.renderer.layout_facts_at(frame);
             let view = FrameView::new(&boxes);
             for &i in &fp.shapes {
                 self.check_shape_off_canvas(i, frame, &view);
@@ -106,7 +122,10 @@ impl Cx<'_> {
                 self.check_effects_cut_off(i, frame, &view);
             }
             for &i in &fp.dashes {
-                self.check_dash_density(i, frame);
+                self.check_dash_density(i, frame, &view, &facts);
+            }
+            for &i in &fp.stacks {
+                self.check_stack_overflow(i, frame, &view, &facts);
             }
             for &(i, cue) in &fp.probes {
                 if self.probe_text(i, cue, frame, &view) == Probe::Hidden {
@@ -222,22 +241,26 @@ impl Cx<'_> {
     }
 
     /// A dash pattern so fine over the stroke that it is drawn solid.
-    fn check_dash_density(&mut self, i: usize, frame: u64) {
-        let info = &self.infos[i];
-        let node = info.node;
+    fn check_dash_density(&mut self, i: usize, frame: u64, view: &FrameView, facts: &[BoxFacts]) {
+        let node = self.infos[i].node;
         let t = frame_time(self.fps, frame);
-        let (w, h) = self.canvas();
-        let mut size = [w, h];
-        for g in &info.ancestors {
-            let s = node_state(g, t, size, None);
-            size = [s.w, s.h];
-        }
-        let s = node_state(node, t, size, None);
+        // The node's size as laid out (by its stack, if it is in one).
+        let Some(f) = view.boxes_of(&node.id).first().and_then(|&b| facts.get(b)) else {
+            return;
+        };
+        let sized = ChildBox {
+            x: 0.0,
+            y: 0.0,
+            w: f.size[0],
+            h: f.size[1],
+            text_width: None,
+        };
+        let s = node_state(node, t, f.size, Some(&sized), None);
         let Some(st) = s.stroke.as_ref().filter(|st| st.width > 0.0) else {
             return;
         };
         let path = match &node.kind {
-            SKind::Rect { .. } => rect_path(0.0, 0.0, s.w, s.h, s.radius),
+            SKind::Rect { .. } | SKind::Stack(_) => rect_path(0.0, 0.0, s.w, s.h, s.radius),
             SKind::Ellipse { .. } => ellipse_path(0.0, 0.0, s.w, s.h),
             SKind::Path { d, .. } => svg_path(d),
             _ => None,
@@ -268,6 +291,51 @@ impl Cx<'_> {
         self.push(d);
     }
 
+    /// Children that reach past the inner main size of a stack that neither
+    /// grows with them nor wraps.
+    fn check_stack_overflow(&mut self, i: usize, frame: u64, view: &FrameView, facts: &[BoxFacts]) {
+        let node = self.infos[i].node;
+        let Some((b, over)) = view
+            .boxes_of(&node.id)
+            .iter()
+            .filter_map(|&b| facts.get(b).map(|f| (b, f.overflow)))
+            .find(|(_, o)| *o > 0.0)
+        else {
+            return;
+        };
+        let SKind::Stack(st) = &node.kind else {
+            return;
+        };
+        let (axis, field) = match st.direction {
+            StackDirection::Row => ("wide", "w"),
+            StackDirection::Column => ("tall", "h"),
+        };
+        let msg = format!(
+            "The children of stack \"{}\" are {:.1} px too {axis} for it at {:.2}s, so the last ones reach past its edge.",
+            view.boxes[b].id,
+            over,
+            self.seconds(frame)
+        );
+        let mut next = vec![
+            format!("Set `wrap` to true on \"{}\" to move children that do not fit to a new line.", node.id),
+            format!(
+                "Or enlarge `box.{field}` of \"{}\", remove it so the stack grows with its children, or make the children or `gap` smaller.",
+                node.id
+            ),
+        ];
+        next.dedup();
+        let d = self.diag(
+            "stack_overflow",
+            Category::Layout,
+            node,
+            frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
     /// `set box.x` / `set box.y` commands that move a node with canvas-space
     /// `bounds` to the nearest fully-inside position. They are only offered
     /// when applying them makes the node fully inside on both axes and the
@@ -282,13 +350,13 @@ impl Cx<'_> {
         let too_large = bounds[2] - bounds[0] > w || bounds[3] - bounds[1] > h;
         // A motion path places the node, so `box.x`/`box.y` would not move it.
         // Inside a repeat, one `box` places every copy, so moving it cannot
-        // be told to fix just one.
+        // be told to fix just one; inside a stack, the stack places it.
         let movable = !node.id.contains('/')
             && !moves(&node.common.anims)
             && node.common.motion.is_none()
             && !info.ancestors.iter().any(|g| {
                 let t = &g.common.transform;
-                matches!(g.kind, SKind::Repeat(_))
+                matches!(g.kind, SKind::Repeat(_) | SKind::Stack(_))
                     || t.translate != [0.0, 0.0]
                     || t.scale != [1.0, 1.0]
                     || t.rotate != 0.0

@@ -20,6 +20,7 @@ mod motion;
 mod paint;
 mod raster;
 mod repeat;
+mod stack;
 mod stroke;
 pub mod svg;
 mod text_draw;
@@ -227,5 +228,13 @@ impl Renderer {
     pub fn layout_at(&self, frame: u64) -> Vec<NodeBox> {
         let t = frame_time(self.scene.canvas.fps, frame);
         layout::layout(&self.scene, &self.text, t)
+    }
+
+    /// [`Renderer::layout_at`] with each box's size and stack overflow.
+    pub(crate) fn layout_facts_at(&self, frame: u64) -> (Vec<NodeBox>, Vec<layout::BoxFacts>) {
+        let t = frame_time(self.scene.canvas.fps, frame);
+        let mut facts = Some(Vec::new());
+        let boxes = layout::layout_with(&self.scene, &self.text, t, &mut facts);
+        (boxes, facts.unwrap_or_default())
     }
 }

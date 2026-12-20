@@ -93,17 +93,67 @@ fn golden_text_stroke_shadow() {
 // --- Diagnostics -------------------------------------------------------------
 
 #[test]
-fn text_without_box_width_is_an_error() {
+fn text_without_box_width_is_as_wide_as_its_widest_line() {
     let json = text_doc(
         30,
         "#000000",
-        &[r##"{"type": "text", "id": "t", "dur": 1, "text": "안녕", "font": "bold", "size": 30}"##],
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "text": "안녕\n반갑습니다", "font": "bold",
+             "size": 30, "align": "center", "box": {"x": 10, "y": 20}}"##,
+        ],
+    );
+    let (r, report) = text_renderer(&json);
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+    let b = r.layout_at(0).into_iter().find(|b| b.id == "t").unwrap();
+    let t = b.text.unwrap();
+    assert_eq!(t.lines, 2);
+    // The block starts at the box and the widest line spans it; the
+    // narrower line is centered inside it.
+    assert_eq!(t.content[0], 10.0);
+    let widest = t.content[2] - t.content[0];
+    assert!(widest > 100.0, "{t:?}");
+    let img = render_text(&json, 0);
+    assert!(brightness(&img, 10, (10.0 + widest) as u32, 20, 90) > 0);
+}
+
+#[test]
+fn captions_without_box_width_are_an_error() {
+    let json = text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "captions", "id": "c", "dur": 3, "font": "bold", "size": 30,
+             "cues": [{"start": 0, "end": 1, "text": "안녕"}]}"##,
+        ],
     );
     let report = text_renderer_err(&json);
     let d = find(&report, "missing_box_width");
     assert_eq!(d.severity, Severity::Error);
-    assert_eq!(d.target.as_ref().map(|t| t.id.as_str()), Some("t"));
+    assert_eq!(d.target.as_ref().map(|t| t.id.as_str()), Some("c"));
     assert!(!d.next.is_empty());
+}
+
+#[test]
+fn shrink_without_a_width_is_an_error() {
+    let json = text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "text": "안녕", "font": "bold", "size": 30,
+             "overflow": "shrink", "box": {"h": 20}}"##,
+        ],
+    );
+    let report = text_renderer_err(&json);
+    let d = find(&report, "shrink_needs_width");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(d.category, fastframes_doc::Category::Layout);
+    assert_eq!(d.path, "/tracks/0/clips/0/overflow");
+    assert_eq!(
+        d.fix,
+        Some(vec![
+            json!({"op": "set", "id": "t", "path": "overflow", "value": null})
+        ])
+    );
 }
 
 fn overflow_doc() -> Value {

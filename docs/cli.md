@@ -227,12 +227,12 @@ Describes the resolved document.
 ```
 
 `canvas.fps` is a number, or `{"num", "den"}` for fractional rates. Nodes of
-groups, repeats and components are listed too, with a `parent`. `features` holds the
+groups, repeats, stacks and components are listed too, with a `parent`. `features` holds the
 node types in use plus `animation`, `transition`, `clip`, `stagger`,
 `component`, `gradient` and `shadow` when used, `svg` when an `image`
 shows an SVG file, `anim_repeat` when an animation has a `repeat`, `wiggle`
 when one uses the wiggle easing (a `repeat` node shows up as the node type
-`repeat`), `spans` when a `text` node has more than one span,
+`repeat`, and a `stack` as `stack`), `spans` when a `text` node has more than one span,
 `text_decoration` when text is underlined, struck through or highlighted, and
 `color_glyphs` when some laid-out glyph is drawn from COLR or bitmap color
 data. To decide `color_glyphs`, `inspect` reads the declared fonts and lays
@@ -245,7 +245,8 @@ one entry per node active at that frame, in paint order, with `id`, `type`,
 `track`, `visible`, `opacity`, `bounds` (`[x0, y0, x1, y1]` in canvas pixels)
 and, for text, a `text` object (`lines`, `size`, `rendered_size`, `content`,
 `overflow`). Inside a repeat there is one entry per copy, with `#<copy>`
-appended to the id (`dot#0`, `dot#1`, ...).
+appended to the id (`dot#0`, `dot#1`, ...). Children of a `stack` are
+reported at the boxes the stack computed for them at that frame.
 
 ## edit
 

@@ -205,7 +205,10 @@ pub(crate) fn check_timing(
 
 /// Whether the node type can carry a `backdrop`: it needs an outline.
 pub(crate) fn has_outline(node: &Node) -> bool {
-    matches!(node, Node::Rect(_) | Node::Ellipse(_) | Node::Path(_))
+    matches!(
+        node,
+        Node::Rect(_) | Node::Ellipse(_) | Node::Path(_) | Node::Stack(_)
+    )
 }
 
 /// Common fields that only mean something on some node types: `effects`,
@@ -247,17 +250,17 @@ pub(crate) fn check_visual_fields(e: &Entry, diags: &mut Vec<Diagnostic>) -> boo
             "backdrop_needs_shape",
             "/backdrop",
             format!(
-                "`backdrop` on \"{}\" needs an outline to blur under, but it is a {}; only rect, ellipse and path nodes take a backdrop",
+                "`backdrop` on \"{}\" needs an outline to blur under, but it is a {}; only rect, ellipse, path and stack nodes take a backdrop",
                 e.id,
                 node_type(&e.node)
             ),
-            "Put the backdrop on a rect, ellipse or path drawn behind this node, or remove it.",
+            "Put the backdrop on a rect, ellipse, path or stack drawn behind this node, or remove it.",
         ));
     }
     true
 }
 
-fn node_type(node: &Node) -> &'static str {
+pub(crate) fn node_type(node: &Node) -> &'static str {
     match node {
         Node::Rect(_) => "rect",
         Node::Ellipse(_) => "ellipse",
@@ -269,6 +272,7 @@ fn node_type(node: &Node) -> &'static str {
         Node::Audio(_) => "audio",
         Node::Group(_) => "group",
         Node::Repeat(_) => "repeat",
+        Node::Stack(_) => "stack",
         Node::Component(_) => "component",
         Node::External(_) => "external",
     }

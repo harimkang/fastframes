@@ -254,7 +254,8 @@ impl<'a> Cx<'a> {
             settles_at,
         });
         if let SKind::Group { children, .. }
-        | SKind::Repeat(fastframes_doc::SRepeat { children, .. }) = &node.kind
+        | SKind::Repeat(fastframes_doc::SRepeat { children, .. })
+        | SKind::Stack(fastframes_doc::SStack { children, .. }) = &node.kind
         {
             let mut inner = ancestors.to_vec();
             inner.push(node);
@@ -440,6 +441,7 @@ fn kind_label(node: &SNode) -> &'static str {
         SKind::Audio(_) => "Audio",
         SKind::Group { .. } => "Group",
         SKind::Repeat(_) => "Repeat",
+        SKind::Stack(_) => "Stack",
         SKind::External { .. } => "External node",
     }
 }

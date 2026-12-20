@@ -7,6 +7,7 @@ use tiny_skia::Transform;
 use crate::effects::effects_spread;
 use crate::eval::{node_state, NodeState};
 use crate::repeat::{copy_time, copy_transform};
+use crate::stack::{arrange, fixed_size, ChildBox};
 use crate::text_draw::text_state;
 use crate::text_prep::TextEngine;
 
@@ -75,6 +76,7 @@ pub fn kind_name(kind: &SKind) -> &'static str {
         SKind::Audio(_) => "audio",
         SKind::Group { .. } => "group",
         SKind::Repeat(_) => "repeat",
+        SKind::Stack(_) => "stack",
         SKind::External { .. } => "external",
     }
 }
@@ -160,6 +162,26 @@ pub(crate) fn rect_bounds(m: &Transform, x: f32, y: f32, w: f32, h: f32) -> [f32
 
 /// Boxes of every node that is active at scene time `t`, in paint order.
 pub(crate) fn layout(scene: &Scene, text: &TextEngine, t: Ticks) -> Vec<NodeBox> {
+    layout_with(scene, text, t, &mut None)
+}
+
+/// What the layout found about one box beyond [`NodeBox`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BoxFacts {
+    /// The node's box size `[w, h]` in its own units.
+    pub size: [f32; 2],
+    /// For a stack: how far its children reach past its inner main size.
+    pub overflow: f32,
+}
+
+/// [`layout`], also collecting a [`BoxFacts`] per box (same order) when
+/// `facts` is given.
+pub(crate) fn layout_with(
+    scene: &Scene,
+    text: &TextEngine,
+    t: Ticks,
+    facts: &mut Option<Vec<BoxFacts>>,
+) -> Vec<NodeBox> {
     let mut out = Vec::new();
     let canvas = [scene.canvas.width as f32, scene.canvas.height as f32];
     for (track, tr) in scene.tracks.iter().enumerate() {
@@ -172,7 +194,7 @@ pub(crate) fn layout(scene: &Scene, text: &TextEngine, t: Ticks) -> Vec<NodeBox>
             suffix: String::new(),
         };
         for node in &tr.nodes {
-            walk(node, text, t, &ctx, &mut out);
+            walk(node, text, t, &ctx, None, &mut out, facts);
         }
     }
     out
@@ -189,13 +211,28 @@ struct Ctx {
     suffix: String,
 }
 
-fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<NodeBox>) {
+fn walk(
+    node: &SNode,
+    text: &TextEngine,
+    t: Ticks,
+    ctx: &Ctx,
+    over: Option<&ChildBox>,
+    out: &mut Vec<NodeBox>,
+    facts: &mut Option<Vec<BoxFacts>>,
+) {
     if !is_active(node, t) || matches!(node.kind, SKind::Audio(_)) {
         return;
     }
+    let mut arranged = None;
     let (s, frame) = match node.kind {
-        SKind::Text(_) | SKind::Captions(_) => text_state(text, node, t, ctx.size),
-        _ => (node_state(node, t, ctx.size, None), None),
+        SKind::Text(_) | SKind::Captions(_) => text_state(text, node, t, ctx.size, over),
+        SKind::Stack(_) => {
+            let a = arrange(node, t, text, fixed_size(node, t, over));
+            let s = node_state(node, t, ctx.size, over, Some(a.size));
+            arranged = Some(a);
+            (s, None)
+        }
+        _ => (node_state(node, t, ctx.size, over, None), None),
     };
     let matrix = ctx.matrix.pre_concat(local_transform(&s));
     let opacity = ctx.opacity * s.opacity;
@@ -222,7 +259,29 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
         text: frame.map(|f| f.text_box(&matrix)),
         effects_reach: effects_spread(&s.effects, &matrix),
     });
+    if let Some(f) = facts {
+        f.push(BoxFacts {
+            size: [s.w, s.h],
+            overflow: arranged.as_ref().map_or(0.0, |a| a.overflow),
+        });
+    }
     match &node.kind {
+        SKind::Stack(st) => {
+            let inner = Ctx {
+                track: ctx.track,
+                matrix,
+                size: [s.w, s.h],
+                opacity,
+                visible,
+                suffix: ctx.suffix.clone(),
+            };
+            let boxes = arranged.as_ref().map_or(&[][..], |a| &a.children);
+            for (child, b) in st.children.iter().zip(boxes) {
+                if let Some(b) = b {
+                    walk(child, text, t, &inner, Some(b), out, facts);
+                }
+            }
+        }
         SKind::Group { children, .. } => {
             let inner = Ctx {
                 track: ctx.track,
@@ -233,7 +292,7 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
                 suffix: ctx.suffix.clone(),
             };
             for child in children {
-                walk(child, text, t, &inner, out);
+                walk(child, text, t, &inner, None, out, facts);
             }
         }
         SKind::Repeat(r) => {
@@ -251,7 +310,7 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
                 };
                 let ct = copy_time(t, r.delay, i);
                 for child in &r.children {
-                    walk(child, text, ct, &inner, out);
+                    walk(child, text, ct, &inner, None, out, facts);
                 }
             }
         }

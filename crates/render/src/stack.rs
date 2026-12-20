@@ -1,0 +1,473 @@
+//! Auto layout: measuring and arranging the children of `stack` nodes.
+//!
+//! A stack is laid out afresh at every frame from the values its children
+//! have then, in one measure pass and one arrange pass:
+//!
+//! 1. every active child's natural size: its `box.w` / `box.h` where given,
+//!    else its content size (text as laid out without a width limit, a
+//!    nested stack's own content size);
+//! 2. the stack's inner size: its box minus padding where given, else the
+//!    sum of the children's main sizes and gaps (main axis) and the largest
+//!    natural cross size (cross axis);
+//! 3. with `align: "stretch"`, children without a cross size of their own
+//!    take the inner cross size (or their line's, when wrapping); text is
+//!    laid out again at a stretched width and a nested stack is arranged
+//!    again, which may change their main size;
+//! 4. the main size is summed once more from those sizes;
+//! 5. lines and children are placed.
+//!
+//! Nothing is iterated: in a stack sized by its content the stretch size
+//! comes from step 1, so a child never stretches against itself and the
+//! layout cannot oscillate between frames.
+
+use std::collections::BTreeMap;
+use std::sync::PoisonError;
+
+use fastframes_doc::{
+    AnimValue, Prop, SKind, SNode, SStack, StackAlign, StackDirection, StackJustify, Ticks,
+    EFFECT_LIMIT,
+};
+
+use crate::eval::{explicit_size, value_at};
+use crate::layout::is_active;
+use crate::text_draw::text_block;
+use crate::text_prep::TextEngine;
+
+/// Slack when deciding whether a child still fits on a line, in pixels.
+const FIT_EPS: f32 = 0.01;
+
+/// Most natural sizes kept in [`Naturals`] before it is emptied.
+const MAX_NATURALS: usize = 8192;
+
+/// Where a stack puts one child, in the stack's box space.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChildBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// The width a text child is laid out in when the stack stretches it;
+    /// `None` keeps the text's own width (`box.w`, or its widest line).
+    pub text_width: Option<f32>,
+}
+
+/// A stack laid out at one time.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Arranged {
+    /// The stack's size: its box where given, else its content size.
+    pub size: [f32; 2],
+    /// One entry per child, `None` for a child that is not active (or an
+    /// audio node, which takes no space).
+    pub children: Vec<Option<ChildBox>>,
+    /// How far, in pixels, the children of the most crowded line reach past
+    /// a fixed inner main size; 0 when they fit or the main size comes from
+    /// the content. Only without `wrap`.
+    pub overflow: f32,
+}
+
+/// A child's natural size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Measured {
+    /// 0 on an axis the child gives no size for.
+    size: [f32; 2],
+    /// The size comes from the child's own `box` on that axis.
+    explicit: [bool; 2],
+}
+
+/// Natural sizes by node id and scene time: a cache shared by every frame.
+/// A natural size is a pure function of the node and the time, so the
+/// cache never changes a result; it keeps nested stacks from being measured
+/// once per ancestor.
+#[derive(Default)]
+pub(crate) struct Naturals {
+    sizes: BTreeMap<(String, i64), Option<Measured>>,
+}
+
+fn number(v: AnimValue, fallback: f32) -> f32 {
+    match v {
+        AnimValue::Number(n) if n.is_finite() => n,
+        _ => fallback,
+    }
+}
+
+/// The natural size of `node` at scene time `t` on each axis, `None` on an
+/// axis where it has none (no box size and no content to size by). `Err`
+/// when the node takes no part in a layout at `t` (inactive, or audio).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn natural_size(
+    node: &SNode,
+    t: Ticks,
+    engine: &TextEngine,
+) -> Result<[Option<f32>; 2], ()> {
+    let m = measure(node, t, engine).ok_or(())?;
+    let content = matches!(
+        node.kind,
+        SKind::Text(_) | SKind::Captions(_) | SKind::Stack(_)
+    );
+    let axis = |a: usize| (m.explicit[a] || content).then_some(m.size[a]);
+    Ok([axis(0), axis(1)])
+}
+
+fn measure(node: &SNode, t: Ticks, engine: &TextEngine) -> Option<Measured> {
+    if !is_active(node, t) || matches!(node.kind, SKind::Audio(_)) {
+        return None;
+    }
+    let key = (node.id.clone(), t.0);
+    let lock = || {
+        engine
+            .naturals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    if let Some(m) = lock().sizes.get(&key) {
+        return *m;
+    }
+    let explicit = explicit_size(node, t);
+    let size = match &node.kind {
+        SKind::Text(_) | SKind::Captions(_) => {
+            let laid = text_block(engine, node, t, explicit[0], explicit[1])
+                .map_or([0.0, 0.0], |b| [b.layout.width, b.layout.height]);
+            [
+                explicit[0].unwrap_or(laid[0]),
+                explicit[1].unwrap_or(laid[1]),
+            ]
+        }
+        SKind::Stack(_) => match explicit {
+            [Some(w), Some(h)] => [w, h],
+            _ => arrange(node, t, engine, explicit).size,
+        },
+        _ => [explicit[0].unwrap_or(0.0), explicit[1].unwrap_or(0.0)],
+    };
+    let m = Some(Measured {
+        size: [size[0].max(0.0), size[1].max(0.0)],
+        explicit: [explicit[0].is_some(), explicit[1].is_some()],
+    });
+    let mut memo = lock();
+    if memo.sizes.len() >= MAX_NATURALS {
+        memo.sizes.clear();
+    }
+    memo.sizes.insert(key, m);
+    m
+}
+
+/// Lays out the children of `stack` at scene time `t`. `fixed` is the
+/// stack's own size on each axis where something gives it one (its box, or
+/// the stack it sits in); elsewhere it takes its content size.
+pub(crate) fn arrange(
+    stack: &SNode,
+    t: Ticks,
+    engine: &TextEngine,
+    fixed: [Option<f32>; 2],
+) -> Arranged {
+    let SKind::Stack(st) = &stack.kind else {
+        return Arranged {
+            size: [fixed[0].unwrap_or(0.0), fixed[1].unwrap_or(0.0)],
+            children: Vec::new(),
+            overflow: 0.0,
+        };
+    };
+    let local = Ticks(t.0 - stack.start.0);
+    let gap = number(
+        value_at(
+            &stack.common.anims,
+            Prop::Gap,
+            local,
+            AnimValue::Number(st.gap),
+        ),
+        st.gap,
+    )
+    .clamp(0.0, EFFECT_LIMIT);
+    let fixed = fixed.map(|v| v.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }));
+    Layout::new(st, gap, fixed).run(t, engine)
+}
+
+/// The axes and spacing of one stack.
+struct Layout<'a> {
+    st: &'a SStack,
+    gap: f32,
+    fixed: [Option<f32>; 2],
+    /// Main axis: 0 (x) in a row, 1 (y) in a column.
+    m: usize,
+    c: usize,
+    /// Padding before the first child on each axis, and in total.
+    pad_start: [f32; 2],
+    pad_sum: [f32; 2],
+}
+
+impl<'a> Layout<'a> {
+    fn new(st: &'a SStack, gap: f32, fixed: [Option<f32>; 2]) -> Self {
+        let [top, right, bottom, left] = st.padding;
+        let (m, c) = match st.direction {
+            StackDirection::Row => (0, 1),
+            StackDirection::Column => (1, 0),
+        };
+        Layout {
+            st,
+            gap,
+            fixed,
+            m,
+            c,
+            pad_start: [left, top],
+            pad_sum: [left + right, top + bottom],
+        }
+    }
+
+    fn run(&self, t: Ticks, engine: &TextEngine) -> Arranged {
+        let (m, c) = (self.m, self.c);
+        let kids = &self.st.children;
+        // 1. Natural sizes.
+        let measured: Vec<Option<Measured>> = kids.iter().map(|k| measure(k, t, engine)).collect();
+        // 2. The inner size.
+        let inner_main = self.fixed[m].map(|v| (v - self.pad_sum[m]).max(0.0));
+        let natural_cross = measured
+            .iter()
+            .flatten()
+            .fold(0.0f32, |acc, k| acc.max(k.size[c]));
+        let inner_cross = self.fixed[c]
+            .map(|v| (v - self.pad_sum[c]).max(0.0))
+            .unwrap_or(natural_cross);
+        // Lines, from the natural main sizes; wrapping needs a definite main
+        // size.
+        let active: Vec<usize> = (0..kids.len()).filter(|&i| measured[i].is_some()).collect();
+        let lines: Vec<Vec<usize>> = match inner_main {
+            Some(limit) if self.st.wrap => self.break_lines(&active, &measured, limit),
+            _ => vec![active.clone()],
+        };
+        // 3. Stretch.
+        let mut sizes: Vec<[f32; 2]> = measured
+            .iter()
+            .map(|k| k.map_or([0.0, 0.0], |k| k.size))
+            .collect();
+        let mut text_width: Vec<Option<f32>> = vec![None; kids.len()];
+        if self.st.align == StackAlign::Stretch {
+            for line in &lines {
+                let target = if lines.len() > 1 {
+                    line.iter().fold(0.0f32, |acc, &i| acc.max(sizes[i][c]))
+                } else {
+                    inner_cross
+                };
+                for &i in line {
+                    let Some(k) = measured[i] else { continue };
+                    if k.explicit[c] {
+                        continue;
+                    }
+                    sizes[i][c] = target;
+                    let node = &kids[i];
+                    let explicit = explicit_size(node, t);
+                    match &node.kind {
+                        SKind::Text(_) if c == 0 => {
+                            text_width[i] = Some(target);
+                            if explicit[1].is_none() {
+                                sizes[i][1] = text_block(engine, node, t, Some(target), None)
+                                    .map_or(0.0, |b| b.layout.height);
+                            }
+                        }
+                        SKind::Stack(_) if !k.explicit[m] => {
+                            let mut own = explicit;
+                            own[c] = Some(target);
+                            sizes[i][m] = arrange(node, t, engine, own).size[m];
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // 4. The content size from the sizes after stretching.
+        let line_main = |line: &[usize]| {
+            line.iter().map(|&i| sizes[i][m]).sum::<f32>()
+                + self.gap * line.len().saturating_sub(1) as f32
+        };
+        let line_cross: Vec<f32> = lines
+            .iter()
+            .map(|line| line.iter().fold(0.0f32, |acc, &i| acc.max(sizes[i][c])))
+            .collect();
+        let content_main = self.pad_sum[m] + lines.iter().map(|l| line_main(l)).fold(0.0, f32::max);
+        let content_cross = self.pad_sum[c]
+            + line_cross.iter().sum::<f32>()
+            + self.gap * lines.len().saturating_sub(1) as f32;
+        let mut size = [0.0; 2];
+        size[m] = self.fixed[m].unwrap_or(content_main);
+        size[c] = self.fixed[c].unwrap_or(content_cross);
+        // 5. Place.
+        let mut children: Vec<Option<ChildBox>> = vec![None; kids.len()];
+        let mut overflow = 0.0f32;
+        let single_cross = (size[c] - self.pad_sum[c]).max(0.0);
+        let mut line_start = self.pad_start[c];
+        for (li, line) in lines.iter().enumerate() {
+            let cross = if lines.len() > 1 {
+                line_cross[li]
+            } else {
+                single_cross
+            };
+            let used = line_main(line);
+            let free = inner_main.map_or(0.0, |im| im - used);
+            if !self.st.wrap && free < -FIT_EPS {
+                overflow = overflow.max(-free);
+            }
+            let n = line.len();
+            let (lead, spacing) = match self.st.justify {
+                StackJustify::Start => (0.0, self.gap),
+                StackJustify::Center => (free / 2.0, self.gap),
+                StackJustify::End => (free, self.gap),
+                StackJustify::SpaceBetween if n > 1 && free > 0.0 => {
+                    (0.0, self.gap + free / (n - 1) as f32)
+                }
+                StackJustify::SpaceBetween => (0.0, self.gap),
+            };
+            let mut cursor = self.pad_start[m] + lead;
+            for &i in line {
+                let node = &kids[i];
+                let sz = sizes[i];
+                let along = match self.st.align {
+                    StackAlign::Center => (cross - sz[c]) / 2.0,
+                    StackAlign::End => cross - sz[c],
+                    StackAlign::Start | StackAlign::Stretch => 0.0,
+                };
+                let mut pos = [0.0; 2];
+                pos[m] = cursor;
+                pos[c] = line_start + along + cross_offset(node, t, c);
+                cursor += sz[m] + spacing;
+                children[i] = Some(ChildBox {
+                    x: pos[0],
+                    y: pos[1],
+                    w: sz[0],
+                    h: sz[1],
+                    text_width: text_width[i],
+                });
+            }
+            line_start += cross + self.gap;
+        }
+        Arranged {
+            size,
+            children,
+            overflow,
+        }
+    }
+
+    /// Splits the active children into lines no longer than `limit`; a child
+    /// that does not fit after another starts a new line.
+    fn break_lines(
+        &self,
+        active: &[usize],
+        measured: &[Option<Measured>],
+        limit: f32,
+    ) -> Vec<Vec<usize>> {
+        let mut lines: Vec<Vec<usize>> = Vec::new();
+        let mut line: Vec<usize> = Vec::new();
+        let mut used = 0.0f32;
+        for &i in active {
+            let s = measured[i].map_or(0.0, |k| k.size[self.m]);
+            if !line.is_empty() && used + self.gap + s > limit + FIT_EPS {
+                lines.push(std::mem::take(&mut line));
+                used = 0.0;
+            }
+            used = if line.is_empty() {
+                s
+            } else {
+                used + self.gap + s
+            };
+            line.push(i);
+        }
+        if !line.is_empty() || lines.is_empty() {
+            lines.push(line);
+        }
+        lines
+    }
+}
+
+/// The child's own cross-axis box coordinate at `t` (`box.y` in a row,
+/// `box.x` in a column), added after alignment.
+fn cross_offset(node: &SNode, t: Ticks, c: usize) -> f32 {
+    let local = Ticks(t.0 - node.start.0);
+    let (prop, v) = if c == 1 {
+        (Prop::BoxY, node.common.boxx.y)
+    } else {
+        (Prop::BoxX, node.common.boxx.x)
+    };
+    number(
+        value_at(&node.common.anims, prop, local, AnimValue::Number(v)),
+        v,
+    )
+}
+
+/// The stack's own size on each axis where its box gives one, or the box
+/// its parent stack gave it.
+pub(crate) fn fixed_size(node: &SNode, t: Ticks, over: Option<&ChildBox>) -> [Option<f32>; 2] {
+    match over {
+        Some(b) => [Some(b.w), Some(b.h)],
+        None => explicit_size(node, t),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fastframes_doc::{build_scene, BindInputs, Loader, MediaKind, Scene, Ticks};
+
+    use super::*;
+
+    struct NoFiles;
+
+    impl Loader for NoFiles {
+        fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+            Err(format!("no file {path}"))
+        }
+        fn media_duration(&self, _: &str, _: MediaKind) -> Option<f64> {
+            None
+        }
+    }
+
+    fn scene(clips: &str) -> Scene {
+        let doc: serde_json::Value = serde_json::from_str(&format!(
+            r#"{{"format": "fastframes", "version": 1,
+                "canvas": {{"width": 100, "height": 100, "fps": 10}},
+                "tracks": [{{"id": "t", "clips": [{clips}]}}]}}"#
+        ))
+        .unwrap();
+        build_scene(&doc, &BindInputs::default(), &NoFiles)
+            .0
+            .expect("scene builds")
+    }
+
+    #[test]
+    fn natural_size_per_axis() {
+        let scene = scene(
+            r##"{"type": "stack", "id": "s", "dur": 1, "direction": "row", "align": "stretch", "gap": 5,
+                "children": [
+                    {"type": "rect", "id": "a", "dur": 1, "box": {"w": 20}, "fill": "#fff"},
+                    {"type": "rect", "id": "b", "dur": 1, "box": {"w": 10, "h": 30}, "fill": "#fff"},
+                    {"type": "rect", "id": "late", "at": 0.5, "dur": 0.5, "box": {"w": 10, "h": 10}, "fill": "#fff"}]}"##,
+        );
+        let engine = crate::text_prep::prepare(&scene, &[], &mut Vec::new(), &mut Vec::new());
+        let s = &scene.tracks[0].nodes[0];
+        let SKind::Stack(st) = &s.kind else {
+            panic!("a stack")
+        };
+        let t = Ticks(0);
+        assert_eq!(
+            natural_size(&st.children[0], t, &engine),
+            Ok([Some(20.0), None])
+        );
+        assert_eq!(
+            natural_size(&st.children[1], t, &engine),
+            Ok([Some(10.0), Some(30.0)])
+        );
+        assert_eq!(natural_size(&st.children[2], t, &engine), Err(()));
+        assert_eq!(natural_size(s, t, &engine), Ok([Some(35.0), Some(30.0)]));
+        let a = arrange(s, t, &engine, [None, None]);
+        assert_eq!(a.size, [35.0, 30.0]);
+        assert_eq!(a.children[2], None);
+        assert_eq!(
+            a.children[0],
+            Some(ChildBox {
+                x: 0.0,
+                y: 0.0,
+                w: 20.0,
+                h: 30.0,
+                text_width: None
+            })
+        );
+        assert_eq!(a.overflow, 0.0);
+        let fixed = arrange(s, t, &engine, [Some(25.0), None]);
+        assert_eq!(fixed.overflow, 10.0);
+    }
+}

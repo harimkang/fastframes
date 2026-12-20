@@ -38,6 +38,7 @@ pub(crate) fn kind_name(kind: &SKind) -> &'static str {
         SKind::Audio(_) => "audio",
         SKind::Group { .. } => "group",
         SKind::Repeat(_) => "repeat",
+        SKind::Stack(_) => "stack",
         SKind::External { .. } => "external",
     }
 }
@@ -62,20 +63,23 @@ fn text_props(kind: &SKind) -> Option<&STextProps> {
     }
 }
 
-/// The node's stroke, on shapes and text.
+/// The node's stroke, on shapes, stacks and text.
 fn stroke_of(kind: &SKind) -> Option<&SStroke> {
     match kind {
         SKind::Rect { stroke, .. } | SKind::Ellipse { stroke, .. } | SKind::Path { stroke, .. } => {
             stroke.as_ref()
         }
+        SKind::Stack(st) => st.stroke.as_ref(),
         _ => text_props(kind).and_then(|p| p.stroke.as_ref()),
     }
 }
 
+/// Shapes and stacks: nodes whose stroke follows an outline, so it can be
+/// dashed and trimmed.
 fn is_shape(kind: &SKind) -> bool {
     matches!(
         kind,
-        SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. }
+        SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. } | SKind::Stack(_)
     )
 }
 
@@ -84,6 +88,7 @@ fn has_shadow(kind: &SKind) -> bool {
         SKind::Rect { shadow, .. } | SKind::Ellipse { shadow, .. } | SKind::Path { shadow, .. } => {
             shadow.is_some()
         }
+        SKind::Stack(st) => st.shadow.is_some(),
         _ => text_props(kind).is_some_and(|p| p.shadow.is_some()),
     }
 }
@@ -136,6 +141,10 @@ fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
                     Some(_) => Err(not_for("its fill is a gradient; only solid colors animate")),
                 }
             }
+            SKind::Stack(st) => match st.fill {
+                None | Some(crate::scene::SFill::Solid(_)) => Ok(()),
+                Some(_) => Err(not_for("its fill is a gradient; only solid colors animate")),
+            },
             SKind::Text(_) | SKind::Captions(_) => Ok(()),
             _ => Err(not_for("it has no fill")),
         },
@@ -147,8 +156,8 @@ fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
             }
         }
         Prop::Radius => match kind {
-            SKind::Rect { .. } | SKind::Image { .. } => Ok(()),
-            _ => Err(not_for("only rect and image have a radius")),
+            SKind::Rect { .. } | SKind::Image { .. } | SKind::Stack(_) => Ok(()),
+            _ => Err(not_for("only rect, image and stack have a radius")),
         },
         Prop::ShadowDx | Prop::ShadowDy | Prop::ShadowBlur | Prop::ShadowColor => {
             if has_shadow(kind) {
@@ -174,7 +183,7 @@ fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
         | Prop::StrokeTrimOffset => {
             if !is_shape(kind) {
                 Err(not_for(
-                    "dash and trim are only for rect, ellipse and path strokes",
+                    "dash and trim are only for rect, ellipse, path and stack strokes",
                 ))
             } else if stroke_of(kind).is_none() {
                 Err(not_for("the node has no `stroke`"))
@@ -193,6 +202,10 @@ fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
         | Prop::OffsetOpacity => match kind {
             SKind::Repeat(_) => Ok(()),
             _ => Err(not_for("only repeat nodes have an `offset`")),
+        },
+        Prop::Gap => match kind {
+            SKind::Stack(_) => Ok(()),
+            _ => Err(not_for("only stack nodes have a `gap`")),
         },
         Prop::Effect(i, field) => match common.effects.get(i as usize) {
             None => Err(not_for(&format!(
@@ -230,7 +243,7 @@ fn prop_range(target: &Target<'_>, prop: Prop) -> Option<(f32, f32)> {
         ) => Some((0.0, 1.0)),
         (_, Prop::BackdropBrightness | Prop::BackdropSaturate) => Some((0.0, 10.0)),
         (_, Prop::OffsetOpacity) => Some((0.0, 1.0)),
-        (_, Prop::OffsetScale) => Some((0.0, EFFECT_LIMIT)),
+        (_, Prop::OffsetScale | Prop::Gap) => Some((0.0, EFFECT_LIMIT)),
         (_, Prop::OffsetX | Prop::OffsetY | Prop::OffsetRotate) => {
             Some((-EFFECT_LIMIT, EFFECT_LIMIT))
         }
@@ -278,11 +291,16 @@ fn static_value(target: &Target<'_>, prop: Prop) -> Option<AnimValue> {
                     _ => None,
                 }
             }
+            SKind::Stack(st) => match st.fill {
+                Some(crate::scene::SFill::Solid(c)) => Some(AnimValue::Color(c)),
+                _ => None,
+            },
             _ => text_props(kind).map(|p| AnimValue::Color(p.fill)),
         },
         Prop::Size => text_props(kind).and_then(|p| num(p.size)),
         Prop::Radius => match kind {
             SKind::Rect { radius, .. } | SKind::Image { radius, .. } => num(*radius),
+            SKind::Stack(st) => num(st.radius),
             _ => None,
         },
         Prop::ClipX | Prop::ClipY | Prop::ClipW | Prop::ClipH | Prop::ClipRadius => {
@@ -304,6 +322,7 @@ fn static_value(target: &Target<'_>, prop: Prop) -> Option<AnimValue> {
                 SKind::Rect { shadow, .. }
                 | SKind::Ellipse { shadow, .. }
                 | SKind::Path { shadow, .. } => shadow.as_ref(),
+                SKind::Stack(st) => st.shadow.as_ref(),
                 _ => text_props(kind).and_then(|p| p.shadow.as_ref()),
             }?;
             match prop {
@@ -329,6 +348,10 @@ fn static_value(target: &Target<'_>, prop: Prop) -> Option<AnimValue> {
         | Prop::OffsetScale
         | Prop::OffsetOpacity => match kind {
             SKind::Repeat(r) => num(r.offset[prop.offset_index()?]),
+            _ => None,
+        },
+        Prop::Gap => match kind {
+            SKind::Stack(st) => num(st.gap),
             _ => None,
         },
         Prop::Effect(i, field) => common.effects.get(i as usize)?.value(field),

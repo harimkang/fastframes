@@ -5,15 +5,17 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::diag::{Diagnostic, Severity};
+use crate::diag::{Category, Diagnostic, Severity};
+use crate::model::Prop;
 use crate::model::{
     Backdrop, BoxSpec, Clip, ClipKind, Effect, Fill, Fit, Gradient, MaskSpec, Motion, Node,
-    RepeatNode, ScaleSpec, Shadow, Stroke, StrokeCap, StrokeJoin, Transition, TransitionKind,
+    Padding, RepeatNode, ScaleSpec, Shadow, StackAlign, StackDirection, StackNode, Stroke,
+    StrokeCap, StrokeJoin, Transition, TransitionKind,
 };
 use crate::scene::{
     Rgba, SActive, SAudio, SBackdrop, SBox, SCaptions, SClip, SCommon, SEffect, SFill, SKind,
-    SMask, SMotion, SNode, SRepeat, SShadow, SStop, SStroke, STransform, STransition, SVideo,
-    EFFECT_LIMIT,
+    SMask, SMotion, SNode, SRepeat, SShadow, SStack, SStop, SStroke, STransform, STransition,
+    SVideo, EFFECT_LIMIT,
 };
 use crate::syntax::{parse_color, validate_path_data};
 use crate::time::{Fps, Ticks};
@@ -793,6 +795,7 @@ impl Lower<'_> {
                 component: e.component.clone(),
             },
             Node::Repeat(n) => SKind::Repeat(self.repeat(e, n, children)),
+            Node::Stack(n) => SKind::Stack(self.stack(e, n, children)),
             Node::External(n) => SKind::External {
                 provider: n.provider.clone(),
                 params: n.params.clone().unwrap_or(Value::Null),
@@ -840,6 +843,149 @@ impl Lower<'_> {
             offset,
             delay,
             children,
+        }
+    }
+
+    // --- stack ------------------------------------------------------------
+
+    fn stack(&mut self, e: &Entry, n: &StackNode, children: Vec<SNode>) -> SStack {
+        let limit = f64::from(EFFECT_LIMIT);
+        let gap = n.gap.map_or(0.0, |g| {
+            self.ranged(e, "/gap", g, (0.0, limit), "gap").max(0.0)
+        });
+        let side = |this: &mut Self, v: Option<f64>, field: &str| {
+            v.map_or(0.0, |v| {
+                this.ranged(e, field, v, (0.0, limit), "padding").max(0.0)
+            })
+        };
+        let padding = match &n.padding {
+            None => [0.0; 4],
+            Some(Padding::All(v)) => [side(self, Some(*v), "/padding"); 4],
+            Some(Padding::Sides(p)) => [
+                side(self, p.top, "/padding/top"),
+                side(self, p.right, "/padding/right"),
+                side(self, p.bottom, "/padding/bottom"),
+                side(self, p.left, "/padding/left"),
+            ],
+        };
+        let radius = n
+            .radius
+            .map_or(0.0, |r| self.non_negative(e, "/radius", r, "radius"));
+        let st = SStack {
+            direction: n.direction.unwrap_or_default(),
+            gap,
+            padding,
+            align: n.align.unwrap_or_default(),
+            justify: n.justify.unwrap_or_default(),
+            wrap: n.wrap.unwrap_or(false),
+            fill: self.opt_fill(e, "/fill", &n.fill),
+            stroke: self.opt_stroke(e, &n.stroke),
+            radius,
+            shadow: self.opt_shadow(e, &n.shadow),
+            children,
+        };
+        self.check_stack_children(e, &st);
+        st
+    }
+
+    /// Every child of a stack needs a size on each axis that the stack does
+    /// not give it (`stack_child_needs_size`), and its main-axis box
+    /// coordinate is ignored (`stack_child_offset_ignored`).
+    fn check_stack_children(&mut self, e: &Entry, st: &SStack) {
+        let row = st.direction == StackDirection::Row;
+        // Axis 0 is x/w, axis 1 is y/h; the main axis is 0 in a row.
+        let main = if row { 0 } else { 1 };
+        let animated = |n: &SNode, p: Prop| {
+            n.common
+                .anims
+                .iter()
+                .any(|a| a.prop == p && !a.keys.is_empty())
+        };
+        for child in &st.children {
+            let Some(ce) = e
+                .children
+                .iter()
+                .map(|&c| &self.entries[c])
+                .find(|ce| ce.id == child.id)
+            else {
+                continue;
+            };
+            let content = matches!(
+                child.kind,
+                SKind::Text(_) | SKind::Captions(_) | SKind::Stack(_)
+            );
+            let b = &child.common.boxx;
+            let sized = [
+                b.w.is_some() || animated(child, Prop::BoxW),
+                b.h.is_some() || animated(child, Prop::BoxH),
+            ];
+            let missing: Vec<&str> = (0..2)
+                .filter(|&axis| {
+                    let stretched = axis != main && st.align == StackAlign::Stretch;
+                    !sized[axis] && !content && !stretched
+                })
+                .map(|axis| if axis == 0 { "w" } else { "h" })
+                .collect();
+            if !missing.is_empty() && !matches!(child.kind, SKind::Audio(_)) {
+                let fields = missing
+                    .iter()
+                    .map(|f| format!("`box.{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                let mut next = format!("Give \"{}\" {fields}.", ce.id);
+                let cross = if row { "h" } else { "w" };
+                if missing.contains(&cross) && st.align != StackAlign::Stretch {
+                    next.push_str(&format!(
+                        " Or set `align` of stack \"{}\" to \"stretch\" so it takes the stack's {}.",
+                        e.id,
+                        if row { "height" } else { "width" }
+                    ));
+                }
+                let mut d = ce.error(
+                    "stack_child_needs_size",
+                    "/box",
+                    format!(
+                        "{} \"{}\" in stack \"{}\" has no {fields}, and a {} has no size of its own to lay out with",
+                        crate::resolve::checks::node_type(&ce.node),
+                        ce.id,
+                        e.id,
+                        crate::resolve::checks::node_type(&ce.node),
+                    ),
+                    next,
+                );
+                d.category = Category::Layout;
+                self.diags.push(d);
+            }
+            let (coord, prop, field) = if row {
+                (b.x, Prop::BoxX, "x")
+            } else {
+                (b.y, Prop::BoxY, "y")
+            };
+            let anim = animated(child, prop);
+            if coord != 0.0 || anim {
+                let mut d = ce.error(
+                    "stack_child_offset_ignored",
+                    &format!("/box/{field}"),
+                    format!(
+                        "`box.{field}` of \"{}\" is ignored: stack \"{}\" places its children along {}",
+                        ce.id,
+                        e.id,
+                        if row { "x" } else { "y" }
+                    ),
+                    format!(
+                        "Remove `box.{field}` from \"{}\"; use `gap`, `padding` or `justify` on the stack, or `transform.translate` to nudge it.",
+                        ce.id
+                    ),
+                );
+                d.severity = Severity::Warning;
+                d.category = Category::Layout;
+                if !anim && !ce.from_component {
+                    d.fix = Some(vec![serde_json::json!(
+                        {"op": "set", "id": ce.id, "path": format!("box.{field}"), "value": null}
+                    )]);
+                }
+                self.diags.push(d);
+            }
         }
     }
 
