@@ -1,0 +1,242 @@
+//! Contrast math and the search for the color behind a piece of text.
+
+use fastframes_doc::{BackgroundMode, Prop, SFill, SKind, STextProps};
+
+use super::{is_text, text_props, Cx, FrameView, Info, OPAQUE};
+
+pub(super) enum Outcome {
+    Ratio(f64),
+    Skip(String),
+}
+
+fn linear(channel: u8) -> f64 {
+    let c = channel as f64 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        libm::pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// WCAG 2.x relative luminance of an sRGB color.
+fn luminance(c: [u8; 3]) -> f64 {
+    0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2])
+}
+
+/// The WCAG 2.x contrast ratio of two opaque colors, from 1 to 21.
+pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Whether two canvas rectangles share more than a pixel in both axes.
+pub(super) fn intersects(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[2].min(b[2]) - a[0].max(b[0]) > 1.0 && a[3].min(b[3]) - a[1].max(b[1]) > 1.0
+}
+
+fn covers(outer: [f32; 4], inner: [f32; 4]) -> bool {
+    outer[0] <= inner[0] + 0.5
+        && outer[1] <= inner[1] + 0.5
+        && outer[2] >= inner[2] - 0.5
+        && outer[3] >= inner[3] - 0.5
+}
+
+/// `r` shrunk by `by` on every side: a rounded shape of radius `by / 0.3`
+/// covers at least this much of its bounds.
+fn inset(r: [f32; 4], by: f32) -> [f32; 4] {
+    [r[0] + by, r[1] + by, r[2] - by, r[3] - by]
+}
+
+/// No rotation other than multiples of 90 degrees on the node or its groups.
+pub(super) fn axis_aligned(info: &Info) -> bool {
+    std::iter::once(&info.node)
+        .chain(info.ancestors.iter())
+        .all(|n| {
+            n.common.transform.rotate % 90.0 == 0.0
+                && !n
+                    .common
+                    .anims
+                    .iter()
+                    .any(|a| a.prop == Prop::TransformRotate)
+        })
+}
+
+impl Cx<'_> {
+    /// The contrast of the text node at `view.boxes[idx]` against its
+    /// backdrop, or why it cannot be judged.
+    pub(super) fn contrast(
+        &self,
+        view: &FrameView,
+        idx: usize,
+        i: usize,
+        props: &STextProps,
+    ) -> Outcome {
+        let node = self.infos[i].node;
+        let nb = &view.boxes[idx];
+        let Some(tb) = &nb.text else {
+            return Outcome::Skip("text is not shown".to_string());
+        };
+        // Text colors: the fill at this frame and the active-word color.
+        let fill = match &nb.fill {
+            Some(SFill::Solid(c)) => *c,
+            _ => props.fill,
+        };
+        let mut colors = vec![fill];
+        if let SKind::Captions(c) = &node.kind {
+            if let Some(a) = c.active.and_then(|a| a.fill) {
+                colors.push(a);
+            }
+        }
+        if colors
+            .iter()
+            .any(|c| nb.opacity * (c[3] as f32 / 255.0) < OPAQUE)
+        {
+            return Outcome::Skip("text is translucent".to_string());
+        }
+        let back = match self.backdrop(view, idx, props, tb.content) {
+            Ok(c) => c,
+            Err(reason) => return Outcome::Skip(reason),
+        };
+        let ratio = colors
+            .iter()
+            .map(|c| {
+                let a = c[3] as f64 / 255.0;
+                let mixed = [0, 1, 2].map(|k| {
+                    (c[k] as f64 * a + back[k] as f64 * (1.0 - a))
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                });
+                contrast_ratio(mixed, back)
+            })
+            .fold(f64::INFINITY, f64::min);
+        Outcome::Ratio(ratio)
+    }
+
+    /// The opaque color behind the text content box `content`, or why it
+    /// cannot be known. Layers painted before the text are searched from the
+    /// top; the first one that touches the content box decides.
+    fn backdrop(
+        &self,
+        view: &FrameView,
+        idx: usize,
+        props: &STextProps,
+        content: [f32; 4],
+    ) -> Result<[u8; 3], String> {
+        if let Some(bg) = &props.background {
+            return match &bg.fill {
+                SFill::Solid(c) if c[3] == 255 => Ok([c[0], c[1], c[2]]),
+                SFill::Solid(_) => Err("backdrop is translucent".to_string()),
+                _ => Err("backdrop is a gradient".to_string()),
+            };
+        }
+        for b in view.boxes[..idx].iter().rev() {
+            if !b.visible || !intersects(b.bounds, content) {
+                continue;
+            }
+            let Some(&j) = self.by_id.get(b.id.as_str()) else {
+                continue;
+            };
+            let info = &self.infos[j];
+            match &info.node.kind {
+                // Containers draw nothing themselves.
+                SKind::Group { .. } | SKind::Audio(_) => {}
+                SKind::Text(_) | SKind::Captions(_) => {
+                    if let Some(color) = self.text_layer(b, info, content)? {
+                        return Ok(color);
+                    }
+                }
+                SKind::Image { .. } => return Err("backdrop is an image".to_string()),
+                SKind::Video(_) => return Err("backdrop is a video".to_string()),
+                SKind::External { .. } => return Err("backdrop is an external layer".to_string()),
+                SKind::Rect { radius, .. } => match &b.fill {
+                    None => {}
+                    Some(SFill::Solid(c)) => {
+                        if b.opacity < OPAQUE || c[3] < 255 {
+                            return Err("backdrop is translucent".to_string());
+                        }
+                        if info.node.common.clip.is_some() || !axis_aligned(info) {
+                            return Err(
+                                "backdrop is clipped or rotated, so its coverage is unknown"
+                                    .to_string(),
+                            );
+                        }
+                        if !covers(inset(b.bounds, radius * 0.3), content) {
+                            return Err(format!(
+                                "backdrop is only partially covered by rect \"{}\"",
+                                b.id
+                            ));
+                        }
+                        return Ok([c[0], c[1], c[2]]);
+                    }
+                    Some(_) => return Err("backdrop is a gradient".to_string()),
+                },
+                SKind::Ellipse { .. } | SKind::Path { .. } => {
+                    if b.fill.is_some() {
+                        let what = if matches!(info.node.kind, SKind::Ellipse { .. }) {
+                            "an ellipse"
+                        } else {
+                            "a path"
+                        };
+                        return Err(format!("backdrop is {what}"));
+                    }
+                }
+            }
+        }
+        let bg = self.scene.canvas.background;
+        if bg[3] == 255 {
+            Ok([bg[0], bg[1], bg[2]])
+        } else {
+            Err("canvas background is translucent".to_string())
+        }
+    }
+
+    /// An earlier text or captions node that touches `content`: `Ok(Some)`
+    /// when its background plate is an opaque solid block that fully covers
+    /// the content box, `Ok(None)` when it does not matter, `Err` with the
+    /// reason when the color behind the text cannot be known.
+    fn text_layer(
+        &self,
+        b: &crate::NodeBox,
+        info: &Info,
+        content: [f32; 4],
+    ) -> Result<Option<[u8; 3]>, String> {
+        let Some(tb) = &b.text else {
+            return Ok(None);
+        };
+        if intersects(tb.content, content) {
+            return Err("overlaps other text".to_string());
+        }
+        let Some(bg) = text_props(info.node).and_then(|p| p.background.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(plate) = tb.plate.filter(|p| intersects(*p, content)) else {
+            return Ok(None);
+        };
+        debug_assert!(is_text(info.node));
+        match &bg.fill {
+            SFill::Solid(c) if c[3] == 255 => {
+                if b.opacity < OPAQUE {
+                    return Err("backdrop is translucent".to_string());
+                }
+                if info.node.common.clip.is_some() || !axis_aligned(info) {
+                    return Err(
+                        "backdrop is clipped or rotated, so its coverage is unknown".to_string()
+                    );
+                }
+                let whole = bg.mode == BackgroundMode::Block
+                    && covers(inset(plate, bg.radius * 0.3), content);
+                if whole {
+                    Ok(Some([c[0], c[1], c[2]]))
+                } else {
+                    Err(format!(
+                        "backdrop is only partially covered by the plate of text \"{}\"",
+                        b.id
+                    ))
+                }
+            }
+            SFill::Solid(_) => Err("backdrop is translucent".to_string()),
+            _ => Err("backdrop is a gradient".to_string()),
+        }
+    }
+}

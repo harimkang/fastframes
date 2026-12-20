@@ -49,6 +49,10 @@ pub struct TextBox {
     /// `[x0, y0, x1, y1]` in canvas pixels of the laid-out text block (the
     /// bounding box of the block rectangle under the node transform).
     pub content: [f32; 4],
+    /// `[x0, y0, x1, y1]` in canvas pixels of everything the text's
+    /// `background` plates cover (the union of all line plates); `None`
+    /// without a background or without text.
+    pub plate: Option<[f32; 4]>,
     /// The content exceeds the box; only possible with `overflow: "visible"`.
     pub overflow: bool,
 }

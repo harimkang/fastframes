@@ -61,7 +61,9 @@ other node lies entirely outside the canvas.
 - Fix: for a node with no animation of `box.*` or `transform.*`, the diagnostic
   carries `set` commands that move `box.x` and `box.y` to the nearest position
   that is fully inside. An axis is left alone when the node is larger than the
-  canvas on that axis. No fix is offered for nodes inside component instances
+  canvas on that axis. A fix is only offered when applying it makes the node
+  fully inside on both axes; a node that is larger than the canvas gets none, and
+  `next` says so. No fix is offered for nodes inside component instances
   (ids containing `/`) or inside groups that move, scale or rotate their
   children.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
@@ -93,9 +95,14 @@ The text color is too close to what is behind it.
   at pixels:
   - the backdrop is an image, a video, an external layer, an ellipse, a path or
     a gradient;
+  - the text overlaps other text that is painted earlier (`overlaps other
+    text`);
   - it is a solid shape that only partly covers the text, is clipped or rotated,
     or is translucent (opacity or color alpha below 0.95);
   - the text itself is translucent (effective opacity below 0.95).
+- The plate of another text node counts as a backdrop only when it is opaque,
+  solid, a `block` plate and covers the whole text; otherwise the check is
+  skipped.
 - A clean lint is **not a guarantee of legibility on video or image
   backdrops**: those are reported under `skipped`, not passed. Text strokes and
   shadows are not taken into account when the backdrop is a known solid color.
@@ -116,7 +123,8 @@ The text is drawn smaller than it can be read comfortably on a phone.
 
 A caption cue or a text node does not stay long enough to be read.
 
-- Threshold: more than 17 non-space graphemes per second of visible time. A
+- Threshold: more than 17 non-space graphemes per second of visible time. Visible
+  time is never counted as less than one frame. A
   grapheme is what a reader sees as one character (an emoji or an accented
   letter counts once); spaces do not count. A text node is visible for its
   whole duration, a cue for the time between its `start` and `end`.
@@ -147,6 +155,13 @@ Only checked when a safe zone is selected.
   table lives in one place in the code (`safe_zone_margins`) so tools print the
   same numbers.
 - How to fix: move the text toward the center of the frame.
+
+## Transforms
+
+Positions and sizes come from the transformed layout, so text inside a scaled or
+rotated group is judged where it ends up. For rotation by other than multiples
+of 90 degrees the checks use the axis-aligned box around the rotated text, which
+can be larger than the text itself.
 
 ## What the lint does not do
 

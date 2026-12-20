@@ -538,3 +538,217 @@ fn the_report_serializes_to_the_pinned_json_shape() {
     assert_eq!(d["target"]["kind"], "node");
     assert!(d["at"].is_number());
 }
+
+// --- Plates of other text ----------------------------------------------------------
+
+fn plate_owner(fill: &str, mode: &str, y: u32) -> String {
+    format!(
+        r##"{{"type": "text", "id": "owner", "dur": 3, "text": "x", "font": "bold", "size": 72,
+           "fill": "#000000", "align": "center", "box": {{"x": 90, "y": {y}, "w": 900}},
+           "background": {{"fill": "{fill}", "padding": 300, "mode": "{mode}"}}}}"##
+    )
+}
+
+const WHITE_ON_PLATE: &str = r##"{"type": "text", "id": "a", "dur": 3, "text": "Hi", "font": "bold",
+    "size": 72, "fill": "#ffffff", "align": "center", "box": {"x": 90, "y": 900, "w": 900}}"##;
+
+fn skipped_reason(report: &Report, id: &str) -> Option<String> {
+    report
+        .skipped
+        .iter()
+        .find(|s| s.check == "low_contrast" && s.target.as_ref().is_some_and(|t| t.id == id))
+        .map(|s| s.reason.clone())
+}
+
+fn low_contrast_ids(report: &Report) -> Vec<String> {
+    report
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "low_contrast")
+        .filter_map(|d| d.target.as_ref().map(|t| t.id.clone()))
+        .collect()
+}
+
+#[test]
+fn an_opaque_plate_of_other_text_is_the_backdrop() {
+    let white = lint_json(&doc(&[
+        &plate_owner("#ffffff", "block", 700),
+        WHITE_ON_PLATE,
+    ]));
+    assert_eq!(low_contrast_ids(&white), vec!["a"]);
+    let dark = lint_json(&doc(&[
+        &plate_owner("#101820", "block", 700),
+        WHITE_ON_PLATE,
+    ]));
+    assert!(!low_contrast_ids(&dark).contains(&"a".to_string()));
+    assert_eq!(skipped_reason(&dark, "a"), None);
+}
+
+#[test]
+fn a_translucent_or_partial_plate_of_other_text_is_skipped() {
+    let translucent = lint_json(&doc(&[
+        &plate_owner("#ffffff80", "block", 700),
+        WHITE_ON_PLATE,
+    ]));
+    assert!(!low_contrast_ids(&translucent).contains(&"a".to_string()));
+    assert_eq!(
+        skipped_reason(&translucent, "a").as_deref(),
+        Some("backdrop is translucent")
+    );
+    // Line plates only cover the lines, not the block between them.
+    let line = lint_json(&doc(&[
+        &plate_owner("#ffffff", "line", 700),
+        WHITE_ON_PLATE,
+    ]));
+    assert!(skipped_reason(&line, "a").is_some_and(|r| r.contains("partially")));
+}
+
+#[test]
+fn text_over_other_text_is_skipped() {
+    let report = lint_json(&doc(&[
+        &plate_owner("#101820", "block", 900),
+        WHITE_ON_PLATE,
+    ]));
+    assert_eq!(
+        skipped_reason(&report, "a").as_deref(),
+        Some("overlaps other text")
+    );
+    assert!(!low_contrast_ids(&report).contains(&"a".to_string()));
+}
+
+// --- Cost ------------------------------------------------------------------------------
+
+#[test]
+fn thousands_of_text_nodes_lint_in_bounded_time() {
+    // 2700 sequential clips (one at a time) and a group of 300 simultaneous
+    // grid cells, 3 of which are covered by another text.
+    let seq: Vec<String> = (0..2700)
+        .map(|i| {
+            format!(
+                r##"{{"type": "text", "id": "s{i}", "at": {}.{}, "dur": 0.2, "text": "ok",
+                   "font": "bold", "size": 48, "box": {{"x": 400, "y": 1800, "w": 300}}}}"##,
+                i / 5,
+                (i % 5) * 2
+            )
+        })
+        .collect();
+    let mut cells: Vec<String> = (0..300)
+        .map(|n| {
+            format!(
+                r##"{{"type": "text", "id": "g{n}", "dur": 0.5, "text": "a", "font": "bold",
+                   "size": 40, "box": {{"x": {}, "y": {}, "w": 60}}}}"##,
+                (n % 15) * 72 + 6,
+                (n / 15) * 80 + 100
+            )
+        })
+        .collect();
+    for n in 0..3 {
+        cells.push(format!(
+            r##"{{"type": "text", "id": "dup{n}", "dur": 0.5, "text": "a", "font": "bold",
+               "size": 40, "box": {{"x": {}, "y": 100, "w": 60}}}}"##,
+            n * 72 + 6
+        ));
+    }
+    let group = format!(
+        r##"{{"type": "group", "id": "grid", "dur": 0.5, "children": [{}]}}"##,
+        cells.join(", ")
+    );
+    let tracks = format!(
+        r##"{{"id": "seq", "clips": [{}]}}, {{"id": "grid", "clips": [{group}]}}"##,
+        seq.join(", ")
+    );
+    let json = format!(
+        r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": 1080, "height": 1920, "fps": 30, "background": "#000000"}},
+            "assets": {{"fonts": {{"bold": {{"src": "fonts/Pretendard-Bold.otf"}}}}}},
+            "tracks": [{tracks}]}}"##
+    );
+    let (r, _) = Renderer::new(scene(&json), test_fonts()).expect("renderer builds");
+    let started = std::time::Instant::now();
+    let report = lint(&r, &LintOptions::default());
+    let took = started.elapsed();
+    assert!(took.as_secs() < 20, "lint took {took:?}");
+    let count = |code: &str| report.diagnostics.iter().filter(|d| d.code == code).count();
+    assert_eq!(count("text_overlap"), 3, "{:?}", codes(&report));
+    assert_eq!(report.diagnostics.len(), 3, "{:?}", codes(&report));
+    assert_eq!(report.skipped.len(), 3, "{:#?}", report.skipped);
+}
+
+// --- Degenerate durations -----------------------------------------------------------------
+
+#[test]
+fn a_one_frame_text_never_reports_infinite_or_nan_speeds() {
+    let t = r##"{"type": "text", "id": "t", "dur": 0.0333333, "text": "abcdefghijklmnopqrst",
+        "font": "bold", "size": 48, "box": {"x": 40, "y": 800, "w": 1000}}"##;
+    let report = lint_json(&doc(&[t]));
+    let d = find(&report, "reading_speed").expect("reading_speed reported");
+    // 20 graphemes in one frame at 30 fps.
+    assert!(d.message.contains("600.0"), "{}", d.message);
+    for d in &report.diagnostics {
+        assert!(!d.message.contains("inf") && !d.message.contains("NaN"));
+    }
+}
+
+#[test]
+fn a_tiny_caption_cue_is_clamped_to_one_frame() {
+    let c = r##"{"type": "captions", "id": "c", "dur": 2, "font": "bold", "size": 48,
+        "box": {"x": 40, "y": 1000, "w": 1000},
+        "cues": [{"text": "abcdefghijklmnopqrst", "start": 0, "end": 0.001}]}"##;
+    let report = lint_json(&doc(&[c]));
+    let d = find(&report, "reading_speed").expect("reading_speed reported");
+    assert!(d.message.contains("600.0"), "{}", d.message);
+}
+
+// --- Fix only when it works -----------------------------------------------------------------
+
+#[test]
+fn a_node_larger_than_the_canvas_gets_no_fix() {
+    let t = r##"{"type": "text", "id": "t", "dur": 2, "text": "Hello", "font": "bold",
+        "size": 72, "box": {"x": 0, "y": 800, "w": 1200}}"##;
+    let report = lint_json(&doc(&[t]));
+    let d = find(&report, "off_canvas").expect("off_canvas reported");
+    assert!(d.fix.is_none());
+    assert!(d.next.iter().any(|n| n.contains("larger than the canvas")));
+    // Too large on one axis blocks the fix for the other too.
+    let t = r##"{"type": "text", "id": "t", "dur": 2, "text": "Hello", "font": "bold",
+        "size": 72, "box": {"x": 900, "y": 800, "w": 1200}}"##;
+    assert!(find(&lint_json(&doc(&[t])), "off_canvas")
+        .unwrap()
+        .fix
+        .is_none());
+}
+
+// --- Groups and transforms -------------------------------------------------------------------
+
+#[test]
+fn a_group_without_a_box_is_not_off_canvas() {
+    let g = r##"{"type": "group", "id": "g", "dur": 2, "children": [
+        {"type": "rect", "id": "r", "dur": 2, "fill": "#ff0000",
+         "box": {"x": 100, "y": 100, "w": 200, "h": 200}}]}"##;
+    let report = lint_json(&doc(&[g]));
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+}
+
+#[test]
+fn text_in_a_rotated_group_uses_its_transformed_bounds() {
+    // A 1080x1080 group rotated by 90 degrees about its center maps the point
+    // (x, y) to (1080 - y, x).
+    let group = r##"{"type": "group", "id": "g", "dur": 3,
+        "box": {"x": 0, "y": 0, "w": 1080, "h": 1080}, "transform": {"rotate": 90},
+        "children": [{"type": "text", "id": "rot_t", "dur": 3, "text": "Hello world",
+                      "font": "bold", "size": 72, "box": {"x": 100, "y": 100, "w": 600}}]}"##;
+    let plain = |y: u32| {
+        format!(
+            r##"{{"type": "text", "id": "plain", "dur": 3, "text": "Hi", "font": "bold",
+               "size": 72, "box": {{"x": 880, "y": {y}, "w": 150}}}}"##
+        )
+    };
+    // Rotated, the text runs down x 894..980 from y 100; unrotated it would
+    // run along y 100..186 and never reach x 880.
+    let hit = lint_json(&doc(&[group, &plain(300)]));
+    let d = find(&hit, "text_overlap").expect("overlap of the rotated text");
+    assert_eq!(d.target.as_ref().map(|t| t.id.as_str()), Some("plain"));
+    assert!(!has(&hit, "off_canvas"), "{:#?}", hit.diagnostics);
+    let miss = lint_json(&doc(&[group, &plain(700)]));
+    assert!(!has(&miss, "text_overlap"), "{:#?}", miss.diagnostics);
+}

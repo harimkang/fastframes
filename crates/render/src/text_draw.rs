@@ -427,6 +427,9 @@ impl TextFrame {
             size: self.block.size,
             rendered_size: self.block.size * (m.sx * m.sy - m.kx * m.ky).abs().sqrt(),
             content: rect_bounds(m, c[0], c[1], c[2] - c[0], c[3] - c[1]),
+            plate: self
+                .plate_bounds()
+                .map(|p| rect_bounds(m, p[0], p[1], p[2] - p[0], p[3] - p[1])),
             overflow: self.overflow,
         }
     }

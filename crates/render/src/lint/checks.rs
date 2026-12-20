@@ -1,0 +1,549 @@
+//! The individual checks and the frame-by-frame driver that runs them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fastframes_doc::{Category, Prop, SAnim, SKind, SNode, Ticks};
+use serde_json::{json, Value};
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::contrast::Outcome;
+use super::{
+    is_text, kind_label, text_props, Cx, FrameView, Worst, EDGE_PX, MAX_GRAPHEMES_PER_SECOND,
+    MIN_CONTRAST, MIN_SIZE_PER_WIDTH, OVERLAP_PX,
+};
+use crate::layout::frame_time;
+
+/// What to do at one sampled frame.
+#[derive(Default)]
+struct FramePlan {
+    /// Nodes that are not text: `off_canvas` for nodes entirely outside.
+    shapes: Vec<usize>,
+    /// Text-like nodes (with the cue, for captions) to run the layout and
+    /// legibility checks on.
+    probes: Vec<(usize, Option<usize>)>,
+    /// Text-like nodes that take part in the overlap check at this frame.
+    sampled: BTreeSet<usize>,
+}
+
+/// The `set` commands that move a node fully inside the canvas.
+struct Fix {
+    commands: Option<Vec<Value>>,
+    /// The node is larger than the canvas on some axis, so no position works.
+    too_large: bool,
+}
+
+impl Cx<'_> {
+    pub(super) fn run(&mut self) {
+        let mut plan: BTreeMap<u64, FramePlan> = BTreeMap::new();
+        for i in 0..self.infos.len() {
+            let node = self.infos[i].node;
+            match &node.kind {
+                SKind::Audio(_) => {}
+                SKind::Text(_) | SKind::Captions(_) => {
+                    let probes = self.probes(node);
+                    let samples: Vec<u64> = match &node.kind {
+                        SKind::Captions(_) => probes.iter().map(|p| p.0).collect(),
+                        _ => [0.2, 0.6, 0.9]
+                            .iter()
+                            .map(|&f| self.sample(node, f))
+                            .collect(),
+                    };
+                    for (frame, cue) in probes {
+                        plan.entry(frame).or_default().probes.push((i, cue));
+                    }
+                    for frame in samples {
+                        plan.entry(frame).or_default().sampled.insert(i);
+                    }
+                }
+                _ => plan.entry(self.settled(node)).or_default().shapes.push(i),
+            }
+        }
+        // One layout at a time, in time order.
+        for (frame, fp) in plan {
+            let boxes = self.renderer.layout_at(frame);
+            let view = FrameView::new(&boxes);
+            for &i in &fp.shapes {
+                self.check_shape_off_canvas(i, frame, &view);
+            }
+            for &(i, cue) in &fp.probes {
+                self.probe_text(i, cue, frame, &view);
+            }
+            if !fp.sampled.is_empty() {
+                self.overlaps_at(frame, &view, &fp.sampled);
+            }
+        }
+        for i in 0..self.infos.len() {
+            if is_text(self.infos[i].node) {
+                self.emit_text(i);
+                self.check_reading_speed(i);
+            }
+        }
+        self.emit_overlaps();
+    }
+
+    // --- off_canvas for shapes and media ------------------------------------------
+
+    fn check_shape_off_canvas(&mut self, i: usize, frame: u64, view: &FrameView) {
+        let node = self.infos[i].node;
+        let Some(&idx) = view.index.get(node.id.as_str()) else {
+            return;
+        };
+        let b = &view.boxes[idx];
+        let (w, h) = self.canvas();
+        let [x0, y0, x1, y1] = b.bounds;
+        let outside = b.visible && (x1 <= 0.0 || x0 >= w || y1 <= 0.0 || y0 >= h);
+        if !outside {
+            return;
+        }
+        let fix = self.fix_inside(i, b.bounds);
+        let mut next = vec![format!(
+            "Move \"{}\" so that it is on the canvas, or remove it.",
+            node.id
+        )];
+        next.extend(fix_note(&fix));
+        let msg = format!(
+            "{} \"{}\" lies entirely outside the {}x{} canvas at {:.2}s (x {:.0}..{:.0}, y {:.0}..{:.0}).",
+            kind_label(node),
+            node.id,
+            w,
+            h,
+            self.seconds(frame),
+            x0,
+            x1,
+            y0,
+            y1
+        );
+        let d = self.diag(
+            "off_canvas",
+            Category::Layout,
+            node,
+            frame,
+            msg,
+            next,
+            fix.commands,
+        );
+        self.push(d);
+    }
+
+    /// `set box.x` / `set box.y` commands that move a node with canvas-space
+    /// `bounds` to the nearest fully-inside position. They are only offered
+    /// when applying them makes the node fully inside on both axes and the
+    /// change is safe to express: no animation of the node's position, no `/`
+    /// in the id (component instance), no enclosing group that moves, scales
+    /// or rotates its children.
+    fn fix_inside(&self, i: usize, bounds: [f32; 4]) -> Fix {
+        let info = &self.infos[i];
+        let node = info.node;
+        let (w, h) = self.canvas();
+        let too_large = bounds[2] - bounds[0] > w || bounds[3] - bounds[1] > h;
+        let movable = !node.id.contains('/')
+            && !moves(&node.common.anims)
+            && !info.ancestors.iter().any(|g| {
+                let t = &g.common.transform;
+                t.translate != [0.0, 0.0]
+                    || t.scale != [1.0, 1.0]
+                    || t.rotate != 0.0
+                    || moves(&g.common.anims)
+            });
+        if too_large || !movable {
+            return Fix {
+                commands: None,
+                too_large,
+            };
+        }
+        let mut cmds = Vec::new();
+        for (path, lo, hi, size, base) in [
+            ("box.x", bounds[0], bounds[2], w, node.common.boxx.x),
+            ("box.y", bounds[1], bounds[3], h, node.common.boxx.y),
+        ] {
+            let shift = if lo < 0.0 {
+                -lo
+            } else if hi > size {
+                size - hi
+            } else {
+                continue;
+            };
+            // Round away from the old position so the result is inside.
+            let v = base as f64 + shift as f64;
+            let v = if shift > 0.0 {
+                (v * 1000.0).ceil() / 1000.0
+            } else {
+                (v * 1000.0).floor() / 1000.0
+            };
+            cmds.push(json!({"op": "set", "id": node.id, "path": path, "value": v}));
+        }
+        Fix {
+            commands: (!cmds.is_empty()).then_some(cmds),
+            too_large: false,
+        }
+    }
+
+    // --- Text and captions ---------------------------------------------------------
+
+    /// Runs the per-frame checks of one text probe and folds the result into
+    /// the node's aggregate.
+    fn probe_text(&mut self, i: usize, cue: Option<usize>, frame: u64, view: &FrameView) {
+        let node = self.infos[i].node;
+        let Some(props) = text_props(node) else {
+            return;
+        };
+        let Some(&idx) = view.index.get(node.id.as_str()) else {
+            return;
+        };
+        let nb = &view.boxes[idx];
+        let Some(tb) = &nb.text else { return };
+        if !nb.visible {
+            return;
+        }
+        let (cw, ch) = self.canvas();
+        let min_size = MIN_SIZE_PER_WIDTH * cw;
+        let outcome = self.contrast(view, idx, i, props);
+        let zone = self.zone;
+        let agg = &mut self.aggs[i];
+
+        let over = [
+            -nb.bounds[0],
+            -nb.bounds[1],
+            nb.bounds[2] - cw,
+            nb.bounds[3] - ch,
+        ];
+        let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
+        if worst_over > EDGE_PX {
+            Worst::offer(&mut agg.off, worst_over as f64, frame, cue, nb.bounds);
+        }
+        if tb.rendered_size < min_size {
+            Worst::offer(
+                &mut agg.small,
+                (min_size - tb.rendered_size) as f64,
+                frame,
+                cue,
+                tb.rendered_size,
+            );
+        }
+        match outcome {
+            Outcome::Ratio(r) if r < MIN_CONTRAST => {
+                Worst::offer(&mut agg.contrast, MIN_CONTRAST - r, frame, cue, r);
+            }
+            Outcome::Ratio(_) => {}
+            Outcome::Skip(reason) => {
+                agg.skip.get_or_insert(reason);
+            }
+        }
+        if let Some(m) = zone {
+            let c = tb.content;
+            let over = [
+                m.top * ch - c[1],
+                c[3] - (ch - m.bottom * ch),
+                m.left * cw - c[0],
+                c[2] - (cw - m.right * cw),
+            ];
+            let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
+            if worst_over > 0.01 {
+                Worst::offer(&mut agg.safe, worst_over as f64, frame, cue, c);
+            }
+        }
+    }
+
+    /// Turns the aggregate of text node `i` into diagnostics and skips.
+    fn emit_text(&mut self, i: usize) {
+        let node = self.infos[i].node;
+        let agg = std::mem::take(&mut self.aggs[i]);
+        let (cw, ch) = self.canvas();
+        let min_size = MIN_SIZE_PER_WIDTH * cw;
+        let label = kind_label(node);
+        let id = node.id.clone();
+        let cue_note = |cue: Option<usize>| cue.map_or(String::new(), |k| format!(" (cue {k})"));
+
+        if let Some(w) = agg.off {
+            let [x0, y0, x1, y1] = w.value;
+            let fix = self.fix_inside(i, w.value);
+            let mut next = vec![
+                "Move the node inside the canvas or give it a narrower box.".to_string(),
+                "If it is meant to slide in or out, animate transform.translate.* so that it rests inside the canvas.".to_string(),
+            ];
+            next.extend(fix_note(&fix));
+            let msg = format!(
+                "{label} \"{id}\"{} extends outside the {}x{} canvas at {:.2}s (x {:.0}..{:.0}, y {:.0}..{:.0}).",
+                cue_note(w.cue),
+                cw,
+                ch,
+                self.seconds(w.frame),
+                x0,
+                x1,
+                y0,
+                y1
+            );
+            let d = self.diag(
+                "off_canvas",
+                Category::Layout,
+                node,
+                w.frame,
+                msg,
+                next,
+                fix.commands,
+            );
+            self.push(d);
+        }
+        if let Some(w) = agg.small {
+            let msg = format!(
+                "{label} \"{id}\"{} is drawn at {:.1} px; the minimum for a {}-px-wide canvas is {:.1} px.",
+                cue_note(w.cue),
+                w.value,
+                cw,
+                min_size
+            );
+            let next = vec![
+                format!("Raise the text size to at least {:.0}.", min_size.ceil()),
+                "Shorten the text if it no longer fits at the larger size.".to_string(),
+            ];
+            let d = self.diag(
+                "small_text",
+                Category::Legibility,
+                node,
+                w.frame,
+                msg,
+                next,
+                None,
+            );
+            self.push(d);
+        }
+        if let Some(w) = agg.contrast {
+            let msg = format!(
+                "{label} \"{id}\"{} has a contrast ratio of {:.2}:1 against its backdrop at {:.2}s; the minimum is {:.1}:1.",
+                cue_note(w.cue),
+                w.value,
+                self.seconds(w.frame),
+                MIN_CONTRAST
+            );
+            let next = vec![
+                "Change the text fill or the backdrop color so that they differ more in lightness."
+                    .to_string(),
+                "Or give the text a `background` plate with a color that contrasts with the text."
+                    .to_string(),
+            ];
+            let d = self.diag(
+                "low_contrast",
+                Category::Legibility,
+                node,
+                w.frame,
+                msg,
+                next,
+                None,
+            );
+            self.push(d);
+        } else if let Some(reason) = agg.skip {
+            self.skip("low_contrast", &id, reason);
+        }
+        if let Some(w) = agg.safe {
+            let zone = match self.options.safe_zone {
+                Some(crate::lint::SafeZone::Shorts) => "Shorts",
+                Some(crate::lint::SafeZone::Reels) => "Reels",
+                Some(crate::lint::SafeZone::Tiktok) => "TikTok",
+                None => "",
+            };
+            let msg = format!(
+                "{label} \"{id}\"{} reaches into the {zone} safe-zone margin at {:.2}s (content x {:.0}..{:.0}, y {:.0}..{:.0} of {}x{}).",
+                cue_note(w.cue),
+                self.seconds(w.frame),
+                w.value[0],
+                w.value[2],
+                w.value[1],
+                w.value[3],
+                cw,
+                ch
+            );
+            let next = vec![
+                "Move the text away from the edges that the platform interface covers.".to_string(),
+                "Choose a different safe zone, or none, if the video is not meant for this platform.".to_string(),
+            ];
+            let d = self.diag(
+                "outside_safe_zone",
+                Category::SafeZone,
+                node,
+                w.frame,
+                msg,
+                next,
+                None,
+            );
+            self.push(d);
+        }
+        if self.options.safe_zone.is_some() && self.zone.is_none() {
+            self.skip(
+                "outside_safe_zone",
+                &id,
+                "safe zones are defined for 9:16 only".to_string(),
+            );
+        }
+    }
+
+    fn check_reading_speed(&mut self, i: usize) {
+        let node = self.infos[i].node;
+        // Visible time is never counted as less than one frame.
+        let floor = self.frame_seconds();
+        let seconds =
+            |ticks: i64| (ticks as f64 / fastframes_doc::TICKS_PER_SECOND as f64).max(floor);
+        let mut worst: Option<Worst<f64>> = None;
+        match &node.kind {
+            SKind::Text(t) => {
+                let rate = graphemes(&t.text) as f64 / seconds(node.end.0 - node.start.0);
+                Worst::offer(&mut worst, rate, self.settled(node), None, rate);
+            }
+            SKind::Captions(c) => {
+                for (k, cue) in c.cues.iter().enumerate() {
+                    let rate = graphemes(&cue.text) as f64 / seconds(cue.end.0 - cue.start.0);
+                    let frame = self.cue_frame(node, cue.start, cue.end);
+                    Worst::offer(&mut worst, rate, frame, Some(k), rate);
+                }
+            }
+            _ => {}
+        }
+        let Some(w) = worst else { return };
+        if w.value <= MAX_GRAPHEMES_PER_SECOND {
+            return;
+        }
+        let what = match w.cue {
+            Some(k) => format!("cue {k} of captions \"{}\"", node.id),
+            None => format!("text \"{}\"", node.id),
+        };
+        let msg = format!(
+            "{what} shows {:.1} non-space characters per second; readers manage about {:.0}.",
+            w.value, MAX_GRAPHEMES_PER_SECOND
+        );
+        let next = vec![
+            "Show it for longer or shorten the text.".to_string(),
+            "For captions, split the cue into shorter ones.".to_string(),
+        ];
+        let d = self.diag(
+            "reading_speed",
+            Category::Legibility,
+            node,
+            w.frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
+    // --- text_overlap -------------------------------------------------------------------
+
+    /// Finds the overlapping pairs of text at `frame` where at least one of
+    /// the two is sampled here. Boxes are swept along x so that the cost
+    /// follows the number of x-overlapping pairs rather than all pairs.
+    fn overlaps_at(&mut self, frame: u64, view: &FrameView, sampled: &BTreeSet<usize>) {
+        let mut live: Vec<(usize, [f32; 4])> = view
+            .boxes
+            .iter()
+            .filter(|b| b.visible)
+            .filter_map(|b| {
+                let tb = b.text.as_ref()?;
+                Some((*self.by_id.get(b.id.as_str())?, tb.content))
+            })
+            .collect();
+        live.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        let t = frame_time(self.fps, frame);
+        for a in 0..live.len() {
+            let (na, ca) = live[a];
+            for &(nb, cb) in &live[a + 1..] {
+                // Sorted by left edge: nothing further right can overlap.
+                if cb[0] >= ca[2] - OVERLAP_PX {
+                    break;
+                }
+                let ox = ca[2].min(cb[2]) - ca[0].max(cb[0]);
+                let oy = ca[3].min(cb[3]) - ca[1].max(cb[1]);
+                if !(ox > OVERLAP_PX && oy > OVERLAP_PX) {
+                    continue;
+                }
+                if !(sampled.contains(&na) || sampled.contains(&nb)) {
+                    continue;
+                }
+                let (x, y) = (self.infos[na].node, self.infos[nb].node);
+                if in_transition(x, t) || in_transition(y, t) || na == nb {
+                    continue;
+                }
+                let key = if x.id < y.id {
+                    (x.id.clone(), y.id.clone())
+                } else {
+                    (y.id.clone(), x.id.clone())
+                };
+                self.overlaps.entry(key).or_insert(frame);
+            }
+        }
+    }
+
+    fn emit_overlaps(&mut self) {
+        for ((first, second), frame) in std::mem::take(&mut self.overlaps) {
+            let Some(&i) = self.by_id.get(first.as_str()) else {
+                continue;
+            };
+            let node = self.infos[i].node;
+            let msg = format!(
+                "{} \"{first}\" overlaps text \"{second}\" at {:.2}s.",
+                kind_label(node),
+                self.seconds(frame)
+            );
+            let next = vec![
+                format!("Move \"{first}\" or \"{second}\" so that their text no longer overlaps."),
+                "If they should not be visible together, change their timing so that one ends before the other starts.".to_string(),
+            ];
+            let d = self.diag(
+                "text_overlap",
+                Category::Layout,
+                node,
+                frame,
+                msg,
+                next,
+                None,
+            );
+            self.push(d);
+        }
+    }
+}
+
+// --- Helpers -----------------------------------------------------------------------------
+
+/// The `next` line that goes with a fix, or explains why there is none.
+fn fix_note(fix: &Fix) -> Option<String> {
+    if fix.commands.is_some() {
+        Some("Apply the suggested fix to move box.x and box.y inside.".to_string())
+    } else if fix.too_large {
+        Some(
+            "The node is larger than the canvas on at least one axis, so no position fits it; reduce its box size or text size."
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// Whether any animation moves, scales or rotates the node.
+fn moves(anims: &[SAnim]) -> bool {
+    anims.iter().any(|a| {
+        matches!(
+            a.prop,
+            Prop::BoxX
+                | Prop::BoxY
+                | Prop::BoxW
+                | Prop::BoxH
+                | Prop::TransformTranslateX
+                | Prop::TransformTranslateY
+                | Prop::TransformScale
+                | Prop::TransformScaleX
+                | Prop::TransformScaleY
+                | Prop::TransformRotate
+        )
+    })
+}
+
+fn in_transition(n: &SNode, t: Ticks) -> bool {
+    n.transition
+        .as_ref()
+        .is_some_and(|tr| t.0 < n.start.0 + tr.dur.0)
+}
+
+/// Graphemes that are not whitespace.
+fn graphemes(text: &str) -> usize {
+    text.graphemes(true)
+        .filter(|g| !g.chars().all(char::is_whitespace))
+        .count()
+}
