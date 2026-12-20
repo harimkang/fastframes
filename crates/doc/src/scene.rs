@@ -5,7 +5,10 @@
 //! into groups, defaults are filled in, and animations are lowered to keyframe
 //! lists. Nothing in a [`Scene`] needs the original document.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
@@ -101,6 +104,8 @@ pub struct SMotion {
     pub rotate: bool,
     /// Fraction of the path length, `0..=1`.
     pub progress: f32,
+    /// Where the renderer keeps the measured path.
+    pub measured: Derived,
 }
 
 impl SNode {
@@ -313,6 +318,35 @@ pub struct SStroke {
     pub dash: Vec<f32>,
     pub dash_offset: f32,
     pub trim: [f32; 3],
+    /// Where the renderer keeps the measured outline of a `path` node.
+    pub measured: Derived,
+}
+
+/// A slot for something a renderer derives from a scene value, such as a
+/// measured path: computed once on first use and shared by every clone, so
+/// all frames and workers reuse it. It is not part of the value: it compares
+/// equal to every other slot and prints the same.
+#[derive(Clone, Default)]
+pub struct Derived(Arc<OnceLock<Box<dyn Any + Send + Sync>>>);
+
+impl Derived {
+    /// The value in the slot, computing it with `init` if it is empty; `None`
+    /// if the slot already holds a value of another type.
+    pub fn get_or_init<T: Any + Send + Sync>(&self, init: impl FnOnce() -> T) -> Option<&T> {
+        self.0.get_or_init(|| Box::new(init())).downcast_ref()
+    }
+}
+
+impl fmt::Debug for Derived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Derived")
+    }
+}
+
+impl PartialEq for Derived {
+    fn eq(&self, _: &Derived) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -91,6 +91,16 @@ carry onto the canvas is left out and the blur may end in a hard edge.
 - How to fix: reduce the blur or the node's scale, or keep what it draws
   within 750 px of the canvas.
 
+### `dash_too_dense` (layout)
+
+A `rect`, `ellipse` or `path` has a stroke `dash` pattern so fine that it is
+drawn as a solid line.
+
+- Threshold: at the settled frame, the dashes and gaps would cut what the
+  trim leaves of the stroke into more than 100,000 pieces.
+- How to fix: lengthen the dashes and gaps in `stroke.dash`, or remove
+  `stroke.dash` for a solid stroke.
+
 ### `text_overlap` (layout)
 
 Two text or captions nodes show text in the same place at the same time.

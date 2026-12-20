@@ -30,12 +30,28 @@ pub fn parse_color(s: &str) -> Result<Rgba, String> {
 // SVG path data
 // ---------------------------------------------------------------------------
 
+/// The most segments (commands and their implicit repetitions) one path
+/// may have, so measuring and drawing it stays bounded.
+pub const MAX_PATH_SEGMENTS: usize = 10_000;
+
 /// Checks SVG path-data syntax: known commands, the right number of numeric
-/// arguments (with implicit repetition), arc flags, and a leading moveto.
+/// arguments (with implicit repetition), arc flags, and a leading moveto,
+/// and that there are at most [`MAX_PATH_SEGMENTS`] segments.
 pub fn validate_path_data(d: &str) -> Result<(), String> {
     let b = d.as_bytes();
     let mut i = 0;
     let mut first = true;
+    let mut segments = 0usize;
+    let mut count = || {
+        segments += 1;
+        if segments > MAX_PATH_SEGMENTS {
+            Err(format!(
+                "path data has more than {MAX_PATH_SEGMENTS} segments; simplify the path"
+            ))
+        } else {
+            Ok(())
+        }
+    };
     loop {
         skip_ws(b, &mut i);
         if i >= b.len() {
@@ -68,6 +84,7 @@ pub fn validate_path_data(d: &str) -> Result<(), String> {
         first = false;
         i += 1;
         if arity == 0 {
+            count()?;
             skip_ws(b, &mut i);
             if i < b.len() && starts_number(b[i]) {
                 return Err(format!("numbers after `{}` at position {i}", c as char));
@@ -76,6 +93,7 @@ pub fn validate_path_data(d: &str) -> Result<(), String> {
         }
         let is_arc = c.eq_ignore_ascii_case(&b'A');
         loop {
+            count()?;
             for arg in 0..arity {
                 skip_ws(b, &mut i);
                 if arg > 0 {

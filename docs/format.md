@@ -240,7 +240,9 @@ transparent fill casts no shadow.
 | `external` | `provider`, `params?`: reserved; rejected in version 1 (`unsupported_node`) |
 
 A shape without `fill` and `stroke` draws nothing. Path data that does not
-parse is `invalid_path_data`.
+parse, or that has more than 10,000 segments (each command and each implicit
+repetition of one counts; the same limit applies to path clips and motion
+paths), is `invalid_path_data`.
 
 ## Time
 
@@ -974,7 +976,10 @@ coverage instead of reaching the canvas:
   time), they must lie within the masked node (`child_outside_parent`), they
   need `dur` or `end`, and they may be animated.
 - Their ids are unique across the whole document like every other id;
-  overrides, styles and edit commands reach them by id.
+  overrides, styles and edit commands reach them by id. Like `children`,
+  `mask` itself holds nodes, so a style may not supply it and an override
+  may not set it (`override_forbidden_path`); change the fields of the nodes
+  inside it by their ids instead.
 - Where no mask node draws, the coverage is 0: the node is hidden there (shown,
   with `invert`). A mask with no nodes hides the node entirely.
 - Any visual node type may be in a mask, including groups, text, images and
@@ -1012,9 +1017,11 @@ Strokes on `rect`, `ellipse` and `path` take these optional fields besides
 
 **Trim.** The length of a path is the sum of all its subpaths, in the order
 they are written. A `start` larger than `end` is swapped; `start` equal to
-`end` draws no stroke. `offset` moves both ends forward and wraps around at
-the end of the path, so the visible part may come in two pieces (for a closed
-outline, the line through its starting point). Animating `stroke.trim.end`
+`end` draws no stroke, and a span from 0 to 1 draws the whole stroke
+whatever the offset. `offset` moves both ends forward and wraps around at the
+end of the path. On a path whose only outline is closed, a part that wraps
+runs on through the starting point as one line, so the corner there keeps its
+join; on other paths it comes in two pieces. Animating `stroke.trim.end`
 from 0 to 1 draws a line on; animating `stroke.trim.offset` runs a fixed
 piece around a closed outline. A trim only shortens the stroke; the fill is
 always whole. A rectangle's outline starts at its top-left corner (after the
@@ -1026,9 +1033,13 @@ subpaths, shifted by `dash_offset` (animate it to make the dashes march).
 
 Curves are measured by cutting them into straight pieces no more than 0.1 px
 (in the node's own units) from the curve, so lengths are the same on every
-platform and at any scale. A trimmed or dashed stroke is drawn along those
-pieces. A dash pattern that would cut the stroke into more than 100,000
-pieces is drawn as a solid line.
+platform and at any scale. One curve is cut into at most 256 pieces, so a
+very long, strongly bent single curve is measured a little less closely
+than that; split it into several curves if its exact length matters. What a
+trim or dash draws is cut from the original lines and curves at those
+lengths, so a trimmed or dashed curve stays smooth however far it is scaled
+up. A dash pattern that would cut the stroke into more than 100,000 pieces
+is drawn as a solid line, and the lint warns with `dash_too_dense`.
 
 Text and captions keep their round outline strokes; they accept `cap` and
 `join` but not `dash`, `dash_offset` or `trim` (`unsupported_text_stroke`).
@@ -1057,11 +1068,13 @@ placed on the path at `progress` of its length; `box.x` and `box.y` are
 ignored for placement, while `box.w`, `box.h`, `transform.translate`,
 `transform.scale` and `transform.rotate` still apply (translate as an extra
 offset from the path). With `rotate`, the path's direction at that point (in
-degrees, 0 pointing right, clockwise) is added to `transform.rotate`. A path
+degrees, 0 pointing right, clockwise), taken from the curve itself so that it
+turns smoothly, is added to `transform.rotate`. A path
 with no length keeps the node at its first point. Lengths are measured as for
 [trims](#stroke-styling). Bad path data is `invalid_path_data`; a `progress`
 outside 0 to 1 is `invalid_value`. `inspect --layout` and the lint see the
-node where the path puts it.
+node where the path puts it. The path is measured once per render, not once
+per frame.
 
 ## Repeaters
 
@@ -1196,7 +1209,7 @@ several templates that each use only some of its tokens.
 `styles` holds named objects of node fields. A node with `"style": "<name>"`
 gets every field of the style it does not set itself; the merge is shallow, so
 a node's own `box` replaces the style's `box` as a whole. A style may not set
-`id`, `type`, `style` or `children`. An unknown name is `unknown_style`.
+`id`, `type`, `style`, `children` or `mask`. An unknown name is `unknown_style`.
 
 ### Overrides
 
@@ -1218,8 +1231,8 @@ it would change is unknown. A whole-field override (`"box": {...}`) replaces
 the value, like a node's own field does.
 
 Missing objects along the path are created; an array index is a number
-segment (`"animate.0.dur"`). An override may not set `id`, `type`, `children`
-or `style` (`override_forbidden_path`), and cannot reach inside component
+segment (`"animate.0.dur"`). An override may not set `id`, `type`, `children`,
+`mask` or `style` (`override_forbidden_path`), and cannot reach inside component
 instances (`override_component_internal`): set the instance's `vars` instead,
 for example `{"id": "cta", "set": {"vars.label": "Follow"}}`. A path the node
 type does not have is `override_invalid_path`, an unknown id
@@ -1357,7 +1370,7 @@ Codes by stage:
   `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
   `text_shrunk` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
-  `effects_cut_off`, `text_overlap`, `low_contrast`, `small_text`,
+  `effects_cut_off`, `dash_too_dense`, `text_overlap`, `low_contrast`, `small_text`,
   `reading_speed`, `outside_safe_zone`.
 
 ## Determinism

@@ -284,7 +284,8 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         .stroke
         .clone()
         .filter(|st| st.width > 0.0 && st.color[3] > 0);
-    let half_stroke = stroke.as_ref().map_or(0.0, |st| st.width / 2.0);
+    // How far the stroke reaches past the outline (miters reach furthest).
+    let reach = stroke.as_ref().map_or(0.0, crate::stroke::reach);
     let mut glyphs = Vec::with_capacity(bases.len());
     let mut ink: Option<[f32; 4]> = None;
     for b in &bases {
@@ -308,7 +309,7 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         let g = grow(
             rect_bounds(&ts, pb.left(), pb.top(), pb.width(), pb.height()),
             // A stroke scales with the unit transform; bound it generously.
-            half_stroke
+            reach
                 * ts.sx
                     .abs()
                     .max(ts.sy.abs())
@@ -606,6 +607,7 @@ impl TextFrame {
             width: st.width * g.units_per_px,
             line_join: crate::stroke::line_join(st.join),
             line_cap: crate::stroke::line_cap(st.cap),
+            miter_limit: crate::stroke::MITER_LIMIT,
             ..Stroke::default()
         };
         pm.stroke_path(&path, &paint, &stroke, ts.pre_concat(g.ts), None);

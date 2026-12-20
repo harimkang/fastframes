@@ -1,30 +1,146 @@
 //! Stroke styling and path measurement: trims, dashes, caps and joins, and
 //! arc-length lookups shared with motion paths.
 //!
-//! Curves are flattened into polylines at a fixed tolerance in path units,
-//! so lengths, trims and dashes are the same on every platform and at every
-//! scale.
+//! Lengths come from curves flattened at a fixed tolerance in path units, so
+//! lengths, trims and dashes are the same on every platform and at every
+//! scale. What is drawn is cut from the original lines and curves, so a
+//! trimmed or dashed curve stays a curve however far it is scaled up.
 
-use fastframes_doc::{SStroke, StrokeCap, StrokeJoin};
+use fastframes_doc::{Derived, SStroke, StrokeCap, StrokeJoin};
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Point, Stroke};
 
 /// Flattening tolerance for measuring, in path units.
 pub(crate) const TOLERANCE: f32 = 0.1;
 
-/// The most line pieces one curve is flattened into.
+/// The most line pieces one curve is flattened into for measuring; a curve
+/// long and bent enough to need more is measured a little less precisely.
 const MAX_CURVE_PIECES: usize = 256;
 
 /// A dash pattern that would cut the stroke into more pieces than this is
 /// drawn solid instead; at that density the gaps are not visible anyway.
-const MAX_DASH_PIECES: f32 = 100_000.0;
+pub(crate) const MAX_DASH_PIECES: f32 = 100_000.0;
 
-/// The miter limit of shape strokes.
-const MITER_LIMIT: f32 = 4.0;
+/// The miter limit of shape and text strokes.
+pub(crate) const MITER_LIMIT: f32 = 4.0;
+
+type P = [f32; 2];
+
+fn lerp(a: P, b: P, t: f32) -> P {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+/// One line or curve of a path, with its start point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Seg {
+    Line(P, P),
+    Quad(P, P, P),
+    Cubic(P, P, P, P),
+}
+
+impl Seg {
+    fn start(&self) -> P {
+        match *self {
+            Seg::Line(a, _) | Seg::Quad(a, _, _) | Seg::Cubic(a, _, _, _) => a,
+        }
+    }
+
+    fn end(&self) -> P {
+        match *self {
+            Seg::Line(_, b) | Seg::Quad(_, _, b) | Seg::Cubic(_, _, _, b) => b,
+        }
+    }
+
+    fn eval(&self, t: f32) -> P {
+        match *self {
+            Seg::Line(a, b) => lerp(a, b, t),
+            Seg::Quad(a, c, b) => lerp(lerp(a, c, t), lerp(c, b, t), t),
+            Seg::Cubic(a, c1, c2, b) => {
+                let (ab, bc, cd) = (lerp(a, c1, t), lerp(c1, c2, t), lerp(c2, b, t));
+                lerp(lerp(ab, bc, t), lerp(bc, cd, t), t)
+            }
+        }
+    }
+
+    /// The tangent at `t` (not normalized; zero where the curve stalls).
+    fn deriv(&self, t: f32) -> P {
+        let d = |a: P, b: P| [b[0] - a[0], b[1] - a[1]];
+        match *self {
+            Seg::Line(a, b) => d(a, b),
+            Seg::Quad(a, c, b) => {
+                let p = lerp(d(a, c), d(c, b), t);
+                [2.0 * p[0], 2.0 * p[1]]
+            }
+            Seg::Cubic(a, c1, c2, b) => {
+                let (u, v, w) = (d(a, c1), d(c1, c2), d(c2, b));
+                let p = lerp(lerp(u, v, t), lerp(v, w, t), t);
+                [3.0 * p[0], 3.0 * p[1]]
+            }
+        }
+    }
+
+    /// De Casteljau: the parts before and after `t`.
+    fn split(&self, t: f32) -> (Seg, Seg) {
+        match *self {
+            Seg::Line(a, b) => {
+                let m = lerp(a, b, t);
+                (Seg::Line(a, m), Seg::Line(m, b))
+            }
+            Seg::Quad(a, c, b) => {
+                let (ac, cb) = (lerp(a, c, t), lerp(c, b, t));
+                let m = lerp(ac, cb, t);
+                (Seg::Quad(a, ac, m), Seg::Quad(m, cb, b))
+            }
+            Seg::Cubic(a, c1, c2, b) => {
+                let (ab, bc, cd) = (lerp(a, c1, t), lerp(c1, c2, t), lerp(c2, b, t));
+                let (abc, bcd) = (lerp(ab, bc, t), lerp(bc, cd, t));
+                let m = lerp(abc, bcd, t);
+                (Seg::Cubic(a, ab, abc, m), Seg::Cubic(m, bcd, cd, b))
+            }
+        }
+    }
+
+    /// The part from `t0` to `t1` (`0 <= t0 <= t1 <= 1`).
+    fn sub(&self, t0: f32, t1: f32) -> Seg {
+        let t1 = t1.clamp(0.0, 1.0);
+        let t0 = t0.clamp(0.0, t1);
+        let head = if t1 < 1.0 { self.split(t1).0 } else { *self };
+        if t0 <= 0.0 {
+            head
+        } else if t1 <= 0.0 {
+            let p = self.start();
+            Seg::Line(p, p)
+        } else {
+            head.split(t0 / t1).1
+        }
+    }
+
+    /// Appends the segment from the builder's current point.
+    fn emit(&self, pb: &mut PathBuilder) {
+        match *self {
+            Seg::Line(_, b) => pb.line_to(b[0], b[1]),
+            Seg::Quad(_, c, b) => pb.quad_to(c[0], c[1], b[0], b[1]),
+            Seg::Cubic(_, c1, c2, b) => pb.cubic_to(c1[0], c1[1], c2[0], c2[1], b[0], b[1]),
+        }
+    }
+}
+
+/// Where a length falls: the flattened piece, the segment and its parameter.
+#[derive(Clone, Copy)]
+struct Spot {
+    piece: usize,
+    seg: usize,
+    t: f32,
+}
 
 struct Contour {
-    pts: Vec<[f32; 2]>,
+    segs: Vec<Seg>,
+    /// The flattened polyline that measures the segments.
+    pts: Vec<P>,
     /// `cum[i]`: the length from the contour start to `pts[i]`.
     cum: Vec<f32>,
+    /// `pieces[i]`, the piece from `pts[i]` to `pts[i + 1]`: its segment and
+    /// that segment's parameter range.
+    pieces: Vec<(usize, f32, f32)>,
     closed: bool,
     /// Where the contour starts in the length of the whole path.
     start: f32,
@@ -35,28 +151,40 @@ impl Contour {
         self.cum.last().copied().unwrap_or(0.0)
     }
 
-    /// The point at `s` (0..=len) and the index of the piece it is on.
-    fn at(&self, s: f32) -> ([f32; 2], usize) {
-        let n = self.pts.len();
-        if n < 2 {
-            return (self.pts.first().copied().unwrap_or([0.0, 0.0]), 0);
+    /// The spot at contour length `s`. At the joint of two pieces, `after`
+    /// picks the later piece, otherwise the earlier one. Within a piece the
+    /// segment parameter is interpolated by length; pieces are short enough
+    /// (0.1 units from the curve) for that to stay on the measured length.
+    fn locate(&self, s: f32, after: bool) -> Option<Spot> {
+        let n = self.pieces.len();
+        if n == 0 {
+            return None;
         }
-        // The first piece whose end is at or past `s`.
-        let i = self.cum[1..].partition_point(|&c| c < s).min(n - 2);
-        let (a, b) = (self.pts[i], self.pts[i + 1]);
+        let ends = &self.cum[1..];
+        let i = if after {
+            ends.partition_point(|&c| c <= s)
+        } else {
+            ends.partition_point(|&c| c < s)
+        }
+        .min(n - 1);
         let span = self.cum[i + 1] - self.cum[i];
         let f = if span > 0.0 {
             ((s - self.cum[i]) / span).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        ([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f], i)
+        let (seg, t0, t1) = self.pieces[i];
+        Some(Spot {
+            piece: i,
+            seg,
+            t: t0 + (t1 - t0) * f,
+        })
     }
 
-    /// The direction of the path at piece `i`, in degrees; pieces of zero
+    /// The direction of the flattened piece `i`, in degrees; pieces of zero
     /// length take the direction of the next piece that has one, else of the
     /// previous one.
-    fn angle(&self, i: usize) -> f32 {
+    fn piece_angle(&self, i: usize) -> f32 {
         let dir = |j: usize| {
             let (a, b) = (self.pts[j], self.pts[j + 1]);
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -69,28 +197,97 @@ impl Contour {
             .unwrap_or(0.0)
     }
 
-    /// Appends the part from `a` to `b` (contour lengths, `a <= b`).
-    fn append(&self, pb: &mut PathBuilder, a: f32, b: f32) {
-        if self.pts.is_empty() {
-            return;
+    /// Emits the segments from `from` to `to` (`to` not before `from`),
+    /// continuing the current subpath. Returns whether anything was emitted.
+    fn run(&self, pb: &mut PathBuilder, from: Spot, to: Spot) -> bool {
+        let mut emitted = false;
+        let mut emit = |s: Seg| {
+            // Lines without length add nothing but could disturb a join.
+            if !matches!(s, Seg::Line(a, b) if a == b) {
+                s.emit(pb);
+                emitted = true;
+            }
+        };
+        if from.seg == to.seg {
+            emit(self.segs[from.seg].sub(from.t, to.t));
+        } else {
+            emit(self.segs[from.seg].sub(from.t, 1.0));
+            for s in &self.segs[from.seg + 1..to.seg] {
+                emit(*s);
+            }
+            emit(self.segs[to.seg].sub(0.0, to.t));
         }
-        let whole = a <= 0.0 && b >= self.len();
-        let (p0, _) = self.at(a);
-        pb.move_to(p0[0], p0[1]);
-        for (p, c) in self.pts.iter().zip(&self.cum) {
-            if *c > a && *c < b {
+        emitted
+    }
+
+    /// Appends the part from contour length `a` to `b` as one subpath. On a
+    /// closed contour `b` may pass its length, up to one more lap: the part
+    /// then runs through the start point without a break, so the corner
+    /// there keeps its join.
+    fn append(&self, pb: &mut PathBuilder, a: f32, b: f32) {
+        let len = self.len();
+        let (a, b) = if self.closed && a >= len && len > 0.0 {
+            (a - len, b - len)
+        } else {
+            (a, b)
+        };
+        let Some(first) = self.locate(a, true) else {
+            // A lone point: a dot with round caps.
+            if let Some(p) = self.pts.first() {
+                pb.move_to(p[0], p[1]);
                 pb.line_to(p[0], p[1]);
             }
+            return;
+        };
+        if a <= 0.0 && b >= len {
+            let p = self.segs[0].start();
+            pb.move_to(p[0], p[1]);
+            let last = self.segs.len() - 1;
+            let end = Spot {
+                piece: self.pieces.len() - 1,
+                seg: last,
+                t: 1.0,
+            };
+            let start = Spot {
+                piece: 0,
+                seg: 0,
+                t: 0.0,
+            };
+            if !self.run(pb, start, end) {
+                pb.line_to(p[0], p[1]);
+            }
+            if self.closed {
+                pb.close();
+            }
+            return;
         }
-        let (p1, _) = self.at(b);
-        pb.line_to(p1[0], p1[1]);
-        if whole && self.closed {
-            pb.close();
+        let p = self.segs[first.seg].eval(first.t);
+        pb.move_to(p[0], p[1]);
+        let emitted = if b <= len {
+            let to = self.locate(b, false).unwrap_or(first);
+            b > a && self.run(pb, first, to)
+        } else {
+            let end = Spot {
+                piece: self.pieces.len() - 1,
+                seg: self.segs.len() - 1,
+                t: 1.0,
+            };
+            let start = Spot {
+                piece: 0,
+                seg: 0,
+                t: 0.0,
+            };
+            let to = self.locate(b - len, false).unwrap_or(start);
+            let one = self.run(pb, first, end);
+            self.run(pb, start, to) || one
+        };
+        if !emitted {
+            pb.line_to(p[0], p[1]);
         }
     }
 }
 
-/// A path flattened into polylines with cumulative lengths.
+/// A path measured by flattening, keeping its original segments for drawing.
 pub(crate) struct Measured {
     contours: Vec<Contour>,
     total: f32,
@@ -107,79 +304,84 @@ fn pieces(dd: f32, tol: f32) -> usize {
     }
 }
 
-fn second_diff(a: Point, b: Point, c: Point) -> f32 {
-    let (x, y) = (a.x - 2.0 * b.x + c.x, a.y - 2.0 * b.y + c.y);
+fn second_diff(a: P, b: P, c: P) -> f32 {
+    let (x, y) = (a[0] - 2.0 * b[0] + c[0], a[1] - 2.0 * b[1] + c[1]);
     (x * x + y * y).sqrt()
+}
+
+fn xy(p: Point) -> P {
+    [p.x, p.y]
+}
+
+impl Contour {
+    fn new(p: P) -> Contour {
+        Contour {
+            segs: Vec::new(),
+            pts: vec![p],
+            cum: vec![0.0],
+            pieces: Vec::new(),
+            closed: false,
+            start: 0.0,
+        }
+    }
+
+    /// Adds `seg`, flattened into `n` pieces of equal parameter steps.
+    fn push(&mut self, seg: Seg, n: usize) {
+        let k = self.segs.len();
+        self.segs.push(seg);
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let p = if i == n { seg.end() } else { seg.eval(t) };
+            let prev = *self.pts.last().unwrap_or(&p);
+            let (dx, dy) = (p[0] - prev[0], p[1] - prev[1]);
+            let step = (dx * dx + dy * dy).sqrt();
+            let step = if step.is_finite() { step } else { 0.0 };
+            self.cum
+                .push(self.cum.last().copied().unwrap_or(0.0) + step);
+            self.pts.push(p);
+            self.pieces.push((k, (i - 1) as f32 / n as f32, t));
+        }
+    }
+
+    fn last(&self) -> P {
+        *self.pts.last().unwrap_or(&[0.0, 0.0])
+    }
 }
 
 impl Measured {
     pub fn new(path: &Path, tolerance: f32) -> Measured {
         let mut contours: Vec<Contour> = Vec::new();
         let mut cur: Option<Contour> = None;
-        let mut last = Point::zero();
-        let push = |c: &mut Contour, p: Point| {
-            let prev = *c.pts.last().unwrap_or(&[p.x, p.y]);
-            let (dx, dy) = (p.x - prev[0], p.y - prev[1]);
-            let step = (dx * dx + dy * dy).sqrt();
-            let step = if step.is_finite() { step } else { 0.0 };
-            c.cum.push(c.cum.last().copied().unwrap_or(0.0) + step);
-            c.pts.push([p.x, p.y]);
-        };
         for seg in path.segments() {
             match seg {
                 PathSegment::MoveTo(p) => {
                     contours.extend(cur.take());
-                    let mut c = Contour {
-                        pts: Vec::new(),
-                        cum: Vec::new(),
-                        closed: false,
-                        start: 0.0,
-                    };
-                    push(&mut c, p);
-                    cur = Some(c);
-                    last = p;
+                    cur = Some(Contour::new(xy(p)));
                 }
                 PathSegment::LineTo(p) => {
                     if let Some(c) = cur.as_mut() {
-                        push(c, p);
+                        c.push(Seg::Line(c.last(), xy(p)), 1);
                     }
-                    last = p;
                 }
                 PathSegment::QuadTo(p1, p2) => {
                     if let Some(c) = cur.as_mut() {
-                        let n = pieces(second_diff(last, p1, p2) / 4.0, tolerance);
-                        for k in 1..=n {
-                            let t = k as f32 / n as f32;
-                            let u = 1.0 - t;
-                            let x = u * u * last.x + 2.0 * u * t * p1.x + t * t * p2.x;
-                            let y = u * u * last.y + 2.0 * u * t * p1.y + t * t * p2.y;
-                            push(c, Point::from_xy(x, y));
-                        }
+                        let (a, b, d) = (c.last(), xy(p1), xy(p2));
+                        let n = pieces(second_diff(a, b, d) / 4.0, tolerance);
+                        c.push(Seg::Quad(a, b, d), n);
                     }
-                    last = p2;
                 }
                 PathSegment::CubicTo(p1, p2, p3) => {
                     if let Some(c) = cur.as_mut() {
-                        let dd = second_diff(last, p1, p2).max(second_diff(p1, p2, p3));
-                        let n = pieces(dd * 0.75, tolerance);
-                        for k in 1..=n {
-                            let t = k as f32 / n as f32;
-                            let u = 1.0 - t;
-                            let (a, b, cc, d) =
-                                (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-                            let x = a * last.x + b * p1.x + cc * p2.x + d * p3.x;
-                            let y = a * last.y + b * p1.y + cc * p2.y + d * p3.y;
-                            push(c, Point::from_xy(x, y));
-                        }
+                        let (a, b, d, e) = (c.last(), xy(p1), xy(p2), xy(p3));
+                        let dd = second_diff(a, b, d).max(second_diff(b, d, e));
+                        c.push(Seg::Cubic(a, b, d, e), pieces(dd * 0.75, tolerance));
                     }
-                    last = p3;
                 }
                 PathSegment::Close => {
                     if let Some(c) = cur.as_mut() {
                         let first = c.pts[0];
-                        push(c, Point::from_xy(first[0], first[1]));
+                        c.push(Seg::Line(c.last(), first), 1);
                         c.closed = true;
-                        last = Point::from_xy(first[0], first[1]);
                     }
                 }
             }
@@ -197,9 +399,20 @@ impl Measured {
         self.total
     }
 
+    /// The only contour with length, when it is closed: a part that wraps
+    /// past the end of such a path continues through its start point.
+    fn single_closed(&self) -> Option<&Contour> {
+        let mut long = self.contours.iter().filter(|c| c.len() > 0.0);
+        match (long.next(), long.next()) {
+            (Some(c), None) if c.closed => Some(c),
+            _ => None,
+        }
+    }
+
     /// The point at arc length `s` (clamped to the path) and the path's
-    /// direction there in degrees (`atan2` of the tangent). A path without
-    /// length gives its start point and 0.
+    /// direction there in degrees (`atan2` of the tangent), taken from the
+    /// curve itself so it turns smoothly. A path without length gives its
+    /// start point and 0.
     pub fn point_at(&self, s: f32) -> ([f32; 2], f32) {
         let Some(first) = self.contours.first() else {
             return ([0.0, 0.0], 0.0);
@@ -220,22 +433,40 @@ impl Measured {
             .find(|c| s <= c.start + c.len())
             .or_else(|| self.contours.iter().rev().find(|c| c.len() > 0.0))
             .unwrap_or(first);
-        let (p, i) = c.at(s - c.start);
-        (p, c.angle(i))
+        let Some(spot) = c.locate(s - c.start, false) else {
+            return (c.pts[0], 0.0);
+        };
+        let seg = &c.segs[spot.seg];
+        let d = seg.deriv(spot.t);
+        let angle = if d[0] != 0.0 || d[1] != 0.0 {
+            libm::atan2f(d[1], d[0]).to_degrees()
+        } else {
+            c.piece_angle(spot.piece)
+        };
+        (seg.eval(spot.t), angle)
     }
 
     /// The part of the path from arc length `from` to `to`, as one path with
     /// a subpath per contour it touches. `None` when it is empty.
-    #[allow(dead_code)] // the drawing code appends pieces directly
+    #[allow(dead_code)] // the drawing code appends parts directly
     pub fn segment(&self, from: f32, to: f32) -> Option<Path> {
         let mut pb = PathBuilder::new();
         self.append(&mut pb, from, to);
         pb.finish()
     }
 
+    /// Appends the part from `from` to `to`. On a path whose only contour
+    /// with length is closed, `to` may pass the total length (by up to one
+    /// lap) to continue through the start point.
     fn append(&self, pb: &mut PathBuilder, from: f32, to: f32) {
         if from.is_nan() || to.is_nan() || from > to {
             return;
+        }
+        if to > self.total {
+            if let Some(c) = self.single_closed() {
+                c.append(pb, from - c.start, to - c.start);
+                return;
+            }
         }
         for c in &self.contours {
             let (a, b) = ((from - c.start).max(0.0), (to - c.start).min(c.len()));
@@ -271,8 +502,22 @@ fn trim_ranges(trim: [f32; 3], length: f32) -> Vec<(f32, f32)> {
     }
 }
 
+/// The parts of `m` a trim leaves, in order. A part that wraps past the end
+/// of a single closed outline stays one part running through its start.
+fn trim_runs(m: &Measured, trim: [f32; 3]) -> Vec<(f32, f32)> {
+    let r = trim_ranges(trim, m.length());
+    if r.len() == 2 && m.single_closed().is_some() {
+        vec![(r[0].0, m.length() + r[1].1)]
+    } else {
+        r
+    }
+}
+
+/// Whether a trim keeps the whole stroke: its span covers the length,
+/// whatever the offset.
 fn is_whole(trim: [f32; 3]) -> bool {
-    trim[0].min(trim[1]) <= 0.0 && trim[0].max(trim[1]) >= 1.0 && (trim[2] == 0.0 || trim[2] == 1.0)
+    let [s, e] = [trim[0], trim[1]].map(|v| if v.is_nan() { 0.0 } else { v });
+    s.min(e) <= 0.0 && s.max(e) >= 1.0
 }
 
 pub(crate) fn line_cap(c: StrokeCap) -> LineCap {
@@ -291,10 +536,46 @@ pub(crate) fn line_join(j: StrokeJoin) -> LineJoin {
     }
 }
 
+/// How far a stroke of `st` can reach past its outline, in path units: a
+/// miter up to its limit, a square cap by half a diagonal, otherwise half
+/// the width.
+pub(crate) fn reach(st: &SStroke) -> f32 {
+    let half = st.width / 2.0;
+    match (st.join, st.cap) {
+        (StrokeJoin::Miter, _) => half * MITER_LIMIT,
+        (_, StrokeCap::Square) => half * std::f32::consts::SQRT_2,
+        _ => half,
+    }
+}
+
+/// Whether `st`'s dash pattern is so fine over what its trim leaves of
+/// `path` that it is drawn solid (see [`MAX_DASH_PIECES`]).
+pub(crate) fn dash_too_dense(st: &SStroke, path: &Path) -> bool {
+    if st.dash.is_empty() {
+        return false;
+    }
+    let [s, e] = [st.trim[0], st.trim[1]].map(|v| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) });
+    let span = if is_whole(st.trim) {
+        1.0
+    } else {
+        (s - e).abs()
+    };
+    let length = Measured::new(path, TOLERANCE).length() * span;
+    let period: f32 = st.dash.iter().map(|v| v.max(0.0)).sum::<f32>()
+        * if st.dash.len() % 2 == 1 { 2.0 } else { 1.0 };
+    let count = st.dash.len() * if st.dash.len() % 2 == 1 { 2 } else { 1 };
+    period > 0.0 && period.is_finite() && length / period * count as f32 > MAX_DASH_PIECES
+}
+
 /// The path to stroke after trim and dash, and the stroke style. The path
 /// is `path` itself for a whole, solid stroke, and `None` when nothing of
-/// the stroke is left.
-pub(crate) fn styled_stroke(path: &Path, st: &SStroke) -> (Option<Path>, Stroke) {
+/// the stroke is left. `cache`, when given, keeps the measured `path` for
+/// the next call; give it only when `path` never changes.
+pub(crate) fn styled_stroke(
+    path: &Path,
+    st: &SStroke,
+    cache: Option<&Derived>,
+) -> (Option<Path>, Stroke) {
     let stroke = Stroke {
         width: st.width,
         miter_limit: MITER_LIMIT,
@@ -306,28 +587,42 @@ pub(crate) fn styled_stroke(path: &Path, st: &SStroke) -> (Option<Path>, Stroke)
     if st.dash.is_empty() && !trimmed {
         return (Some(path.clone()), stroke);
     }
-    let base = if trimmed {
-        let m = Measured::new(path, TOLERANCE);
-        let mut pb = PathBuilder::new();
-        for (a, b) in trim_ranges(st.trim, m.length()) {
+    let owned;
+    let m = match cache.and_then(|d| d.get_or_init(|| Measured::new(path, TOLERANCE))) {
+        Some(m) => m,
+        None => {
+            owned = Measured::new(path, TOLERANCE);
+            &owned
+        }
+    };
+    let runs = if trimmed {
+        trim_runs(m, st.trim)
+    } else {
+        vec![(0.0, m.length())]
+    };
+    if runs.is_empty() {
+        return (None, stroke);
+    }
+    let mut pb = PathBuilder::new();
+    if st.dash.is_empty() || !dashed(&mut pb, m, &runs, &st.dash, st.dash_offset) {
+        for &(a, b) in &runs {
             m.append(&mut pb, a, b);
         }
-        match pb.finish() {
-            Some(p) => p,
-            None => return (None, stroke),
-        }
-    } else {
-        path.clone()
-    };
-    if st.dash.is_empty() {
-        return (Some(base), stroke);
     }
-    (dashed(&base, &st.dash, st.dash_offset), stroke)
+    (pb.finish(), stroke)
 }
 
-/// `base` cut by the dash pattern, which runs from the start of `base`
-/// across its contours, shifted by `offset`.
-fn dashed(base: &Path, dash: &[f32], offset: f32) -> Option<Path> {
+/// Appends the parts `runs` of `m` cut by the dash pattern, which runs from
+/// the start of the first part across all of them, shifted by `offset`.
+/// Returns `false`, appending nothing, when the pattern draws solid: it has
+/// no length, or is too fine to show.
+fn dashed(
+    pb: &mut PathBuilder,
+    m: &Measured,
+    runs: &[(f32, f32)],
+    dash: &[f32],
+    offset: f32,
+) -> bool {
     let mut pattern: Vec<f32> = dash
         .iter()
         .map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 })
@@ -336,13 +631,12 @@ fn dashed(base: &Path, dash: &[f32], offset: f32) -> Option<Path> {
         pattern.extend_from_within(..);
     }
     let period: f32 = pattern.iter().sum();
-    let m = Measured::new(base, TOLERANCE);
-    let length = m.length();
+    let length: f32 = runs.iter().map(|(a, b)| b - a).sum();
     if !(period > 0.0 && period.is_finite()) {
-        return Some(base.clone());
+        return false;
     }
     if length / period * pattern.len() as f32 > MAX_DASH_PIECES {
-        return Some(base.clone());
+        return false;
     }
     // Where the pattern is at the start of the path.
     let mut phase = if offset.is_finite() {
@@ -360,17 +654,28 @@ fn dashed(base: &Path, dash: &[f32], offset: f32) -> Option<Path> {
     }
     let mut rem = pattern[i] - phase;
     let mut s = 0.0f32;
-    let mut pb = PathBuilder::new();
     while s < length {
         let e = (s + rem).min(length);
         if i % 2 == 0 {
-            m.append(&mut pb, s, e);
+            // The dash `s..e` over the parts laid end to end.
+            let mut v = 0.0;
+            for &(a, b) in runs {
+                let len = b - a;
+                if e >= v && s <= v + len {
+                    let from = a + (s - v).max(0.0);
+                    let to = (a + (e - v)).min(b);
+                    if from < to || s == e {
+                        m.append(pb, from, to.max(from));
+                    }
+                }
+                v += len;
+            }
         }
         s += rem;
         i = (i + 1) % pattern.len();
         rem = pattern[i];
     }
-    pb.finish()
+    true
 }
 
 #[cfg(test)]
@@ -460,8 +765,145 @@ mod tests {
 
     #[test]
     fn dense_or_degenerate_dashes_do_not_explode() {
-        let path = line(&[(0.0, 0.0), (1.0e6, 0.0)]);
-        assert!(dashed(&path, &[0.001, 0.001], 0.0).is_some());
-        assert!(dashed(&path, &[f32::NAN, 1.0], f32::INFINITY).is_some());
+        let m = Measured::new(&line(&[(0.0, 0.0), (1.0e6, 0.0)]), TOLERANCE);
+        let runs = [(0.0, m.length())];
+        let mut pb = PathBuilder::new();
+        assert!(!dashed(&mut pb, &m, &runs, &[0.001, 0.001], 0.0));
+        assert!(dashed(
+            &mut pb,
+            &m,
+            &runs,
+            &[f32::NAN, 1000.0],
+            f32::INFINITY
+        ));
+        assert!(!dashed(&mut pb, &m, &runs, &[f32::NAN, 0.0], 0.0));
+    }
+
+    fn square() -> Path {
+        crate::raster::rect_path(0.0, 0.0, 100.0, 100.0, 0.0).unwrap()
+    }
+
+    fn count_moves(p: &Path) -> usize {
+        p.segments()
+            .filter(|s| matches!(s, PathSegment::MoveTo(_)))
+            .count()
+    }
+
+    fn st(trim: [f32; 3], dash: &[f32]) -> SStroke {
+        SStroke {
+            color: [255; 4],
+            width: 20.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            dash: dash.to_vec(),
+            dash_offset: 0.0,
+            trim,
+            measured: Derived::default(),
+        }
+    }
+
+    #[test]
+    fn a_trim_wrapping_a_closed_outline_is_one_subpath() {
+        let (p, _) = styled_stroke(&square(), &st([0.0, 0.5, 0.875], &[]), None);
+        let p = p.unwrap();
+        assert_eq!(count_moves(&p), 1);
+        // From the middle of the left side, through the top-left corner, to
+        // the middle of the right side.
+        let pts: Vec<PathSegment> = p.segments().collect();
+        assert_eq!(pts[0], PathSegment::MoveTo(Point::from_xy(0.0, 50.0)));
+        assert!(pts.contains(&PathSegment::LineTo(Point::from_xy(0.0, 0.0))));
+        // A full span is the whole closed outline, whatever the offset.
+        for off in [0.0, 0.3, 0.999, 1.0] {
+            let (p, _) = styled_stroke(&square(), &st([0.0, 1.0, off], &[]), None);
+            assert_eq!(p.unwrap(), square(), "offset {off}");
+        }
+        // On an open path, a wrapped trim is two pieces.
+        let open = line(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)]);
+        let (p, _) = styled_stroke(&open, &st([0.0, 0.5, 0.75], &[]), None);
+        assert_eq!(count_moves(&p.unwrap()), 2);
+    }
+
+    #[test]
+    fn dashes_across_the_wrap_stay_whole() {
+        // Trim 0.75..1.25 (offset 0.75) of a 400-long square with one dash
+        // of 200: one subpath through the top-left corner.
+        let (p, _) = styled_stroke(&square(), &st([0.0, 0.5, 0.75], &[200.0, 10.0]), None);
+        assert_eq!(count_moves(&p.unwrap()), 1);
+    }
+
+    #[test]
+    fn trimmed_curves_stay_curves() {
+        let circle = crate::raster::ellipse_path(0.0, 0.0, 20.0, 20.0).unwrap();
+        let (p, _) = styled_stroke(&circle, &st([0.0, 0.9999, 0.0], &[]), None);
+        let p = p.unwrap();
+        let curves = p
+            .segments()
+            .filter(|s| matches!(s, PathSegment::QuadTo(..) | PathSegment::CubicTo(..)))
+            .count();
+        let lines = p
+            .segments()
+            .filter(|s| matches!(s, PathSegment::LineTo(..)))
+            .count();
+        assert!(curves >= 4 && lines == 0, "{curves} curves, {lines} lines");
+    }
+
+    #[test]
+    fn cut_points_lie_on_the_curve_at_the_measured_length() {
+        let circle = crate::raster::ellipse_path(0.0, 0.0, 200.0, 200.0).unwrap();
+        let m = Measured::new(&circle, TOLERANCE);
+        for k in 1..8 {
+            let s = m.length() * k as f32 / 8.0;
+            let (p, _) = m.point_at(s);
+            let r = ((p[0] - 100.0).powi(2) + (p[1] - 100.0).powi(2)).sqrt();
+            assert!((r - 100.0).abs() < 0.05, "radius {r} at {s}");
+            let cut = m.segment(0.0, s).unwrap();
+            let end = cut.segments().last().unwrap();
+            let e = match end {
+                PathSegment::LineTo(e)
+                | PathSegment::QuadTo(_, e)
+                | PathSegment::CubicTo(_, _, e) => e,
+                _ => unreachable!(),
+            };
+            assert!((e.x - p[0]).abs() < 1e-3 && (e.y - p[1]).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn direction_turns_smoothly_along_a_circle() {
+        let circle = crate::raster::ellipse_path(0.0, 0.0, 100.0, 100.0).unwrap();
+        let m = Measured::new(&circle, TOLERANCE);
+        let n = 720;
+        let angles: Vec<f32> = (0..=n)
+            .map(|k| m.point_at(m.length() * k as f32 / n as f32).1)
+            .collect();
+        let steps: Vec<f32> = angles
+            .windows(2)
+            .map(|w| (w[1] - w[0]).rem_euclid(360.0))
+            .collect();
+        let (lo, hi) = steps
+            .iter()
+            .fold((f32::MAX, 0.0f32), |(lo, hi), &s| (lo.min(s), hi.max(s)));
+        // 0.5 degrees a step, clockwise, evenly.
+        assert!(lo > 0.4 && hi < 0.6, "steps {lo}..{hi}");
+    }
+
+    #[test]
+    fn reach_covers_miters_and_square_caps() {
+        let mut s = st([0.0, 1.0, 0.0], &[]);
+        assert_eq!(reach(&s), 40.0);
+        s.join = StrokeJoin::Round;
+        assert_eq!(reach(&s), 10.0);
+        s.cap = StrokeCap::Square;
+        assert!((reach(&s) - 14.142).abs() < 0.01);
+    }
+
+    #[test]
+    fn dash_density() {
+        let long = line(&[(0.0, 0.0), (1000.0, 0.0)]);
+        assert!(dash_too_dense(&st([0.0, 1.0, 0.0], &[0.001]), &long));
+        assert!(!dash_too_dense(&st([0.0, 1.0, 0.0], &[1.0]), &long));
+        // Trimmed to a tenth, the same pattern fits.
+        assert!(!dash_too_dense(&st([0.0, 0.1, 0.0], &[0.009]), &long));
+        assert!(!dash_too_dense(&st([0.0, 1.0, 0.0], &[]), &long));
     }
 }

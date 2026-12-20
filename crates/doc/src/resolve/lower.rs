@@ -236,6 +236,7 @@ impl Lower<'_> {
             dash,
             dash_offset,
             trim,
+            measured: Default::default(),
         }
     }
 
@@ -293,7 +294,7 @@ impl Lower<'_> {
                 "invalid_path_data",
                 "/motion/path",
                 format!("motion path of \"{}\": {why}", e.id),
-                "Write valid SVG path data, e.g. \"M0 0 L100 0\".",
+                "Write valid SVG path data with at most 10000 segments, e.g. \"M0 0 L100 0\".",
             );
         }
         SMotion {
@@ -302,6 +303,7 @@ impl Lower<'_> {
             progress: m.progress.map_or(0.0, |p| {
                 self.ranged(e, "/motion/progress", p, (0.0, 1.0), "motion progress")
             }),
+            measured: Default::default(),
         }
     }
 
@@ -544,7 +546,7 @@ impl Lower<'_> {
                         "invalid_path_data",
                         "/clip/d",
                         format!("clip path of \"{}\": {why}", e.id),
-                        "Write valid SVG path data.",
+                        "Write valid SVG path data with at most 10000 segments.",
                     );
                 }
                 SClip::Path { d }
@@ -696,7 +698,7 @@ impl Lower<'_> {
                         "invalid_path_data",
                         "/d",
                         format!("path data of \"{}\": {why}", e.id),
-                        "Write valid SVG path data, e.g. \"M0 0 L10 10 Z\".",
+                        "Write valid SVG path data with at most 10000 segments, e.g. \"M0 0 L10 10 Z\".",
                     );
                 }
                 SKind::Path {
