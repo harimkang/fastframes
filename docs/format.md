@@ -800,8 +800,10 @@ Arabic joining stroke), since spacing would pull joined letters apart. It is
 still added around spaces, digits and letters of other scripts. When spacing
 is left out this way, the warning `letter_spacing_in_cursive_script` says so.
 
-Where the spacing goes on a line: every character but the line's last in
-reading order adds its spacing to exactly one gap, so the drawn line is
+Where the spacing goes on a line: invisible characters (the controls, marks
+and zero-width characters listed under Direction) are left out, as if they
+were not there; every other character but the line's last in reading order
+adds its spacing to exactly one gap, so the drawn line is
 exactly as wide as the measured one. Within a stretch of one direction, a gap
 takes the spacing of the character that comes first in reading order (the
 one on its left in left-to-right text, on its right in right-to-left text), as

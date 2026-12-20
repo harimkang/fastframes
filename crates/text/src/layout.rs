@@ -908,33 +908,66 @@ pub fn layout_runs(
                 }
             }
         }
-        // Letter spacing: every content cluster but the logically last one adds
-        // its spacing to exactly one gap next to it, so the drawn width is the
-        // measured width. Inside a level run a gap takes the spacing of the
-        // logically earlier cluster of its two (the one on its left in a
-        // left-to-right run, on its right in a right-to-left one). Each run's
-        // logically last cluster gives its spacing to the gap at the edge of its
-        // run that faces the run holding the line's logically last cluster.
+        // Letter spacing: every visible content cluster but the logically last
+        // one adds its spacing to exactly one gap between visible clusters, so
+        // the drawn width is the measured width. Invisible clusters (see
+        // `invisible`) are placed but neither own a gap nor split one. Inside a
+        // level run a gap takes the spacing of the logically earlier of its two
+        // clusters (the one on its left in a left-to-right run, on its right in
+        // a right-to-left one). Each run's logically last visible cluster gives
+        // its spacing to the gap at the edge of its run that faces the run
+        // holding the line's logically last visible cluster.
         let vruns = bidi::visual_runs(&levels, 0..levels.len());
-        let home = vruns
+        let visible = |ci: usize| !p.clusters[ci].transparent;
+        // Per run: its clusters in visual order and its logically last visible one.
+        let runs_v: Vec<(Vec<usize>, Option<usize>)> = vruns
             .iter()
-            .position(|(r, _)| r.contains(&(content_end - rl.from).wrapping_sub(1)))
+            .map(|(r, level)| {
+                let ids: Vec<usize> = if level % 2 == 1 {
+                    r.clone().rev().map(|k| rl.from + k).collect()
+                } else {
+                    r.clone().map(|k| rl.from + k).collect()
+                };
+                let last = r.clone().rev().map(|k| rl.from + k).find(|&ci| visible(ci));
+                (ids, last)
+            })
+            .collect();
+        let last_visible = (rl.from..content_end).rev().find(|&ci| visible(ci));
+        let home = runs_v
+            .iter()
+            .position(|(ids, _)| last_visible.is_some_and(|l| ids.contains(&l)))
             .unwrap_or(0);
+        // Visible clusters in visual order, with the index of their run.
+        let seq: Vec<(usize, usize)> = runs_v
+            .iter()
+            .enumerate()
+            .flat_map(|(j, (ids, _))| {
+                ids.iter()
+                    .filter(|&&ci| visible(ci))
+                    .map(move |&ci| (ci, j))
+            })
+            .collect();
         let mut pen = 0.0f32;
-        for (j, (r, level)) in vruns.iter().enumerate() {
-            let ids: Vec<usize> = if level % 2 == 1 {
-                r.clone().rev().map(|k| rl.from + k).collect()
-            } else {
-                r.clone().map(|k| rl.from + k).collect()
-            };
-            for (k, &ci) in ids.iter().enumerate() {
+        let mut s = 0;
+        for (ids, _) in &runs_v {
+            for &ci in ids {
                 pen = place(&mut out.glyphs, ci, pen);
-                if let Some(&next) = ids.get(k + 1) {
-                    pen += p.clusters[ci.min(next)].spacing;
-                } else if let Some((nr, _)) = vruns.get(j + 1) {
-                    let owner = if j < home { r.end } else { nr.end };
-                    pen += p.clusters[rl.from + owner - 1].spacing;
+                if !visible(ci) {
+                    continue;
                 }
+                let (_, j) = seq[s];
+                s += 1;
+                let Some(&(next, nj)) = seq.get(s) else {
+                    continue;
+                };
+                let owner = if nj == j {
+                    ci.min(next)
+                } else if j < home {
+                    runs_v[j].1.unwrap_or(ci)
+                } else {
+                    runs_v[nj].1.unwrap_or(next)
+                };
+                pen += p.clusters[owner].spacing;
             }
         }
         if !rtl {
@@ -982,6 +1015,16 @@ fn trimmed_end(p: &Para, from: usize, to: usize) -> usize {
     e
 }
 
+/// End (exclusive) of the clusters of `[from, end)` that take letter spacing: up
+/// to the last visible one, as invisible clusters at the end add none.
+fn spaced_end(p: &Para, from: usize, end: usize) -> usize {
+    let mut e = end;
+    while e > from && p.clusters[e - 1].transparent {
+        e -= 1;
+    }
+    e
+}
+
 fn line_width(p: &Para, from: usize, to: usize) -> f32 {
     let e = trimmed_end(p, from, to);
     if e == from {
@@ -991,7 +1034,7 @@ fn line_width(p: &Para, from: usize, to: usize) -> f32 {
     for c in &p.clusters[from..e] {
         w += c.advance;
     }
-    w + p.spacing(from, e)
+    w + p.spacing(from, spaced_end(p, from, e))
 }
 
 fn break_paragraph(
@@ -1105,6 +1148,9 @@ struct Running {
     sum_trim: f32,
     /// End (exclusive) of the content without trailing whitespace.
     trim_end: usize,
+    /// End (exclusive) of the content without trailing whitespace and invisible
+    /// clusters (see `spaced_end`).
+    spaced_end: usize,
 }
 
 impl Running {
@@ -1115,6 +1161,7 @@ impl Running {
             sum_all: 0.0,
             sum_trim: 0.0,
             trim_end: start,
+            spaced_end: start,
         }
     }
 
@@ -1126,6 +1173,9 @@ impl Running {
             if !c.whitespace {
                 self.sum_trim = self.sum_all;
                 self.trim_end = self.pos;
+                if !c.transparent {
+                    self.spaced_end = self.pos;
+                }
             }
         }
     }
@@ -1135,6 +1185,6 @@ impl Running {
         if self.trim_end == self.start {
             return 0.0;
         }
-        self.sum_trim + p.spacing(self.start, self.trim_end)
+        self.sum_trim + p.spacing(self.start, self.spaced_end)
     }
 }

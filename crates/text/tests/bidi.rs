@@ -693,6 +693,22 @@ fn arabic_digits_alone_need_no_rules() {
 
 // --- letter spacing by level run ---------------------------------------------------
 
+/// Whether the character at `byte` draws nothing (bidi controls and marks, zero-width
+/// space, word joiner, byte order mark).
+fn invisible_at(text: &str, byte: u32) -> bool {
+    matches!(
+        text[byte as usize..].chars().next().unwrap(),
+        '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn arabic_letter(c: char) -> bool {
     ('\u{0600}'..='\u{06FF}').contains(&c) && (c.is_alphabetic() || c == '\u{0640}')
 }
@@ -751,7 +767,7 @@ fn check_spacing(
         // (byte, shift) of each content cluster, in visual order.
         let mut cls: Vec<(u32, f32)> = Vec::new();
         for (g, z) in gs.iter().zip(zs) {
-            if g.byte >= content_end {
+            if g.byte >= content_end || invisible_at(&text, g.byte) {
                 continue;
             }
             let shift = (g.x - ln.x) - (z.x - zl.x);
@@ -776,11 +792,25 @@ fn check_spacing(
         );
         let mut logical: Vec<u32> = cls.iter().map(|c| c.0).collect();
         logical.sort();
+        let uniform = runs.iter().all(|r| r.1 == runs[0].1);
         for w in cls.windows(2) {
             let (a, b) = (w[0], w[1]);
             let ia = logical.binary_search(&a.0).unwrap();
             let ib = logical.binary_search(&b.0).unwrap();
-            if ia.abs_diff(ib) != 1 || levels[a.0 as usize] != levels[b.0 as usize] {
+            let neighbours = ia.abs_diff(ib) == 1;
+            if uniform {
+                // With one spacing, every gap but those inside a joined word has it.
+                let ca = text[a.0 as usize..].chars().next().unwrap();
+                let cb = text[b.0 as usize..].chars().next().unwrap();
+                let joined = neighbours && arabic_letter(ca) && arabic_letter(cb);
+                let want = if joined { 0.0 } else { runs[0].1 };
+                let gap = b.1 - a.1;
+                assert!(
+                    (gap - want).abs() < 0.01,
+                    "{what} line {li}: gap {gap} between {ca:?} and {cb:?}, want {want}"
+                );
+            }
+            if !neighbours || levels[a.0 as usize] != levels[b.0 as usize] {
                 continue;
             }
             let (e, f) = if ia < ib { (a.0, b.0) } else { (b.0, a.0) };
@@ -820,6 +850,15 @@ fn letter_spacing_follows_level_runs() {
         "abc مرحبا 2026 بالعالم def",
         "مرحباabc",
         "abcمرحبا",
+        // Invisible characters: overrides, embeddings, isolates, a zero-width space
+        // after an Arabic word and at the end, a leading mark.
+        "Hello \u{202E}abc\u{202C} world",
+        "Hello \u{202B}مرحبا\u{202C} world",
+        "Hello \u{2067}مرحبا\u{2069} world",
+        "Hello مرحبا\u{200B} world",
+        "مرحبا abc\u{200B}",
+        "\u{200E}abc مرحبا def",
+        "\u{200F}مرحبا abc \u{2067}بالعالم\u{2069} ",
     ];
     let (mut checked, mut total) = (0, 0);
     let orders = [
@@ -983,4 +1022,22 @@ fn controls_do_not_cut_shaping_runs() {
     let text = "ab\u{200E}cd";
     let l = lay(&f.db, text, &fonts, Direction::Ltr, None);
     assert_eq!(visible(&l, text), visible(&plain, "abcd"));
+}
+
+#[test]
+fn invisible_characters_at_line_ends_take_no_spacing() {
+    let Some(f) = fonts() else { return };
+    let fonts: &[FontId] = &[f.latin, f.arabic];
+    let width = |t: &str, w: Option<f32>| {
+        let l = spaced(&f.db, &[(t, fonts, 20.0)], Direction::Auto, Align::Left, w);
+        l.lines.iter().map(|l| l.width).collect::<Vec<_>>()
+    };
+    assert_eq!(width("abc\u{200B}", None), width("abc", None));
+    assert_eq!(width("\u{200E}abc", None), width("abc", None));
+    assert_eq!(width("مرحبا\u{2069}", None), width("مرحبا", None));
+    // Wrapped: the first line ends with an isolate closer before the space.
+    assert_eq!(
+        width("Hello \u{2067}مرحبا\u{2069} world", Some(320.0))[0],
+        width("Hello \u{2067}مرحبا", None)[0]
+    );
 }
