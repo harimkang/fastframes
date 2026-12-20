@@ -1,0 +1,750 @@
+//! One browser tab: setup, network interception, readiness and capture.
+
+use crate::cdp::Connection;
+use crate::launch::Browser;
+use crate::server::{mime_for, ProjectServer};
+use crate::{b64, Timeouts, WebError};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+/// The seek shim, completed with a configuration object at `__FF_CONFIG__`.
+const SHIM: &str = include_str!("shim.js");
+
+/// Largest viewport side accepted.
+const MAX_VIEWPORT: u32 = 4096;
+/// Largest `--map-url` file fulfilled.
+const MAX_MAPPED_FILE: u64 = 256 << 20;
+
+/// Which seek steps run for a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeekMode {
+    /// The page's seek function, registered timelines and animations.
+    #[default]
+    Auto,
+    /// Only `window.__timelines`.
+    Timelines,
+    /// Only `document.getAnimations()`.
+    Animations,
+    /// Only `window.__ff.seek`.
+    Function,
+}
+
+impl SeekMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SeekMode::Auto => "auto",
+            SeekMode::Timelines => "timelines",
+            SeekMode::Animations => "animations",
+            SeekMode::Function => "function",
+        }
+    }
+}
+
+/// What a page may load besides the project directory.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NetworkPolicy {
+    /// Let other http(s)/ws(s) requests through.
+    pub allow: bool,
+    /// Exact URL to local file replacements.
+    pub map: BTreeMap<String, PathBuf>,
+}
+
+/// How to open a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageSpec {
+    /// Entry file, relative to the server root, with `/` separators.
+    pub entry: String,
+    pub viewport: [u32; 2],
+    pub transparent: bool,
+    /// Exposed to the page as `window.__ff.vars`.
+    pub vars: Value,
+    pub seek: SeekMode,
+    pub network: NetworkPolicy,
+}
+
+/// What the page offers to seek, reported once it is ready.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageProbe {
+    pub has_ff_seek: bool,
+    pub timelines: u32,
+    pub animations: u32,
+    pub media: u32,
+    pub raf_calls: u32,
+    pub timer_calls: u32,
+    pub unregistered_tweens: u32,
+}
+
+/// Things that happened in a page, collected until [`Page::take_events`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageEvent {
+    /// A network request was refused (URL).
+    NetworkBlocked(String),
+    /// A network request was let through under `allow` (URL).
+    NetworkUsed(String),
+    /// A request was answered from a mapped local file (URL).
+    Mapped(String),
+    /// The page tried to load something outside the project (URL).
+    OutsideProject(String),
+    /// An uncaught exception.
+    ScriptError(String),
+    /// A browser log entry.
+    Console(String),
+}
+
+#[derive(Default)]
+struct StateInner {
+    events: Vec<PageEvent>,
+    loaded: bool,
+    crashed: bool,
+    /// The tab went away or the connection closed.
+    gone: bool,
+}
+
+#[derive(Default)]
+struct PageState {
+    inner: Mutex<StateInner>,
+    changed: Condvar,
+}
+
+impl PageState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StateInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// An open tab. Dropping it closes the tab.
+pub struct Page {
+    conn: Arc<Connection>,
+    session: String,
+    target_id: String,
+    timeouts: Timeouts,
+    state: Arc<PageState>,
+    nav_started: Instant,
+}
+
+/// How an intercepted request is answered.
+#[derive(Debug, PartialEq)]
+enum FetchAction {
+    Continue,
+    Fulfill(PathBuf),
+    Fail,
+}
+
+/// Decide what happens to a request for `url`. `prefix` is the server's
+/// base URL (with token) and `origin` its scheme, host and port plus `/`.
+fn classify(
+    url: &str,
+    prefix: &str,
+    origin: &str,
+    policy: &NetworkPolicy,
+) -> (FetchAction, Option<PageEvent>) {
+    if url.starts_with(prefix) {
+        return (FetchAction::Continue, None);
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("data:") || lower.starts_with("blob:") || lower.starts_with("about:") {
+        return (FetchAction::Continue, None);
+    }
+    if let Some(file) = policy.map.get(url) {
+        return (
+            FetchAction::Fulfill(file.clone()),
+            Some(PageEvent::Mapped(url.to_string())),
+        );
+    }
+    if lower.starts_with("file:") {
+        return (
+            FetchAction::Fail,
+            Some(PageEvent::OutsideProject(url.to_string())),
+        );
+    }
+    if let Some(path) = url.strip_prefix(origin) {
+        // The browser's own favicon probe is not the page's doing.
+        if path == "favicon.ico" {
+            return (FetchAction::Fail, None);
+        }
+        return (
+            FetchAction::Fail,
+            Some(PageEvent::OutsideProject(url.to_string())),
+        );
+    }
+    let network = ["http:", "https:", "ws:", "wss:"]
+        .iter()
+        .any(|s| lower.starts_with(s));
+    if network && policy.allow {
+        return (
+            FetchAction::Continue,
+            Some(PageEvent::NetworkUsed(url.to_string())),
+        );
+    }
+    (
+        FetchAction::Fail,
+        Some(PageEvent::NetworkBlocked(url.to_string())),
+    )
+}
+
+/// The URL of `entry` under `base`, percent-encoding what is not safe in a
+/// path.
+fn entry_url(base: &str, entry: &str) -> String {
+    let mut out = String::from(base);
+    for b in entry.trim_start_matches('/').bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=:@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+impl Page {
+    pub(crate) fn open(
+        browser: &Browser,
+        spec: &PageSpec,
+        server: &ProjectServer,
+    ) -> Result<Page, WebError> {
+        let [w, h] = spec.viewport;
+        if w == 0 || h == 0 || w > MAX_VIEWPORT || h > MAX_VIEWPORT {
+            return Err(WebError::Protocol(format!("invalid viewport {w}x{h}")));
+        }
+        let conn = Arc::clone(browser.connection());
+        let timeouts = browser.timeouts();
+        // Setting the tab up is the browser's business (start timeout); the
+        // load timeout runs from navigation.
+        let budget = timeouts.start;
+        let created = conn.call(
+            "Target.createTarget",
+            json!({"url": "about:blank", "background": false}),
+            None,
+            "open",
+            budget,
+        )?;
+        let target_id = created
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| WebError::Protocol("Target.createTarget returned no targetId".into()))?
+            .to_string();
+        let attached = match conn.call(
+            "Target.attachToTarget",
+            json!({"targetId": target_id, "flatten": true}),
+            None,
+            "open",
+            budget,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = conn.notify("Target.closeTarget", json!({"targetId": target_id}), None);
+                return Err(e);
+            }
+        };
+        let session = attached
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                WebError::Protocol("Target.attachToTarget returned no sessionId".into())
+            })?
+            .to_string();
+
+        let state = Arc::new(PageState::default());
+        let rx = conn.subscribe(&session);
+        let base = server.base_url().to_string();
+        let origin = {
+            let after_scheme = base.find("://").map(|i| i + 3).unwrap_or(0);
+            let slash = base[after_scheme..]
+                .find('/')
+                .map(|i| after_scheme + i + 1)
+                .unwrap_or(base.len());
+            base[..slash].to_string()
+        };
+        {
+            let conn = Arc::clone(&conn);
+            let state = Arc::clone(&state);
+            let session = session.clone();
+            let policy = spec.network.clone();
+            let base = base.clone();
+            std::thread::Builder::new()
+                .name("fastframes-page-events".into())
+                .spawn(move || event_loop(rx, &conn, &session, &state, &policy, &base, &origin))
+                .map_err(WebError::Io)?;
+        }
+        // From here on, dropping `page` closes the tab.
+        let mut page = Page {
+            conn,
+            session,
+            target_id,
+            timeouts,
+            state,
+            nav_started: Instant::now(),
+        };
+
+        let config = json!({"vars": spec.vars, "mode": spec.seek.as_str()});
+        let shim = SHIM.replace("__FF_CONFIG__", &config.to_string());
+        let deadline = Instant::now() + budget;
+        page.cmd("Page.enable", json!({}), deadline, "open")?;
+        page.cmd("Runtime.enable", json!({}), deadline, "open")?;
+        page.cmd("Log.enable", json!({}), deadline, "open")?;
+        page.cmd(
+            "Fetch.enable",
+            json!({"patterns": [{"urlPattern": "*"}]}),
+            deadline,
+            "open",
+        )?;
+        page.cmd(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false}),
+            deadline,
+            "open",
+        )?;
+        page.cmd(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled": true}),
+            deadline,
+            "open",
+        )?;
+        if spec.transparent {
+            page.cmd(
+                "Emulation.setDefaultBackgroundColorOverride",
+                json!({"color": {"r": 0, "g": 0, "b": 0, "a": 0}}),
+                deadline,
+                "open",
+            )?;
+        }
+        page.cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": shim}),
+            deadline,
+            "open",
+        )?;
+        page.nav_started = Instant::now();
+        let nav = page.cmd(
+            "Page.navigate",
+            json!({"url": entry_url(&base, &spec.entry)}),
+            page.nav_started + timeouts.load,
+            "load",
+        )?;
+        if let Some(err) = nav.get("errorText").and_then(Value::as_str) {
+            return Err(WebError::Protocol(format!(
+                "navigating to {}: {err}",
+                spec.entry
+            )));
+        }
+        Ok(page)
+    }
+
+    /// Why the page can no longer be used, if it cannot.
+    fn broken(&self) -> Option<WebError> {
+        let s = self.state.lock();
+        if s.crashed {
+            return Some(WebError::PageCrashed);
+        }
+        if s.gone {
+            return Some(match self.conn.closed() {
+                Some(why) => WebError::BrowserExited(why),
+                None => WebError::PageCrashed,
+            });
+        }
+        None
+    }
+
+    fn cmd(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+        what: &'static str,
+    ) -> Result<Value, WebError> {
+        if let Some(e) = self.broken() {
+            return Err(e);
+        }
+        let budget = match what {
+            "frame" => self.timeouts.frame,
+            "open" => self.timeouts.start,
+            _ => self.timeouts.load,
+        };
+        let pending = self.conn.send(method, params, Some(&self.session))?;
+        let r = self
+            .conn
+            .wait(pending, deadline, what, budget, &|| self.broken());
+        // A response error caused by the tab going away reads better as such.
+        match r {
+            Err(WebError::Protocol(m)) => Err(self.broken().unwrap_or(WebError::Protocol(m))),
+            other => other,
+        }
+    }
+
+    /// `Runtime.evaluate` with promise awaiting; a thrown exception is
+    /// returned as `Err(Ok(message))`.
+    fn evaluate(
+        &mut self,
+        expression: &str,
+        deadline: Instant,
+        what: &'static str,
+    ) -> Result<Result<Value, String>, WebError> {
+        let v = self.cmd(
+            "Runtime.evaluate",
+            json!({"expression": expression, "awaitPromise": true, "returnByValue": true}),
+            deadline,
+            what,
+        )?;
+        if let Some(ex) = v.get("exceptionDetails") {
+            let msg = ex
+                .get("exception")
+                .and_then(|e| e.get("description"))
+                .and_then(Value::as_str)
+                .or_else(|| ex.get("text").and_then(Value::as_str))
+                .unwrap_or("unknown error");
+            let first_line = msg.lines().next().unwrap_or(msg).to_string();
+            return Ok(Err(first_line));
+        }
+        Ok(Ok(v
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null)))
+    }
+
+    /// Wait until the page has loaded, its fonts are ready and
+    /// `window.__ff.ready` (if any) has resolved, within the load timeout
+    /// counted from navigation. Returns what the page offers to seek.
+    pub fn wait_ready(&mut self) -> Result<PageProbe, WebError> {
+        let deadline = self.nav_started + self.timeouts.load;
+        {
+            let mut s = self.state.lock();
+            loop {
+                if s.crashed {
+                    return Err(WebError::PageCrashed);
+                }
+                if s.gone {
+                    drop(s);
+                    return Err(self.broken().unwrap_or(WebError::PageCrashed));
+                }
+                if s.loaded {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(WebError::LoadTimeout);
+                }
+                s = self
+                    .state
+                    .changed
+                    .wait_timeout(s, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        let v = match self.evaluate("window.__ffShim.ready()", deadline, "load") {
+            Ok(Ok(v)) => v,
+            Ok(Err(msg)) => {
+                return Err(WebError::SeekFailed(format!(
+                    "the page did not become ready: {msg}"
+                )))
+            }
+            Err(WebError::Timeout { .. }) => return Err(WebError::LoadTimeout),
+            Err(e) => return Err(e),
+        };
+        let n = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_u64)
+                .map(|x| x.min(u32::MAX as u64) as u32)
+                .unwrap_or(0)
+        };
+        Ok(PageProbe {
+            has_ff_seek: v
+                .get("has_ff_seek")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            timelines: n("timelines"),
+            animations: n("animations"),
+            media: n("media"),
+            raf_calls: n("raf_calls"),
+            timer_calls: n("timer_calls"),
+            unregistered_tweens: n("unregistered_tweens"),
+        })
+    }
+
+    /// Seek to `t_seconds` of local time and capture the viewport as PNG,
+    /// within the frame timeout.
+    pub fn capture(&mut self, t_seconds: f64) -> Result<Vec<u8>, WebError> {
+        if !t_seconds.is_finite() {
+            return Err(WebError::SeekFailed(format!("invalid time {t_seconds}")));
+        }
+        let deadline = Instant::now() + self.timeouts.frame;
+        let t = serde_json::to_string(&t_seconds).map_err(|e| WebError::Protocol(e.to_string()))?;
+        match self.evaluate(&format!("window.__ffShim.frame({t})"), deadline, "frame")? {
+            Ok(_) => {}
+            Err(msg) => return Err(WebError::SeekFailed(msg)),
+        }
+        let shot = self.cmd(
+            "Page.captureScreenshot",
+            json!({
+                "format": "png",
+                "fromSurface": true,
+                "captureBeyondViewport": false,
+                "optimizeForSpeed": true,
+            }),
+            deadline,
+            "frame",
+        )?;
+        let data = shot
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| WebError::Protocol("Page.captureScreenshot returned no data".into()))?;
+        b64::decode(data).map_err(WebError::Protocol)
+    }
+
+    /// Everything recorded since the last call.
+    pub fn take_events(&mut self) -> Vec<PageEvent> {
+        std::mem::take(&mut self.state.lock().events)
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.conn.unsubscribe(&self.session);
+        let _ = self.conn.notify(
+            "Target.closeTarget",
+            json!({"targetId": self.target_id}),
+            None,
+        );
+        let mut s = self.state.lock();
+        s.gone = true;
+        drop(s);
+        self.state.changed.notify_all();
+    }
+}
+
+fn push_event(state: &PageState, e: PageEvent) {
+    let mut s = state.lock();
+    // Keep one copy of each refusal; a page retrying a URL adds nothing.
+    let dedupe = !matches!(e, PageEvent::ScriptError(_) | PageEvent::Console(_));
+    if dedupe && s.events.contains(&e) {
+        return;
+    }
+    // Bound memory for chatty pages.
+    if s.events.len() < 10_000 {
+        s.events.push(e);
+    }
+}
+
+fn event_loop(
+    rx: Receiver<Value>,
+    conn: &Connection,
+    session: &str,
+    state: &PageState,
+    policy: &NetworkPolicy,
+    base: &str,
+    origin: &str,
+) {
+    while let Ok(msg) = rx.recv() {
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        match method {
+            "Fetch.requestPaused" => {
+                handle_request(conn, session, state, policy, base, origin, &params)
+            }
+            "Page.loadEventFired" => {
+                state.lock().loaded = true;
+                state.changed.notify_all();
+            }
+            "Runtime.exceptionThrown" => {
+                let d = &params["exceptionDetails"];
+                let text = d["exception"]["description"]
+                    .as_str()
+                    .or_else(|| d["text"].as_str())
+                    .unwrap_or("uncaught exception");
+                push_event(state, PageEvent::ScriptError(text.to_string()));
+            }
+            "Log.entryAdded" => {
+                let text = params["entry"]["text"].as_str().unwrap_or("");
+                const LOCAL: &str = "Not allowed to load local resource";
+                if let Some(at) = text.find(LOCAL) {
+                    // "Not allowed to load local resource: file:///etc/hosts";
+                    // the entry's own `url` is the page, not the resource.
+                    let rest = text[at + LOCAL.len()..].trim_start_matches(':').trim();
+                    let url = if rest.is_empty() { text } else { rest };
+                    push_event(state, PageEvent::OutsideProject(url.to_string()));
+                } else if !text.contains("ERR_BLOCKED_BY_CLIENT") {
+                    push_event(state, PageEvent::Console(text.to_string()));
+                }
+            }
+            "Inspector.targetCrashed" => {
+                state.lock().crashed = true;
+                state.changed.notify_all();
+            }
+            "Target.detachedFromTarget" => {
+                state.lock().gone = true;
+                state.changed.notify_all();
+            }
+            _ => {}
+        }
+    }
+    // The connection closed or the page was dropped.
+    state.lock().gone = true;
+    state.changed.notify_all();
+}
+
+fn handle_request(
+    conn: &Connection,
+    session: &str,
+    state: &PageState,
+    policy: &NetworkPolicy,
+    base: &str,
+    origin: &str,
+    params: &Value,
+) {
+    let Some(id) = params["requestId"].as_str() else {
+        return;
+    };
+    let url = params["request"]["url"].as_str().unwrap_or("");
+    let (action, event) = classify(url, base, origin, policy);
+    let fail = || {
+        let _ = conn.notify(
+            "Fetch.failRequest",
+            json!({"requestId": id, "errorReason": "BlockedByClient"}),
+            Some(session),
+        );
+    };
+    match action {
+        FetchAction::Continue => {
+            let _ = conn.notify(
+                "Fetch.continueRequest",
+                json!({"requestId": id}),
+                Some(session),
+            );
+        }
+        FetchAction::Fail => fail(),
+        FetchAction::Fulfill(path) => {
+            let body = std::fs::metadata(&path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= MAX_MAPPED_FILE)
+                .and_then(|_| std::fs::read(&path).ok());
+            match body {
+                Some(bytes) => {
+                    let _ = conn.notify(
+                        "Fetch.fulfillRequest",
+                        json!({
+                            "requestId": id,
+                            "responseCode": 200,
+                            "responseHeaders": [
+                                {"name": "Content-Type", "value": mime_for(&path)},
+                                {"name": "Access-Control-Allow-Origin", "value": "*"},
+                                {"name": "Cache-Control", "value": "no-store"},
+                            ],
+                            "body": b64::encode(&bytes),
+                        }),
+                        Some(session),
+                    );
+                }
+                None => {
+                    fail();
+                    push_event(
+                        state,
+                        PageEvent::Console(format!(
+                            "could not read {} mapped for {url}",
+                            path.display()
+                        )),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    if let Some(e) = event {
+        push_event(state, e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "http://127.0.0.1:4000/0123456789abcdef0123456789abcdef/";
+    const ORIGIN: &str = "http://127.0.0.1:4000/";
+
+    #[test]
+    fn classify_routes_every_kind_of_url() {
+        let mut policy = NetworkPolicy::default();
+        policy
+            .map
+            .insert("https://cdn.test/a.js".into(), PathBuf::from("/tmp/a.js"));
+        let c = |u: &str, p: &NetworkPolicy| classify(u, BASE, ORIGIN, p);
+        assert_eq!(
+            c(&format!("{BASE}x/y.css"), &policy),
+            (FetchAction::Continue, None)
+        );
+        assert_eq!(c("data:text/plain,hi", &policy).0, FetchAction::Continue);
+        assert_eq!(c("blob:http://x/1", &policy).0, FetchAction::Continue);
+        assert_eq!(
+            c("https://cdn.test/a.js", &policy),
+            (
+                FetchAction::Fulfill(PathBuf::from("/tmp/a.js")),
+                Some(PageEvent::Mapped("https://cdn.test/a.js".into()))
+            )
+        );
+        // Mapping is exact: a query string is a different URL.
+        assert_eq!(
+            c("https://cdn.test/a.js?v=2", &policy).1,
+            Some(PageEvent::NetworkBlocked(
+                "https://cdn.test/a.js?v=2".into()
+            ))
+        );
+        assert_eq!(
+            c("file:///etc/hosts", &policy),
+            (
+                FetchAction::Fail,
+                Some(PageEvent::OutsideProject("file:///etc/hosts".into()))
+            )
+        );
+        assert_eq!(
+            c("http://127.0.0.1:4000/outside.png", &policy).1,
+            Some(PageEvent::OutsideProject(
+                "http://127.0.0.1:4000/outside.png".into()
+            ))
+        );
+        assert_eq!(
+            c("http://127.0.0.1:4000/favicon.ico", &policy),
+            (FetchAction::Fail, None)
+        );
+        assert_eq!(
+            c("wss://x.test/s", &policy),
+            (
+                FetchAction::Fail,
+                Some(PageEvent::NetworkBlocked("wss://x.test/s".into()))
+            )
+        );
+        policy.allow = true;
+        assert_eq!(
+            c("https://x.test/a", &policy),
+            (
+                FetchAction::Continue,
+                Some(PageEvent::NetworkUsed("https://x.test/a".into()))
+            )
+        );
+        // Allowing the network never opens the project origin or files.
+        assert_eq!(
+            c("http://127.0.0.1:4000/../x", &policy).0,
+            FetchAction::Fail
+        );
+        assert_eq!(c("file:///x", &policy).0, FetchAction::Fail);
+        assert_eq!(c("chrome://settings", &policy).0, FetchAction::Fail);
+    }
+
+    #[test]
+    fn entry_urls_are_percent_encoded() {
+        assert_eq!(
+            entry_url(BASE, "a b/ü.html"),
+            format!("{BASE}a%20b/%C3%BC.html")
+        );
+        assert_eq!(entry_url(BASE, "/index.html"), format!("{BASE}index.html"));
+        assert_eq!(entry_url(BASE, "q?.html"), format!("{BASE}q%3F.html"));
+    }
+
+    #[test]
+    fn shim_has_one_config_slot() {
+        assert_eq!(SHIM.matches("__FF_CONFIG__").count(), 1);
+    }
+}

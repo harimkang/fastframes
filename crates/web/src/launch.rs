@@ -1,0 +1,329 @@
+//! Launching and shutting down the browser process.
+
+use crate::cdp::Connection;
+use crate::page::{Page, PageSpec};
+use crate::server::ProjectServer;
+use crate::{Timeouts, WebError};
+use serde_json::json;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How much of the browser's stderr is kept for error messages.
+const STDERR_KEEP: usize = 64 * 1024;
+
+static PROFILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// How to start the browser.
+#[derive(Debug, Clone)]
+pub struct ChromeConfig {
+    pub path: PathBuf,
+    /// Extra command-line flags, appended last (see [`extra_args_from_env`]).
+    pub extra_args: Vec<String>,
+    /// Without it, host resolution is disabled for everything but loopback.
+    pub allow_network: bool,
+    pub timeouts: Timeouts,
+}
+
+/// The space-separated flags in env `FASTFRAMES_CHROME_ARGS` (for example
+/// `--no-sandbox` in containers).
+pub fn extra_args_from_env() -> Vec<String> {
+    std::env::var("FASTFRAMES_CHROME_ARGS")
+        .map(|v| v.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The command-line flags for `cfg` with profile directory `profile`.
+pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
+    let headless_shell = cfg
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains("headless-shell"));
+    let mut args = vec![
+        if headless_shell {
+            "--headless".to_string()
+        } else {
+            "--headless=new".to_string()
+        },
+        "--remote-debugging-pipe".to_string(),
+        format!("--user-data-dir={}", profile.display()),
+    ];
+    for flag in [
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
+        "--hide-scrollbars",
+        "--mute-audio",
+        "--force-color-profile=srgb",
+        "--font-render-hinting=none",
+        "--use-angle=swiftshader",
+        "--enable-unsafe-swiftshader",
+    ] {
+        args.push(flag.to_string());
+    }
+    if !cfg.allow_network {
+        args.push("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".to_string());
+    }
+    args.extend(cfg.extra_args.iter().cloned());
+    args
+}
+
+/// A running browser. Shutting it down (by [`Browser::close`] or by dropping
+/// it) asks it to close, waits for the close timeout, then kills its whole
+/// process group and removes its temporary profile.
+pub struct Browser {
+    conn: Arc<Connection>,
+    product: String,
+    timeouts: Timeouts,
+    inner: Mutex<Option<Process>>,
+}
+
+struct Process {
+    child: Child,
+    pid: u32,
+    profile: PathBuf,
+    stderr: Arc<Mutex<VecDeque<u8>>>,
+    stderr_thread: Option<JoinHandle<()>>,
+}
+
+impl Browser {
+    /// Start the browser and wait for it to answer `Browser.getVersion`.
+    pub fn launch(cfg: &ChromeConfig) -> Result<Browser, WebError> {
+        launch_impl(cfg)
+    }
+
+    /// The browser's product string, e.g. `HeadlessChrome/131.0.6778.85`.
+    pub fn product(&self) -> &str {
+        &self.product
+    }
+
+    /// The browser's process id, which is also its process group id.
+    pub fn pid(&self) -> Option<u32> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| p.pid)
+    }
+
+    pub(crate) fn timeouts(&self) -> Timeouts {
+        self.timeouts
+    }
+
+    pub(crate) fn connection(&self) -> &Arc<Connection> {
+        &self.conn
+    }
+
+    /// Open a new tab for `spec`, served by `server`, and start loading it.
+    pub fn open(&self, spec: &PageSpec, server: &ProjectServer) -> Result<Page, WebError> {
+        Page::open(self, spec, server)
+    }
+
+    /// Shut the browser down.
+    pub fn close(self) -> Result<(), WebError> {
+        self.shutdown()
+    }
+
+    fn shutdown(&self) -> Result<(), WebError> {
+        let Some(process) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return Ok(());
+        };
+        shutdown_process(process, &self.conn, self.timeouts.close, true).map(|_| ())
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+/// Graceful close (when `graceful`), wait up to `close`, kill the group,
+/// reap, remove the profile. Returns the stderr tail.
+fn shutdown_process(
+    mut p: Process,
+    conn: &Connection,
+    close: Duration,
+    graceful: bool,
+) -> Result<String, WebError> {
+    let started = Instant::now();
+    if graceful && conn.closed().is_none() {
+        let _ = conn.call("Browser.close", json!({}), None, "close", close);
+    }
+    while started.elapsed() < close {
+        match p.child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    // Kill whatever is left of the group (helpers included), then reap.
+    kill_group(p.pid);
+    let _ = p.child.kill();
+    let wait_result = p.child.wait();
+    if let Some(h) = p.stderr_thread.take() {
+        // The group is dead, so stderr normally reaches EOF at once; a
+        // process that left the group could keep it open, so wait briefly
+        // and otherwise leave the thread to finish on its own.
+        let until = Instant::now() + Duration::from_millis(500);
+        while !h.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if h.is_finished() {
+            let _ = h.join();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&p.profile);
+    let tail = stderr_tail(&p.stderr);
+    wait_result.map_err(WebError::Io)?;
+    Ok(tail)
+}
+
+#[cfg(unix)]
+fn kill_group(pgid: u32) {
+    let _ = std::process::Command::new("kill")
+        .arg("-KILL")
+        .arg(format!("-{pgid}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pgid: u32) {}
+
+fn stderr_tail(buf: &Mutex<VecDeque<u8>>) -> String {
+    let b = buf.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes: Vec<u8> = b.iter().copied().collect();
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim();
+    // Keep the last few lines; the full 64 KiB is kept only for diagnosis.
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(20);
+    lines[start..].join("\n")
+}
+
+fn with_stderr(msg: String, tail: &str) -> String {
+    if tail.is_empty() {
+        msg
+    } else {
+        format!("{msg}; browser stderr:\n{tail}")
+    }
+}
+
+#[cfg(not(unix))]
+fn launch_impl(_cfg: &ChromeConfig) -> Result<Browser, WebError> {
+    Err(WebError::Unsupported(
+        "html layers need a Unix system (macOS or Linux) in this version".into(),
+    ))
+}
+
+#[cfg(unix)]
+fn launch_impl(cfg: &ChromeConfig) -> Result<Browser, WebError> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let profile = std::env::temp_dir().join(format!(
+        "fastframes-chrome-{}-{}",
+        std::process::id(),
+        PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&profile);
+    std::fs::create_dir_all(&profile)
+        .map_err(|e| WebError::Launch(format!("creating {}: {e}", profile.display())))?;
+
+    // The shell moves our stdin/stdout pipes to fd 3/4, where Chrome expects
+    // the DevTools pipe, and replaces itself with the browser.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#)
+        .arg(&cfg.path)
+        .args(chrome_args(cfg, &profile))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&profile);
+            return Err(WebError::Launch(format!("{}: {e}", cfg.path.display())));
+        }
+    };
+    let pid = child.id();
+    let stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stderr = Arc::new(Mutex::new(VecDeque::new()));
+    let ring = Arc::clone(&stderr);
+    let stderr_thread = std::thread::Builder::new()
+        .name("fastframes-chrome-stderr".into())
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr_pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut r = ring.lock().unwrap_or_else(|e| e.into_inner());
+                        r.extend(&buf[..n]);
+                        let excess = r.len().saturating_sub(STDERR_KEEP);
+                        r.drain(..excess);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok();
+    let conn = Connection::start(Box::new(stdout), Box::new(stdin));
+    let process = Process {
+        child,
+        pid,
+        profile,
+        stderr,
+        stderr_thread,
+    };
+
+    match conn.call(
+        "Browser.getVersion",
+        json!({}),
+        None,
+        "start",
+        cfg.timeouts.start,
+    ) {
+        Ok(v) => {
+            let product = v
+                .get("product")
+                .and_then(|p| p.as_str())
+                .unwrap_or("")
+                .to_string();
+            Ok(Browser {
+                conn,
+                product,
+                timeouts: cfg.timeouts,
+                inner: Mutex::new(Some(process)),
+            })
+        }
+        Err(e) => {
+            // No graceful close: the browser never answered.
+            let tail = shutdown_process(process, &conn, Duration::ZERO, false).unwrap_or_default();
+            Err(match e {
+                WebError::BrowserExited(m) => WebError::BrowserExited(with_stderr(m, &tail)),
+                WebError::Protocol(m) => WebError::Launch(with_stderr(m, &tail)),
+                other => other,
+            })
+        }
+    }
+}
