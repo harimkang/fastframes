@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use fastframes_doc::{
     Align as DocAlign, AnimValue, BreakMode as DocBreak, Category, Diagnostic, Fps, Overflow, Prop,
-    SAnim, SKind, SNode, STextProps, Scene, Severity, Target as DiagTarget, Ticks,
+    SAnim, SKind, SNode, STextProps, Scene, Severity, Skipped, Target as DiagTarget, Ticks,
     TICKS_PER_SECOND,
 };
 use fastframes_text::{
@@ -96,6 +96,7 @@ pub(crate) fn prepare(
     scene: &Scene,
     fonts: &[(String, Arc<Vec<u8>>)],
     diags: &mut Vec<Diagnostic>,
+    skipped: &mut Vec<Skipped>,
 ) -> TextEngine {
     let mut db = FontDb::new();
     let mut h = Fnv::new();
@@ -150,7 +151,7 @@ pub(crate) fn prepare(
     let fps = scene.canvas.fps;
     for track in &scene.tracks {
         for node in &track.nodes {
-            prepare_node(&mut engine, node, fps, fonts_ok, diags);
+            prepare_node(&mut engine, node, fps, fonts_ok, diags, skipped);
         }
     }
     // Outlines of every glyph the prepared layouts use, built once.
@@ -178,11 +179,12 @@ fn prepare_node(
     fps: Fps,
     fonts_ok: bool,
     diags: &mut Vec<Diagnostic>,
+    skipped: &mut Vec<Skipped>,
 ) {
     let (props, texts): (&STextProps, Vec<(String, &str)>) = match &node.kind {
         SKind::Group { children, .. } => {
             for child in children {
-                prepare_node(engine, child, fps, fonts_ok, diags);
+                prepare_node(engine, child, fps, fonts_ok, diags, skipped);
             }
             return;
         }
@@ -276,9 +278,33 @@ fn prepare_node(
         Overflow::Shrink => dynamic,
     };
     if check_frames && !failed {
-        if let Some(diag) = dynamic_overflow(engine, node, props, &fonts, &texts, w, h, fps, &d) {
+        let samples = dynamic_samples(node, fps);
+        let found = dynamic_overflow(
+            engine,
+            node,
+            props,
+            &fonts,
+            &texts,
+            w,
+            h,
+            &samples.times,
+            &d,
+        );
+        if let Some(diag) = found {
             failed = true;
             diags.push(diag);
+        } else if samples.frames_checked < samples.frames {
+            skipped.push(Skipped {
+                check: "text_overflow".into(),
+                target: Some(DiagTarget {
+                    kind: "node".into(),
+                    id: node.id.clone(),
+                }),
+                reason: format!(
+                    "checked at {} of {} frames while it animates (every keyframe and up to {PER_SEGMENT} frames between two keyframes); an overflow between them may be missed",
+                    samples.frames_checked, samples.frames
+                ),
+            });
         }
     }
     if !shrunk.is_empty() {
@@ -317,10 +343,11 @@ fn prepare_node(
     }
 }
 
-/// Most frames of one node checked for overflow while `size` or `box.w` /
-/// `box.h` animate; longer nodes are checked at this many evenly spaced
-/// frames plus every keyframe.
-const MAX_DYNAMIC_FRAMES: u64 = 3000;
+/// Most frames checked for overflow between two keyframes of `size`,
+/// `box.w` or `box.h` (evenly spaced, the first and last included). Enough to
+/// follow an overshooting ease; a segment with fewer frames is checked at
+/// every one.
+const PER_SEGMENT: u64 = 48;
 
 fn anim_num(anims: &[SAnim], prop: Prop, local: Ticks, v: f32) -> f32 {
     match crate::eval::value_at(anims, prop, local, AnimValue::Number(v)) {
@@ -329,42 +356,80 @@ fn anim_num(anims: &[SAnim], prop: Prop, local: Ticks, v: f32) -> f32 {
     }
 }
 
+/// Where an animated text node is checked for overflow.
+struct Samples {
+    /// Times relative to the node's start.
+    times: Vec<Ticks>,
+    /// Frames the node is on screen.
+    frames: u64,
+    /// Of those, the frames in `times`.
+    frames_checked: u64,
+}
+
 /// Times, relative to the node's start, at which an animated text node is
-/// checked: each of its frames (or [`MAX_DYNAMIC_FRAMES`] of them) and each
-/// keyframe of `size`, `box.w` and `box.h`.
-fn dynamic_samples(node: &SNode, fps: Fps) -> Vec<Ticks> {
+/// checked: every keyframe of `size`, `box.w` and `box.h`, and between two
+/// breakpoints (the node's ends and those keyframes) each frame, or
+/// [`PER_SEGMENT`] evenly spaced frames when there are more.
+fn dynamic_samples(node: &SNode, fps: Fps) -> Samples {
     let (start, end) = (node.start, node.end);
-    let mut out: Vec<Ticks> = Vec::new();
-    if fps.num > 0 && end > start {
-        let mut first = fps.frame_of(start);
-        while crate::layout::frame_time(fps, first) < start {
-            first += 1;
+    let len = end.0 - start.0;
+    let mut breaks: Vec<i64> = vec![0, len];
+    for a in &node.common.anims {
+        if matches!(a.prop, Prop::Size | Prop::BoxW | Prop::BoxH) {
+            breaks.extend(
+                a.keys
+                    .iter()
+                    .map(|k| k.t.0)
+                    .filter(|t| (0..len).contains(t)),
+            );
         }
-        let mut last = fps.frame_of(end);
-        while last > first && crate::layout::frame_time(fps, last) >= end {
-            last -= 1;
-        }
-        if crate::layout::frame_time(fps, first) < end {
-            let n = last - first + 1;
-            let picks = n.min(MAX_DYNAMIC_FRAMES);
+    }
+    breaks.sort();
+    breaks.dedup();
+    let mut times: Vec<Ticks> = breaks
+        .iter()
+        .filter(|t| **t < len)
+        .map(|t| Ticks(*t))
+        .collect();
+    let mut frames = 0;
+    let mut frames_checked = 0;
+    if fps.num > 0 && len > 0 {
+        let ft = |f: u64| crate::layout::frame_time(fps, f).0;
+        // The first frame shown at or after scene time `t`.
+        let first_at = |t: i64| {
+            let mut f = fps.frame_of(Ticks(t));
+            while ft(f) < t {
+                f += 1;
+            }
+            f
+        };
+        for pair in breaks.windows(2) {
+            let (a, b) = (start.0 + pair[0], start.0 + pair[1]);
+            let (f0, f1) = (first_at(a), first_at(b));
+            if f1 <= f0 {
+                continue;
+            }
+            let n = f1 - f0;
+            let picks = n.min(PER_SEGMENT);
+            frames += n;
+            frames_checked += picks;
             for j in 0..picks {
                 let f = if picks == n {
-                    first + j
+                    f0 + j
                 } else {
-                    first + j * (n - 1) / (picks - 1).max(1)
+                    f0 + j * (n - 1) / (picks - 1).max(1)
                 };
-                out.push(Ticks(crate::layout::frame_time(fps, f).0 - start.0));
+                times.push(Ticks(ft(f) - start.0));
             }
         }
     }
-    for a in &node.common.anims {
-        if matches!(a.prop, Prop::Size | Prop::BoxW | Prop::BoxH) {
-            out.extend(a.keys.iter().map(|k| k.t).filter(|t| t.0 < end.0 - start.0));
-        }
+    times.sort();
+    times.dedup();
+    Samples {
+        times,
+        frames,
+        frames_checked,
     }
-    out.sort();
-    out.dedup();
-    out
 }
 
 /// For a node whose `size` or `box.w` animates, the overflow at the first
@@ -379,7 +444,7 @@ fn dynamic_overflow(
     texts: &[(String, &str)],
     w: f32,
     h: Option<f32>,
-    fps: Fps,
+    samples: &[Ticks],
     d: &Diags<'_>,
 ) -> Option<Diagnostic> {
     let anims = &node.common.anims;
@@ -387,7 +452,7 @@ fn dynamic_overflow(
         .iter()
         .any(|a| a.prop == Prop::BoxH && !a.keys.is_empty());
     let mut seen = std::collections::BTreeSet::new();
-    for local in dynamic_samples(node, fps) {
+    for &local in samples {
         let (k, cue) = match &node.kind {
             SKind::Captions(c) => {
                 // Between cues nothing is shown.

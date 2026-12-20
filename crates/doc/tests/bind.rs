@@ -464,6 +464,69 @@ fn nested_override_on_the_nodes_own_object_ignores_the_style_value() {
     assert_eq!(clip(&bound.value, 1)["box"], json!({"x": 50, "y": 2}));
 }
 
+/// `styled_card_doc` with r1's style named through a token and r2's through
+/// an input.
+fn bound_style_doc() -> Value {
+    let mut d = styled_card_doc();
+    d["tokens"]["st"] = json!("card");
+    d["inputs"] = json!({"variant": {"type": "text", "default": "card"}});
+    d["styles"]["wide"] = json!({"fill": "#00ff00", "box": {"x": 0, "y": 0, "w": 300, "h": 20}});
+    d["tracks"][0]["clips"][0]["style"] = json!("$tokens.st");
+    d["tracks"][0]["clips"][1] = json!({"id": "r2", "type": "rect", "style": "$variant", "dur": 2});
+    d
+}
+
+#[test]
+fn nested_override_on_a_bound_style_name_keeps_the_rest_of_the_style_value() {
+    let (bound, diags) = bind(
+        &bound_style_doc(),
+        &with_overrides(vec![
+            ov("r1", json!({"box.x": 50})),
+            ov("r2", json!({"box.x": 60})),
+        ]),
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(
+        clip(&bound.value, 0)["box"],
+        json!({"x": 50, "y": 10, "w": 100, "h": 50})
+    );
+    assert_eq!(
+        clip(&bound.value, 1)["box"],
+        json!({"x": 60, "y": 10, "w": 100, "h": 50})
+    );
+
+    // Job tokens and job inputs pick the style the override lands on.
+    let mut extra = with_overrides(vec![
+        ov("r1", json!({"box.x": 50})),
+        ov("r2", json!({"box.x": 60})),
+    ]);
+    extra.tokens.insert("st".into(), json!("wide"));
+    extra.inputs.insert("variant".into(), json!("wide"));
+    let (bound, diags) = bind(&bound_style_doc(), &extra);
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(
+        clip(&bound.value, 0)["box"],
+        json!({"x": 50, "y": 0, "w": 300, "h": 20})
+    );
+    assert_eq!(
+        clip(&bound.value, 1)["box"],
+        json!({"x": 60, "y": 0, "w": 300, "h": 20})
+    );
+}
+
+#[test]
+fn nested_override_on_an_unresolvable_style_name_is_an_error() {
+    let mut d = bound_style_doc();
+    d["tracks"][0]["clips"][0]["style"] = json!("$tokens.nope");
+    let (_, diags) = bind(&d, &with_overrides(vec![ov("r1", json!({"box.x": 50}))]));
+    let d = diags
+        .iter()
+        .find(|d| d.code == "override_invalid_path")
+        .unwrap_or_else(|| panic!("{diags:?}"));
+    assert_eq!(d.path, "/overrides/0/set/box.x");
+    assert!(d.message.contains("$tokens.nope"), "{}", d.message);
+}
+
 #[test]
 fn whole_field_override_replaces_the_style_value() {
     let (bound, diags) = bind(

@@ -454,6 +454,9 @@ fn check_job_tokens(
             kind: "token".into(),
             id: name.clone(),
         });
+        // A warning: one brand token file is often shared by several
+        // templates, each using only some of the tokens.
+        d.severity = crate::diag::Severity::Warning;
         diags.push(d);
     }
 }

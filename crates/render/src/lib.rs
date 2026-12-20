@@ -93,10 +93,11 @@ impl Renderer {
         fonts: Vec<(String, Arc<Vec<u8>>)>,
     ) -> Result<(Renderer, Report), Report> {
         let mut diagnostics = Vec::new();
-        let text = text_prep::prepare(&scene, &fonts, &mut diagnostics);
+        let mut skipped = Vec::new();
+        let text = text_prep::prepare(&scene, &fonts, &mut diagnostics, &mut skipped);
         let report = Report {
             diagnostics,
-            skipped: Vec::new(),
+            skipped,
         };
         if report
             .diagnostics

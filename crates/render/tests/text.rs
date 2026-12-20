@@ -618,3 +618,43 @@ fn captions_with_the_cache_match_across_an_active_word_change() {
         assert!(&a == want, "cached frame {} differs", 6 + i);
     }
 }
+
+/// A text node of `dur` seconds whose size goes from `from` to `to` with
+/// `ease`; "Hello world" overflows its 200x80 box from size 38 on.
+fn sized(id: &str, dur: u32, from: u32, to: u32, ease: &str) -> String {
+    format!(
+        r##"{{"type": "text", "id": "{id}", "dur": {dur}, "text": "Hello world", "font": "bold",
+         "size": {to}, "box": {{"x": 10, "y": 10, "w": 200, "h": 80}},
+         "animate": [{{"prop": "size", "from": {from}, "to": {to}, "dur": {dur}, "ease": "{ease}"}}]}}"##
+    )
+}
+
+#[test]
+fn an_overshooting_ease_is_caught_between_keyframes_of_a_long_animation() {
+    // Both ends fit (37 < 38), the overshoot of `out-back` does not.
+    let json = text_doc(30, "#000000", &[&sized("t", 100, 20, 37, "out-back")]);
+    find(&text_renderer_err(&json), "text_overflow");
+    let json = text_doc(30, "#000000", &[&sized("t", 100, 20, 37, "linear")]);
+    text_renderer(&json);
+}
+
+#[test]
+fn a_long_animation_is_sampled_and_the_report_says_so() {
+    let json = text_doc(30, "#000000", &[&sized("t", 100, 20, 37, "linear")]);
+    let (_, report) = text_renderer(&json);
+    let s = report
+        .skipped
+        .iter()
+        .find(|s| s.check == "text_overflow")
+        .unwrap_or_else(|| panic!("{:?}", report.skipped));
+    assert_eq!(s.target.as_ref().unwrap().id, "t");
+    assert!(s.reason.contains("of 3000 frames"), "{}", s.reason);
+    // The number of frames laid out stays small however long the node is.
+    let checked: u64 = s.reason.split_whitespace().nth(2).unwrap().parse().unwrap();
+    assert!(checked <= 64, "{}", s.reason);
+
+    // A short animation is checked at every frame: nothing to say.
+    let json = text_doc(30, "#000000", &[&sized("t", 1, 20, 37, "linear")]);
+    let (_, report) = text_renderer(&json);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+}

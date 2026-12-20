@@ -155,6 +155,8 @@ pub fn apply_edits(
     let mut edit = Editing {
         doc: raw.clone(),
         changes: Vec::new(),
+        extra: extra.clone(),
+        removed: Default::default(),
     };
     for (i, cmd) in parsed.iter().enumerate() {
         if let Err(d) = edit.apply(i, cmd, commands.get(i).unwrap_or(&Value::Null)) {
@@ -192,10 +194,47 @@ pub fn apply_edits(
     let report = shown(after);
     // Codes the user sees now and did not see before the edit, which no
     // edit introduced: the errors an earlier one hid.
-    let revealed_codes = changed_codes(&counts(&report, false), &counts(&shown_before, false))
-        .into_iter()
-        .filter(|c| !new_codes.contains(c))
+    let mut new_codes = new_codes;
+    let mut revealed_codes: Vec<String> =
+        changed_codes(&counts(&report, false), &counts(&shown_before, false))
+            .into_iter()
+            .filter(|c| !new_codes.contains(c))
+            .collect();
+    // But a finding at a value the edit wrote, on a node it added, or about a
+    // node it removed is the edit's own doing, whatever stage it shows up in.
+    let written = edit.written_pointers();
+    let caused: Vec<&Diagnostic> = report
+        .diagnostics
+        .iter()
+        .filter(|d| revealed_codes.contains(&d.code))
+        .filter(|d| {
+            let node_ptr = d
+                .target
+                .as_ref()
+                .filter(|t| t.kind == "node")
+                .and_then(|t| find_node_pointer(&edit.doc, &t.id));
+            written
+                .iter()
+                .any(|c| under(&d.path, c) || node_ptr.as_deref().is_some_and(|n| under(n, c)))
+                || d.target
+                    .as_ref()
+                    .is_some_and(|t| edit.removed.contains(&t.id))
+                || edit
+                    .doc
+                    .pointer(&d.path)
+                    .is_some_and(|v| edit.removed.iter().any(|id| mentions_id(v, id)))
+        })
         .collect();
+    if caused.iter().any(|d| d.severity == Severity::Error) {
+        return Err(report);
+    }
+    for d in caused {
+        revealed_codes.retain(|c| *c != d.code);
+        if !new_codes.contains(&d.code) {
+            new_codes.push(d.code.clone());
+        }
+    }
+    new_codes.sort();
     Ok(EditOutcome {
         document: edit.doc,
         changed,
@@ -279,6 +318,8 @@ type Fail = Box<Diagnostic>;
 /// later commands cannot leave an earlier pointer stale.
 enum Change {
     Pointer(String),
+    /// Where a removed node or track was; another may sit there afterwards.
+    Removed(String),
     /// A path below the node with this id; `fallback` is used if the node is
     /// gone by the end of the batch.
     Node {
@@ -295,15 +336,60 @@ enum Change {
 struct Editing {
     doc: Value,
     changes: Vec<Change>,
+    /// Job values, for resolving a bound style name.
+    extra: BindInputs,
+    /// Ids of every node the batch removed (with their descendants).
+    removed: std::collections::BTreeSet<String>,
+}
+
+/// Adds the id of `node` and of every node below it to `out`.
+fn collect_removed_ids(node: &Value, out: &mut std::collections::BTreeSet<String>) {
+    if let Some(id) = node.get("id").and_then(Value::as_str) {
+        out.insert(id.to_string());
+    }
+    for key in ["children", "clips"] {
+        if let Some(items) = node.get(key).and_then(Value::as_array) {
+            items.iter().for_each(|n| collect_removed_ids(n, out));
+        }
+    }
+}
+
+/// Whether `value` (any string inside it) names `id` as a whole word, as an
+/// anchor such as `"r3.end"` does.
+fn mentions_id(value: &Value, id: &str) -> bool {
+    match value {
+        Value::String(s) => s
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/')))
+            .any(|w| w == id),
+        Value::Array(items) => items.iter().any(|v| mentions_id(v, id)),
+        Value::Object(map) => map.values().any(|v| mentions_id(v, id)),
+        _ => false,
+    }
+}
+
+/// Whether `path` is `base` or lies below it.
+fn under(path: &str, base: &str) -> bool {
+    path.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 impl Editing {
     fn changed_pointers(&self) -> Vec<String> {
+        self.pointers(true)
+    }
+
+    /// Pointers of the values the batch wrote, without removals.
+    fn written_pointers(&self) -> Vec<String> {
+        self.pointers(false)
+    }
+
+    fn pointers(&self, with_removals: bool) -> Vec<String> {
         let mut out: Vec<String> = self
             .changes
             .iter()
+            .filter(|c| with_removals || !matches!(c, Change::Removed(_)))
             .map(|c| match c {
-                Change::Pointer(p) => p.clone(),
+                Change::Pointer(p) | Change::Removed(p) => p.clone(),
                 Change::Node {
                     id,
                     suffix,
@@ -511,9 +597,23 @@ impl Editing {
         // A nested path into a field the node takes from its style lands on a
         // copy of the style's value (style < node < edit), not on an empty
         // object that would hide the rest of it.
-        let seeded = !removing
-            && segments.len() > 1
-            && crate::bind::seed_from_style(&mut self.doc, &node_ptr, first_segment);
+        let before_seed = self.doc.pointer(&node_ptr).cloned();
+        let seeded = if !removing && segments.len() > 1 {
+            crate::bind::seed_from_style(&mut self.doc, &node_ptr, first_segment, &self.extra)
+                .map_err(|why| {
+                    Box::new(ed(
+                        i,
+                        "edit_invalid_command",
+                        target,
+                        format!(
+                            "cannot set \"{path}\" on \"{id}\": {why}, so the value it would change is unknown"
+                        ),
+                        vec!["Make the style's binding resolvable, or set the whole field.".into()],
+                    ))
+                })?
+        } else {
+            false
+        };
         let bad = |why: String| {
             Box::new(ed(
                 i,
@@ -592,6 +692,13 @@ impl Editing {
                 }
             }
         }
+        if seeded && !changed {
+            // The style already had this value: leave the node as it was.
+            if let (Some(node), Some(orig)) = (self.doc.pointer_mut(&node_ptr), before_seed) {
+                *node = orig;
+            }
+            return Ok(());
+        }
         if changed || seeded {
             let suffix = if seeded {
                 vec![first_segment.to_string()]
@@ -660,9 +767,10 @@ impl Editing {
         let (container, idx) = split_last(i, &ptr)?;
         let items = self.array_mut(i, &container)?;
         if idx < items.len() {
-            items.remove(idx);
+            let gone = items.remove(idx);
+            collect_removed_ids(&gone, &mut self.removed);
         }
-        self.changes.push(Change::Pointer(ptr));
+        self.changes.push(Change::Removed(ptr));
         Ok(())
     }
 
@@ -952,9 +1060,14 @@ impl Editing {
         let (_, idx) = split_last(i, &ptr)?;
         let tracks = self.tracks_mut(i)?;
         if idx < tracks.len() {
-            tracks.remove(idx);
+            let gone = tracks.remove(idx);
+            if let Some(clips) = gone.get("clips").and_then(Value::as_array) {
+                let mut ids = std::collections::BTreeSet::new();
+                clips.iter().for_each(|n| collect_removed_ids(n, &mut ids));
+                self.removed.extend(ids);
+            }
         }
-        self.changes.push(Change::Pointer(ptr));
+        self.changes.push(Change::Removed(ptr));
         Ok(())
     }
 

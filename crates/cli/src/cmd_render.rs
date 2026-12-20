@@ -246,9 +246,6 @@ fn encode_failure(e: &MediaError) -> Failure {
     Failure::Environment(format!("encoding failed: {e}"))
 }
 
-/// `out.mp4` -> `out.partial-<pid>.mp4` (the extension stays last so FFmpeg
-/// still picks the container from it; the process id keeps two renders to
-/// the same output apart).
 /// Refuses an output that cannot be written before any frame is rendered:
 /// one whose directory does not exist, and one that is a directory.
 fn check_output_path(out: &Path) -> Result<(), Failure> {
@@ -272,6 +269,9 @@ fn check_output_path(out: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
+/// `out.mp4` -> `out.partial-<pid>.mp4` (the extension is kept for
+/// readability; the container is always MP4; the process id keeps two
+/// renders to the same output apart).
 fn partial_path(out: &Path) -> PathBuf {
     let stem = out
         .file_stem()

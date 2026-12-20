@@ -1127,3 +1127,83 @@ fn output_paths_are_checked_before_rendering_and_any_extension_is_mp4() {
     let msg = json(&o)["error"]["message"].as_str().unwrap().to_string();
     assert!(msg.contains("is a directory"), "{msg}");
 }
+
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_a_render_waiting_on_a_slow_video_decoder() {
+    if !have_ffmpeg() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new();
+    p.clip("clip.mp4", 2.0);
+    p.write("doc.ff.json", &video_doc(1.0));
+    // An ffmpeg whose decoder never delivers a frame, as when a long source
+    // without an index is decoded from its start; encoding is real.
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v ffmpeg"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    // A sleep of at most a minute with a name no other process has.
+    let marker = format!("59.{:03}1", std::process::id() % 1000);
+    p.write(
+        "slow-ffmpeg",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *0:v:0*) exec sleep {marker};; esac\nexec {} \"$@\"\n",
+            real.trim()
+        ),
+    );
+    std::fs::set_permissions(
+        p.path("slow-ffmpeg"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let ffmpeg = p.path("slow-ffmpeg");
+    let child = p
+        .command(&[
+            "render",
+            "doc.ff.json",
+            "-o",
+            "out.mp4",
+            "--ffmpeg-path",
+            ffmpeg.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait until the decoder is waited on.
+    let decoding = || {
+        !Command::new("pgrep")
+            .args(["-f", &format!("sleep {marker}")])
+            .output()
+            .unwrap()
+            .stdout
+            .is_empty()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !decoding() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(decoding(), "the decoder never started");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let sent = std::time::Instant::now();
+    Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    let took = sent.elapsed();
+    assert_eq!(code(&o), 130, "{}", stderr(&o));
+    assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+    assert!(p.partial_files().is_empty(), "{:?}", p.partial_files());
+    let left = Command::new("pgrep")
+        .args(["-f", &format!("sleep {marker}")])
+        .output()
+        .unwrap();
+    assert!(left.stdout.is_empty(), "the decoder is still running");
+}

@@ -688,6 +688,64 @@ fn nested_set_on_a_styled_field_keeps_the_rest_of_the_style_value() {
     );
 }
 
+#[test]
+fn nested_set_on_a_bound_style_name_keeps_the_rest_of_the_style_value() {
+    let mut raw = doc1(vec![
+        json!({"type": "rect", "id": "r", "dur": 1, "style": "$tokens.st"}),
+        json!({"type": "rect", "id": "q", "dur": 1, "style": "$variant"}),
+    ]);
+    raw["tokens"] = json!({"st": "card"});
+    raw["inputs"] = json!({"variant": {"type": "text", "default": "card"}});
+    raw["styles"] = json!({"card": {"fill": "#fff", "box": {"x": 10, "y": 10, "w": 100, "h": 50}}});
+    let out = run(
+        &raw,
+        vec![
+            json!({"op": "set", "id": "r", "path": "box.x", "value": 40}),
+            json!({"op": "set", "id": "q", "path": "box.x", "value": 30}),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/0/box"),
+        Some(&json!({"x": 40, "y": 10, "w": 100, "h": 50}))
+    );
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/1/box"),
+        Some(&json!({"x": 30, "y": 10, "w": 100, "h": 50}))
+    );
+}
+
+#[test]
+fn nested_set_on_an_unresolvable_bound_style_is_refused() {
+    let mut raw = doc1(vec![
+        json!({"type": "rect", "id": "r", "dur": 1, "fill": "#fff", "style": "$nope"}),
+    ]);
+    raw["styles"] = json!({"card": {"box": {"x": 10, "y": 10, "w": 100, "h": 50}}});
+    let codes = err_codes(run(
+        &raw,
+        vec![json!({"op": "set", "id": "r", "path": "box.x", "value": 40})],
+    ));
+    assert!(
+        codes.contains(&"edit_invalid_command".to_string()),
+        "{codes:?}"
+    );
+}
+
+#[test]
+fn a_nested_set_to_the_styled_value_changes_nothing() {
+    let mut raw = doc1(vec![
+        json!({"type": "rect", "id": "r", "dur": 1, "style": "card"}),
+    ]);
+    raw["styles"] = json!({"card": {"fill": "#fff", "box": {"x": 10, "y": 10, "w": 100, "h": 50}}});
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "r", "path": "box.x", "value": 10})],
+    )
+    .unwrap();
+    assert_eq!(out.document, raw);
+    assert!(out.changed.is_empty(), "{:?}", out.changed);
+}
+
 /// `r1` carries an unknown field (a structural error); `r2` has a semantic
 /// error that the structural error hides.
 fn structurally_broken() -> Value {
@@ -763,6 +821,48 @@ fn a_fix_that_moves_past_the_structural_stage_reports_revealed_errors() {
     assert_eq!(out.revealed_codes, vec!["missing_duration".to_string()]);
     assert!(out.new_codes.is_empty(), "{:?}", out.new_codes);
     assert!(out.semantic_checked);
+}
+
+#[test]
+fn an_error_the_edit_itself_causes_is_new_even_when_the_stage_changes() {
+    // Stuck at the structural stage before the edit (a wrongly typed value
+    // cannot be set aside), so the semantic checks first run afterwards.
+    let stuck = |extra: Vec<Value>| {
+        let mut clips = vec![
+            json!({"type": "rect", "id": "r1", "dur": 1, "fill": "#fff", "opacity": "x"}),
+            json!({"type": "rect", "id": "r3", "at": 1, "dur": 1, "fill": "#fff"}),
+            json!({"type": "rect", "id": "r2", "at": "r3.end", "dur": 1, "fill": "#fff"}),
+        ];
+        clips.extend(extra);
+        doc1(clips)
+    };
+    // Fixing the type while removing the anchor r2 needs is refused.
+    let codes = err_codes(run(
+        &stuck(vec![]),
+        vec![
+            json!({"op": "set", "id": "r1", "path": "opacity", "value": 1}),
+            json!({"op": "remove_node", "id": "r3"}),
+        ],
+    ));
+    assert!(
+        codes.contains(&"unresolved_anchor".to_string()),
+        "{codes:?}"
+    );
+    // Setting an out-of-range value is the edit's own error, not a revealed one.
+    let codes = err_codes(run(
+        &stuck(vec![]),
+        vec![json!({"op": "set", "id": "r1", "path": "opacity", "value": 7})],
+    ));
+    assert!(codes.contains(&"invalid_value".to_string()), "{codes:?}");
+    // A hidden problem elsewhere is still revealed, and the fix accepted.
+    let out = run(
+        &stuck(vec![
+            json!({"type": "rect", "id": "r4", "at": 5, "fill": "#fff"}),
+        ]),
+        vec![json!({"op": "set", "id": "r1", "path": "opacity", "value": 1})],
+    )
+    .unwrap();
+    assert_eq!(out.revealed_codes, vec!["missing_duration".to_string()]);
 }
 
 #[test]

@@ -184,7 +184,7 @@ impl<'a> Pipeline<'a> {
                         for &f in batch {
                             needed.extend(renderer.required_video_frames(f));
                         }
-                        pool.load(&needed).map_err(|e| match e {
+                        pool.load(&needed, cancel).map_err(|e| match e {
                             PoolError::Failure(f) => f,
                             PoolError::Short { src, index, info } => {
                                 short_video(renderer.scene(), batch, &src, index, &info)
@@ -458,7 +458,16 @@ impl<'a> VideoPool<'a> {
 
     /// The pictures for `needed` (`(src, source time)` pairs as
     /// `Renderer::required_video_frames` lists them).
-    pub fn load(&mut self, needed: &[(String, Ticks)]) -> Result<VideoFrames, PoolError> {
+    ///
+    /// When `stop` is set while a decoder is waited on, the load ends at
+    /// once with [`Failure::Interrupted`].
+    pub fn load(
+        &mut self,
+        needed: &[(String, Ticks)],
+        stop: Option<&AtomicBool>,
+    ) -> Result<VideoFrames, PoolError> {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        let stop = stop.unwrap_or(&NEVER);
         self.clock += 1;
         let clock = self.clock;
         let mut by_src: BTreeMap<&str, BTreeSet<Ticks>> = BTreeMap::new();
@@ -496,9 +505,19 @@ impl<'a> VideoPool<'a> {
                 .filter(|i| !source.frames.contains_key(i))
                 .collect();
             for (k, &index) in missing.iter().enumerate() {
-                let image = source.fetch(tools, index, &missing[k + 1..], clock, &mut self.opens);
+                let image = source.fetch(
+                    tools,
+                    index,
+                    &missing[k + 1..],
+                    clock,
+                    &mut self.opens,
+                    stop,
+                );
                 let image = match image {
                     Ok(image) => image,
+                    Err(Fetch::Failure(MediaError::Interrupted)) => {
+                        return Err(Failure::Interrupted.into())
+                    }
                     Err(Fetch::Failure(e)) => return Err(decode_failure(src, e).into()),
                     Err(Fetch::Short) => {
                         return Err(PoolError::Short {
@@ -555,6 +574,7 @@ impl Source {
         later: &[u64],
         clock: u64,
         opens: &mut u64,
+        stop: &AtomicBool,
     ) -> Result<Arc<Image>, Fetch> {
         // A decoder that just produced this frame.
         for d in &mut self.decoders {
@@ -609,7 +629,7 @@ impl Source {
         let mut found: Option<Vec<u8>> = None;
         loop {
             let at = d.decoder.next_index();
-            match d.decoder.read().map_err(Fetch::Failure)? {
+            match d.decoder.read_or_stop(stop).map_err(Fetch::Failure)? {
                 Some(buf) if at == index => {
                     found = Some(buf);
                     break;
@@ -749,7 +769,8 @@ mod tests {
             frames: BTreeMap::new(),
         };
         let mut opens = 0;
-        let mut fetch = |i: u64| source.fetch(&tools, i, &[], 1, &mut opens);
+        let never = AtomicBool::new(false);
+        let mut fetch = |i: u64| source.fetch(&tools, i, &[], 1, &mut opens, &never);
         let rgba = |r: Result<Arc<Image>, Fetch>| match r {
             Ok(image) => image.rgba.clone(),
             Err(_) => panic!("expected a frame"),

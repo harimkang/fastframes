@@ -584,7 +584,10 @@ fn a_job_token_nothing_declares_or_uses_is_unknown_token() {
     raw["tokens"] = json!({"accent": "#ff0000"});
     let report = with_job_tokens(&raw, &loader, json!({"acent": "#00ff00"}));
     assert_eq!(code_list(&report), vec!["unknown_token"]);
+    // A warning: the scene still builds.
+    assert!(report.ok(), "{report:?}");
     let d = diag(&report, "unknown_token");
+    assert_eq!(d.severity, fastframes_doc::Severity::Warning);
     assert_eq!(d.path, "/tokens/acent");
     assert_eq!(d.target.as_ref().unwrap().kind, "token");
     assert!(d.message.contains("acent"), "{}", d.message);

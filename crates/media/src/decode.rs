@@ -7,6 +7,9 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::time::Duration;
 
 use fastframes_doc::time::{Fps, Ticks};
 
@@ -61,14 +64,59 @@ fn seek_points(info: &VideoInfo, start: u64) -> (Option<String>, Option<String>)
 }
 
 /// Reads RGBA frames in order at the source's average frame rate.
+///
+/// The pipe is read on a helper thread that hands whole frames over, so a
+/// caller waiting for a frame can stop when asked
+/// ([`read_or_stop`](Self::read_or_stop)) even while FFmpeg has not written
+/// anything yet, as when a long source is decoded from its start.
 pub struct VideoDecoder {
     child: Child,
-    stdout: ChildStdout,
+    frames: Receiver<Chunk>,
     stderr: StderrDrain,
     frame_len: usize,
     next_index: u64,
     done: bool,
     reaped: bool,
+}
+
+/// What the reader thread hands over.
+enum Chunk {
+    Frame(Vec<u8>),
+    /// End of the pipe, after `filled` bytes of an unfinished frame.
+    End {
+        filled: usize,
+    },
+    Failed(std::io::Error),
+}
+
+/// How often a waiting [`VideoDecoder::read_or_stop`] looks at its flag.
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// Reads `frame_len`-byte frames from `stdout` until the pipe ends or the
+/// receiver is gone.
+fn read_frames(mut stdout: ChildStdout, frame_len: usize, to: SyncSender<Chunk>) {
+    loop {
+        let mut frame = vec![0u8; frame_len];
+        let mut filled = 0;
+        while filled < frame_len {
+            match stdout.read(&mut frame[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    let _ = to.send(Chunk::Failed(e));
+                    return;
+                }
+            }
+        }
+        if filled < frame_len {
+            let _ = to.send(Chunk::End { filled });
+            return;
+        }
+        if to.send(Chunk::Frame(frame)).is_err() {
+            return;
+        }
+    }
 }
 
 impl VideoDecoder {
@@ -111,11 +159,16 @@ impl VideoDecoder {
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = StderrDrain::spawn(child.stderr.take().expect("piped stderr"));
+        let frame_len = info.width as usize * info.height as usize * 4;
+        // One frame waits in the channel while the next is read: the same
+        // read-ahead as a pipe buffer, bounded.
+        let (to, frames) = sync_channel(1);
+        std::thread::spawn(move || read_frames(stdout, frame_len, to));
         Ok(VideoDecoder {
             child,
-            stdout,
+            frames,
             stderr,
-            frame_len: info.width as usize * info.height as usize * 4,
+            frame_len,
             next_index: start_frame,
             done: false,
             reaped: false,
@@ -131,26 +184,39 @@ impl VideoDecoder {
     /// bytes), or `None` at the end of the stream. A truncated frame or a
     /// failing FFmpeg is a [`MediaError::Decode`].
     pub fn read(&mut self) -> Result<Option<Vec<u8>>, MediaError> {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        self.read_or_stop(&NEVER)
+    }
+
+    /// [`read`](Self::read), but gives up with [`MediaError::Interrupted`]
+    /// once `stop` is set, without waiting for FFmpeg; the decoder is then
+    /// finished (dropping it stops FFmpeg).
+    pub fn read_or_stop(&mut self, stop: &AtomicBool) -> Result<Option<Vec<u8>>, MediaError> {
         if self.done {
             return Ok(None);
         }
-        let mut frame = vec![0u8; self.frame_len];
-        let mut filled = 0;
-        while filled < self.frame_len {
-            match self.stdout.read(&mut frame[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.done = true;
-                    return Err(MediaError::Io(e));
-                }
+        let chunk = loop {
+            if stop.load(Ordering::SeqCst) {
+                self.done = true;
+                return Err(MediaError::Interrupted);
             }
-        }
-        if filled == self.frame_len {
-            self.next_index += 1;
-            return Ok(Some(frame));
-        }
+            match self.frames.recv_timeout(STOP_POLL) {
+                Ok(chunk) => break chunk,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break Chunk::End { filled: 0 },
+            }
+        };
+        let filled = match chunk {
+            Chunk::Frame(frame) => {
+                self.next_index += 1;
+                return Ok(Some(frame));
+            }
+            Chunk::Failed(e) => {
+                self.done = true;
+                return Err(MediaError::Io(e));
+            }
+            Chunk::End { filled } => filled,
+        };
         // End of stream: reap the process and report how it went.
         self.done = true;
         let status = self.child.wait()?;

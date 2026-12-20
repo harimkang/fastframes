@@ -659,7 +659,7 @@ fn check_media(
         Err(e) => out.push(error_diag(
             "invalid_media",
             ptr,
-            format!("\"{src}\" cannot be read as media: {}", e.message),
+            e.message,
             &["Use a video or audio file FFmpeg can read (for example MP4, MOV, WebM, MKV, M4A, WAV)."],
             Some(target()),
         )),

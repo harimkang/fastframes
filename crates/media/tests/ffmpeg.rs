@@ -231,6 +231,36 @@ fn dropping_a_decoder_midway_does_not_hang() {
 
 #[cfg(unix)]
 #[test]
+fn a_decoder_waiting_for_its_first_frame_stops_when_asked() {
+    // Decoding a long source from its start can take minutes before the
+    // first frame; a stop request must not wait for it.
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let dir = TempDir::new();
+    // The warm-up run has no arguments and must not wait.
+    let t = fake_tool(&dir, "[ $# -eq 0 ] && exit 0\nexec sleep 30");
+    let info = VideoInfo {
+        width: 320,
+        height: 240,
+        fps_num: 30,
+        fps_den: 1,
+        duration: 10.0,
+        indexed: false,
+    };
+    let mut dec = VideoDecoder::open(&t, Path::new("x.ts"), &info, 0).unwrap();
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let started = std::time::Instant::now();
+    let result = dec.read_or_stop(&STOP);
+    assert!(matches!(result, Err(MediaError::Interrupted)), "{result:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    drop(dec);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[cfg(unix)]
+#[test]
 fn partial_frame_is_a_decode_error() {
     let dir = TempDir::new();
     let t = fake_tool(&dir, "printf 'abcdefghij'");

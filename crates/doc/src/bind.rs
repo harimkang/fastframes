@@ -41,7 +41,7 @@ pub fn bind(raw: &Value, extra: &BindInputs) -> (Bound, Vec<Diagnostic>) {
     let mut diags = Vec::new();
     let mut origins = BTreeMap::new();
 
-    apply_overrides(&mut value, &extra.overrides, &mut origins, &mut diags);
+    apply_overrides(&mut value, extra, &mut origins, &mut diags);
     let tokens = merge_tokens(&mut value, &extra.tokens);
     replace_bindings(&mut value, extra, &tokens, &mut origins, &mut diags);
     merge_styles(&mut value, &mut origins, &mut diags);
@@ -125,12 +125,13 @@ const OVERRIDE_FORBIDDEN: [&str; 4] = ["id", "type", "children", "style"];
 
 fn apply_overrides(
     value: &mut Value,
-    overrides: &[Override],
+    extra: &BindInputs,
     origins: &mut BTreeMap<String, String>,
     diags: &mut Vec<Diagnostic>,
 ) {
     // document pointer created by an override -> (override index, dotted path)
     let mut created: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let overrides: &[Override] = &extra.overrides;
 
     for (index, ov) in overrides.iter().enumerate() {
         let job_path = format!("/overrides/{index}");
@@ -176,7 +177,20 @@ fn apply_overrides(
                 continue;
             }
             if dotted.contains('.') {
-                seed_from_style(value, &node_ptr, first);
+                if let Err(reason) = seed_from_style(value, &node_ptr, first, extra) {
+                    let mut d = error(
+                        "override_invalid_path",
+                        set_path,
+                        format!(
+                            "override of \"{dotted}\" on node \"{}\" cannot be applied: {reason}, so the value it would change is unknown",
+                            ov.id
+                        ),
+                        vec!["Make the style's binding resolvable, or override the whole field.".to_string()],
+                    );
+                    d.target = target.clone();
+                    diags.push(d);
+                    continue;
+                }
             }
             match set_dotted(value, &node_ptr, dotted, new_value.clone()) {
                 Ok(pointers) => {
@@ -248,30 +262,75 @@ fn apply_overrides(
 /// value is still raw: its bindings are replaced later like any other.
 /// Precedence stays style < node < override.
 /// Returns whether a value was copied.
-pub(crate) fn seed_from_style(root: &mut Value, node_ptr: &str, key: &str) -> bool {
+/// A style named through a binding (`"$tokens.st"`, `"$variant"`) is
+/// resolved first, with the job's tokens and inputs over the document's; a
+/// name that cannot be resolved is an `Err` with the reason, since the
+/// override would otherwise land on the wrong value.
+/// Returns whether a value was copied.
+pub(crate) fn seed_from_style(
+    root: &mut Value,
+    node_ptr: &str,
+    key: &str,
+    extra: &BindInputs,
+) -> Result<bool, String> {
     let Some(node) = root.pointer(node_ptr).and_then(Value::as_object) else {
-        return false;
+        return Ok(false);
     };
     if node.contains_key(key) {
-        return false;
+        return Ok(false);
     }
-    let Some(style_name) = node.get("style").and_then(Value::as_str) else {
-        return false;
+    let Some(written) = node.get("style") else {
+        return Ok(false);
     };
+    let style_name = resolve_style_name(root, written, extra)?;
     let Some(style_value) = root
         .get("styles")
-        .and_then(|s| s.get(style_name))
+        .and_then(|s| s.get(&style_name))
         .and_then(|s| s.get(key))
         .cloned()
     else {
-        return false;
+        return Ok(false);
     };
-    match root.pointer_mut(node_ptr).and_then(Value::as_object_mut) {
-        Some(node) => {
-            node.insert(key.to_string(), style_value);
-            true
+    Ok(
+        match root.pointer_mut(node_ptr).and_then(Value::as_object_mut) {
+            Some(node) => {
+                node.insert(key.to_string(), style_value);
+                true
+            }
+            None => false,
+        },
+    )
+}
+
+/// The style name a node's `style` value stands for: the string itself, or
+/// the value of the token or input it binds to (job values first, then the
+/// document's tokens and declaration defaults).
+fn resolve_style_name(root: &Value, written: &Value, extra: &BindInputs) -> Result<String, String> {
+    let Some(s) = written.as_str() else {
+        return Err(format!("its style {written} is not a string"));
+    };
+    let value = match parse_binding(s) {
+        None => return Ok(s.to_string()),
+        Some(Binding::ReservedTokens) => None,
+        Some(Binding::Token(name)) => extra
+            .tokens
+            .get(name)
+            .or_else(|| root.get("tokens").and_then(|t| t.get(name)))
+            .cloned(),
+        Some(Binding::Input(name)) => {
+            let decl = ["inputs", "params"]
+                .iter()
+                .find_map(|k| root.get(*k).and_then(|d| d.get(name)));
+            decl.and_then(|d| extra.inputs.get(name).or_else(|| d.get("default")))
+                .cloned()
         }
-        None => false,
+    };
+    match value {
+        Some(Value::String(name)) => Ok(name),
+        Some(other) => Err(format!(
+            "its style \"{s}\" stands for {other}, which is not a style name"
+        )),
+        None => Err(format!("its style \"{s}\" cannot be resolved")),
     }
 }
 

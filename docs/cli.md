@@ -79,8 +79,8 @@ print their text as usual.
 | --- | --- |
 | 0 | Success. |
 | 1 | Internal error, including a panic (one line `internal error: ...` on stderr). |
-| 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). |
-| 3 | Environment error: FFmpeg missing when the scene needs video frames (always for `render`), a file not found or undecodable, an output that cannot be written or already exists (`render` without `--force`), FFmpeg failing while encoding. |
+| 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). An asset the document names that is missing or cannot be decoded (an image, video or audio file) is a document error: `asset_not_found`, `invalid_media`, `no_video_stream` or `unsupported_media_format`. |
+| 3 | Environment error: FFmpeg missing when the scene needs video frames (always for `render`), the document or job file not found, an output that cannot be written or already exists (`render` without `--force`), FFmpeg failing while decoding or encoding. |
 | 130 | `render` was interrupted with Ctrl-C, SIGTERM or SIGHUP. |
 
 **Pixels.** Frames are rendered as premultiplied RGBA8; PNG files are written
@@ -268,11 +268,16 @@ structural error remains after the edit, the later checks cannot run:
 When an edit fixes the last structural error, problems that `check` could
 not show before (because the structural error hid them) become visible; the
 edit did not cause them, so their codes are listed in `revealed_codes` and do
-not reject the edit.
+not reject the edit. A finding at a value the batch wrote, on a node it
+added, or about a node it removed (an anchor to it, say) is the batch's own
+doing, though: it counts as new and an error rejects the edit.
 
 A nested `set` path (`box.x`) on a field the node takes from its style
 applies to a copy of the style's value, which is written into the node; the
-rest of the style's value is kept.
+rest of the style's value is kept. A style named through a binding is
+resolved first (an unresolvable one rejects the command with
+`edit_invalid_command`). When the value already equals the style's, nothing
+is written and no change is reported.
 
 ## schema
 
@@ -366,8 +371,9 @@ What happens, in order:
    start, exit 3, if that file exists) and renamed onto the output once
    FFmpeg has finished successfully; where a rename cannot replace a file,
    the old output is moved aside first and put back if the new one cannot
-   take its place. On any failure, or Ctrl-C (checked between batches and
-   once more before the file is finished), FFmpeg is stopped, the partial
+   take its place. On any failure, or Ctrl-C (checked between batches,
+   while waiting for a video decoder, and once more before the file is
+   finished), FFmpeg is stopped, the partial
    file is removed and the output path is left as it was. SIGTERM and SIGHUP
    (`timeout`, `docker stop`, a cancelled CI job, a closed terminal) are
    handled exactly like Ctrl-C (SIGINT). All three exit with code 130, not

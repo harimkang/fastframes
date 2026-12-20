@@ -44,6 +44,8 @@ pub enum MediaError {
     UnsupportedFormat(String),
     /// A process or file operation failed.
     Io(std::io::Error),
+    /// The caller asked the operation to stop.
+    Interrupted,
 }
 
 /// The FFmpeg demuxers an input file may use: single-file containers and raw
@@ -77,6 +79,7 @@ impl std::fmt::Display for MediaError {
             MediaError::Encode(m) => write!(f, "encode failed: {m}"),
             MediaError::UnsupportedFormat(m) => write!(f, "unsupported media format: {m}"),
             MediaError::Io(e) => write!(f, "i/o error: {e}"),
+            MediaError::Interrupted => write!(f, "interrupted"),
         }
     }
 }

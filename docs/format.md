@@ -100,14 +100,16 @@ The video is as long as its last clip ends: here 3 seconds, 90 frames.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `width`, `height` | integer | 1 to 16384 pixels. `render` additionally needs both to be even (`canvas_not_encodable`; a warning in `check`). |
-| `fps` | number or `{"num", "den"}` | Frames per second. |
+| `fps` | number or `{"num", "den"}` | Frames per second, above 0 and at most 1000. |
 | `background` | color | Default `#000000`. |
 
 The frame rate is exact. A number may have up to three decimals; `23.976`,
 `29.97` and `59.94` mean `24000/1001`, `30000/1001` and `60000/1001`. Internally
 time is counted in ticks, 705,600,000 per second, and **any rate whose frame is a
 whole number of ticks is accepted**: 24, 25, 30, 48, 50, 60, 120 and the 1001
-rates all are. A rate that is not is `fps_not_supported`.
+rates all are. The rate must be above 0 and at most 1000 frames per second,
+in both forms (`{"num": 1001, "den": 1}` is refused like `1001`). A rate that
+breaks either rule is `fps_not_supported`.
 
 ### Colors
 
@@ -481,10 +483,14 @@ than the box), `overflow` decides:
 - `visible`: the text is drawn past the box.
 
 When `size` or `box.w` is animated, the text is laid out again at every
-frame. `check` then tests every frame of the node (for nodes longer than 3000
-frames, 3000 evenly spaced frames plus every keyframe) and reports
-`text_overflow` with `at` set to the first frame that does not fit. An
-animated `box.h` is tested the same way under `overflow: "error"`.
+frame. `check` then tests every keyframe of `size`, `box.w` and `box.h` and,
+between two keyframes (or a keyframe and an end of the node), every frame, or
+48 evenly spaced frames when there are more; that is enough to follow an
+overshooting ease. It reports `text_overflow` with `at` set to the first
+tested frame that does not fit. When some frames were not tested, the report
+says so under `skipped` (`"check": "text_overflow"`, with how many frames
+were tested). An animated `box.h` is tested the same way under
+`overflow: "error"`.
 
 **Fonts.** Fonts are OpenType or TrueType files declared in `assets.fonts`.
 Nothing else is used: there are no system fonts and no implicit fallback. Each
@@ -787,8 +793,10 @@ interpolation, so `"Hello $name"` is just text. Unknown names are
 replace the document's of the same name, key by key. A job token must either
 be defined in the document's `tokens` or be read by a `"$tokens.<name>"`
 binding somewhere (in the document, an override value or a component the
-document uses); any other name is `unknown_token`, so a misspelled token is
-never silently ignored.
+document uses); any other name is the warning `unknown_token`, so a
+misspelled token is never silently ignored. It is a warning, not an error,
+because one shared token file (a brand palette, say) is normally passed to
+several templates that each use only some of its tokens.
 
 ### Styles
 
@@ -809,8 +817,12 @@ Overrides set fields of nodes by id, with dotted paths, from a job (or
 Precedence is style, then the node's own fields, then overrides. A nested
 path such as `box.y` changes one field of the object the node ends up with:
 when the node has no `box` of its own and its style has one, the override
-applies to the style's `box` and keeps its other fields. A whole-field
-override (`"box": {...}`) replaces the value, like a node's own field does.
+applies to the style's `box` and keeps its other fields. A style named
+through a binding (`"style": "$tokens.look"` or `"$variant"`) is resolved
+first, with the job's tokens and inputs over the document's; if it cannot be
+resolved, a nested override on it is `override_invalid_path`, since the value
+it would change is unknown. A whole-field override (`"box": {...}`) replaces
+the value, like a node's own field does.
 
 Missing objects along the path are created; an array index is a number
 segment (`"animate.0.dur"`). An override may not set `id`, `type`, `children`
@@ -924,7 +936,7 @@ Codes by stage:
   `unknown_field`, `missing_field`, `wrong_type`, `invalid_value`,
   `unknown_node_type`, `invalid_document`, `document_hash_mismatch`.
 - **Binding:** `unknown_binding`, `missing_input`, `invalid_input`,
-  `unknown_input`, `unknown_token`, `unknown_style`, `override_unknown_id`,
+  `unknown_input`, `unknown_token` (warning), `unknown_style`, `override_unknown_id`,
   `override_forbidden_path`, `override_invalid_path`,
   `override_component_internal`.
 - **Components:** `unknown_component`, `component_not_found`,
