@@ -195,7 +195,7 @@ fn a_wiggle_must_fit_inside_the_node() {
     assert!(
         diags
             .iter()
-            .any(|d| d.path == "/tracks/0/clips/0/animate/0"),
+            .any(|d| d.path == "/tracks/0/clips/0/animate/0/dur"),
         "{diags:#?}"
     );
 }
@@ -308,6 +308,23 @@ fn lint_reaches_the_peaks_of_a_positional_wiggle() {
         report.diagnostics.iter().any(|d| d.code == "off_canvas")
     };
     assert!(!off(""));
+    let report = lint(
+        &common::renderer(&doc(&rect(
+            r#"{"prop": "box.x", "wiggle": {"amp": 60, "freq": 2, "seed": 1}, "at": 0.5, "dur": 1}"#,
+        ))),
+        &LintOptions::default(),
+    );
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "off_canvas")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert!(
+        d.message
+            .contains("while it wiggles between 0.50 s and 1.50 s"),
+        "{}",
+        d.message
+    );
     assert!(off(
         r#"{"prop": "box.x", "wiggle": {"amp": 60, "freq": 2, "seed": 1}}"#
     ));
@@ -339,4 +356,180 @@ fn text_overflow_allows_for_a_wiggling_size() {
         "{:#?}",
         report.diagnostics
     );
+}
+
+/// The one diagnostic at `path`, with its code.
+fn only_at<'a>(diags: &'a [Diagnostic], path: &str) -> &'a Diagnostic {
+    let at: Vec<_> = diags.iter().filter(|d| d.path == path).collect();
+    assert_eq!(at.len(), 1, "one problem at {path}: {diags:#?}");
+    at[0]
+}
+
+#[test]
+fn a_wiggle_needs_a_base_value() {
+    let prop_path = "/tracks/0/clips/0/animate/0/prop";
+    // Auto-height text has no `box.h` to shake around: a clear error
+    // instead of a text overflow against a height of 0.
+    let text = r#"{"type": "text", "id": "t", "dur": 2, "text": "Hi", "font": "bold",
+        "size": 30, "box": {"x": 20, "y": 100, "w": 230},
+        "animate": [{"prop": "box.h", "wiggle": {"amp": 4, "freq": 2}}]}"#;
+    let diags = errors(&text_doc(30, "#000000", &[text]));
+    assert!(
+        !diags.iter().any(|d| d.code == "text_overflow"),
+        "{diags:#?}"
+    );
+    let d = only_at(&diags, prop_path);
+    assert_eq!(d.code, "invalid_anim_prop");
+    assert!(d.message.contains("`box.h`"), "{}", d.message);
+    assert_eq!(d.next, ["Set `box.h` on the node, or remove the wiggle."]);
+    // A rect without a width.
+    let diags = errors(&doc(
+        r##"{"type": "rect", "id": "r", "dur": 2, "fill": "#ffffff",
+            "box": {"x": 0, "y": 0, "h": 20},
+            "animate": [{"prop": "box.w", "wiggle": {"amp": 4, "freq": 2}}]}"##,
+    ));
+    let d = only_at(&diags, prop_path);
+    assert_eq!(d.code, "invalid_anim_prop");
+    assert_eq!(d.next, ["Set `box.w` on the node, or remove the wiggle."]);
+    // A scale that differs between x and y has no single `transform.scale`.
+    let diags = errors(&doc(
+        r##"{"type": "rect", "id": "r", "dur": 2, "fill": "#ffffff",
+            "box": {"x": 0, "y": 0, "w": 20, "h": 20}, "transform": {"scale": {"x": 2, "y": 1}},
+            "animate": [{"prop": "transform.scale", "wiggle": {"amp": 0.1, "freq": 2}}]}"##,
+    ));
+    let d = only_at(&diags, prop_path);
+    assert_eq!(d.code, "invalid_anim_prop");
+    // A keyed animation of the property is a base, and so are defaults.
+    let node = rect(
+        r#"{"prop": "box.h", "from": 10, "to": 30, "dur": 1},
+           {"prop": "box.h", "wiggle": {"amp": 4, "freq": 2}},
+           {"prop": "opacity", "wiggle": {"amp": 0.2, "freq": 2}},
+           {"prop": "transform.rotate", "wiggle": {"amp": 3, "freq": 2}}"#,
+        2.0,
+    );
+    assert_eq!(node.common.anims.len(), 4);
+    let text = r#"{"type": "text", "id": "t", "dur": 2, "text": "Hi", "font": "bold",
+        "size": 30, "box": {"x": 20, "y": 100, "w": 230},
+        "animate": [{"prop": "box.h", "keyframes": [{"t": 0, "value": 60}, {"t": 1, "value": 80}]},
+                    {"prop": "box.h", "wiggle": {"amp": 4, "freq": 2}}]}"#;
+    text_renderer(&text_doc(30, "#000000", &[text]));
+}
+
+#[test]
+fn a_wiggle_outside_the_node_points_at_its_start() {
+    let diags = errors(&doc(
+        r##"{"type": "rect", "id": "r", "dur": 2, "fill": "#ffffff",
+            "animate": [{"prop": "box.x", "wiggle": {"amp": 3, "freq": 2}, "at": 1000000}]}"##,
+    ));
+    let d = only_at(&diags, "/tracks/0/clips/0/animate/0/at");
+    assert_eq!(
+        d.message,
+        "animation of \"r\": the wiggle starts at 1000000 s, after the node ends at 2 s"
+    );
+    let diags = errors(&doc(
+        r##"{"type": "rect", "id": "r", "dur": 2, "fill": "#ffffff",
+            "animate": [{"prop": "box.x", "wiggle": {"amp": 3, "freq": 2}, "at": 1, "dur": 1.5}]}"##,
+    ));
+    let d = only_at(&diags, "/tracks/0/clips/0/animate/0/dur");
+    assert_eq!(
+        d.message,
+        "animation of \"r\": the wiggle runs from 1 s to 2.5 s, past the node's end at 2 s"
+    );
+}
+
+#[test]
+fn a_wiggle_faster_than_half_the_frame_rate_aliases() {
+    let report = |freq: &str| {
+        lint(
+            &common::renderer(&doc(&format!(
+                r##"{{"type": "rect", "id": "r", "dur": 2, "fill": "#ffffff",
+                    "box": {{"x": 100, "y": 100, "w": 30, "h": 30}},
+                    "animate": [{{"prop": "box.x", "wiggle": {{"amp": 5, "freq": {freq}}}}}]}}"##
+            ))),
+            &LintOptions::default(),
+        )
+    };
+    let r = report("15");
+    assert!(
+        !r.diagnostics.iter().any(|d| d.code == "wiggle_aliases"),
+        "{:#?}",
+        r.diagnostics
+    );
+    let r = report("20");
+    let d = r
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "wiggle_aliases")
+        .unwrap_or_else(|| panic!("{:#?}", r.diagnostics));
+    assert_eq!(d.category, fastframes_doc::Category::Animation);
+    assert!(
+        d.message.contains("20") && d.message.contains("30 fps"),
+        "{}",
+        d.message
+    );
+    assert_eq!(d.next, ["Use a freq of at most 15 at 30 fps."]);
+}
+
+#[test]
+fn a_size_wiggle_on_captions_reaches_further() {
+    let caps = |anim: &str| {
+        format!(
+            r#"{{"type": "captions", "id": "c", "dur": 2, "font": "bold", "size": 30,
+                "box": {{"x": 20, "y": 100, "w": 230}},
+                "cues": [{{"text": "Hello", "start": 0, "end": 2}}], "animate": [{anim}]}}"#
+        )
+    };
+    let reach = |anim: &str| {
+        let (r, _) = text_renderer(&text_doc(30, "#000000", &[&caps(anim)]));
+        r.layout_at(15)[0].wiggle_reach
+    };
+    assert_eq!(reach(""), 0.0);
+    assert!(reach(r#"{"prop": "size", "wiggle": {"amp": 6, "freq": 2}}"#) > 0.0);
+}
+
+#[test]
+fn rotation_reaches_from_the_transform_origin() {
+    // A 100 x 100 box turning about its center by up to 10 degrees: no
+    // point is further than half the diagonal from the center.
+    let json = doc(r##"{"type": "rect", "id": "r", "dur": 2, "fill": "#ffffff",
+            "box": {"x": 100, "y": 100, "w": 100, "h": 100},
+            "animate": [{"prop": "transform.rotate", "wiggle": {"amp": 10, "freq": 2}, "fade": 0}]}"##);
+    let b = &layout_json(&json, 15)[0];
+    let half_diag = 50.0 * std::f32::consts::SQRT_2;
+    // The rotated bounds are larger than the box, so allow for that.
+    let corner = |b: [f32; 4]| {
+        let (cx, cy) = (150.0f32, 150.0f32);
+        [b[0], b[2]]
+            .iter()
+            .flat_map(|x| [b[1], b[3]].map(|y| ((x - cx).powi(2) + (y - cy).powi(2)).sqrt()))
+            .fold(0.0f32, f32::max)
+    };
+    let want = 10f32.to_radians() * corner(b.bounds);
+    assert!(
+        (b.wiggle_reach - want).abs() < 0.01,
+        "{} vs {want}",
+        b.wiggle_reach
+    );
+    // Well under the full diagonal the estimate used to take.
+    assert!(b.wiggle_reach < 10f32.to_radians() * 2.0 * half_diag * 0.8);
+}
+
+#[test]
+fn a_wiggle_only_overflow_names_the_wiggle_span() {
+    let title = r#"{"type": "text", "id": "t", "dur": 3, "text": "Hello there", "font": "bold",
+        "size": 30, "overflow": "error", "box": {"x": 20, "y": 100, "w": 230, "h": 40},
+        "animate": [{"prop": "size", "wiggle": {"amp": 30, "freq": 2, "seed": 1}, "at": 0.5, "dur": 2}]}"#;
+    let report = text_renderer_err(&text_doc(30, "#000000", &[title]));
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "text_overflow")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert!(
+        d.message
+            .contains("while it wiggles between 0.50 s and 2.50 s"),
+        "{}",
+        d.message
+    );
+    assert_eq!(d.at, None);
 }

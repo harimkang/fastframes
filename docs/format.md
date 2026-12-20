@@ -498,15 +498,25 @@ the shake stops at once, a jump of at most `amp`.
 
 Several wiggles of one property add up, and a wiggle adds to a tween or
 keyframe animation of the same property rather than replacing it. The sum is
-clamped to the property's range, as an overshooting easing is. Colors cannot
-wiggle (`invalid_anim_prop`). A wiggle takes no `from`, `to`, `keyframes`,
-`ease`, `repeat` or `yoyo` (`unknown_field`). `amp`, `freq` and `fade` out of
-range are `invalid_value`. Give two wiggling properties different seeds so
+clamped to the property's range, as an overshooting easing is. A wiggle
+needs a value to shake around: the property's value on the node, its default
+(opacity 1, rotation and translation 0, scale 1, and so on) or a tween or
+keyframes of it on the same node. A property that has none of these, such as
+`box.h` of text that takes its height from its lines, is `invalid_anim_prop`.
+Colors cannot wiggle (`invalid_anim_prop`). An entry with a `wiggle` is read
+as a wiggle: a `from`, `to`, `keyframes`, `ease`, `repeat` or `yoyo` next to
+it is `unknown_field` on that field, and a `wiggle` without `amp` or `freq` is
+`missing_field`. `amp`, `freq` and `fade` out of range are `invalid_value`;
+a wiggle that starts after the node ends is reported at its `at`, one that
+runs past the end at its `dur`. Give two wiggling properties different seeds so
 they do not shake in step. Inside a [repeat](#repeaters) with a `delay`, each
 copy shakes on its own clock, so the copies are out of step.
 
 The noise is computed with fixed integer hashing and 64-bit arithmetic, so it
-is identical on every machine and stays precise late in long videos.
+is identical on every machine and stays precise late in long videos. Because
+it passes through the value at every whole wiggle, a `freq` above half the
+frame rate is caught too rarely by the frames and freezes or flickers; the
+lint warns about it (`wiggle_aliases`).
 
 ## Transitions
 
@@ -591,7 +601,8 @@ were tested). An animated `box.h` is tested the same way under
 tested like a keyframe), and because it can peak between tested frames it is
 taken at its full `amp` in the direction that fits worse: the text larger and
 its box narrower and lower by the sum of the amplitudes running at that
-frame.
+frame. When the text fits without its wiggles, the report has no `at` and
+the message names the span the wiggles run in instead.
 
 **Fonts.** Fonts are OpenType or TrueType files declared in `assets.fonts`.
 Nothing else is used: there are no system fonts and no implicit fallback. Each
@@ -1340,7 +1351,7 @@ diagnostics:
 | --- | --- |
 | `code` | A stable identifier to branch on. |
 | `severity` | `error` (the document is not rendered) or `warning` (it is). |
-| `category` | `structure`, `layout`, `legibility` or `safe_zone`. |
+| `category` | `structure`, `layout`, `legibility`, `safe_zone` or `animation`. |
 | `path` | JSON pointer into the document (or the job) where the problem is. For nodes that come from a component it is the instance's pointer. |
 | `target` | What it is about: `{"kind", "id"}`, where `kind` is `node`, `track`, `marker`, `input`, `token`, `component` or `document`. |
 | `message` | What is wrong, with the values involved. |
@@ -1391,7 +1402,7 @@ Codes by stage:
   `text_shrunk` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `text_overlap`, `low_contrast`, `small_text`,
-  `reading_speed`, `outside_safe_zone`.
+  `reading_speed`, `outside_safe_zone`, `wiggle_aliases`.
 
 ## Determinism
 

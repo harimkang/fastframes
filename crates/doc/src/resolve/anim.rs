@@ -399,7 +399,16 @@ impl Lowering<'_> {
             let lowered = match anim {
                 Anim::Tween(t) => self.tween(t, &at, diags),
                 Anim::Keyframes(kf) => self.keyframes(kf, &at, diags),
-                Anim::Wiggle(w) => self.wiggle(w, &at, diags),
+                Anim::Wiggle(w) => {
+                    // A wiggle shakes around a value: the static one, or a
+                    // tween's or keyframes' of the same property.
+                    let keyed = anims.iter().any(|a| match a {
+                        Anim::Tween(t) => t.prop == w.prop,
+                        Anim::Keyframes(kf) => kf.prop == w.prop,
+                        Anim::Wiggle(_) => false,
+                    });
+                    self.wiggle(w, keyed, &at, diags)
+                }
             };
             out.extend(lowered);
         }
@@ -781,11 +790,30 @@ impl Lowering<'_> {
         }
     }
 
-    fn wiggle(&self, w: &WiggleAnim, at: &str, diags: &mut Vec<Diagnostic>) -> Option<SAnim> {
+    fn wiggle(
+        &self,
+        w: &WiggleAnim,
+        keyed: bool,
+        at: &str,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<SAnim> {
         if !self.check_prop(w.prop, at, diags) {
             return None;
         }
         let id = &self.entry.id;
+        let name = prop_name(w.prop);
+        if !w.prop.is_color() && !keyed && static_value(&self.target, w.prop).is_none() {
+            self.fail(
+                diags,
+                "invalid_anim_prop",
+                format!("{at}/prop"),
+                format!(
+                    "animation of \"{id}\": `{name}` has no value to wiggle around: the node does not set it and no tween or keyframes animate it"
+                ),
+                &format!("Set `{name}` on the node, or remove the wiggle."),
+            );
+            return None;
+        }
         if w.prop.is_color() {
             self.fail(
                 diags,
@@ -858,16 +886,31 @@ impl Lowering<'_> {
             Some(d) => t0 + super::ticks(d),
             None => self.duration,
         };
-        let (Some(t0), Some(t1)) = (self.in_range(t0), self.in_range(t1)) else {
+        // Seconds to the millisecond, without trailing zeros.
+        let secs = |t: Ticks| format!("{}", (t.seconds() * 1000.0).round() / 1000.0);
+        let end = secs(self.duration);
+        let Some(t0) = self.in_range(t0) else {
             self.fail(
                 diags,
                 "invalid_keyframes",
-                at.to_string(),
+                format!("{at}/at"),
                 format!(
-                    "the wiggle runs from {:.3} s to {:.3} s, outside the node's 0..{:.3} s",
-                    t0.seconds(),
-                    t1.seconds(),
-                    self.duration.seconds()
+                    "the wiggle starts at {} s, after the node ends at {end} s",
+                    secs(t0)
+                ),
+                "Start the wiggle inside the node's duration.",
+            );
+            return None;
+        };
+        let Some(t1) = self.in_range(t1) else {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/dur"),
+                format!(
+                    "the wiggle runs from {} s to {} s, past the node's end at {end} s",
+                    secs(t0),
+                    secs(t1)
                 ),
                 "Shorten the wiggle, move it earlier, or lengthen the node.",
             );

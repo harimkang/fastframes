@@ -503,6 +503,27 @@ fn dynamic_overflow(
                 let mut diag = d.overflow(props, &b, w_t, h_t, cue);
                 diag.message = format!("{} (at {} px while it animates)", diag.message, b.size);
                 diag.at = at;
+                // When the text fits without its wiggles, no single checked
+                // time shows the overflow: name the span the wiggles run in.
+                if let Some((a, z)) = wiggle_window(node, local) {
+                    let base =
+                        |prop: Prop, v: f32| crate::eval::wiggle_span(anims, prop, local, v).0;
+                    let h_b = h_t.map(|_| base(Prop::BoxH, h.unwrap_or(0.0)));
+                    let size_b = base(Prop::Size, props.size);
+                    let w_b = base(Prop::BoxW, w);
+                    if matches!(
+                        fit_text(engine, text, props, fonts, size_b, w_b, h_b),
+                        Fitted::Fits(_) | Fitted::Shrunk(_)
+                    ) {
+                        let mut diag = d.overflow(props, &b, w_t, h_t, cue);
+                        diag.message = format!(
+                            "{} (at {} px while it wiggles between {a:.2} s and {z:.2} s)",
+                            diag.message, b.size
+                        );
+                        diag.at = None;
+                        return Some(diag);
+                    }
+                }
                 return Some(diag);
             }
             Fitted::Failed(e) => {
@@ -514,6 +535,20 @@ fn dynamic_overflow(
         }
     }
     None
+}
+
+/// The scene seconds from the earliest start to the latest end of the
+/// wiggles of `size`, `box.w` and `box.h` running at `local`.
+fn wiggle_window(node: &SNode, local: Ticks) -> Option<(f64, f64)> {
+    let secs = |t: i64| (node.start.0 + t) as f64 / TICKS_PER_SECOND as f64;
+    node.common
+        .anims
+        .iter()
+        .filter(|a| matches!(a.prop, Prop::Size | Prop::BoxW | Prop::BoxH))
+        .filter_map(|a| a.wiggle.as_ref())
+        .filter(|w| w.start <= local && local.0 < w.start.0 + w.dur.0)
+        .map(|w| (secs(w.start.0), secs(w.start.0 + w.dur.0)))
+        .reduce(|(a0, z0), (a1, z1)| (a0.min(a1), z0.max(z1)))
 }
 
 fn kind_word(node: &SNode) -> &'static str {

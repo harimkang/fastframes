@@ -97,6 +97,9 @@ impl Cx<'_> {
         }
         self.retry_hidden(hidden);
         for i in 0..self.infos.len() {
+            self.check_wiggle_aliases(i);
+        }
+        for i in 0..self.infos.len() {
             if is_text(self.infos[i].node) {
                 self.emit_text(i);
                 self.check_reading_speed(i);
@@ -137,13 +140,35 @@ impl Cx<'_> {
         } else {
             String::new()
         };
+        // Outside only at the wiggle's peaks: no one frame shows it, so
+        // name the span the node's wiggles run in.
+        let only_peaks = !(x1 <= 0.0 || x0 >= w || y1 <= 0.0 || y0 >= h);
+        let local = frame_time(self.fps, frame).0 - node.start.0;
+        let window = node
+            .common
+            .anims
+            .iter()
+            .filter_map(|a| a.wiggle.as_ref())
+            .filter(|wg| wg.start.0 <= local && local < wg.start.0 + wg.dur.0)
+            .map(|wg| (wg.start.0, wg.start.0 + wg.dur.0))
+            .reduce(|(a0, z0), (a1, z1)| (a0.min(a1), z0.max(z1)));
+        let secs = |t: i64| (node.start.0 + t) as f64 / fastframes_doc::TICKS_PER_SECOND as f64;
+        let when = match window {
+            Some((a, z)) if only_peaks => {
+                format!(
+                    "while it wiggles between {:.2} s and {:.2} s",
+                    secs(a),
+                    secs(z)
+                )
+            }
+            _ => format!("at {:.2}s", self.seconds(frame)),
+        };
         let msg = format!(
-            "{} \"{}\" lies entirely outside the {}x{} canvas{peaks} at {:.2}s (x {:.0}..{:.0}, y {:.0}..{:.0}).",
+            "{} \"{}\" lies entirely outside the {}x{} canvas{peaks} {when} (x {:.0}..{:.0}, y {:.0}..{:.0}).",
             kind_label(node),
             b.id,
             w,
             h,
-            self.seconds(frame),
             x0,
             x1,
             y0,
@@ -600,6 +625,52 @@ impl Cx<'_> {
             Category::Legibility,
             node,
             w.frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
+    // --- wiggle_aliases -------------------------------------------------------------------
+
+    /// A wiggle faster than half the frame rate: its noise passes through the
+    /// base value at every whole cycle, so the frames sample it too sparsely
+    /// and it freezes or strobes instead of shaking.
+    fn check_wiggle_aliases(&mut self, i: usize) {
+        let node = self.infos[i].node;
+        let fps = self.fps.num as f64 / self.fps.den as f64;
+        let half = fps / 2.0;
+        let Some((a, w)) = node
+            .common
+            .anims
+            .iter()
+            .filter_map(|a| Some((a, a.wiggle.as_ref()?)))
+            .find(|(_, w)| w.freq > half)
+        else {
+            return;
+        };
+        let num = |v: f64| format!("{}", (v * 1000.0).round() / 1000.0);
+        let msg = format!(
+            "{} \"{}\" wiggles `{}` {} times per second at {} fps; above {} the frames catch the shake too rarely, so it freezes or flickers instead.",
+            kind_label(node),
+            node.id,
+            a.prop.name(),
+            num(w.freq),
+            num(fps),
+            num(half)
+        );
+        let next = vec![format!(
+            "Use a freq of at most {} at {} fps.",
+            num(half),
+            num(fps)
+        )];
+        let frame = self.frame_ceil(node.start.0.saturating_add(w.start.0));
+        let d = self.diag(
+            "wiggle_aliases",
+            Category::Animation,
+            node,
+            frame,
             msg,
             next,
             None,

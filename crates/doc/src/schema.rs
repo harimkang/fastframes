@@ -569,8 +569,12 @@ impl<'a> Walker<'a> {
             out.push(wrong_type(path, &accepted, inst));
             return;
         }
+        let keyed = self.keyed_branches(branches, inst);
         let mut best: Option<Vec<Diagnostic>> = None;
         for branch in branches {
+            if !keyed.is_empty() && !keyed.iter().any(|k| std::ptr::eq(*k, branch)) {
+                continue;
+            }
             let mut types = Vec::new();
             self.accepted_types(branch, &mut types, 0);
             if !types.iter().any(|t| t == "any") && !types.iter().any(|t| type_matches(t, inst)) {
@@ -581,11 +585,64 @@ impl<'a> Walker<'a> {
             if errs.is_empty() {
                 return;
             }
-            if best.as_ref().is_none_or(|b| errs.len() < b.len()) {
+            // Fewest problems. Between equals, the earlier branch, unless a
+            // field decided: then the later one, so that an animation entry
+            // with a `wiggle` (listed last) is read as a wiggle rather than as
+            // the tween or keyframes it was mixed with.
+            let better = best.as_ref().is_none_or(|b| {
+                errs.len() < b.len() || (!keyed.is_empty() && errs.len() == b.len())
+            });
+            if better {
                 best = Some(errs);
             }
         }
         out.extend(best.unwrap_or_default());
+    }
+
+    /// A branch with all `$ref`s followed.
+    fn resolved(&self, branch: &'a Value) -> &'a Value {
+        let mut target = branch;
+        while let Some((_, t)) = target
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|r| self.deref(r))
+        {
+            target = t;
+        }
+        target
+    }
+
+    fn properties(&self, branch: &'a Value) -> Option<&'a serde_json::Map<String, Value>> {
+        self.resolved(branch).get("properties")?.as_object()
+    }
+
+    /// For an object, the object branches that require a field the object
+    /// has and no other branch knows: such a field says which branch is
+    /// meant (`wiggle` for a wiggle animation, `keyframes` for keyframes).
+    /// Empty when no field decides.
+    fn keyed_branches(&self, branches: &'a [Value], inst: &Value) -> Vec<&'a Value> {
+        let Some(map) = inst.as_object() else {
+            return Vec::new();
+        };
+        let known = |key: &str| {
+            branches
+                .iter()
+                .filter(|b| self.properties(b).is_some_and(|p| p.contains_key(key)))
+                .count()
+        };
+        branches
+            .iter()
+            .filter(|b| {
+                self.resolved(b)
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|req| {
+                        req.iter()
+                            .filter_map(Value::as_str)
+                            .any(|k| map.contains_key(k) && known(k) == 1)
+                    })
+            })
+            .collect()
     }
 
     /// For a `oneOf` whose branches all pin `type` with a `const`, the

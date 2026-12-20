@@ -821,16 +821,6 @@ fn repeats_and_loops_validate_structurally() {
         ),
         (
             json!({"type": "rect", "id": "a", "dur": 1, "animate": [
-                {"prop": "opacity", "wiggle": {"amp": 1, "freq": 2}, "to": 1}]}),
-            "/tracks/0/clips/0/animate/0/to",
-        ),
-        (
-            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
-                {"prop": "opacity", "wiggle": {"amp": 1}}]}),
-            "/tracks/0/clips/0/animate/0/wiggle",
-        ),
-        (
-            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
                 {"prop": "opacity", "to": 1, "dur": 1, "ease": {"type": "wiggle", "freq": 2, "seed": 1}}]}),
             "/tracks/0/clips/0/animate/0/ease",
         ),
@@ -840,6 +830,59 @@ fn repeats_and_loops_validate_structurally() {
             diags.iter().any(|d| d.path.starts_with(ptr)),
             "expected a problem at {ptr}: {diags:#?}"
         );
+    }
+}
+
+/// An entry with a `wiggle` is checked as a wiggle only: its problems are
+/// reported exactly where they are, not as a tween or keyframes that lack
+/// their fields.
+#[test]
+fn wiggle_entries_are_validated_as_wiggles() {
+    let at = "/tracks/0/clips/0/animate/0";
+    for (entry, want) in [
+        (
+            json!({"prop": "opacity", "wiggle": {}}),
+            vec![
+                ("missing_field", format!("{at}/wiggle"), "Add \"amp\"."),
+                ("missing_field", format!("{at}/wiggle"), "Add \"freq\"."),
+            ],
+        ),
+        (
+            json!({"prop": "opacity", "wiggle": {"amp": 1}}),
+            vec![("missing_field", format!("{at}/wiggle"), "Add \"freq\".")],
+        ),
+        (
+            json!({"prop": "opacity", "wiggle": {"amp": 1, "freq": 2},
+                   "keyframes": [{"t": 0, "value": 1}]}),
+            vec![(
+                "unknown_field",
+                format!("{at}/keyframes"),
+                "Remove \"keyframes\".",
+            )],
+        ),
+        (
+            json!({"prop": "opacity", "wiggle": {"amp": 1, "freq": 2}, "to": 1}),
+            vec![("unknown_field", format!("{at}/to"), "Remove \"to\".")],
+        ),
+        (
+            json!({"prop": "opacity", "wiggle": {"amp": 1, "freq": 2}, "ease": "linear"}),
+            vec![("unknown_field", format!("{at}/ease"), "Remove \"ease\".")],
+        ),
+    ] {
+        let clip = json!({"type": "rect", "id": "a", "dur": 1, "animate": [entry]});
+        let diags = validate_structure(SchemaKind::Document, &doc_with_clip(clip));
+        let got: Vec<_> = diags
+            .iter()
+            .map(|d| {
+                (
+                    d.code.as_str(),
+                    d.path.clone(),
+                    d.next.last().unwrap().as_str(),
+                )
+            })
+            .collect();
+        let want: Vec<_> = want.iter().map(|(c, p, n)| (*c, p.clone(), *n)).collect();
+        assert_eq!(got, want, "{entry}: {diags:#?}");
     }
 }
 
