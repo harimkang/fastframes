@@ -646,7 +646,8 @@ impl Cx<'_> {
             .anims
             .iter()
             .filter_map(|a| Some((a, a.wiggle.as_ref()?)))
-            .find(|(_, w)| w.freq > half)
+            .filter(|(_, w)| w.freq > half)
+            .max_by(|(_, a), (_, b)| a.freq.total_cmp(&b.freq))
         else {
             return;
         };
@@ -656,7 +657,8 @@ impl Cx<'_> {
             kind_label(node),
             node.id,
             a.prop.name(),
-            num(w.freq),
+            // In full, so that it never reads the same as the limit.
+            w.freq,
             num(fps),
             num(half)
         );

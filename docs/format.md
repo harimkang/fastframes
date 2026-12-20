@@ -499,10 +499,11 @@ the shake stops at once, a jump of at most `amp`.
 Several wiggles of one property add up, and a wiggle adds to a tween or
 keyframe animation of the same property rather than replacing it. The sum is
 clamped to the property's range, as an overshooting easing is. A wiggle
-needs a value to shake around: the property's value on the node, its default
-(opacity 1, rotation and translation 0, scale 1, and so on) or a tween or
-keyframes of it on the same node. A property that has none of these, such as
-`box.h` of text that takes its height from its lines, is `invalid_anim_prop`.
+needs the property to be set on the node or animated by a tween or keyframes
+on the same node; defaults such as opacity 1, rotate 0 and scale 1 count.
+Otherwise, for example for `box.h` of text that takes its height from its
+lines, or `transform.scale` when the scale differs between x and y, it is
+`invalid_anim_prop`.
 Colors cannot wiggle (`invalid_anim_prop`). An entry with a `wiggle` is read
 as a wiggle: a `from`, `to`, `keyframes`, `ease`, `repeat` or `yoyo` next to
 it is `unknown_field` on that field, and a `wiggle` without `amp` or `freq` is

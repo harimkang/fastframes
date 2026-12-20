@@ -399,6 +399,11 @@ fn a_wiggle_needs_a_base_value() {
     ));
     let d = only_at(&diags, prop_path);
     assert_eq!(d.code, "invalid_anim_prop");
+    assert!(d.message.contains("uniform"), "{}", d.message);
+    assert_eq!(
+        d.next,
+        ["Wiggle `transform.scale.x` and `transform.scale.y` instead, or make the scale uniform."]
+    );
     // A keyed animation of the property is a base, and so are defaults.
     let node = rect(
         r#"{"prop": "box.h", "from": 10, "to": 30, "dur": 1},
@@ -468,6 +473,40 @@ fn a_wiggle_faster_than_half_the_frame_rate_aliases() {
         d.message
     );
     assert_eq!(d.next, ["Use a freq of at most 15 at 30 fps."]);
+    // Just above the limit prints enough digits to tell them apart.
+    let r = report("15.0001");
+    let d = r
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "wiggle_aliases")
+        .unwrap();
+    assert!(
+        d.message.contains("15.0001 times") && d.message.contains("above 15 "),
+        "{}",
+        d.message
+    );
+    // The fastest wiggle of the node is the one reported.
+    let r = lint(
+        &common::renderer(&doc(
+            r##"{"type": "rect", "id": "r", "dur": 2, "fill": "#ffffff",
+                "box": {"x": 100, "y": 100, "w": 30, "h": 30},
+                "animate": [{"prop": "box.x", "wiggle": {"amp": 5, "freq": 20}},
+                            {"prop": "box.y", "wiggle": {"amp": 5, "freq": 25}},
+                            {"prop": "transform.rotate", "wiggle": {"amp": 5, "freq": 18}}]}"##,
+        )),
+        &LintOptions::default(),
+    );
+    let found: Vec<_> = r
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "wiggle_aliases")
+        .collect();
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].message.contains("`box.y` 25 times"),
+        "{}",
+        found[0].message
+    );
 }
 
 #[test]

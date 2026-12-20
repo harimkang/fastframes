@@ -857,16 +857,36 @@ fn wiggle_entries_are_validated_as_wiggles() {
             vec![(
                 "unknown_field",
                 format!("{at}/keyframes"),
-                "Remove \"keyframes\".",
+                "Remove \"keyframes\"; it belongs to a keyframe animation, not a wiggle animation.",
             )],
         ),
         (
             json!({"prop": "opacity", "wiggle": {"amp": 1, "freq": 2}, "to": 1}),
-            vec![("unknown_field", format!("{at}/to"), "Remove \"to\".")],
+            vec![(
+                "unknown_field",
+                format!("{at}/to"),
+                "Remove \"to\"; it belongs to a tween, not a wiggle animation.",
+            )],
         ),
         (
             json!({"prop": "opacity", "wiggle": {"amp": 1, "freq": 2}, "ease": "linear"}),
-            vec![("unknown_field", format!("{at}/ease"), "Remove \"ease\".")],
+            vec![(
+                "unknown_field",
+                format!("{at}/ease"),
+                "Remove \"ease\"; it belongs to a tween, not a wiggle animation.",
+            )],
+        ),
+        // A broken wiggle next to a tween's field is still a wiggle.
+        (
+            json!({"prop": "opacity", "wiggle": {"amp": "big", "freq": 2}, "to": 1}),
+            vec![
+                ("wrong_type", format!("{at}/wiggle/amp"), ""),
+                (
+                    "unknown_field",
+                    format!("{at}/to"),
+                    "Remove \"to\"; it belongs to a tween, not a wiggle animation.",
+                ),
+            ],
         ),
     ] {
         let clip = json!({"type": "rect", "id": "a", "dur": 1, "animate": [entry]});
@@ -874,13 +894,22 @@ fn wiggle_entries_are_validated_as_wiggles() {
         let got: Vec<_> = diags
             .iter()
             .map(|d| {
-                (
-                    d.code.as_str(),
-                    d.path.clone(),
-                    d.next.last().unwrap().as_str(),
-                )
+                // The way out of a type error is not pinned here.
+                let next = if d.code == "wrong_type" {
+                    ""
+                } else {
+                    d.next.last().unwrap().as_str()
+                };
+                (d.code.as_str(), d.path.clone(), next)
             })
             .collect();
+        // No spelling hint toward a field of the wiggle itself.
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.next.iter().any(|n| n.starts_with("Did you mean"))),
+            "{diags:#?}"
+        );
         let want: Vec<_> = want.iter().map(|(c, p, n)| (*c, p.clone(), *n)).collect();
         assert_eq!(got, want, "{entry}: {diags:#?}");
     }

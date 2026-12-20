@@ -195,8 +195,8 @@ A wiggle shakes faster than the frames can show.
   noise passes through the property's value at every whole wiggle, so at
   `freq` equal to the frame rate every frame lands on the value and nothing
   moves, and close to it the shake turns into a slow drift or a flicker.
-- Reported once per node, for its first such wiggle, at the frame the wiggle
-  starts.
+- Reported once per node, for its fastest such wiggle, at the frame the
+  wiggle starts.
 - How to fix: lower `freq` to at most half the frame rate.
 
 ### `outside_safe_zone` (safe_zone)

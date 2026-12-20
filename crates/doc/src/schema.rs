@@ -569,12 +569,18 @@ impl<'a> Walker<'a> {
             out.push(wrong_type(path, &accepted, inst));
             return;
         }
-        let keyed = self.keyed_branches(branches, inst);
+        // A field only one branch knows says which branch is meant, however
+        // many problems that branch then has; the last such branch wins, so
+        // an animation entry with a `wiggle` (listed last) is a wiggle.
+        if let Some(branch) = self.keyed_branches(branches, inst).pop() {
+            let mut errs = Vec::new();
+            self.check(branch, inst, path, None, &mut errs);
+            self.name_foreign_fields(branches, branch, inst, path, &mut errs);
+            out.extend(errs);
+            return;
+        }
         let mut best: Option<Vec<Diagnostic>> = None;
         for branch in branches {
-            if !keyed.is_empty() && !keyed.iter().any(|k| std::ptr::eq(*k, branch)) {
-                continue;
-            }
             let mut types = Vec::new();
             self.accepted_types(branch, &mut types, 0);
             if !types.iter().any(|t| t == "any") && !types.iter().any(|t| type_matches(t, inst)) {
@@ -585,18 +591,71 @@ impl<'a> Walker<'a> {
             if errs.is_empty() {
                 return;
             }
-            // Fewest problems. Between equals, the earlier branch, unless a
-            // field decided: then the later one, so that an animation entry
-            // with a `wiggle` (listed last) is read as a wiggle rather than as
-            // the tween or keyframes it was mixed with.
-            let better = best.as_ref().is_none_or(|b| {
-                errs.len() < b.len() || (!keyed.is_empty() && errs.len() == b.len())
-            });
-            if better {
+            // Fewest problems; between equals, the earlier branch.
+            if best.as_ref().is_none_or(|b| errs.len() < b.len()) {
                 best = Some(errs);
             }
         }
         out.extend(best.unwrap_or_default());
+    }
+
+    /// Rewrites the way out of an unknown field of `inst` that another
+    /// branch of the union knows: it belongs there (`to` belongs to a
+    /// tween), so no spelling hint toward a field of `chosen`.
+    fn name_foreign_fields(
+        &self,
+        branches: &'a [Value],
+        chosen: &'a Value,
+        inst: &Value,
+        path: &str,
+        errs: &mut [Diagnostic],
+    ) {
+        let Some(map) = inst.as_object() else {
+            return;
+        };
+        for key in map.keys() {
+            let ptr = child_pointer(path, key);
+            let Some(owner) = branches.iter().find(|b| {
+                !std::ptr::eq(*b, chosen) && self.properties(b).is_some_and(|p| p.contains_key(key))
+            }) else {
+                continue;
+            };
+            let (Some(owner), Some(this)) = (self.branch_word(owner), self.branch_word(chosen))
+            else {
+                continue;
+            };
+            for d in errs
+                .iter_mut()
+                .filter(|d| d.code == "unknown_field" && d.path == ptr)
+            {
+                d.next = vec![format!(
+                    "Remove \"{key}\"; it belongs to {owner}, not {this}."
+                )];
+            }
+        }
+    }
+
+    /// "a tween", "a keyframe animation": a branch's definition name in
+    /// words, from `Tween` or `KeyframeAnim`.
+    fn branch_word(&self, branch: &'a Value) -> Option<String> {
+        let (name, _) = self.deref(branch.get("$ref")?.as_str()?)?;
+        let (stem, tail) = match name.strip_suffix("Anim") {
+            Some(stem) => (stem, " animation"),
+            None => (name, ""),
+        };
+        let mut words = String::new();
+        for (i, c) in stem.chars().enumerate() {
+            if c.is_uppercase() && i > 0 {
+                words.push(' ');
+            }
+            words.extend(c.to_lowercase());
+        }
+        let article = if words.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            "an"
+        } else {
+            "a"
+        };
+        Some(format!("{article} {words}{tail}"))
     }
 
     /// A branch with all `$ref`s followed.
@@ -618,8 +677,8 @@ impl<'a> Walker<'a> {
 
     /// For an object, the object branches that require a field the object
     /// has and no other branch knows: such a field says which branch is
-    /// meant (`wiggle` for a wiggle animation, `keyframes` for keyframes).
-    /// Empty when no field decides.
+    /// meant (`wiggle` for a wiggle animation, `keyframes` for keyframes),
+    /// in schema order. Empty when no field decides.
     fn keyed_branches(&self, branches: &'a [Value], inst: &Value) -> Vec<&'a Value> {
         let Some(map) = inst.as_object() else {
             return Vec::new();

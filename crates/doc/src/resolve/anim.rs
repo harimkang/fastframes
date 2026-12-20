@@ -803,6 +803,18 @@ impl Lowering<'_> {
         let id = &self.entry.id;
         let name = prop_name(w.prop);
         if !w.prop.is_color() && !keyed && static_value(&self.target, w.prop).is_none() {
+            if w.prop == Prop::TransformScale {
+                self.fail(
+                    diags,
+                    "invalid_anim_prop",
+                    format!("{at}/prop"),
+                    format!(
+                        "animation of \"{id}\": `transform.scale` wiggles a uniform scale, but the node's scale differs between x and y"
+                    ),
+                    "Wiggle `transform.scale.x` and `transform.scale.y` instead, or make the scale uniform.",
+                );
+                return None;
+            }
             self.fail(
                 diags,
                 "invalid_anim_prop",
