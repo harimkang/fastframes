@@ -3,9 +3,13 @@
 use serde_json::Value;
 
 use crate::diag::Diagnostic;
+use crate::model::AnimRepeat;
 use crate::model::{Anim, AnimAt, KeyframeAnim, Prop, Tween};
-use crate::scene::{AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, STextProps};
-use crate::syntax::{parse_color, parse_easing};
+use crate::scene::{
+    AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, SStroke, STextProps, EFFECT_LIMIT,
+    REPEAT_FOREVER,
+};
+use crate::syntax::{is_wiggle_freq, parse_color, parse_easing, MAX_WIGGLE_FREQ};
 use crate::time::{parse_local_at, Fps, LocalAt, Ticks};
 
 use super::flatten::Entry;
@@ -33,6 +37,7 @@ pub(crate) fn kind_name(kind: &SKind) -> &'static str {
         SKind::Video(_) => "video",
         SKind::Audio(_) => "audio",
         SKind::Group { .. } => "group",
+        SKind::Repeat(_) => "repeat",
         SKind::External { .. } => "external",
     }
 }
@@ -55,6 +60,23 @@ fn text_props(kind: &SKind) -> Option<&STextProps> {
         SKind::Captions(c) => Some(&c.props),
         _ => None,
     }
+}
+
+/// The node's stroke, on shapes and text.
+fn stroke_of(kind: &SKind) -> Option<&SStroke> {
+    match kind {
+        SKind::Rect { stroke, .. } | SKind::Ellipse { stroke, .. } | SKind::Path { stroke, .. } => {
+            stroke.as_ref()
+        }
+        _ => text_props(kind).and_then(|p| p.stroke.as_ref()),
+    }
+}
+
+fn is_shape(kind: &SKind) -> bool {
+    matches!(
+        kind,
+        SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. }
+    )
 }
 
 fn has_shadow(kind: &SKind) -> bool {
@@ -142,6 +164,36 @@ fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
                 Err(not_for("the node has no `backdrop`"))
             }
         }
+        Prop::StrokeWidth | Prop::StrokeColor => match stroke_of(kind) {
+            Some(_) => Ok(()),
+            None => Err(not_for("the node has no `stroke`")),
+        },
+        Prop::StrokeDashOffset
+        | Prop::StrokeTrimStart
+        | Prop::StrokeTrimEnd
+        | Prop::StrokeTrimOffset => {
+            if !is_shape(kind) {
+                Err(not_for(
+                    "dash and trim are only for rect, ellipse and path strokes",
+                ))
+            } else if stroke_of(kind).is_none() {
+                Err(not_for("the node has no `stroke`"))
+            } else {
+                Ok(())
+            }
+        }
+        Prop::MotionProgress => match common.motion {
+            Some(_) => Ok(()),
+            None => Err(not_for("the node has no `motion`")),
+        },
+        Prop::OffsetX
+        | Prop::OffsetY
+        | Prop::OffsetRotate
+        | Prop::OffsetScale
+        | Prop::OffsetOpacity => match kind {
+            SKind::Repeat(_) => Ok(()),
+            _ => Err(not_for("only repeat nodes have an `offset`")),
+        },
         Prop::Effect(i, field) => match common.effects.get(i as usize) {
             None => Err(not_for(&format!(
                 "the node has {} effect(s), so there is no effect {i}",
@@ -169,7 +221,19 @@ fn prop_range(target: &Target<'_>, prop: Prop) -> Option<(f32, f32)> {
             common.effects.get(i as usize)?.range(field)
         }
         (_, Prop::BackdropBlur) => Some((0.0, 250.0)),
+        (
+            _,
+            Prop::StrokeTrimStart
+            | Prop::StrokeTrimEnd
+            | Prop::StrokeTrimOffset
+            | Prop::MotionProgress,
+        ) => Some((0.0, 1.0)),
         (_, Prop::BackdropBrightness | Prop::BackdropSaturate) => Some((0.0, 10.0)),
+        (_, Prop::OffsetOpacity) => Some((0.0, 1.0)),
+        (_, Prop::OffsetScale) => Some((0.0, EFFECT_LIMIT)),
+        (_, Prop::OffsetX | Prop::OffsetY | Prop::OffsetRotate) => {
+            Some((-EFFECT_LIMIT, EFFECT_LIMIT))
+        }
         _ => None,
     }
 }
@@ -252,6 +316,21 @@ fn static_value(target: &Target<'_>, prop: Prop) -> Option<AnimValue> {
         Prop::BackdropBlur => common.backdrop.and_then(|b| num(b.blur)),
         Prop::BackdropBrightness => common.backdrop.and_then(|b| num(b.brightness)),
         Prop::BackdropSaturate => common.backdrop.and_then(|b| num(b.saturate)),
+        Prop::StrokeWidth => stroke_of(kind).and_then(|s| num(s.width)),
+        Prop::StrokeColor => stroke_of(kind).map(|s| AnimValue::Color(s.color)),
+        Prop::StrokeDashOffset => stroke_of(kind).and_then(|s| num(s.dash_offset)),
+        Prop::StrokeTrimStart => stroke_of(kind).and_then(|s| num(s.trim[0])),
+        Prop::StrokeTrimEnd => stroke_of(kind).and_then(|s| num(s.trim[1])),
+        Prop::StrokeTrimOffset => stroke_of(kind).and_then(|s| num(s.trim[2])),
+        Prop::MotionProgress => common.motion.as_ref().and_then(|m| num(m.progress)),
+        Prop::OffsetX
+        | Prop::OffsetY
+        | Prop::OffsetRotate
+        | Prop::OffsetScale
+        | Prop::OffsetOpacity => match kind {
+            SKind::Repeat(r) => num(r.offset[prop.offset_index()?]),
+            _ => None,
+        },
         Prop::Effect(i, field) => common.effects.get(i as usize)?.value(field),
     }
 }
@@ -291,12 +370,29 @@ fn anim_value(prop: Prop, v: &Value, range: Option<(f32, f32)>) -> Result<AnimVa
     if let Some((lo, hi)) = range {
         if !(f64::from(lo)..=f64::from(hi)).contains(&n) {
             return Err(ValueError::Range(format!(
-                "`{}` must be within {lo}..={hi}, got {n}",
-                prop.name()
+                "`{}` must be within {}..={}, got {}",
+                prop.name(),
+                super::compact(f64::from(lo)),
+                super::compact(f64::from(hi)),
+                super::compact(n)
             )));
         }
     }
     Ok(AnimValue::Number(n as f32))
+}
+
+/// The largest finite `repeat` of an animation.
+const MAX_ANIM_REPEAT: u32 = 10_000;
+
+/// Turns the frequency a wiggle easing was parsed with into its number of
+/// cycles over the segment it shapes (the one ending at its key).
+fn scale_wiggles(keys: &mut [SKey]) {
+    for i in 1..keys.len() {
+        let seconds = (keys[i].t - keys[i - 1].t).seconds();
+        if let Easing::Wiggle { cycles, .. } = &mut keys[i].ease {
+            *cycles = (f64::from(*cycles) * seconds) as f32;
+        }
+    }
 }
 
 pub(crate) struct Lowering<'a> {
@@ -411,6 +507,20 @@ impl Lowering<'_> {
     ) -> Option<Easing> {
         match e {
             None => Some(Easing::Linear),
+            Some(crate::model::Ease::Wiggle(w)) if !is_wiggle_freq(w.freq) => {
+                self.fail(
+                    diags,
+                    "invalid_value",
+                    format!("{field}/freq"),
+                    format!(
+                        "animation of \"{}\": wiggle `freq` must be above 0 and at most {MAX_WIGGLE_FREQ} wiggles per second, got {}",
+                        self.entry.id,
+                        super::compact(w.freq)
+                    ),
+                    "Use a frequency above 0 and up to 60, e.g. 4.",
+                );
+                None
+            }
             Some(e) => match parse_easing(e) {
                 Ok(e) => Some(e),
                 Err(why) => {
@@ -523,21 +633,74 @@ impl Lowering<'_> {
             );
             return None;
         };
+        let mut keys = vec![
+            SKey {
+                t: t0,
+                value: from,
+                ease: Easing::Linear,
+            },
+            SKey {
+                t: t1,
+                value: to,
+                ease,
+            },
+        ];
+        scale_wiggles(&mut keys);
+        let repeat = self.repeat(&t.repeat, at, &keys, diags).ok()?;
         Some(SAnim {
             prop: t.prop,
-            keys: vec![
-                SKey {
-                    t: t0,
-                    value: from,
-                    ease: Easing::Linear,
-                },
-                SKey {
-                    t: t1,
-                    value: to,
-                    ease,
-                },
-            ],
+            keys,
+            repeat,
+            yoyo: t.yoyo.unwrap_or(false),
         })
+    }
+
+    /// The lowered `repeat` of an animation with `keys`: `None` without one,
+    /// [`REPEAT_FOREVER`] for `"forever"`. Repeating needs keys that span
+    /// some time (`invalid_repeat`).
+    fn repeat(
+        &self,
+        r: &Option<AnimRepeat>,
+        at: &str,
+        keys: &[SKey],
+        diags: &mut Vec<Diagnostic>,
+    ) -> Result<Option<u32>, ()> {
+        let n = match r {
+            None => return Ok(None),
+            Some(AnimRepeat::Forever(_)) => REPEAT_FOREVER,
+            Some(AnimRepeat::Times(n)) if *n > MAX_ANIM_REPEAT => {
+                self.fail(
+                    diags,
+                    "invalid_value",
+                    format!("{at}/repeat"),
+                    format!(
+                        "animation of \"{}\": `repeat` must be within 0..={MAX_ANIM_REPEAT} or \"forever\", got {n}",
+                        self.entry.id
+                    ),
+                    "Use a smaller count, or \"forever\" to repeat until the node ends.",
+                );
+                return Err(());
+            }
+            Some(AnimRepeat::Times(n)) => *n,
+        };
+        let span = match (keys.first(), keys.last()) {
+            (Some(a), Some(b)) => b.t - a.t,
+            _ => Ticks(0),
+        };
+        if span.0 <= 0 {
+            self.fail(
+                diags,
+                "invalid_repeat",
+                format!("{at}/repeat"),
+                format!(
+                    "animation of \"{}\" repeats, but its keys span no time, so there is nothing to play again",
+                    self.entry.id
+                ),
+                "Give the keyframes different times, or remove `repeat`.",
+            );
+            return Err(());
+        }
+        Ok(Some(n))
     }
 
     /// Resolves a local `at` to ticks from the node start; `None` when it
@@ -615,9 +778,16 @@ impl Lowering<'_> {
                 ok = false;
             }
         }
-        ok.then_some(SAnim {
+        if !ok {
+            return None;
+        }
+        scale_wiggles(&mut keys);
+        let repeat = self.repeat(&kf.repeat, at, &keys, diags).ok()?;
+        Some(SAnim {
             prop: kf.prop,
             keys,
+            repeat,
+            yoyo: kf.yoyo.unwrap_or(false),
         })
     }
 }

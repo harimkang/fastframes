@@ -872,3 +872,98 @@ fn golden_text_emoji_cbdt() {
     let (r, _) = emoji_renderer(&json, emoji);
     assert_golden("text-emoji-cbdt", &render(&r, 0));
 }
+
+// --- interactions with strokes, repeats and masks ------------------------------
+
+#[test]
+fn mitered_stroke_on_rich_text_is_not_cut_off() {
+    let text = |join: &str| {
+        text_doc(
+            30,
+            "#000000",
+            &[&format!(
+                r##"{{"type": "text", "id": "t", "dur": 1, "font": "bold", "size": 90,
+                    "box": {{"x": 40, "y": 150, "w": 220}},
+                    "stroke": {{"color": "#ffffff", "width": 24, "join": "{join}"}},
+                    "spans": [{{"text": "<>", "fill": "#ff0000"}},
+                              {{"text": "^7", "fill": "#0000ff", "underline": true}}]}}"##
+            )],
+        )
+    };
+    // The extent of the white stroke (the fills have no green): [x0, y0, x1, y1].
+    let extent = |img: &Image| {
+        let mut e = [u32::MAX, u32::MAX, 0, 0];
+        for y in 0..img.height {
+            for x in 0..img.width {
+                if px(img, x, y)[1] > 128 {
+                    e = [e[0].min(x), e[1].min(y), e[2].max(x), e[3].max(y)];
+                }
+            }
+        }
+        e
+    };
+    let (miter, round) = (text("miter"), text("round"));
+    let mimg = render_text(&miter, 0);
+    let (m, r) = (extent(&mimg), extent(&render_text(&round, 0)));
+    let further =
+        (m[0] + 4 <= r[0]) || (m[1] + 4 <= r[1]) || (m[2] >= r[2] + 4) || (m[3] >= r[3] + 4);
+    assert!(further, "miter {m:?} vs round {r:?}");
+    // Both span fills and the underline still draw.
+    let red = count(&mimg, |_, _, p| p[0] > 200 && p[1] < 60 && p[2] < 60);
+    let blue = count(&mimg, |_, _, p| p[2] > 200 && p[0] < 60 && p[1] < 60);
+    assert!(red > 100 && blue > 100, "red {red}, blue {blue}");
+    let b = text_renderer(&miter)
+        .0
+        .layout_at(0)
+        .into_iter()
+        .find(|b| b.id == "t")
+        .unwrap()
+        .bounds;
+    assert!(
+        b[0] <= m[0] as f32 && b[1] <= m[1] as f32 && b[2] > m[2] as f32 && b[3] > m[3] as f32,
+        "bounds {b:?}, stroke {m:?}"
+    );
+}
+
+#[test]
+fn rich_text_inside_a_masked_repeat_draws_every_copy() {
+    let json = |mask: bool| {
+        let mask = if mask {
+            r##", "mask": {"type": "alpha", "nodes": [
+                {"type": "rect", "id": "left", "dur": 1, "box": {"x": 0, "y": 0, "w": 35, "h": 60},
+                 "fill": "#ffffff"}]}"##
+        } else {
+            ""
+        };
+        text_doc(
+            30,
+            "#000000",
+            &[&format!(
+                r##"{{"type": "repeat", "id": "row", "dur": 1, "count": 3, "offset": {{"x": 90}},
+                    "children": [{{"type": "text", "id": "t", "dur": 1, "font": "bold", "size": 18,
+                        "box": {{"x": 0, "y": 0, "w": 85}}{mask},
+                        "spans": [{{"text": "MM", "fill": "#ff0000"}},
+                                  {{"text": "MM", "fill": "#00ff00", "underline": true}}]}}]}}"##
+            )],
+        )
+    };
+    let plain = render_text(&json(false), 0);
+    let masked = render_text(&json(true), 0);
+    for i in 0..3u32 {
+        let x = i * 90;
+        // Without the mask each copy draws on both sides of x + 35 ...
+        assert!(lit(&plain, x, x + 35, 0, 60) > 50, "copy {i} left");
+        assert!(lit(&plain, x + 37, x + 85, 0, 60) > 50, "copy {i} right");
+        // ... and with it only on the left, in its span fills.
+        assert!(lit(&masked, x, x + 35, 0, 60) > 50, "masked copy {i} left");
+        assert_eq!(
+            lit(&masked, x + 36, x + 85, 0, 60),
+            0,
+            "masked copy {i} right"
+        );
+        let red = count(&masked, |px, _, p| {
+            (x..x + 35).contains(&px) && p[0] > 200 && p[1] < 60
+        });
+        assert!(red > 20, "copy {i} red {red}");
+    }
+}

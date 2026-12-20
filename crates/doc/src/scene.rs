@@ -5,13 +5,16 @@
 //! into groups, defaults are filled in, and animations are lowered to keyframe
 //! lists. Nothing in a [`Scene`] needs the original document.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
 use crate::model::{
-    Align, BackgroundMode, Blend, BreakMode, Direction, Fit, InputDecl, Overflow, Prop,
-    StaggerUnit, TextDirection, TextTransform, TransitionKind, VAlign,
+    Align, BackgroundMode, Blend, BreakMode, Direction, Fit, InputDecl, MaskKind, Overflow, Prop,
+    StaggerUnit, StrokeCap, StrokeJoin, TextDirection, TextTransform, TransitionKind, VAlign,
 };
 use crate::prop::EffectField;
 use crate::time::{Fps, Ticks};
@@ -80,7 +83,46 @@ pub struct SCommon {
     pub blend: Blend,
     /// Only on shapes.
     pub backdrop: Option<SBackdrop>,
+    pub mask: Option<SMask>,
+    pub motion: Option<SMotion>,
 }
+
+/// A resolved mask. The nodes are drawn in the masked node's box space and
+/// carry absolute times like any other node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SMask {
+    pub kind: MaskKind,
+    pub invert: bool,
+    pub nodes: Vec<SNode>,
+}
+
+/// Motion along a path in parent space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SMotion {
+    /// SVG path data, syntax-checked.
+    pub path: String,
+    pub rotate: bool,
+    /// Fraction of the path length, `0..=1`.
+    pub progress: f32,
+    /// Where the renderer keeps the measured path.
+    pub measured: Derived,
+}
+
+impl SNode {
+    /// The nodes this node holds: a group's children, then its mask's nodes.
+    pub fn sub_nodes(&self) -> impl Iterator<Item = &SNode> {
+        let children: &[SNode] = match &self.kind {
+            SKind::Group { children, .. } => children,
+            SKind::Repeat(r) => &r.children,
+            _ => &[],
+        };
+        let mask: &[SNode] = self.common.mask.as_ref().map_or(&[], |m| &m.nodes);
+        children.iter().chain(mask)
+    }
+}
+
+/// The largest size of an effect offset (`dx`, `dy`) or angle (`deg`).
+pub const EFFECT_LIMIT: f32 = 1.0e6;
 
 /// A filter effect with its static values. Lengths are node-local pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,10 +177,15 @@ impl SEffect {
         }
     }
 
-    /// The allowed range of a numeric field; `None` when any finite value is
-    /// allowed or the effect has no such numeric field.
+    /// The allowed range of a numeric field; `None` when the effect has no
+    /// such numeric field. Offsets and angles may be any number up to
+    /// [`EFFECT_LIMIT`] in size.
     pub fn range(&self, field: EffectField) -> Option<(f32, f32)> {
         match (self, field) {
+            (SEffect::HueRotate(_), EffectField::Deg)
+            | (SEffect::DropShadow(_), EffectField::Dx | EffectField::Dy) => {
+                Some((-EFFECT_LIMIT, EFFECT_LIMIT))
+            }
             (SEffect::Blur(_), EffectField::Radius) => Some((0.0, 250.0)),
             (SEffect::DropShadow(_), EffectField::Blur) => Some((0.0, 250.0)),
             (
@@ -260,10 +307,46 @@ pub struct SStop {
     pub color: Rgba,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A stroke with defaults filled in. `dash` is empty for a solid stroke;
+/// `trim` is `[start, end, offset]`, `[0, 1, 0]` when the stroke is whole.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SStroke {
     pub color: Rgba,
     pub width: f32,
+    pub cap: StrokeCap,
+    pub join: StrokeJoin,
+    pub dash: Vec<f32>,
+    pub dash_offset: f32,
+    pub trim: [f32; 3],
+    /// Where the renderer keeps the measured outline of a `path` node.
+    pub measured: Derived,
+}
+
+/// A slot for something a renderer derives from a scene value, such as a
+/// measured path: computed once on first use and shared by every clone, so
+/// all frames and workers reuse it. It is not part of the value: it compares
+/// equal to every other slot and prints the same.
+#[derive(Clone, Default)]
+pub struct Derived(Arc<OnceLock<Box<dyn Any + Send + Sync>>>);
+
+impl Derived {
+    /// The value in the slot, computing it with `init` if it is empty; `None`
+    /// if the slot already holds a value of another type.
+    pub fn get_or_init<T: Any + Send + Sync>(&self, init: impl FnOnce() -> T) -> Option<&T> {
+        self.0.get_or_init(|| Box::new(init())).downcast_ref()
+    }
+}
+
+impl fmt::Debug for Derived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Derived")
+    }
+}
+
+impl PartialEq for Derived {
+    fn eq(&self, _: &Derived) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -321,6 +404,12 @@ pub enum Easing {
         damping: f32,
         mass: f32,
     },
+    /// Gradient noise around 0.5: `cycles` is the wiggle frequency times
+    /// the segment's length in seconds.
+    Wiggle {
+        cycles: f32,
+        seed: u32,
+    },
 }
 
 /// One key of an animation.
@@ -344,7 +433,15 @@ pub struct SKey {
 pub struct SAnim {
     pub prop: Prop,
     pub keys: Vec<SKey>,
+    /// Extra plays after the first; [`REPEAT_FOREVER`] for `"forever"`,
+    /// `None` without `repeat`. Each play spans the first to the last key.
+    pub repeat: Option<u32>,
+    /// Odd-numbered plays run backwards.
+    pub yoyo: bool,
 }
+
+/// [`SAnim::repeat`] of an animation that repeats until its node ends.
+pub const REPEAT_FOREVER: u32 = u32::MAX;
 
 // --- Node kinds --------------------------------------------------------------
 
@@ -382,11 +479,24 @@ pub enum SKind {
         /// `<name>@<revision>` when the group is an expanded component instance.
         component: Option<String>,
     },
+    Repeat(SRepeat),
     External {
         provider: String,
         /// `null` when the document gives none.
         params: Value,
     },
+}
+
+/// A repeater: its children drawn `count` times.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SRepeat {
+    /// `1..=1000`.
+    pub count: u32,
+    /// The static step between copies: `[x, y, rotate, scale, opacity]`.
+    pub offset: [f32; 5],
+    /// How much later each copy's children run than the copy before.
+    pub delay: Ticks,
+    pub children: Vec<SNode>,
 }
 
 /// Text styling shared by `text` and `captions`.

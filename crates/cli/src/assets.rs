@@ -36,13 +36,10 @@ impl DiskAssets {
         let mut srcs = BTreeSet::new();
         let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
         while let Some(n) = stack.pop() {
-            match &n.kind {
-                SKind::Image { src, .. } => {
-                    srcs.insert(src.clone());
-                }
-                SKind::Group { children, .. } => stack.extend(children),
-                _ => {}
+            if let SKind::Image { src, .. } = &n.kind {
+                srcs.insert(src.clone());
             }
+            stack.extend(n.sub_nodes());
         }
         for src in srcs {
             if self.images.contains_key(&src) || self.svgs.contains_key(&src) {

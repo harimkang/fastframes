@@ -173,7 +173,7 @@ impl Cx<'_> {
             if !b.visible || !intersects(b.bounds, content) {
                 continue;
             }
-            let Some(&j) = self.by_id.get(b.id.as_str()) else {
+            let Some(&j) = self.by_id.get(super::base_id(&b.id)) else {
                 continue;
             };
             let info = &self.infos[j];
@@ -182,7 +182,7 @@ impl Cx<'_> {
             }
             match &info.node.kind {
                 // Containers draw nothing themselves.
-                SKind::Group { .. } | SKind::Audio(_) => {}
+                SKind::Group { .. } | SKind::Repeat(_) | SKind::Audio(_) => {}
                 SKind::Text(_) | SKind::Captions(_) => {
                     if let Some(color) = self.text_layer(b, info, content)? {
                         return Ok(color);

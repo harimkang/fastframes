@@ -30,12 +30,28 @@ pub fn parse_color(s: &str) -> Result<Rgba, String> {
 // SVG path data
 // ---------------------------------------------------------------------------
 
+/// The most segments (commands and their implicit repetitions) one path
+/// may have, so measuring and drawing it stays bounded.
+pub const MAX_PATH_SEGMENTS: usize = 10_000;
+
 /// Checks SVG path-data syntax: known commands, the right number of numeric
-/// arguments (with implicit repetition), arc flags, and a leading moveto.
+/// arguments (with implicit repetition), arc flags, and a leading moveto,
+/// and that there are at most [`MAX_PATH_SEGMENTS`] segments.
 pub fn validate_path_data(d: &str) -> Result<(), String> {
     let b = d.as_bytes();
     let mut i = 0;
     let mut first = true;
+    let mut segments = 0usize;
+    let mut count = || {
+        segments += 1;
+        if segments > MAX_PATH_SEGMENTS {
+            Err(format!(
+                "path data has more than {MAX_PATH_SEGMENTS} segments; simplify the path"
+            ))
+        } else {
+            Ok(())
+        }
+    };
     loop {
         skip_ws(b, &mut i);
         if i >= b.len() {
@@ -68,6 +84,7 @@ pub fn validate_path_data(d: &str) -> Result<(), String> {
         first = false;
         i += 1;
         if arity == 0 {
+            count()?;
             skip_ws(b, &mut i);
             if i < b.len() && starts_number(b[i]) {
                 return Err(format!("numbers after `{}` at position {i}", c as char));
@@ -76,6 +93,7 @@ pub fn validate_path_data(d: &str) -> Result<(), String> {
         }
         let is_arc = c.eq_ignore_ascii_case(&b'A');
         loop {
+            count()?;
             for arg in 0..arity {
                 skip_ws(b, &mut i);
                 if arg > 0 {
@@ -189,12 +207,35 @@ const DEFAULT_STIFFNESS: f64 = 170.0;
 const DEFAULT_DAMPING: f64 = 26.0;
 const DEFAULT_MASS: f64 = 1.0;
 const MAX_STEPS: u32 = 10_000;
+/// The highest wiggle frequency, in wiggles per second.
+pub const MAX_WIGGLE_FREQ: f64 = 60.0;
 
-/// Parses an easing name or spring object.
+/// Whether `freq` is a valid wiggle frequency: above 0 and at most
+/// [`MAX_WIGGLE_FREQ`].
+pub fn is_wiggle_freq(freq: f64) -> bool {
+    freq.is_finite() && freq > 0.0 && freq <= MAX_WIGGLE_FREQ
+}
+
+/// Parses an easing name, spring or wiggle object. A wiggle comes back with
+/// `cycles` set to its frequency; the caller multiplies it by the length of
+/// the segment in seconds.
 pub fn parse_easing(e: &Ease) -> Result<Easing, String> {
     match e {
         Ease::Name(name) => parse_ease_name(name),
         Ease::Spring(s) => spring(s.stiffness, s.damping, s.mass),
+        Ease::Wiggle(w) => {
+            if is_wiggle_freq(w.freq) {
+                Ok(Easing::Wiggle {
+                    cycles: w.freq as f32,
+                    seed: w.seed,
+                })
+            } else {
+                Err(format!(
+                    "wiggle `freq` must be above 0 and at most {MAX_WIGGLE_FREQ}, got {}",
+                    w.freq
+                ))
+            }
+        }
     }
 }
 

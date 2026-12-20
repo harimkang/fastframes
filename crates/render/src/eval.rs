@@ -2,7 +2,7 @@
 
 use fastframes_doc::{
     AnimValue, EffectField, Prop, Rgba, SAnim, SBackdrop, SClip, SCommon, SEffect, SFill, SKind,
-    SNode, SShadow, Ticks,
+    SNode, SShadow, SStroke, Ticks, EFFECT_LIMIT, REPEAT_FOREVER,
 };
 
 use crate::ease::ease;
@@ -25,10 +25,46 @@ pub fn value_at(anims: &[SAnim], prop: Prop, local: Ticks, static_value: AnimVal
         }
     }
     match (current, first) {
-        (Some(a), _) => sample(a, local),
+        (Some(a), _) => sample_repeating(a, local),
         (None, Some(a)) => a.keys[0].value,
         (None, None) => static_value,
     }
+}
+
+/// Samples an animation that has started, playing it again as its `repeat`
+/// says. Each play spans the first to the last key; with `yoyo` every
+/// odd-numbered play runs backwards. After the last play the value holds
+/// where that play ended.
+fn sample_repeating(a: &SAnim, local: Ticks) -> AnimValue {
+    let Some(repeat) = a.repeat else {
+        return sample(a, local);
+    };
+    let (first, last) = (a.keys[0].t, a.keys[a.keys.len() - 1].t);
+    let span = last.0 - first.0;
+    if span <= 0 {
+        return sample(a, local);
+    }
+    let plays = if repeat == REPEAT_FOREVER {
+        i64::MAX
+    } else {
+        i64::from(repeat) + 1
+    };
+    let rel = local.0.saturating_sub(first.0).max(0);
+    let (play, within) = (rel / span, rel % span);
+    let backward = |k: i64| a.yoyo && k % 2 == 1;
+    if play >= plays {
+        return if backward(plays - 1) {
+            a.keys[0].value
+        } else {
+            a.keys[a.keys.len() - 1].value
+        };
+    }
+    let t = if backward(play) {
+        last.0 - within
+    } else {
+        first.0 + within
+    };
+    sample(a, Ticks(t))
 }
 
 /// Samples one animation that has started; past its last key it holds.
@@ -136,6 +172,12 @@ pub(crate) struct NodeState {
     /// The node's effects with animations applied and clamped to range.
     pub effects: Vec<SEffect>,
     pub backdrop: Option<SBackdrop>,
+    /// The stroke of a shape or text node with animations applied.
+    pub stroke: Option<SStroke>,
+    /// A repeat's step between copies, `[x, y, rotate, scale, opacity]`,
+    /// with animations applied and clamped to range; the identity step for
+    /// every other node.
+    pub offset: [f32; 5],
 }
 
 impl NodeState {
@@ -240,9 +282,25 @@ pub(crate) fn node_state(
         _ => (None, 0.0, None),
     };
 
+    let mut x = num(Prop::BoxX, c.boxx.x);
+    let mut y = num(Prop::BoxY, c.boxx.y);
+    let mut rotate = num(Prop::TransformRotate, c.transform.rotate);
+    let origin = c.transform.origin;
+    if let Some(m) = &c.motion {
+        let progress = num(Prop::MotionProgress, m.progress).clamp(0.0, 1.0);
+        if let Some((p, angle)) = crate::motion::motion_point(m, progress) {
+            // The origin point lands on the path: box.x/y give way to it.
+            x = p[0] - origin[0] * w;
+            y = p[1] - origin[1] * h;
+            if m.rotate {
+                rotate += angle;
+            }
+        }
+    }
+
     NodeState {
-        x: num(Prop::BoxX, c.boxx.x),
-        y: num(Prop::BoxY, c.boxx.y),
+        x,
+        y,
         w,
         h,
         auto_h,
@@ -251,8 +309,8 @@ pub(crate) fn node_state(
             num(Prop::TransformTranslateY, c.transform.translate[1]),
         ],
         scale,
-        rotate: num(Prop::TransformRotate, c.transform.rotate),
-        origin: c.transform.origin,
+        rotate,
+        origin,
         opacity: num(Prop::Opacity, c.opacity).clamp(0.0, 1.0),
         clip,
         fill,
@@ -260,7 +318,78 @@ pub(crate) fn node_state(
         shadow,
         effects: effects_at(anims, local, &c.effects),
         backdrop: c.backdrop.map(|b| backdrop_at(anims, local, b)),
+        stroke: stroke_of(&node.kind).map(|st| stroke_at(anims, local, st)),
+        offset: match &node.kind {
+            SKind::Repeat(r) => offset_at(anims, local, r.offset),
+            _ => [0.0, 0.0, 0.0, 1.0, 1.0],
+        },
     }
+}
+
+/// A repeat's offset at `local`: scale and opacity are clamped to their
+/// ranges, positions and angles to [`EFFECT_LIMIT`].
+fn offset_at(anims: &[SAnim], local: Ticks, offset: [f32; 5]) -> [f32; 5] {
+    let props = [
+        Prop::OffsetX,
+        Prop::OffsetY,
+        Prop::OffsetRotate,
+        Prop::OffsetScale,
+        Prop::OffsetOpacity,
+    ];
+    let ranges = [
+        (-EFFECT_LIMIT, EFFECT_LIMIT),
+        (-EFFECT_LIMIT, EFFECT_LIMIT),
+        (-EFFECT_LIMIT, EFFECT_LIMIT),
+        (0.0, EFFECT_LIMIT),
+        (0.0, 1.0),
+    ];
+    let mut out = offset;
+    for k in 0..5 {
+        let v = number(
+            value_at(anims, props[k], local, AnimValue::Number(offset[k])),
+            offset[k],
+        );
+        out[k] = ranged(v, Some(ranges[k]));
+    }
+    out
+}
+
+fn stroke_of(kind: &SKind) -> Option<&SStroke> {
+    match kind {
+        SKind::Rect { stroke, .. } | SKind::Ellipse { stroke, .. } | SKind::Path { stroke, .. } => {
+            stroke.as_ref()
+        }
+        SKind::Text(t) => t.props.stroke.as_ref(),
+        SKind::Captions(c) => c.props.stroke.as_ref(),
+        _ => None,
+    }
+}
+
+/// The stroke at `local`; trims are clamped to `0..=1` and the width to
+/// zero or more.
+fn stroke_at(anims: &[SAnim], local: Ticks, st: &SStroke) -> SStroke {
+    let mut out = st.clone();
+    if anims.is_empty() {
+        return out;
+    }
+    let num = |prop: Prop, v: f32| number(value_at(anims, prop, local, AnimValue::Number(v)), v);
+    out.width = num(Prop::StrokeWidth, st.width).max(0.0);
+    out.color = color(
+        value_at(anims, Prop::StrokeColor, local, AnimValue::Color(st.color)),
+        st.color,
+    );
+    out.dash_offset = num(Prop::StrokeDashOffset, st.dash_offset);
+    for (k, prop) in [
+        Prop::StrokeTrimStart,
+        Prop::StrokeTrimEnd,
+        Prop::StrokeTrimOffset,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        out.trim[k] = num(prop, st.trim[k]).clamp(0.0, 1.0);
+    }
+    out
 }
 
 /// A number animated within `range`: easing overshoot is clamped.

@@ -85,12 +85,24 @@ pub enum Prop {
     BackdropBlur,
     BackdropBrightness,
     BackdropSaturate,
+    StrokeWidth,
+    StrokeColor,
+    StrokeDashOffset,
+    StrokeTrimStart,
+    StrokeTrimEnd,
+    StrokeTrimOffset,
+    MotionProgress,
+    OffsetX,
+    OffsetY,
+    OffsetRotate,
+    OffsetScale,
+    OffsetOpacity,
     /// Field of the effect at an index below [`MAX_EFFECTS`].
     Effect(u8, EffectField),
 }
 
 /// Every property without an index, with its name, in documentation order.
-const NAMED: [(Prop, &str); 26] = [
+const NAMED: [(Prop, &str); 38] = [
     (Prop::Opacity, "opacity"),
     (Prop::BoxX, "box.x"),
     (Prop::BoxY, "box.y"),
@@ -117,6 +129,18 @@ const NAMED: [(Prop, &str); 26] = [
     (Prop::BackdropBlur, "backdrop.blur"),
     (Prop::BackdropBrightness, "backdrop.brightness"),
     (Prop::BackdropSaturate, "backdrop.saturate"),
+    (Prop::StrokeWidth, "stroke.width"),
+    (Prop::StrokeColor, "stroke.color"),
+    (Prop::StrokeDashOffset, "stroke.dash_offset"),
+    (Prop::StrokeTrimStart, "stroke.trim.start"),
+    (Prop::StrokeTrimEnd, "stroke.trim.end"),
+    (Prop::StrokeTrimOffset, "stroke.trim.offset"),
+    (Prop::MotionProgress, "motion.progress"),
+    (Prop::OffsetX, "offset.x"),
+    (Prop::OffsetY, "offset.y"),
+    (Prop::OffsetRotate, "offset.rotate"),
+    (Prop::OffsetScale, "offset.scale"),
+    (Prop::OffsetOpacity, "offset.opacity"),
 ];
 
 impl Prop {
@@ -162,11 +186,27 @@ impl Prop {
         out
     }
 
+    /// The index of an `offset.*` property in a repeat's offset
+    /// `[x, y, rotate, scale, opacity]`.
+    pub fn offset_index(self) -> Option<usize> {
+        match self {
+            Prop::OffsetX => Some(0),
+            Prop::OffsetY => Some(1),
+            Prop::OffsetRotate => Some(2),
+            Prop::OffsetScale => Some(3),
+            Prop::OffsetOpacity => Some(4),
+            _ => None,
+        }
+    }
+
     /// Whether the property's values are colors rather than numbers.
     pub fn is_color(self) -> bool {
         matches!(
             self,
-            Prop::Fill | Prop::ShadowColor | Prop::Effect(_, EffectField::Color)
+            Prop::Fill
+                | Prop::ShadowColor
+                | Prop::StrokeColor
+                | Prop::Effect(_, EffectField::Color)
         )
     }
 }

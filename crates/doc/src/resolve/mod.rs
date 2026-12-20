@@ -50,6 +50,16 @@ const MAX_CANVAS_SIDE: u32 = 16_384;
 /// which keeps tick arithmetic far from overflow.
 pub(crate) const MAX_SECONDS: f64 = 1.0e6;
 
+/// A number as messages print it: large and tiny magnitudes in exponent
+/// form (`1e300`, `2e6`), so a message never spells out hundreds of digits.
+pub(crate) fn compact(v: f64) -> String {
+    if v.is_finite() && (v.abs() >= 1e6 || (v != 0.0 && v.abs() < 1e-4)) {
+        format!("{v:e}")
+    } else {
+        format!("{v}")
+    }
+}
+
 /// Seconds to ticks, saturating at [`MAX_SECONDS`] either way. Values beyond
 /// it are rejected where they are read; this only keeps arithmetic safe.
 pub(crate) fn ticks(seconds: f64) -> Ticks {

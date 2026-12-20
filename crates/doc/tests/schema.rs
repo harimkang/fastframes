@@ -303,6 +303,27 @@ fn unknown_field_is_reported_on_every_object() {
             json!({"type": "group", "id": "g", "dur": 1, "children": [{"type": "rect", "id": "a", "dur": 1, "extra": 1}]}),
             "/tracks/0/clips/0/children/0/extra",
         ),
+        (
+            "repeat node",
+            json!({"type": "repeat", "id": "r", "dur": 1, "count": 2, "children": [], "extra": 1}),
+            "/tracks/0/clips/0/extra",
+        ),
+        (
+            "repeat offset",
+            json!({"type": "repeat", "id": "r", "dur": 1, "count": 2, "children": [], "offset": {"x": 1, "extra": 1}}),
+            "/tracks/0/clips/0/offset/extra",
+        ),
+        (
+            "repeat child",
+            json!({"type": "repeat", "id": "r", "dur": 1, "count": 2, "children": [{"type": "rect", "id": "a", "dur": 1, "extra": 1}]}),
+            "/tracks/0/clips/0/children/0/extra",
+        ),
+        (
+            "wiggle ease",
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
+                {"prop": "opacity", "to": 1, "dur": 1, "ease": {"type": "wiggle", "freq": 2, "seed": 1, "extra": 1}}]}),
+            "/tracks/0/clips/0/animate/0/ease/extra",
+        ),
     ];
     for (name, clip, ptr) in clip_cases {
         cases.push((name, doc_with_clip(clip), ptr));
@@ -722,7 +743,84 @@ fn prop_schema_lists_every_name() {
         .pointer("/$defs/Prop/enum")
         .and_then(Value::as_array)
         .expect("Prop enum");
-    assert_eq!(names.len(), 82);
+    assert_eq!(names.len(), 94);
+    assert!(names.contains(&json!("offset.opacity")));
     assert!(names.contains(&json!("effects.7.color")));
+    assert!(names.contains(&json!("stroke.trim.offset")));
+    assert!(names.contains(&json!("motion.progress")));
     assert!(names.contains(&json!("backdrop.saturate")));
+}
+
+#[test]
+fn schema_has_masks_stroke_styling_and_motion() {
+    let doc = json!({
+        "format": "fastframes", "version": 1,
+        "canvas": {"width": 100, "height": 100, "fps": 30},
+        "tracks": [{"id": "t", "clips": [
+            {"type": "path", "id": "p", "dur": 1, "d": "M0 0 L10 0",
+             "stroke": {"color": "#fff", "width": 2, "cap": "round", "join": "bevel",
+                        "dash": [4, 2], "dash_offset": 1, "trim": {"start": 0, "end": 0.5, "offset": 0.1}},
+             "motion": {"path": "M0 0 L10 10", "rotate": true, "progress": 0.5},
+             "mask": {"type": "luminance", "invert": true, "nodes": [
+                 {"type": "rect", "id": "m", "dur": 1, "fill": "#fff"}]}}
+        ]}]
+    });
+    assert!(validate_structure(SchemaKind::Document, &doc).is_empty());
+    let authoring = fastframes_doc::authoring_schema(SchemaKind::Document);
+    assert!(authoring.pointer("/$defs/MaskSpec").is_some());
+    assert!(authoring.pointer("/$defs/Motion").is_some());
+    for (ptr, bad) in [
+        ("/tracks/0/clips/0/stroke/cap", json!("arrow")),
+        ("/tracks/0/clips/0/mask/type", json!("stencil")),
+        ("/tracks/0/clips/0/motion/speed", json!(1)),
+    ] {
+        let mut d = doc.clone();
+        let (parent, key) = ptr.rsplit_once('/').unwrap();
+        d.pointer_mut(parent).unwrap()[key] = bad;
+        assert!(
+            !validate_structure(SchemaKind::Document, &d).is_empty(),
+            "{ptr} is rejected"
+        );
+    }
+}
+
+#[test]
+fn repeats_and_loops_validate_structurally() {
+    let ok = doc_with_clip(json!({
+        "type": "repeat", "id": "r", "dur": 2, "count": 3, "delay": 0.1,
+        "offset": {"x": 10, "y": 0, "rotate": 30, "scale": 0.9, "opacity": 0.8},
+        "children": [{"type": "rect", "id": "a", "dur": 2, "animate": [
+            {"prop": "opacity", "from": 0, "to": 1, "dur": 1, "repeat": "forever", "yoyo": true},
+            {"prop": "box.x", "repeat": 2, "keyframes": [{"t": 0, "value": 0},
+                {"t": 1, "value": 5, "ease": {"type": "wiggle", "freq": 4, "seed": 4294967295u32}}]}]}],
+        "animate": [{"prop": "offset.rotate", "from": 0, "to": 90, "dur": 2}]
+    }));
+    let diags = validate_structure(SchemaKind::Document, &ok);
+    assert!(diags.is_empty(), "{diags:#?}");
+    for (clip, ptr) in [
+        (
+            json!({"type": "repeat", "id": "r", "dur": 1, "children": []}),
+            "/tracks/0/clips/0",
+        ),
+        (
+            json!({"type": "repeat", "id": "r", "dur": 1, "count": 1.5, "children": []}),
+            "/tracks/0/clips/0/count",
+        ),
+        (
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
+                {"prop": "opacity", "to": 1, "dur": 1, "repeat": "always"}]}),
+            "/tracks/0/clips/0/animate/0/repeat",
+        ),
+        (
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
+                {"prop": "opacity", "to": 1, "dur": 1, "yoyo": 1}]}),
+            "/tracks/0/clips/0/animate/0/yoyo",
+        ),
+    ] {
+        let diags = validate_structure(SchemaKind::Document, &doc_with_clip(clip));
+        assert!(
+            diags.iter().any(|d| d.path.starts_with(ptr)),
+            "expected a problem at {ptr}: {diags:#?}"
+        );
+    }
 }

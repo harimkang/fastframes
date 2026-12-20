@@ -356,8 +356,13 @@ fn prepare_node(
     diags: &mut Vec<Diagnostic>,
     skipped: &mut Vec<Skipped>,
 ) {
+    if let Some(mask) = &node.common.mask {
+        for m in &mask.nodes {
+            prepare_node(engine, m, fps, fonts_ok, diags, skipped);
+        }
+    }
     let props = match &node.kind {
-        SKind::Group { children, .. } => {
+        SKind::Group { children, .. } | SKind::Repeat(fastframes_doc::SRepeat { children, .. }) => {
             for child in children {
                 prepare_node(engine, child, fps, fonts_ok, diags, skipped);
             }

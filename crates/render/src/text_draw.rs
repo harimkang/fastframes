@@ -9,9 +9,7 @@ use fastframes_doc::{
     STextProps, StaggerUnit, Ticks, VAlign,
 };
 use fastframes_text::{ColorKind, FontId};
-use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Shader, Stroke, Transform,
-};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Shader, Stroke, Transform};
 
 use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
@@ -346,8 +344,13 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         _ => None,
     };
 
-    let stroke = props.stroke.filter(|st| st.width > 0.0 && st.color[3] > 0);
-    let half_stroke = stroke.map_or(0.0, |st| st.width / 2.0);
+    // `stroke.width` and `stroke.color` may be animated.
+    let stroke = s
+        .stroke
+        .clone()
+        .filter(|st| st.width > 0.0 && st.color[3] > 0);
+    // How far the stroke reaches past the outline (miters reach furthest).
+    let reach = stroke.as_ref().map_or(0.0, crate::stroke::reach);
     let mut glyphs = Vec::with_capacity(bases.len());
     let mut ink: Option<[f32; 4]> = None;
     let color_of = |b: &Base, is_active: bool| {
@@ -384,15 +387,15 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
             continue;
         };
         // Color glyphs are not stroked.
-        let half_stroke = if b.kind == ColorKind::Outline {
-            half_stroke
+        let reach = if b.kind == ColorKind::Outline {
+            reach
         } else {
             0.0
         };
         let g = grow(
             rect_bounds(&ts, pb[0], pb[1], pb[2] - pb[0], pb[3] - pb[1]),
             // A stroke scales with the unit transform; bound it generously.
-            half_stroke
+            reach
                 * ts.sx
                     .abs()
                     .max(ts.sy.abs())
@@ -831,8 +834,9 @@ impl TextFrame {
         paint.set_color(color(st.color, opacity));
         let stroke = Stroke {
             width: st.width * g.units_per_px,
-            line_join: LineJoin::Round,
-            line_cap: LineCap::Round,
+            line_join: crate::stroke::line_join(st.join),
+            line_cap: crate::stroke::line_cap(st.cap),
+            miter_limit: crate::stroke::MITER_LIMIT,
             ..Stroke::default()
         };
         pm.stroke_path(&path, &paint, &stroke, ts.pre_concat(g.ts), None);

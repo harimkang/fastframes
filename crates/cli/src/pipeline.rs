@@ -328,11 +328,10 @@ fn interruption(cancel: Option<&AtomicBool>) -> Failure {
 fn scene_has_video(scene: &Scene) -> bool {
     let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
     while let Some(node) = stack.pop() {
-        match &node.kind {
-            SKind::Video(_) => return true,
-            SKind::Group { children, .. } => stack.extend(children),
-            _ => {}
+        if matches!(node.kind, SKind::Video(_)) {
+            return true;
         }
+        stack.extend(node.sub_nodes());
     }
     false
 }
@@ -687,8 +686,8 @@ fn short_video(scene: &Scene, batch: &[u64], src: &str, index: u64, info: &Video
     let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
     let mut culprit: Option<(&SNode, u64)> = None;
     while let Some(node) = stack.pop() {
+        stack.extend(node.sub_nodes());
         match &node.kind {
-            SKind::Group { children, .. } => stack.extend(children),
             SKind::Video(v) if v.src == src => {
                 let hit = batch.iter().copied().find(|&f| {
                     let t = frame_time(fps, f);

@@ -191,6 +191,16 @@ fn text_past_the_right_edge_is_off_canvas_and_the_fix_clears_it() {
 }
 
 #[test]
+fn text_on_a_motion_path_off_canvas_gets_no_box_fix() {
+    // `motion` places the node, so moving `box.x` would change nothing.
+    let t = r##"{"type": "text", "id": "t", "dur": 2, "text": "Hello", "font": "bold",
+        "size": 72, "box": {"x": 0, "y": 0, "w": 400}, "motion": {"path": "M1000 800 L1100 800"}}"##;
+    let report = lint_json(&doc(&[t]));
+    let d = find(&report, "off_canvas").expect("off_canvas reported");
+    assert!(d.fix.is_none(), "{:?}", d.fix);
+}
+
+#[test]
 fn text_past_the_top_left_gets_a_fix_for_both_axes() {
     let t = r##"{"type": "text", "id": "t", "dur": 2, "text": "Hello", "font": "bold",
         "size": 72, "box": {"x": -100, "y": -60, "w": 400}}"##;
@@ -868,4 +878,66 @@ fn a_backdrop_with_effects_is_skipped() {
         assert!(!has(&report, "low_contrast"), "{extra}");
         assert_eq!(report.skipped[0].reason, "backdrop has effects", "{extra}");
     }
+}
+
+#[test]
+fn a_blur_reaching_past_the_effect_bound_is_cut_off() {
+    // 1080 px wide canvas; the rect starts 1500 px left of it and its blur
+    // (device sigma 400, reach about 1200 px) carries content from further
+    // out than 750 px onto the canvas.
+    let far = r##"{"type": "rect", "id": "far", "dur": 2, "fill": "#ffffff",
+        "box": {"x": -2000, "y": 0, "w": 2100, "h": 200},
+        "effects": [{"type": "blur", "radius": 200}], "transform": {"scale": 2, "origin": {"x": 0, "y": 0}}}"##;
+    let report = lint_json(&doc_of(1080, 1920, &[far]));
+    let d = find(&report, "effects_cut_off").expect("effects_cut_off");
+    assert_eq!(d.path, "/tracks/0/clips/0");
+    assert!(d.message.contains("\"far\""), "{}", d.message);
+    assert!(!d.next.is_empty());
+    // A blur that stays within the bound, or content that does, is fine.
+    let near = r##"{"type": "rect", "id": "near", "dur": 2, "fill": "#ffffff",
+        "box": {"x": -600, "y": 0, "w": 700, "h": 200},
+        "effects": [{"type": "blur", "radius": 250}]}"##;
+    let small = r##"{"type": "rect", "id": "small", "dur": 2, "fill": "#ffffff",
+        "box": {"x": -3000, "y": 0, "w": 3100, "h": 200},
+        "effects": [{"type": "blur", "radius": 10}]}"##;
+    assert!(!has(
+        &lint_json(&doc_of(1080, 1920, &[near, small])),
+        "effects_cut_off"
+    ));
+    // An unscaled blur of 250 reaches just past the bound; what it leaves
+    // out does not show, so a huge blurred background does not warn.
+    let backdrop = r##"{"type": "rect", "id": "bg", "dur": 2, "fill": "#ffffff",
+        "box": {"x": -20000, "y": -20000, "w": 40000, "h": 40000},
+        "effects": [{"type": "blur", "radius": 250}]}"##;
+    assert!(!has(
+        &lint_json(&doc_of(1080, 1920, &[backdrop])),
+        "effects_cut_off"
+    ));
+    // Scaled by 1.2 it reaches about 900 px, well past the bound: it warns.
+    let scaled = backdrop.replace(r#""effects""#, r#""transform": {"scale": 1.2}, "effects""#);
+    assert!(has(
+        &lint_json(&doc_of(1080, 1920, &[&scaled])),
+        "effects_cut_off"
+    ));
+}
+
+// --- dash_too_dense -------------------------------------------------------------
+
+#[test]
+fn a_dash_pattern_drawn_solid_is_reported() {
+    let dense = r##"{"type": "rect", "id": "dots", "dur": 2, "box": {"x": 100, "y": 100, "w": 400, "h": 400},
+        "stroke": {"color": "#ffffff", "width": 4, "dash": [0.01]}}"##;
+    let report = lint_json(&doc(&[dense]));
+    let d = find(&report, "dash_too_dense").expect("dash_too_dense reported");
+    assert_eq!(d.path, "/tracks/0/clips/0");
+    assert!(d.message.contains("\"dots\""), "{}", d.message);
+    assert!(!d.next.is_empty());
+    // Coarser dashes, or a trim that leaves little of the stroke, are fine.
+    let coarse = dense.replace("[0.01]", "[4, 2]");
+    assert!(!has(&lint_json(&doc(&[&coarse])), "dash_too_dense"));
+    let trimmed = dense.replace(
+        r#""dash": [0.01]"#,
+        r#""dash": [0.01], "trim": {"end": 0.01}"#,
+    );
+    assert!(!has(&lint_json(&doc(&[&trimmed])), "dash_too_dense"));
 }

@@ -186,6 +186,20 @@ fn add_node_into_a_group() {
 }
 
 #[test]
+fn add_node_into_a_repeat() {
+    let raw = doc1(vec![json!({
+        "type": "repeat", "id": "rep", "at": 0, "dur": 4, "count": 3,
+        "children": [rect("c1", json!(0), 1.0)]
+    })]);
+    let out = run(
+        &raw,
+        vec![json!({"op": "add_node", "parent": "rep", "node": rect("c2", json!(1), 1.0)})],
+    )
+    .unwrap();
+    assert_eq!(out.changed, vec!["/tracks/0/clips/0/children/1"]);
+}
+
+#[test]
 fn move_node_to_another_track_at_index_zero() {
     let raw = base();
     let out = run(
@@ -895,5 +909,24 @@ fn set_reaches_into_effects() {
         out.document.pointer("/tracks/0/clips/0/effects/0/radius"),
         Some(&json!(4))
     );
+    assert!(out.report.ok(), "{:#?}", out.report.diagnostics);
+}
+
+#[test]
+fn field_not_applicable_fix_removes_the_field() {
+    let loader = MemLoader::default().with_media("a.wav", 5.0);
+    let raw = doc(vec![json!({
+        "type": "audio", "id": "a", "src": "a.wav", "dur": 1,
+        "effects": [{"type": "blur", "radius": 1}]
+    })]);
+    let (_, report) = fastframes_doc::build_scene(&raw, &BindInputs::default(), &loader);
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "field_not_applicable")
+        .expect("field_not_applicable");
+    let fix = d.fix.clone().expect("a fix");
+    let out = apply_edits(&raw, &fix, &BindInputs::default(), &loader).unwrap();
+    assert!(out.document.pointer("/tracks/0/clips/0/effects").is_none());
     assert!(out.report.ok(), "{:#?}", out.report.diagnostics);
 }

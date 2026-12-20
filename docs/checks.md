@@ -71,9 +71,35 @@ other node lies entirely outside the canvas.
   canvas on that axis. A fix is only offered when applying it makes the node
   fully inside on both axes; a node that is larger than the canvas gets none, and
   `next` says so. No fix is offered for nodes inside component instances
-  (ids containing `/`) or inside groups that move, scale or rotate their
-  children.
+  (ids containing `/`), inside repeats (one `box` places every copy), or
+  inside groups that move, scale or rotate their children.
+- Inside a repeat every copy is checked; the first copy that is outside is
+  reported, named with its copy suffix (`dot#3`) in the message.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
+
+### `effects_cut_off` (layout)
+
+A node's `effects` reach further than effect layers hold content past the
+canvas, and the node has content out there, so part of what its blur would
+carry onto the canvas is left out and the blur may end in a hard edge.
+
+- Threshold: the reach of the node's blurs and drop shadows (in canvas pixels,
+  after its transform) is more than 825 px (10% past the 750 px bound; a
+  shorter overshoot leaves out a tail too faint to show), and the node's bounds at the
+  settled frame extend more than 750 px past a canvas edge while still lying
+  within that reach of the canvas.
+- How to fix: reduce the blur or the node's scale, or keep what it draws
+  within 750 px of the canvas.
+
+### `dash_too_dense` (layout)
+
+A `rect`, `ellipse` or `path` has a stroke `dash` pattern so fine that it is
+drawn as a solid line.
+
+- Threshold: at the settled frame, the dashes and gaps would cut what the
+  trim leaves of the stroke into more than 100,000 pieces.
+- How to fix: lengthen the dashes and gaps in `stroke.dash`, or remove
+  `stroke.dash` for a solid stroke.
 
 ### `text_overlap` (layout)
 
@@ -87,6 +113,9 @@ Two text or captions nodes show text in the same place at the same time.
 - Frames inside a transition window are ignored for the clips on both sides
   of it, and for the text inside those clips when they are groups, so a
   crossfade between two titles or two scenes is not an overlap.
+- Copies of a repeat are placed on purpose, so two boxes from different
+  copies of the same repeat never count as an overlap; two text nodes inside
+  the same copy still do.
 - How to fix: move one of them, or end one before the other starts.
 
 ### `low_contrast` (legibility)

@@ -347,10 +347,11 @@ fn collect_removed_ids(node: &Value, out: &mut std::collections::BTreeSet<String
     if let Some(id) = node.get("id").and_then(Value::as_str) {
         out.insert(id.to_string());
     }
-    for key in ["children", "clips"] {
-        if let Some(items) = node.get(key).and_then(Value::as_array) {
-            items.iter().for_each(|n| collect_removed_ids(n, out));
-        }
+    if let Some(items) = node.get("clips").and_then(Value::as_array) {
+        items.iter().for_each(|n| collect_removed_ids(n, out));
+    }
+    for (_, items) in crate::tree::child_lists(node) {
+        items.iter().for_each(|n| collect_removed_ids(n, out));
     }
 }
 
@@ -505,8 +506,10 @@ impl Editing {
             (None, Some(p)) => {
                 let ptr = self.node_ptr(i, p)?;
                 let node = self.doc.pointer(&ptr);
-                let is_group =
-                    node.and_then(|n| n.get("type")).and_then(Value::as_str) == Some("group");
+                let is_group = matches!(
+                    node.and_then(|n| n.get("type")).and_then(Value::as_str),
+                    Some("group" | "repeat")
+                );
                 let children = format!("{ptr}/children");
                 if is_group && self.doc.pointer(&children).is_some_and(Value::is_array) {
                     Ok(children)
@@ -515,8 +518,8 @@ impl Editing {
                         i,
                         "edit_invalid_command",
                         Some(("node", p)),
-                        format!("\"{p}\" is not a group, so it cannot hold nodes"),
-                        vec!["Name a group as `parent`, or a track as `track`.".into()],
+                        format!("\"{p}\" is not a group or repeat, so it cannot hold nodes"),
+                        vec!["Name a group or repeat as `parent`, or a track as `track`.".into()],
                     )))
                 }
             }
@@ -1194,8 +1197,8 @@ fn collect_ids(node: &Value, out: &mut Vec<String>) {
     if let Some(id) = node.get("id").and_then(Value::as_str) {
         out.push(id.to_string());
     }
-    if let Some(children) = node.get("children").and_then(Value::as_array) {
-        for c in children {
+    for (_, list) in crate::tree::child_lists(node) {
+        for c in list {
             collect_ids(c, out);
         }
     }

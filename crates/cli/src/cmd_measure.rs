@@ -204,8 +204,8 @@ fn find_node<'a>(scene: &'a Scene, id: &str) -> Option<&'a SNode> {
             if n.id == id {
                 return Some(n);
             }
-            if let SKind::Group { children, .. } = &n.kind {
-                if let Some(found) = walk(children, id) {
+            for sub in n.sub_nodes() {
+                if let Some(found) = walk(std::slice::from_ref(sub), id) {
                     return Some(found);
                 }
             }

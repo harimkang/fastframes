@@ -16,6 +16,14 @@ const NODES_LIMIT: u32 = 1_000_000;
 /// Deepest element nesting usvg follows.
 const MAX_DEPTH: u32 = 256;
 
+/// Why gzip-compressed input is refused.
+const GZIP_UNSUPPORTED: &str = "gzip-compressed SVG (.svgz) is not supported";
+
+/// Whether `bytes` start with the gzip magic number.
+pub fn is_gzip(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1f, 0x8b])
+}
+
 /// A parsed SVG document, ready to draw.
 pub struct SvgImage {
     tree: Tree,
@@ -42,6 +50,9 @@ impl SvgImage {
     /// are left out; a document usvg cannot read (bad XML, no usable size)
     /// is an error.
     pub fn parse(bytes: &[u8]) -> Result<SvgImage, String> {
+        if is_gzip(bytes) {
+            return Err(GZIP_UNSUPPORTED.to_string());
+        }
         let options = Options {
             resources_dir: None,
             max_depth: MAX_DEPTH,
@@ -80,8 +91,10 @@ pub struct SvgFindings {
     /// `<animate>`, `<animateMotion>`, `<animateTransform>`,
     /// `<animateColor>` and `<set>` elements.
     pub animations: u32,
-    /// `href` values that point outside the document (not `#…`, not
-    /// `data:`), in document order.
+    /// References that point outside the document, in document order:
+    /// `href` values that are not `#…` or `data:`, `url(…)` values in
+    /// attributes and `<style>` text that are not `#…`, and `@import`
+    /// targets.
     pub external_refs: Vec<String>,
     /// `<image>` elements.
     pub images: u32,
@@ -109,6 +122,11 @@ pub fn inspect_svg(bytes: &[u8]) -> Result<SvgFindings, String> {
             }
             "image" => bump(&mut f.images),
             "text" => bump(&mut f.text),
+            "style" => {
+                for t in node.children().filter_map(|c| c.text()) {
+                    css_refs(t, &mut f.external_refs);
+                }
+            }
             _ => {}
         }
         for a in node.attributes() {
@@ -123,10 +141,59 @@ pub fn inspect_svg(bytes: &[u8]) -> Result<SvgFindings, String> {
                 {
                     f.external_refs.push(v.to_string());
                 }
+            } else {
+                css_refs(a.value(), &mut f.external_refs);
             }
         }
     }
     Ok(f)
+}
+
+/// Appends the targets of `url(…)` (unless same-document `#…`) and of
+/// `@import "…"` found in CSS text, in order.
+fn css_refs(css: &str, out: &mut Vec<String>) {
+    let lower = css.to_ascii_lowercase();
+    let mut i = 0;
+    while i < css.len() {
+        let url = lower[i..].find("url(").map(|p| i + p);
+        let import = lower[i..].find("@import").map(|p| i + p);
+        let (at, is_url) = match (url, import) {
+            (Some(u), Some(m)) if m < u => (m, false),
+            (Some(u), _) => (u, true),
+            (None, Some(m)) => (m, false),
+            (None, None) => break,
+        };
+        if is_url {
+            let start = at + 4;
+            let end = css[start..].find(')').map_or(css.len(), |p| start + p);
+            let target = unquote(&css[start..end]);
+            if !target.starts_with('#') {
+                out.push(target.to_string());
+            }
+            i = (end + 1).min(css.len());
+        } else {
+            let rest = css[at + 7..].trim_start();
+            if rest.starts_with(['"', '\'']) {
+                let q = &rest[..1];
+                let body = &rest[1..];
+                let end = body.find(q).unwrap_or(body.len());
+                out.push(body[..end].to_string());
+            }
+            // `@import url(…)` is picked up by the `url(` branch next.
+            i = at + 7;
+        }
+    }
+}
+
+/// `s` trimmed and without one pair of surrounding quotes.
+fn unquote(s: &str) -> &str {
+    let s = s.trim();
+    for q in ['"', '\''] {
+        if let Some(inner) = s.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+            return inner.trim();
+        }
+    }
+    s
 }
 
 /// Whether an image `src` names an SVG: it ends in `.svg`, in any case.
