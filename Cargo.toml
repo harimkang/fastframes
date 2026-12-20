@@ -11,7 +11,7 @@ repository = "https://github.com/harimkang/fastframes"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 schemars = "1"
 
 [profile.release]

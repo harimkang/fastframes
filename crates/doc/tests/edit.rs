@@ -1,0 +1,536 @@
+mod common;
+
+use common::{code_list, doc, doc1, rect, MemLoader};
+use fastframes_doc::{apply_edits, edit_command_schema, BindInputs, Report};
+use serde_json::{json, Value};
+
+fn text(id: &str, at: f64, dur: f64) -> Value {
+    json!({"type": "text", "id": id, "at": at, "dur": dur, "text": "Hi", "font": "main", "size": 40})
+}
+
+fn run(raw: &Value, commands: Vec<Value>) -> Result<fastframes_doc::EditOutcome, Report> {
+    apply_edits(
+        raw,
+        &commands,
+        &BindInputs::default(),
+        &MemLoader::default(),
+    )
+}
+
+fn codes(report: &Report) -> Vec<String> {
+    code_list(report).into_iter().map(String::from).collect()
+}
+
+fn err_codes(result: Result<fastframes_doc::EditOutcome, Report>) -> Vec<String> {
+    codes(&result.expect_err("expected Err"))
+}
+
+/// Two clips on separate tracks: `r1` (rect) on track-0, `t1` (text) on track-1.
+fn base() -> Value {
+    doc(vec![rect("r1", json!(0), 2.0), text("t1", 0.0, 2.0)])
+}
+
+#[test]
+fn set_changes_only_the_target_pointer() {
+    let raw = base();
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "t1", "path": "size", "value": 64})],
+    )
+    .unwrap();
+    assert_eq!(out.changed, vec!["/tracks/1/clips/0/size"]);
+    assert_eq!(
+        out.document.pointer("/tracks/1/clips/0/size"),
+        Some(&json!(64))
+    );
+    let mut restored = out.document.clone();
+    *restored.pointer_mut("/tracks/1/clips/0/size").unwrap() = json!(40);
+    assert_eq!(restored, raw);
+    assert!(out.report.ok());
+}
+
+#[test]
+fn set_creates_intermediate_objects_and_null_removes() {
+    let raw = base();
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "r1", "path": "transform.rotate", "value": 15})],
+    )
+    .unwrap();
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/0/transform/rotate"),
+        Some(&json!(15))
+    );
+    assert_eq!(out.changed, vec!["/tracks/0/clips/0/transform/rotate"]);
+
+    let out2 = run(
+        &out.document,
+        vec![json!({"op": "set", "id": "r1", "path": "fill", "value": null})],
+    )
+    .unwrap();
+    assert!(out2.document.pointer("/tracks/0/clips/0/fill").is_none());
+    assert_eq!(out2.changed, vec!["/tracks/0/clips/0/fill"]);
+}
+
+#[test]
+fn set_rejects_structural_and_unknown_targets() {
+    let raw = base();
+    for path in ["id", "type", "children"] {
+        let c = err_codes(run(
+            &raw,
+            vec![json!({"op": "set", "id": "t1", "path": path, "value": "x"})],
+        ));
+        assert_eq!(c, vec!["edit_forbidden_path"], "path {path}");
+    }
+    let c = err_codes(run(
+        &raw,
+        vec![json!({"op": "set", "id": "nope", "path": "size", "value": 1})],
+    ));
+    assert_eq!(c, vec!["edit_unknown_id"]);
+    let c = err_codes(run(
+        &raw,
+        vec![json!({"op": "set", "id": "inst/title", "path": "size", "value": 1})],
+    ));
+    assert_eq!(c, vec!["edit_component_internal"]);
+}
+
+#[test]
+fn edit_diagnostics_carry_command_pointer_target_and_next() {
+    let raw = base();
+    let report = run(
+        &raw,
+        vec![
+            json!({"op": "set", "id": "t1", "path": "size", "value": 50}),
+            json!({"op": "set", "id": "nope", "path": "size", "value": 1}),
+        ],
+    )
+    .unwrap_err();
+    let d = common::diag(&report, "edit_unknown_id");
+    assert_eq!(d.path, "/commands/1");
+    assert_eq!(d.target.as_ref().unwrap().id, "nope");
+    assert!(!d.next.is_empty());
+}
+
+#[test]
+fn add_then_remove_restores_the_document_exactly() {
+    let raw = base();
+    let added = run(
+        &raw,
+        vec![json!({"op": "add_node", "track": "track-0", "node": rect("r2", json!(3), 1.0)})],
+    )
+    .unwrap();
+    assert_eq!(added.changed, vec!["/tracks/0/clips/1"]);
+    assert_eq!(
+        added.document.pointer("/tracks/0/clips/1/id"),
+        Some(&json!("r2"))
+    );
+    let removed = run(
+        &added.document,
+        vec![json!({"op": "remove_node", "id": "r2"})],
+    )
+    .unwrap();
+    assert_eq!(removed.changed, vec!["/tracks/0/clips/1"]);
+    assert_eq!(
+        serde_json::to_string(&removed.document).unwrap(),
+        serde_json::to_string(&raw).unwrap()
+    );
+}
+
+#[test]
+fn add_node_errors() {
+    let raw = base();
+    let dup = json!({"op": "add_node", "track": "track-0", "node": rect("t1", json!(5), 1.0)});
+    assert_eq!(err_codes(run(&raw, vec![dup])), vec!["edit_duplicate_id"]);
+    let no_track = json!({"op": "add_node", "track": "zzz", "node": rect("r9", json!(5), 1.0)});
+    assert_eq!(
+        err_codes(run(&raw, vec![no_track])),
+        vec!["edit_unknown_track"]
+    );
+    let far = json!({"op": "add_node", "track": "track-0", "index": 5, "node": rect("r9", json!(5), 1.0)});
+    assert_eq!(
+        err_codes(run(&raw, vec![far])),
+        vec!["edit_index_out_of_range"]
+    );
+    let both = json!({"op": "add_node", "track": "track-0", "parent": "g", "node": rect("r9", json!(5), 1.0)});
+    assert_eq!(
+        err_codes(run(&raw, vec![both])),
+        vec!["edit_invalid_command"]
+    );
+    let ghost = json!({"op": "add_node", "parent": "ghost", "node": rect("r9", json!(5), 1.0)});
+    assert_eq!(err_codes(run(&raw, vec![ghost])), vec!["edit_unknown_id"]);
+}
+
+#[test]
+fn add_node_into_a_group() {
+    let raw = doc1(vec![json!({
+        "type": "group", "id": "g", "at": 0, "dur": 4,
+        "children": [rect("c1", json!(0), 1.0)]
+    })]);
+    let out = run(
+        &raw,
+        vec![
+            json!({"op": "add_node", "parent": "g", "index": 0, "node": rect("c0", json!(1), 1.0)}),
+        ],
+    )
+    .unwrap();
+    assert_eq!(out.changed, vec!["/tracks/0/clips/0/children/0"]);
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/0/children/1/id"),
+        Some(&json!("c1"))
+    );
+    let c = err_codes(run(
+        &base(),
+        vec![json!({"op": "add_node", "parent": "r1", "node": rect("c0", json!(1), 1.0)})],
+    ));
+    assert_eq!(c, vec!["edit_invalid_command"]);
+}
+
+#[test]
+fn move_node_to_another_track_at_index_zero() {
+    let raw = base();
+    let out = run(
+        &raw,
+        vec![json!({"op": "move_node", "id": "t1", "track": "track-0", "index": 0})],
+    )
+    .unwrap_err();
+    // r1 and t1 both run 0..2 s, so the move collides.
+    assert!(codes(&out).contains(&"clip_overlap".to_string()));
+
+    let raw = doc(vec![rect("r1", json!(0), 1.0), rect("r2", json!(2), 1.0)]);
+    let out = run(
+        &raw,
+        vec![json!({"op": "move_node", "id": "r2", "track": "track-0", "index": 0})],
+    )
+    .unwrap();
+    assert_eq!(out.changed, vec!["/tracks/0/clips/0"]);
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/0/id"),
+        Some(&json!("r2"))
+    );
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/1/id"),
+        Some(&json!("r1"))
+    );
+    assert_eq!(out.document.pointer("/tracks/1/clips"), Some(&json!([])));
+}
+
+#[test]
+fn move_node_cannot_enter_itself() {
+    let raw = doc1(vec![json!({
+        "type": "group", "id": "g", "at": 0, "dur": 4,
+        "children": [{"type": "group", "id": "h", "at": 0, "dur": 2, "children": []}]
+    })]);
+    let c = err_codes(run(
+        &raw,
+        vec![json!({"op": "move_node", "id": "g", "parent": "h"})],
+    ));
+    assert_eq!(c, vec!["edit_invalid_command"]);
+}
+
+#[test]
+fn set_timing_creating_an_overlap_is_an_error() {
+    let raw = doc1(vec![rect("a", json!(0), 2.0), rect("b", json!(3), 1.0)]);
+    let report = run(&raw, vec![json!({"op": "set_timing", "id": "b", "at": 1})]).unwrap_err();
+    assert!(codes(&report).contains(&"clip_overlap".to_string()));
+}
+
+#[test]
+fn set_timing_dur_and_end_are_exclusive() {
+    let raw = doc1(vec![
+        json!({"type": "rect", "id": "a", "at": 0, "end": 2, "fill": "#fff"}),
+    ]);
+    let out = run(&raw, vec![json!({"op": "set_timing", "id": "a", "dur": 3})]).unwrap();
+    let node = out.document.pointer("/tracks/0/clips/0").unwrap();
+    assert_eq!(node.get("dur"), Some(&json!(3.0)));
+    assert!(node.get("end").is_none());
+    assert_eq!(
+        out.changed,
+        vec!["/tracks/0/clips/0/dur", "/tracks/0/clips/0/end"]
+    );
+
+    let out = run(
+        &out.document,
+        vec![json!({"op": "set_timing", "id": "a", "end": 5})],
+    )
+    .unwrap();
+    let node = out.document.pointer("/tracks/0/clips/0").unwrap();
+    assert!(node.get("dur").is_none());
+    assert_eq!(node.get("end"), Some(&json!(5.0)));
+
+    let c = err_codes(run(
+        &raw,
+        vec![json!({"op": "set_timing", "id": "a", "dur": 1, "end": 2})],
+    ));
+    assert_eq!(c, vec!["edit_invalid_command"]);
+    let c = err_codes(run(&raw, vec![json!({"op": "set_timing", "id": "a"})]));
+    assert_eq!(c, vec!["edit_invalid_command"]);
+}
+
+#[test]
+fn set_marker_creates_and_ripples() {
+    let mut raw = doc1(vec![rect("a", json!(0), 1.0)]);
+    raw["markers"] =
+        json!({"early": 1.0, "intro": 2.0, "mid": 4.0, "late": 6.0, "expr": "@intro + 1"});
+    let out = run(
+        &raw,
+        vec![json!({"op": "set_marker", "name": "intro", "time": 2.5, "ripple": true})],
+    )
+    .unwrap();
+    let m = &out.document["markers"];
+    assert_eq!(m["early"].as_f64(), Some(1.0));
+    assert_eq!(m["intro"].as_f64(), Some(2.5));
+    assert_eq!(m["mid"].as_f64(), Some(4.5));
+    assert_eq!(m["late"].as_f64(), Some(6.5));
+    assert_eq!(m["expr"], json!("@intro + 1"));
+    assert_eq!(
+        out.changed,
+        vec!["/markers/intro", "/markers/late", "/markers/mid"]
+    );
+
+    let out = run(
+        &raw,
+        vec![json!({"op": "set_marker", "name": "intro", "time": 3.0})],
+    )
+    .unwrap();
+    assert_eq!(out.document["markers"]["mid"].as_f64(), Some(4.0));
+
+    let out = run(
+        &doc1(vec![rect("a", json!(0), 1.0)]),
+        vec![json!({"op": "set_marker", "name": "fresh", "time": 0.5})],
+    )
+    .unwrap();
+    assert_eq!(out.document["markers"]["fresh"].as_f64(), Some(0.5));
+    assert_eq!(out.changed, vec!["/markers/fresh"]);
+}
+
+#[test]
+fn set_keyframes_replaces_one_property() {
+    let raw = doc1(vec![json!({
+        "type": "rect", "id": "a", "at": 0, "dur": 2, "fill": "#fff",
+        "animate": [
+            {"prop": "opacity", "from": 0, "to": 1, "dur": 1},
+            {"prop": "box.x", "from": 0, "to": 10, "dur": 1}
+        ]
+    })]);
+    let out = run(
+        &raw,
+        vec![json!({"op": "set_keyframes", "id": "a", "prop": "opacity",
+            "animate": [{"prop": "opacity", "from": 1, "to": 0.5, "dur": 0.5}]})],
+    )
+    .unwrap();
+    let anims = out.document.pointer("/tracks/0/clips/0/animate").unwrap();
+    assert_eq!(anims[0]["prop"], json!("opacity"));
+    assert_eq!(anims[0]["to"], json!(0.5));
+    assert_eq!(anims[1]["prop"], json!("box.x"));
+    assert_eq!(out.changed, vec!["/tracks/0/clips/0/animate"]);
+
+    let out = run(
+        &raw,
+        vec![
+            json!({"op": "set_keyframes", "id": "a", "prop": "opacity", "animate": null}),
+            json!({"op": "set_keyframes", "id": "a", "prop": "box.x", "animate": null}),
+        ],
+    )
+    .unwrap();
+    assert!(out.document.pointer("/tracks/0/clips/0/animate").is_none());
+
+    // The new animations must animate the named property.
+    let c = err_codes(run(
+        &raw,
+        vec![json!({"op": "set_keyframes", "id": "a", "prop": "opacity",
+            "animate": [{"prop": "box.y", "from": 0, "to": 1, "dur": 1}]})],
+    ));
+    assert_eq!(c, vec!["edit_invalid_command"]);
+}
+
+#[test]
+fn tracks_can_be_added_and_removed() {
+    let raw = base();
+    let out = run(
+        &raw,
+        vec![json!({"op": "add_track", "id": "extra", "index": 1})],
+    )
+    .unwrap();
+    assert_eq!(out.changed, vec!["/tracks/1"]);
+    assert_eq!(out.document.pointer("/tracks/1/id"), Some(&json!("extra")));
+    assert_eq!(out.document.pointer("/tracks/1/clips"), Some(&json!([])));
+    let back = run(
+        &out.document,
+        vec![json!({"op": "remove_track", "id": "extra"})],
+    )
+    .unwrap();
+    assert_eq!(back.changed, vec!["/tracks/1"]);
+    assert_eq!(back.document, raw);
+
+    assert_eq!(
+        err_codes(run(&raw, vec![json!({"op": "add_track", "id": "track-0"})])),
+        vec!["edit_duplicate_id"]
+    );
+    assert_eq!(
+        err_codes(run(
+            &raw,
+            vec![json!({"op": "add_track", "id": "x", "index": 9})]
+        )),
+        vec!["edit_index_out_of_range"]
+    );
+    assert_eq!(
+        err_codes(run(
+            &raw,
+            vec![json!({"op": "remove_track", "id": "ghost"})]
+        )),
+        vec!["edit_unknown_track"]
+    );
+}
+
+#[test]
+fn malformed_commands_are_edit_invalid_command() {
+    let raw = base();
+    for bad in [
+        json!({"op": "explode", "id": "t1"}),
+        json!({"op": "set", "id": "t1", "path": "size"}),
+        json!({"op": "set", "id": "t1", "path": "size", "value": 1, "extra": true}),
+        json!({"id": "t1"}),
+        json!("set"),
+    ] {
+        let report = run(&raw, vec![bad.clone()]).unwrap_err();
+        assert_eq!(codes(&report), vec!["edit_invalid_command"], "{bad}");
+        assert_eq!(report.diagnostics[0].path, "/commands/0");
+    }
+}
+
+#[test]
+fn commands_apply_atomically_and_leave_the_input_untouched() {
+    let raw = base();
+    let before = raw.clone();
+    let result = run(
+        &raw,
+        vec![
+            json!({"op": "set", "id": "t1", "path": "size", "value": 64}),
+            json!({"op": "remove_node", "id": "ghost"}),
+        ],
+    );
+    assert_eq!(codes(&result.unwrap_err()), vec!["edit_unknown_id"]);
+    assert_eq!(raw, before);
+}
+
+#[test]
+fn key_order_of_untouched_parts_survives() {
+    let text = r##"{"tracks":[{"clips":[{"fill":"#fff","dur":2,"at":0,"type":"rect","id":"a"}],"id":"main"}],
+        "canvas":{"fps":30,"height":1920,"width":1080},"version":1,"format":"fastframes"}"##;
+    let raw: Value = serde_json::from_str(text).unwrap();
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "a", "path": "opacity", "value": 0.5})],
+    )
+    .unwrap();
+    let s = serde_json::to_string(&out.document).unwrap();
+    assert!(s.starts_with(r#"{"tracks":[{"clips":[{"fill":"#), "{s}");
+    assert!(
+        s.contains(r##""fill":"#fff","dur":2,"at":0,"type":"rect","id":"a","opacity":0.5"##),
+        "{s}"
+    );
+    assert!(
+        s.contains(r#""canvas":{"fps":30,"height":1920,"width":1080}"#),
+        "{s}"
+    );
+}
+
+#[test]
+fn new_and_resolved_codes_compare_before_and_after() {
+    // `a` is too long for nothing; instead break and then repair a reference.
+    let raw = doc1(vec![
+        rect("a", json!(0), 1.0),
+        json!({"type": "rect", "id": "b", "at": "a.end", "dur": 1, "fill": "#fff"}),
+    ]);
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "b", "path": "opacity", "value": 0.5})],
+    )
+    .unwrap();
+    assert!(out.new_codes.is_empty() && out.resolved_codes.is_empty());
+
+    // An already broken document accepts an edit that adds no new errors,
+    // and reports what the edit fixed.
+    let broken = doc1(vec![
+        json!({"type": "rect", "id": "b", "at": "ghost.end", "dur": 1, "fill": "#fff"}),
+    ]);
+    let before_codes = codes(&common::build(&broken).1);
+    assert!(!before_codes.is_empty());
+    let out = run(
+        &broken,
+        vec![json!({"op": "set", "id": "b", "path": "opacity", "value": 0.5})],
+    )
+    .unwrap();
+    assert!(!out.report.ok());
+    assert!(out.new_codes.is_empty());
+    let fixed = run(
+        &broken,
+        vec![json!({"op": "set_timing", "id": "b", "at": 0})],
+    )
+    .unwrap();
+    assert!(fixed.report.ok());
+    assert!(!fixed.resolved_codes.is_empty());
+    assert!(fixed.new_codes.is_empty());
+
+    // An edit that introduces an error is rejected with the full report.
+    let report = run(
+        &raw,
+        vec![json!({"op": "set_timing", "id": "b", "at": "ghost.end"})],
+    )
+    .unwrap_err();
+    assert!(!report.ok());
+}
+
+#[test]
+fn a_diagnostic_fix_array_applies_through_apply_edits() {
+    let raw = doc1(vec![rect("a", json!(0), 2.0), rect("b", json!(3), 1.0)]);
+    let broken = run(&raw, vec![json!({"op": "set_timing", "id": "b", "at": 1})]).unwrap_err();
+    assert!(codes(&broken).contains(&"clip_overlap".to_string()));
+
+    // A fix as a diagnostic would carry it.
+    let mut diagnostic = broken.diagnostics[0].clone();
+    diagnostic.fix = Some(vec![json!({"op": "set_timing", "id": "b", "at": 2})]);
+    let fixed_doc = {
+        let mut d = raw.clone();
+        d["tracks"][0]["clips"][1]["at"] = json!(1);
+        d
+    };
+    let out = run(&fixed_doc, diagnostic.fix.clone().unwrap()).unwrap();
+    assert!(out.report.ok());
+    assert_eq!(out.resolved_codes, vec!["clip_overlap"]);
+}
+
+#[test]
+fn bindings_survive_edits() {
+    let mut raw = doc1(vec![json!({"type": "text", "id": "t", "at": 0, "dur": 2,
+        "text": "$title", "font": "main", "size": 40})]);
+    raw["inputs"] = json!({"title": {"type": "text", "default": "Hello"}});
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "t", "path": "size", "value": 50})],
+    )
+    .unwrap();
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/0/text"),
+        Some(&json!("$title"))
+    );
+}
+
+#[test]
+fn the_command_schema_describes_every_op() {
+    let schema = edit_command_schema();
+    let text = schema.to_string();
+    for op in [
+        "set",
+        "add_node",
+        "remove_node",
+        "move_node",
+        "set_timing",
+        "set_keyframes",
+        "add_track",
+        "remove_track",
+        "set_marker",
+    ] {
+        assert!(text.contains(&format!("\"{op}\"")), "missing {op}");
+    }
+}

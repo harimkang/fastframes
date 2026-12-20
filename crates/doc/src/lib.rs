@@ -3,6 +3,7 @@
 pub mod bind;
 pub mod component;
 pub mod diag;
+pub mod edit;
 pub mod model;
 pub mod resolve;
 pub mod scene;
@@ -13,6 +14,7 @@ pub mod time;
 
 pub use bind::{annotate_origins, bind, find_node_pointer, BindInputs, Bound};
 pub use diag::{Category, Diagnostic, Report, Severity, Skipped, Target};
+pub use edit::{apply_edits, edit_command_schema, EditCommand, EditOutcome};
 pub use model::*;
 pub use resolve::{build_scene, Loader};
 pub use scene::*;
