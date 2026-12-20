@@ -368,6 +368,15 @@ pub fn render_failure(frame: u64, e: RenderError) -> Failure {
             format!("frame {frame}: node \"{id}\" cannot be rendered: {what}"),
             &["Remove the node or replace it with a supported one."],
         ),
+        RenderError::MissingGlyph { id, what } => Failure::document_error(
+            "missing_glyph",
+            "",
+            format!("frame {frame}: text \"{id}\" cannot be drawn: {what}"),
+            &[
+                "Draw the text smaller (its size or the scale of the node and its parents), or with fewer different color glyphs.",
+                "Or list a font that draws these characters without color first.",
+            ],
+        ),
         other => Failure::Environment(format!("frame {frame}: {other}")),
     }
 }

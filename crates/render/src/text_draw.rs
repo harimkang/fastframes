@@ -15,9 +15,10 @@ use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
 use crate::eval::{node_state, value_at, NodeState};
 use crate::layout::{rect_bounds, TextBox};
-use crate::paint::{color, shader, Target};
+use crate::paint::{color, shader, IRect, Target};
 use crate::raster::rect_path;
 use crate::text_prep::{node_runs, Block, TextEngine};
+use crate::RenderError;
 
 /// One glyph ready to paint.
 #[derive(Clone, Debug)]
@@ -34,6 +35,8 @@ struct GlyphDraw {
     unit: u32,
     /// Font units per pixel of the glyph's font size, for stroke widths.
     units_per_px: f32,
+    /// Start of the glyph's cluster in the text.
+    byte: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +78,11 @@ pub(crate) struct TextFrame {
     plate_radius: f32,
     /// The content exceeds the box (only in `visible` mode).
     overflow: bool,
+    /// The block shown (0 for `text`, the cue for `captions`).
+    index: usize,
+    /// Why the text cannot be drawn at this frame: laid out again at an
+    /// animated size, some of it has no font that can draw it.
+    failure: Option<String>,
 }
 
 fn grow(b: [f32; 4], r: f32) -> [f32; 4] {
@@ -180,12 +188,34 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         }
         _ => return None,
     };
+    let mut failure = None;
     let block = if prepared.dynamic {
         let size = num(anims, Prop::Size, local, props.size);
         let h = if s.auto_h { None } else { Some(s.h) };
         let pieces = node_runs(node, &prepared.fonts);
         let (_, runs) = pieces.get(index)?;
-        engine.relayout(runs, props, size, s.w, h)?
+        match engine.relayout(runs, props, size, s.w, h) {
+            Ok(b) => b,
+            Err(e) => {
+                failure = Some(format!(
+                    "at {} px, {}",
+                    crate::text_prep::size_px(size),
+                    crate::text_prep::missing_reason(&e)
+                ));
+                Block {
+                    layout: std::sync::Arc::new(fastframes_text::TextLayout {
+                        width: 0.0,
+                        height: 0.0,
+                        lines: Vec::new(),
+                        glyphs: Vec::new(),
+                        words: 0,
+                        chars: 0,
+                    }),
+                    size,
+                    key: 0,
+                }
+            }
+        }
     } else {
         prepared.blocks.get(index)?.clone()
     };
@@ -264,6 +294,7 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         ink: Option<[f32; 4]>,
         unit: u32,
         word: u32,
+        byte: u32,
         units_per_px: f32,
         /// Pixels per font unit.
         k: f32,
@@ -291,6 +322,7 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
             ink,
             unit,
             word: g.word_index,
+            byte: g.byte,
             units_per_px: if k > 0.0 { 1.0 / k } else { 0.0 },
             k,
         });
@@ -413,6 +445,7 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
             opacity,
             unit: b.unit,
             units_per_px: b.units_per_px,
+            byte: b.byte,
         });
     }
 
@@ -565,6 +598,8 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         plates,
         plate_radius,
         overflow,
+        index,
+        failure,
     })
 }
 
@@ -630,16 +665,28 @@ impl TextFrame {
         }
     }
 
-    /// Draws the text placed by the canvas transform `m` into `target` with
-    /// `opacity`, through the leaf cache.
+    /// Draws the text of `node` placed by the canvas transform `m` into
+    /// `target` with `opacity`, through the leaf cache. Text that cannot be
+    /// drawn at this frame (see [`TextFrame::check_colors`]) is an error.
     pub fn draw(
         &self,
         engine: &TextEngine,
+        node: &SNode,
         cache: &RefCell<FrameCache>,
         target: &mut Target,
         m: Transform,
         opacity: f32,
-    ) {
+    ) -> Result<(), RenderError> {
+        let problem = match &self.failure {
+            Some(f) => Some(f.clone()),
+            None => self.check_colors(engine, node, &m, target.rect()).err(),
+        };
+        if let Some(what) = problem {
+            return Err(RenderError::MissingGlyph {
+                id: node.id.clone(),
+                what,
+            });
+        }
         draw_leaf(
             cache,
             target,
@@ -649,6 +696,104 @@ impl TextFrame {
             |h| self.key(h),
             |leaf, mf| self.paint_leaf(engine, leaf, mf),
         );
+        Ok(())
+    }
+
+    /// Checks the color glyphs drawn under `m` into a target covering `t`
+    /// (canvas pixels) against the budgets of [`crate::color_glyph`]: each
+    /// raster on its own, and all distinct rasters together (a raster is
+    /// reused for the same glyph, color and transform up to whole pixels, as
+    /// drawing does). The text's own size is checked while preparing; this
+    /// catches what scaling (the node's, its parents', stagger units', the
+    /// active word's) adds.
+    fn check_colors(
+        &self,
+        engine: &TextEngine,
+        node: &SNode,
+        m: &Transform,
+        t: IRect,
+    ) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut kept = 0.0;
+        let mut total = 0.0;
+        for g in self.glyphs.iter().filter(|g| g.kind != ColorKind::Outline) {
+            let dev = m.pre_concat(g.ts);
+            let Some(b) = engine.glyph_bounds(g.font, g.id, g.kind) else {
+                continue;
+            };
+            let r = rect_bounds(&dev, b[0], b[1], b[2] - b[0], b[3] - b[1]);
+            if !r.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let full = [
+                r[0].floor() - 1.0,
+                r[1].floor() - 1.0,
+                r[2].ceil() + 1.0,
+                r[3].ceil() + 1.0,
+            ];
+            let (tx0, ty0) = (t.x as f32, t.y as f32);
+            let (tx1, ty1) = (tx0 + t.w as f32, ty0 + t.h as f32);
+            let w = (full[2].min(tx1) - full[0].max(tx0)) as f64;
+            let h = (full[3].min(ty1) - full[1].max(ty0)) as f64;
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            let inside = full[0] >= tx0 && full[1] >= ty0 && full[2] <= tx1 && full[3] <= ty1;
+            let fraction = |v: f32| (v - v.floor()).to_bits();
+            let key = (
+                g.font.0,
+                g.id,
+                g.kind,
+                g.color,
+                [dev.sx, dev.kx, dev.ky, dev.sy].map(f32::to_bits),
+                fraction(dev.tx),
+                fraction(dev.ty),
+            );
+            if inside && seen.contains(&key) {
+                continue;
+            }
+            let info = engine.color_info(g.font, g.id, g.kind);
+            let e = info.estimate(&dev.pre_concat(crate::color_glyph::flip()), w, h);
+            if info.refused || !e.fits() {
+                // Device pixels per em.
+                let scale = (dev.sx * dev.sy - dev.kx * dev.ky).abs().sqrt();
+                let px = crate::text_prep::size_px(scale * engine.units_per_em(g.font));
+                return Err(format!(
+                    "the color glyph for {} is too complex to draw at {px} px",
+                    self.describe_char(engine, node, g.byte)
+                ));
+            }
+            // Drawing keeps rasters for reuse up to a byte budget.
+            if inside && kept + 4.0 * w * h <= crate::color_glyph::RASTER_BYTES as f64 {
+                kept += 4.0 * w * h;
+                seen.insert(key);
+            }
+            total += e.cost;
+        }
+        if self.shadow.is_some() {
+            total *= 2.0;
+        }
+        if total > crate::color_glyph::NODE_BUDGET {
+            return Err(
+                "its color glyphs are too complex to draw together at this size and scale"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The character at `byte` of the text this frame shows, described.
+    fn describe_char(&self, engine: &TextEngine, node: &SNode, byte: u32) -> String {
+        let c = engine.prepared(&node.id).and_then(|p| {
+            let pieces = node_runs(node, &p.fonts);
+            let (_, runs) = pieces.get(self.index)?;
+            let text: String = runs.iter().map(|r| r.text).collect();
+            text.get(byte as usize..)?.chars().next()
+        });
+        match c {
+            Some(c) => format!("'{c}' U+{:04X}", c as u32),
+            None => "a character".to_string(),
+        }
     }
 
     fn key(&self, h: &mut Fnv) {

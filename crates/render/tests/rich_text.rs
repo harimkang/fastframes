@@ -587,18 +587,54 @@ fn repeated_color_glyphs_draw_the_same_pixels() {
     }
 }
 
-/// Within the operation budget, but hundreds of fills of the whole body: too
-/// much drawing work for one glyph.
+/// Whether the glyph for `text` of the font `name`, alone at `size` px on a
+/// 2048 x 2048 canvas, is `missing_glyph` (with the diagnostic) or drawn.
+fn big_emoji(name: &str, text: &str, size: u32) -> Option<Option<fastframes_doc::Diagnostic>> {
+    let emoji = emoji_font(name)?;
+    let json = format!(
+        r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": 2048, "height": 2048, "fps": 30, "background": "#000000"}},
+            "assets": {{"fonts": {{"emoji": {{"src": "fonts/emoji.ttf"}}}}}},
+            "tracks": [{{"id": "t", "clips": [{{"type": "text", "id": "t", "dur": 1,
+                "font": "emoji", "size": {size}, "box": {{"x": 0, "y": 0, "w": 2048}},
+                "text": "{text}"}}]}}]}}"##
+    );
+    let mut fonts = test_fonts();
+    fonts.push(("emoji".to_string(), emoji));
+    Some(match Renderer::new(scene(&json), fonts) {
+        Ok(_) => None,
+        Err(report) => Some(
+            report
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "missing_glyph")
+                .unwrap_or_else(|| panic!("{:#?}", report.diagnostics))
+                .clone(),
+        ),
+    })
+}
+
+/// Within the operation budget, but hundreds of fills of the whole body
+/// (or 70 composites of it): fine at text sizes, too much drawing work for
+/// one glyph at 2,000 px.
 #[test]
 fn glyphs_with_too_much_drawing_work_are_missing_glyph() {
     for name in ["COLRv1Heavy", "COLRv1HeavyComposite"] {
-        if let Some(d) = smile_missing(name) {
-            assert!(
-                d.next.iter().any(|n| n.contains("too complex")),
-                "{name}: {:?}",
-                d.next
-            );
-        }
+        let Some(small) = big_emoji(name, "😀", 40) else {
+            return;
+        };
+        assert!(small.is_none(), "{name}: {small:?}");
+        let d = big_emoji(name, "😀", 2000).flatten().expect("refused");
+        assert!(
+            d.message.contains("too complex to draw at 2000 px"),
+            "{name}: {}",
+            d.message
+        );
+        assert!(
+            d.next.iter().any(|n| n.contains("smaller size")),
+            "{name}: {:?}",
+            d.next
+        );
     }
 }
 
@@ -890,29 +926,20 @@ fn a_sweep_gradient_moves_with_its_glyph() {
 }
 
 /// A sweep fills through a layer of its own: 100 stacked sweeps of the body are
-/// too much drawing work.
+/// too much drawing work at 2,000 px.
 #[test]
 fn stacked_sweeps_are_too_complex() {
-    let Some(emoji) = emoji_font("COLRv1Sweep") else {
+    let Some(small) = big_emoji("COLRv1Sweep", "👨", 40) else {
         return;
     };
-    let json = emoji_doc(&[r##"{"type": "text", "id": "t", "dur": 1, "font": "emoji",
-        "size": 40, "box": {"x": 0, "y": 0, "w": 270}, "text": "👨"}"##]);
-    let mut fonts = test_fonts();
-    fonts.push(("emoji".to_string(), emoji));
-    let report = match Renderer::new(scene(&json), fonts) {
-        Ok(_) => panic!("renderer built"),
-        Err(r) => r,
-    };
-    let d = report
-        .diagnostics
-        .iter()
-        .find(|d| d.code == "missing_glyph")
-        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert!(small.is_none(), "{small:?}");
+    let d = big_emoji("COLRv1Sweep", "👨", 2000)
+        .flatten()
+        .expect("refused");
     assert!(
-        d.next.iter().any(|n| n.contains("too complex")),
-        "{:?}",
-        d.next
+        d.message.contains("too complex to draw at 2000 px"),
+        "{}",
+        d.message
     );
 }
 

@@ -704,9 +704,10 @@ is the text color of the span. Sweep gradients are approximated with 64
 solid wedges. A bitmap glyph uses the smallest strike at least as large as the
 glyph's size on screen, or the largest one, and is scaled with bilinear
 filtering. Color glyphs are not stroked; their shadow follows their alpha.
-A glyph that a font maps but cannot draw is `missing_glyph`, or comes from the
-next font that can draw it. That covers a glyph with no outline, color layers
-or bitmap, and color data that is refused:
+A glyph that a font maps but cannot draw comes from the next font of the list
+that can draw it; when no font can, the character is `missing_glyph`. That
+covers a glyph with no outline, color layers or bitmap, and color data that is
+refused:
 
 - a `COLR` paint graph that expands to 16,384 paint operations or more (paints
   shared by several layers count at every use; a composite counts 10 because
@@ -714,23 +715,43 @@ or bitmap, and color data that is refused:
   is drawn into a layer of its own), nests deeper than 64 levels, loops, or
   cannot be read. Most emoji glyphs use tens of operations, the most detailed
   flags of a full emoji font about 6,700;
-- a `COLR` glyph that would take too much drawing: the area of every fill,
-  offscreen layer and clip mask, in square ems and weighted by what it costs
-  (a gradient twice a solid color, a sweep four times), may add up to 160 (the
-  most detailed glyphs of a full emoji font need about 72), and the outlines
-  it fills or clips with may have 400,000 points in all (about 161,000). This
-  is decided when the document is checked, whatever the size the glyph is
-  drawn at, and the glyph is `missing_glyph` there rather than replaced by a
-  later font;
+- a `COLR` glyph that fills or clips with an outline of more than 36,000
+  points (the largest outline of a full emoji font has about 14,700);
+- a color glyph that would take too long to draw, or too much memory, at the
+  size it is drawn at. The drawing cost is estimated from the paint graph: for
+  every outline filled, and again for every clip mask built from it, its
+  points, the rows of pixels its edges cross, how often its edges may cross
+  each other, and the pixels it covers, weighted by the paint (a linear
+  gradient 3 times a solid color, a radial or sweep gradient 6 times); and
+  the pixels of every offscreen layer and clip mask. One glyph may cost about
+  a second of drawing on a desktop computer and hold 256 MB at once; every
+  glyph of a full emoji font fits at 2,000 px with room to spare, but a very
+  large or very elaborate emoji may be refused. The cost grows with the size,
+  so a glyph refused at one size may be drawn smaller; a glyph whose cost
+  alone, without its pixels, is over the limit is refused at any size;
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
   pixels on a side.
 
-The `missing_glyph` hints say which of these applies to each character: too
-complex, too large, or damaged.
+The `missing_glyph` message says which of these applies to each character:
+too complex at any size, too complex at a given size, too large, or damaged.
 
-Regional indicator letters pair up from the start of a run of them, and each
-pair is drawn on its own: a font's flag for two letters is used only when the
-two form one pair.
+The color glyphs of one text node (or caption cue) are also bounded together:
+every distinct raster it draws in a frame (a glyph at one size and sub-pixel
+position is drawn once) adds to the node's cost, which may reach about three
+times that of one glyph (twice as much with a shadow, which draws the glyphs
+again). A node over it is `missing_glyph` with the size it was checked at.
+
+The text's own size is checked when the document is checked: the laid-out
+size after `shrink`, and for an animated `size` the largest it reaches at its
+keyframes and the frames checked for overflow. A glyph drawn larger than that
+(a node or parent `transform` scaling it up, stagger units or the active word
+of captions growing) is checked again with the scale it is drawn at, and a
+frame where it is over a limit fails with `missing_glyph`.
+
+Regional indicator letters pair up from the start of a run of them in the
+paragraph, also across spans (a pair split by a span boundary is drawn in the
+style of the earlier span), and each pair is drawn on its own: a font's flag
+for two letters is used only when the two form one pair.
 
 While a `COLR` glyph is drawn, at most 16 offscreen layers and 16 clips are
 open at once; each layer is only as large as what it paints (within its

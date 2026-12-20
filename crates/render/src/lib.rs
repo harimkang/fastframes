@@ -54,6 +54,9 @@ pub enum RenderError {
     Unsupported { id: String, what: String },
     /// The frame's pixel buffer could not be allocated.
     Canvas { width: u32, height: u32 },
+    /// Text whose color glyphs cannot be drawn at this frame: too complex at
+    /// the size and scale they are drawn at, with no font to fall back to.
+    MissingGlyph { id: String, what: String },
 }
 
 impl fmt::Display for RenderError {
@@ -62,6 +65,9 @@ impl fmt::Display for RenderError {
             RenderError::MissingAsset(src) => write!(f, "asset \"{src}\" is not available"),
             RenderError::Unsupported { id, what } => {
                 write!(f, "node \"{id}\" cannot be rendered: {what}")
+            }
+            RenderError::MissingGlyph { id, what } => {
+                write!(f, "text \"{id}\" cannot be drawn: {what}")
             }
             RenderError::Canvas { width, height } => {
                 write!(f, "cannot allocate a {width}x{height} frame")

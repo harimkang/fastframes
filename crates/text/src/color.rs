@@ -609,6 +609,9 @@ pub enum ColorProblem {
     TooLarge,
     /// Color data that cannot be read or decoded.
     Damaged,
+    /// Drawing the glyph at this many pixels per em (rounded up) would take
+    /// more work than the renderer allows; it may be drawn smaller.
+    TooMuchWork { px: u32 },
 }
 
 /// How `glyph` is drawn at `ppem` pixels per em, or why its color data cannot

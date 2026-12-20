@@ -594,7 +594,7 @@ impl Painter<'_> {
             }
             SKind::Text(_) | SKind::Captions(_) => {
                 if let Some(text) = &p.text {
-                    text.draw(self.text, self.cache, target, p.m, opacity);
+                    text.draw(self.text, p.node, self.cache, target, p.m, opacity)?;
                 }
             }
             SKind::Image { .. } | SKind::Video(_) => {

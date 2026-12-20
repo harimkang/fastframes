@@ -17,6 +17,6 @@ pub use color::{
 };
 pub use font::{FontDb, FontId, FontMetrics, OutlineSink};
 pub use layout::{
-    layout, layout_runs, Align, BreakMode, Direction, Glyph, Line, ParaStyle, Run, RunStyle,
-    TextError, TextLayout, TextStyle,
+    layout, layout_runs, layout_runs_with, Align, BreakMode, Direction, Glyph, Line, ParaStyle,
+    Refuse, Run, RunStyle, TextError, TextLayout, TextStyle,
 };

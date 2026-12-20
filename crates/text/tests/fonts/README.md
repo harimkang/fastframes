@@ -22,14 +22,38 @@ fixed timestamps, so running it again gives byte-identical files.
 | `FFTestEmoji-sbix.ttf` | sbix PNG strikes at 32 and 64 ppem (orange `#ff8c00` body) |
 | `FFTestEmoji-CBDT.ttf` | CBDT/CBLC format 17 PNG bitmaps at 109 ppem (green `#00c850` body) |
 | `FFTestEmoji-Empty.ttf` | none: U+1F600 maps to a glyph with no outline and no color data |
-| `FFTestEmoji-COLRv1Sweep.ttf` | COLR version 1: the smile body is one sweep gradient around (500, 300), `#ff0000` at 0 degrees to `#0000ff` at 360; the man stacks 100 such sweeps (1,103 operations, a sweep counts 10: within the operation budget, over the drawing-work budget) |
+| `FFTestEmoji-COLRv1Sweep.ttf` | COLR version 1: the smile body is one sweep gradient around (500, 300), `#ff0000` at 0 degrees to `#0000ff` at 360; the man stacks 100 such sweeps (1,103 operations, a sweep counts 10: within the operation budget; over the drawing-cost budget at 2,000 px) |
 | `FFTestEmoji-COLRv1Fanout.ttf` | hostile: the COLRv1 font with the smile replaced by 12 nested `PaintColrLayers` of 10 layers each, all pointing at the next level (10^12 leaves from a few hundred bytes) |
 | `FFTestEmoji-COLRv1NestedClip.ttf` | the smile's body outline clips three layers: the eyes, a paint with no glyph of its own (it fills the body) and the eyes again |
-| `FFTestEmoji-COLRv1Heavy.ttf` | the smile is 3 layers of 165 body fills: 994 paint operations, within the operation budget but over the renderer's drawing-work budget |
-| `FFTestEmoji-COLRv1HeavyComposite.ttf` | the smile is 70 multiply composites of the body over the body: 981 operations (a composite counts 10), within the operation budget but over the drawing-work budget |
+| `FFTestEmoji-COLRv1Heavy.ttf` | the smile is 3 layers of 165 body fills: 994 paint operations, within the operation budget; fine at text sizes, over the renderer's drawing-cost budget at 2,000 px |
+| `FFTestEmoji-COLRv1HeavyComposite.ttf` | the smile is 70 multiply composites of the body over the body: 981 operations (a composite counts 10), within the operation budget; over the drawing-cost budget at 2,000 px |
+| `FFTestEmoji-COLRv1Remask.ttf` | hostile: the smile is a 2,000-point self-crossing zigzag clipping 100 blocks, each a small square clip around a square fill and a paint without a glyph of its own, so every block builds a new mask of the zigzag: over the drawing-cost budget at any size |
+| `FFTestEmoji-COLRv1Tangled.ttf` | hostile: the smile is three fills of a 3,000-point star polygon whose edges cross almost everywhere: over the budget at any size |
+| `FFTestEmoji-COLRv1Gradients.ttf` | U+1F900 to U+1F90B map to twelve glyphs of 110 radial gradient fills of the body each: within the budget alone up to about 1,400 px, over the budget of one text node together at 900 px |
+| `FFTestEmoji-COLRv1Nested.ttf` | the smile is 16 multiply composites nested in one another: 16 layers open at once, over the memory limit of one glyph at 4,000 px |
 | `FFTestEmoji-Flags.ttf` | no color data: outline glyphs for regional indicators A to D and a `ccmp` ligature for B followed by C only |
 | `FFTestEmoji-CBDTHuge.ttf` | hostile: the CBDT font with every PNG header declaring 20000 x 20000 pixels |
 | `FFTestEmoji-CBDTCorrupt.ttf` | hostile: the CBDT font with valid PNG headers but garbled compressed pixels |
+
+`make_color_fonts.py` builds the hostile fonts with the attack shape at the
+smallest counts that still cross the limits, to keep them small.
+
+Two ignored tests measure the drawing-cost model against a real color font or
+fonts built to be slow; no such font is checked in. Point
+`FASTFRAMES_COLR_FONT` at absolute font paths (separated by `:`) and run them
+with `--ignored`:
+
+```sh
+FASTFRAMES_COLR_FONT=/path/to/emoji.ttf cargo test -p fastframes-render --lib --release \
+    -- --ignored cost_measure --nocapture
+```
+
+`colr_cost_distribution` prints the estimated cost of every COLR glyph at each
+size of `FASTFRAMES_COLR_SIZES` (default `100,900,2000`) and the largest
+outline any of them uses; `colr_cost_timing` times drawing each glyph (or the
+glyph ids of `FASTFRAMES_COLR_GLYPHS`) against its estimate. The text crate's
+`colr_cost_distribution` prints the paint operation counts of the font at
+`FASTFRAMES_COLR_FONT` (one path).
 
 Every font maps U+1F600 `smile`, U+1F468 `man`, U+1F469 `woman`, U+1F467 `girl`,
 U+1F44D `thumbs` and U+1F3FD `tone3`, maps U+200D and U+FE0F to an empty glyph of
