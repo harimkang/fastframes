@@ -674,6 +674,9 @@ pub struct Span {
     /// Pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub letter_spacing: Option<f64>,
+    /// Whether the font's standard and contextual ligatures may form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ligatures: Option<bool>,
 }
 
 /// Case mapping applied to the text before layout (locale-independent).
@@ -719,6 +722,9 @@ pub struct TextProps {
     /// Pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub letter_spacing: Option<f64>,
+    /// Whether the font's standard and contextual ligatures may form. Default true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ligatures: Option<bool>,
     /// Default `word`.
     #[serde(rename = "break", default, skip_serializing_if = "Option::is_none")]
     pub break_: Option<BreakMode>,

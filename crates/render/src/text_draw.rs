@@ -762,6 +762,7 @@ impl TextFrame {
     /// their own layer when stroked, so the stroke does not show through the
     /// translucent fill.
     fn paint_glyphs(&self, engine: &TextEngine, pm: &mut Pixmap, ts: Transform) {
+        let rasters = &mut crate::color_glyph::Rasters::default();
         let opaque = |g: &&GlyphDraw| g.opacity >= 1.0;
         if let Some(st) = &self.stroke {
             for g in self.glyphs.iter().filter(opaque) {
@@ -769,7 +770,7 @@ impl TextFrame {
             }
         }
         for g in self.glyphs.iter().filter(opaque) {
-            fill_glyph(engine, pm, ts, g, g.opacity);
+            fill_glyph(engine, pm, ts, g, g.opacity, rasters);
         }
         let faded: Vec<&GlyphDraw> = self.glyphs.iter().filter(|g| g.opacity < 1.0).collect();
         if faded.is_empty() {
@@ -777,7 +778,7 @@ impl TextFrame {
         }
         let Some(st) = &self.stroke else {
             for g in faded {
-                fill_glyph(engine, pm, ts, g, g.opacity);
+                fill_glyph(engine, pm, ts, g, g.opacity, rasters);
             }
             return;
         };
@@ -797,7 +798,7 @@ impl TextFrame {
                 self.stroke_glyph(engine, &mut layer, ts, g, st, 1.0);
             }
             for g in &faded[i..j] {
-                fill_glyph(engine, &mut layer, ts, g, 1.0);
+                fill_glyph(engine, &mut layer, ts, g, 1.0, rasters);
             }
             let paint = PixmapPaint {
                 opacity,
@@ -838,7 +839,14 @@ impl TextFrame {
     }
 }
 
-fn fill_glyph(engine: &TextEngine, pm: &mut Pixmap, ts: Transform, g: &GlyphDraw, opacity: f32) {
+fn fill_glyph(
+    engine: &TextEngine,
+    pm: &mut Pixmap,
+    ts: Transform,
+    g: &GlyphDraw,
+    opacity: f32,
+    rasters: &mut crate::color_glyph::Rasters,
+) {
     if g.kind != ColorKind::Outline {
         crate::color_glyph::draw(
             engine,
@@ -849,6 +857,7 @@ fn fill_glyph(engine: &TextEngine, pm: &mut Pixmap, ts: Transform, g: &GlyphDraw
             ts.pre_concat(g.ts),
             g.color,
             opacity,
+            rasters,
         );
         return;
     }

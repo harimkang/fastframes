@@ -44,6 +44,9 @@ pub struct RunStyle {
     /// Extra space in pixels added after each cluster of this run except the last one
     /// on a line.
     pub letter_spacing: f32,
+    /// Whether ligatures may form: with `false`, `liga`, `clig`, `dlig` and `calt`
+    /// are turned off (letter spacing alone turns off `liga` and `clig`).
+    pub ligatures: bool,
 }
 
 /// A run of text in one style.
@@ -281,6 +284,7 @@ pub fn layout(
             fonts: style.fonts.clone(),
             size: style.size,
             letter_spacing: style.letter_spacing,
+            ligatures: true,
         },
     };
     let para = ParaStyle {
@@ -513,7 +517,14 @@ pub fn layout_runs(
         let glyphs = if missing.is_empty() {
             shape::shape(&buzz_faces, para_text, &picks, |r| {
                 let s = &runs[r].style;
-                (s.size.to_bits(), s.letter_spacing == 0.0)
+                let joining = if !s.ligatures {
+                    shape::Joining::None
+                } else if s.letter_spacing != 0.0 {
+                    shape::Joining::Spaced
+                } else {
+                    shape::Joining::All
+                };
+                (s.size.to_bits(), joining)
             })
         } else {
             Vec::new()

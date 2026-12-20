@@ -352,8 +352,12 @@ pub(crate) fn bitmap_of(face: &ttf_parser::Face<'_>, glyph: u16, ppem: u16) -> O
 }
 
 /// Most paint operations a COLR glyph may expand to (layers, nested glyphs and
-/// paints of every kind, counted as if the paint graph were a tree).
-pub const COLR_MAX_OPERATIONS: u32 = 10_000;
+/// paints of every kind, counted as if the paint graph were a tree). Real emoji
+/// glyphs use tens of operations.
+pub const COLR_MAX_OPERATIONS: u32 = 1_000;
+/// What a `PaintComposite` counts toward [`COLR_MAX_OPERATIONS`]: it paints
+/// through two offscreen layers, each as large as what it covers.
+pub const COLR_COMPOSITE_COST: u32 = 10;
 /// Most paint records the complexity walk of one glyph looks at.
 const COLR_MAX_STEPS: u32 = 100_000;
 /// Deepest nesting of COLR version 1 paints.
@@ -453,6 +457,7 @@ impl Walk<'_> {
                 add(c)?;
             }
             32 => {
+                add(COLR_COMPOSITE_COST - 1)?;
                 let a = self.cost(self.child(at, 1)?, depth + 1)?;
                 add(a)?;
                 let b = self.cost(self.child(at, 5)?, depth + 1)?;

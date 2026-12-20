@@ -473,7 +473,8 @@ A clip on a track may enter over the clip before it:
 | `align` | `left`, `center`, `right` | `left` | Horizontal alignment of each line in the box. |
 | `valign` | `top`, `middle`, `bottom` | `top` | Vertical placement in the box when `box.h` is given. |
 | `line_height` | multiplier | `1.2` | Line spacing as a multiple of `size`. |
-| `letter_spacing` | px | `0` | Extra space after each character. |
+| `letter_spacing` | px | `0` | Extra space after each character. Turns off the `liga` and `clig` ligatures. |
+| `ligatures` | bool | `true` | `false` turns off the font's `liga`, `clig`, `dlig` and `calt` features, so characters are never joined into one glyph. |
 | `break` | `word`, `char` | `word` | Where lines may break. |
 | `underline` | bool | `false` | Underline the text. |
 | `strike` | bool | `false` | Strike the text through. |
@@ -567,11 +568,13 @@ character cluster never straddles two spans, so splitting an emoji sequence
 two spans breaks it into separate pieces.
 
 Shaping (kerning, ligatures, contextual forms) runs across span boundaries as
-long as the font, the size and whether ligatures are allowed (no
-`letter_spacing`) stay the same; color and decorations never interrupt it. A
-glyph formed from characters of two spans (a ligature across the boundary)
-takes the color, decorations and letter spacing of the span of its first
-character.
+long as the font, the size and which ligatures are allowed (`ligatures`, and
+whether there is `letter_spacing`) stay the same; color and decorations never
+interrupt it. A glyph formed from characters of two spans (a ligature across
+the boundary) takes the color, decorations and letter spacing of the span of
+its first character. When that hides a different look of the later span, the
+warning `span_splits_ligature` says so; set `ligatures: false` on the spans or
+move the boundary.
 
 ```json
 {
@@ -594,6 +597,7 @@ character.
 | `underline`, `strike` | bool | the node's | Decorations of the span. |
 | `highlight` | color | the node's | A rectangle behind the span. |
 | `letter_spacing` | px | the node's | Extra space after each character of the span. |
+| `ligatures` | bool | the node's | Whether the span's characters may be joined into ligatures. |
 
 The node fields `underline`, `strike`, `highlight` and `letter_spacing` are
 defaults that each span may override. A span without its own `fill` follows
@@ -644,14 +648,16 @@ A glyph that a font maps but cannot draw is `missing_glyph`, or comes from the
 next font that can draw it. That covers a glyph with no outline, color layers
 or bitmap, and color data that is refused:
 
-- a `COLR` paint graph that expands to more than 10,000 paint operations (paints
-  shared by several layers count at every use), nests deeper than 64 levels,
-  loops, or cannot be read;
+- a `COLR` paint graph that expands to 1,000 paint operations or more (paints
+  shared by several layers count at every use, and a composite counts 10
+  because it paints through two offscreen layers), nests deeper than 64
+  levels, loops, or cannot be read. Real emoji glyphs use tens of operations;
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
   pixels on a side.
 
 While a `COLR` glyph is drawn, at most 16 offscreen layers and 16 clips are
-open at once. A deeper layer paints directly into the one below it (its blend
+open at once; each layer is only as large as what it paints (within its
+clips). A deeper layer paints directly into the one below it (its blend
 mode is lost), and a deeper clip is ignored (its paint is bounded by the outer
 clips only). A bitmap glyph is drawn from the strike chosen for the laid-out
 size, also when the node is scaled.
@@ -1195,7 +1201,7 @@ Codes by stage:
   `unsupported_node`.
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,
   `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
-  `text_shrunk` (warning).
+  `text_shrunk` (warning), `span_splits_ligature` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
   `outside_safe_zone`.

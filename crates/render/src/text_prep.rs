@@ -55,10 +55,9 @@ pub(crate) struct TextEngine {
     /// Glyph outlines in font units, y down; `None` for glyphs without one.
     glyphs: BTreeMap<(u32, u16), Option<Path>>,
     /// Bounds `[x0, y0, x1, y1]` (font units, y down) of color glyphs.
-    color_bounds: BTreeMap<(u32, u16, ColorKind), Option<[f32; 4]>>,
-    /// Decoded bitmap glyphs by (font, glyph, strike); `None` when the image
-    /// cannot be decoded. Images past `BITMAP_CACHE_BYTES` are decoded when drawn.
-    bitmaps: BTreeMap<(u32, u16, u16), Option<Arc<crate::color_glyph::Bitmap>>>,
+    color_bounds: BTreeMap<(u32, u16, ColorKind), crate::color_glyph::ColorInfo>,
+    /// Checked bitmap glyphs by (font, glyph, strike).
+    bitmaps: BTreeMap<(u32, u16, u16), BitmapState>,
     bitmap_bytes: usize,
     nodes: BTreeMap<String, Prepared>,
 }
@@ -90,7 +89,10 @@ impl TextEngine {
         glyph: u16,
         strike: u16,
     ) -> Option<&crate::color_glyph::Bitmap> {
-        self.bitmaps.get(&(font.0, glyph, strike))?.as_deref()
+        match self.bitmaps.get(&(font.0, glyph, strike))? {
+            BitmapState::Cached(b) => Some(b),
+            _ => None,
+        }
     }
 
     /// Decodes the bitmap of `glyph` from strike `strike` once; whether it can
@@ -98,17 +100,20 @@ impl TextEngine {
     fn check_bitmap(&mut self, font: FontId, glyph: u16, strike: u16) -> bool {
         let key = (font.0, glyph, strike);
         if let Some(b) = self.bitmaps.get(&key) {
-            return b.is_some();
+            return !matches!(b, BitmapState::Invalid);
         }
         let Some(b) = crate::color_glyph::load_bitmap(&self.db, font, glyph, strike) else {
-            self.bitmaps.insert(key, None);
+            self.bitmaps.insert(key, BitmapState::Invalid);
             return false;
         };
         let bytes = b.image.data().len();
-        if self.bitmap_bytes + bytes <= BITMAP_CACHE_BYTES {
+        let state = if self.bitmap_bytes + bytes <= BITMAP_CACHE_BYTES {
             self.bitmap_bytes += bytes;
-            self.bitmaps.insert(key, Some(Arc::new(b)));
-        }
+            BitmapState::Cached(Arc::new(b))
+        } else {
+            BitmapState::Valid
+        };
+        self.bitmaps.insert(key, state);
         true
     }
 
@@ -134,9 +139,21 @@ impl TextEngine {
             });
         }
         match self.color_bounds.get(&(font.0, glyph, kind)) {
-            Some(b) => *b,
-            None => crate::color_glyph::bounds(&self.db, font, glyph, kind).0,
+            Some(info) => info.bounds,
+            None => crate::color_glyph::measure(&self.db, font, glyph, kind).bounds,
         }
+    }
+
+    /// What each COLR layer of `glyph` covers, when it was measured while preparing.
+    pub fn colr_layers(
+        &self,
+        font: FontId,
+        glyph: u16,
+        kind: ColorKind,
+    ) -> Option<&[Option<[f32; 4]>]> {
+        self.color_bounds
+            .get(&(font.0, glyph, kind))
+            .map(|i| i.layers.as_slice())
     }
 
     /// Lays out `runs` for a frame of a node whose size or width is animated.
@@ -157,6 +174,77 @@ impl TextEngine {
 
 /// Builds the text engine for `scene` with the supplied fonts, adding the
 /// layout diagnostics to `diags`.
+/// The warning `span_splits_ligature` when a glyph formed across a span boundary
+/// hides the look of the later span (its fill, highlight or decorations differ).
+fn split_ligature(
+    d: &Diags,
+    spans: &[fastframes_doc::SSpan],
+    layout: &fastframes_text::TextLayout,
+) -> Option<Diagnostic> {
+    let mut start = 0usize;
+    let mut starts = Vec::with_capacity(spans.len());
+    for s in spans {
+        starts.push(start);
+        start += s.text.len();
+    }
+    for k in 1..spans.len() {
+        let span = &spans[k];
+        let at = starts[k] as u32;
+        let first = span.text.chars().next();
+        if first.is_none_or(|c| c == '\n' || c == '\r') {
+            continue;
+        }
+        if layout.glyphs.iter().any(|g| g.byte == at) {
+            continue;
+        }
+        // The glyph that took the span's first character.
+        let Some(g) = layout
+            .glyphs
+            .iter()
+            .filter(|g| g.byte < at)
+            .max_by_key(|g| g.byte)
+        else {
+            continue;
+        };
+        let owner = &spans[(g.run as usize).min(spans.len() - 1)];
+        let same_look = owner.fill == span.fill
+            && owner.inherits_fill == span.inherits_fill
+            && owner.highlight == span.highlight
+            && owner.underline == span.underline
+            && owner.strike == span.strike;
+        if same_look {
+            continue;
+        }
+        return Some(d.make(
+            "span_splits_ligature",
+            Severity::Warning,
+            &format!("/spans/{k}"),
+            format!(
+                "text \"{}\": the font joins the end of span {} and the start of span {k} into one glyph, which is drawn in the style of span {} (span {k}'s fill, highlight and decorations do not show on it)",
+                d.node.id,
+                g.run,
+                g.run
+            ),
+            vec![
+                "Set `ligatures` to false on the spans so the characters stay separate glyphs."
+                    .into(),
+                "Or move the span boundary so the joined characters are in one span.".into(),
+            ],
+        ));
+    }
+    None
+}
+
+/// What preparing found about a bitmap glyph.
+#[derive(Debug)]
+enum BitmapState {
+    /// It cannot be decoded.
+    Invalid,
+    /// It decodes, but the cache was full: it is decoded again when drawn.
+    Valid,
+    Cached(Arc<crate::color_glyph::Bitmap>),
+}
+
 /// Most bytes of decoded bitmap glyphs kept between frames.
 const BITMAP_CACHE_BYTES: usize = 64 << 20;
 
@@ -243,9 +331,9 @@ pub(crate) fn prepare(
         if let std::collections::btree_map::Entry::Vacant(e) =
             engine.color_bounds.entry((font.0, id, kind))
         {
-            let (bounds, layers) = crate::color_glyph::bounds(&engine.db, font, id, kind);
-            e.insert(bounds);
-            wanted.extend(layers.into_iter().map(|l| (font, l)));
+            let info = crate::color_glyph::measure(&engine.db, font, id, kind);
+            wanted.extend(info.outlines.iter().map(|l| (font, *l)));
+            e.insert(info);
         }
     }
     for (font, id) in wanted {
@@ -396,6 +484,14 @@ fn prepare_node(
                 failed = true;
                 let mut diag = d.text_error(&TextError::MissingGlyph { chars: bad }, field);
                 diag.at = cue_time(node, k);
+                diags.push(diag);
+            }
+        }
+    }
+    // A ligature across a span boundary draws in the style of the earlier span.
+    if let (SKind::Text(t), Some(b)) = (&node.kind, blocks.first()) {
+        if !failed {
+            if let Some(diag) = split_ligature(&d, &t.spans, &b.layout) {
                 diags.push(diag);
             }
         }
@@ -631,6 +727,7 @@ pub(crate) struct RunIn<'a> {
     /// Pixels at the node's unshrunk size.
     pub size: f32,
     pub letter_spacing: f32,
+    pub ligatures: bool,
 }
 
 /// The pieces of text of a node with the pointer to report them at: the spans of a
@@ -650,6 +747,7 @@ pub(crate) fn node_runs<'a>(
                     fonts: f,
                     size: s.size,
                     letter_spacing: s.letter_spacing,
+                    ligatures: s.ligatures,
                 })
                 .collect();
             let field = if t.spans.len() == 1 {
@@ -669,6 +767,7 @@ pub(crate) fn node_runs<'a>(
                     fonts: &fonts[0],
                     size: c.props.size,
                     letter_spacing: c.props.letter_spacing,
+                    ligatures: c.props.ligatures,
                 };
                 (format!("/cues/{k}/text"), vec![run])
             })
@@ -810,7 +909,7 @@ impl Diags<'_> {
                 vec![
                     "Remove the characters, or declare a font that has them and list it in `fallback`."
                         .into(),
-                    "A color font whose glyph is too complex (more than 10000 paint operations) or whose bitmap is damaged or larger than 2048 px counts as not having the glyph."
+                    "A color font whose glyph is too complex (1000 paint operations or more) or whose bitmap is damaged or larger than 2048 px counts as not having the glyph."
                         .into(),
                 ],
             ),
@@ -936,6 +1035,7 @@ pub(crate) fn fit_text(
                     fonts: r.fonts.to_vec(),
                     size: *s,
                     letter_spacing: r.letter_spacing,
+                    ligatures: r.ligatures,
                 },
             })
             .collect();
@@ -950,6 +1050,7 @@ pub(crate) fn fit_text(
             }
             k.f32(*s);
             k.f32(r.letter_spacing);
+            k.u8(r.ligatures as u8);
         }
         for v in [size, props.line_height, w] {
             k.f32(v);

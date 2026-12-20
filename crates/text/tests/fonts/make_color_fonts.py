@@ -418,6 +418,106 @@ def build_colr_fanout(src, path, depth=12, fanout=10):
     f.save(path)
 
 
+class RawColr:
+    """A COLR version 1 table written by hand, for paint graphs fontTools would
+    reject or flatten. Paints are added with `paint`, which returns an index;
+    references to other paints are indices and become offsets in `data`."""
+
+    SIZES = {"solid": 5, "glyph": 6, "layers": 6, "composite": 8}
+
+    def __init__(self):
+        self.paints = []
+        self.layers = []
+        self.bases = []
+
+    def paint(self, kind, *args):
+        self.paints.append((kind, args))
+        return len(self.paints) - 1
+
+    def colr_layers(self, children):
+        first = len(self.layers)
+        self.layers += children
+        return self.paint("layers", len(children), first)
+
+    def data(self):
+        header_len = 34
+        list_off = header_len
+        layers_off = list_off + 4 + 6 * len(self.bases)
+        paints_off = layers_off + 4 + 4 * len(self.layers)
+        # Offsets to child paints must be positive, and children are added
+        # before their parents, so paints are written last added first.
+        order = list(reversed(range(len(self.paints))))
+        at = [0] * len(self.paints)
+        pos = paints_off
+        for i in order:
+            at[i] = pos
+            pos += self.SIZES[self.paints[i][0]]
+        out = b""
+        for i in order:
+            kind, args = self.paints[i]
+            me = at[i]
+            if kind == "solid":  # palette index, alpha 1.0
+                out += struct.pack(">BHh", 2, args[0], 1 << 14)
+            elif kind == "glyph":  # child paint, glyph id
+                out += bytes([10]) + (at[args[0]] - me).to_bytes(3, "big")
+                out += struct.pack(">H", args[1])
+            elif kind == "layers":  # count, first layer index
+                out += struct.pack(">BBI", 1, args[0], args[1])
+            elif kind == "composite":  # source, backdrop, mode
+                out += bytes([32]) + (at[args[0]] - me).to_bytes(3, "big") + bytes([args[2]])
+                out += (at[args[1]] - me).to_bytes(3, "big")
+        base_list = struct.pack(">I", len(self.bases))
+        for glyph, paint in sorted(self.bases):
+            base_list += struct.pack(">HI", glyph, at[paint] - list_off)
+        layer_list = struct.pack(">I", len(self.layers))
+        layer_list += b"".join(struct.pack(">I", at[p] - layers_off) for p in self.layers)
+        header = struct.pack(">HHIIHIIIII", 1, 0, 0, 0, 0, list_off, layers_off, 0, 0, 0)
+        return header + base_list + layer_list + out
+
+
+def build_raw_colr(src, path, make):
+    """A copy of the COLRv1 font whose COLR table is `make(order)`'s RawColr."""
+    f = TTFont(src, recalcTimestamp=False)
+    raw = make(f.getGlyphOrder())
+    table = DefaultTable("COLR")
+    table.data = raw.data()
+    del f["COLR"]
+    f["COLR"] = table
+    f.save(path)
+
+
+def nested_clip(order):
+    """The smile: the body outline clips three layers: the eyes in palette color
+    1, a paint with no glyph of its own (palette color 0) that fills the whole
+    body once the eyes' clip is closed, and the eyes again on top."""
+    c = RawColr()
+    eyes = c.paint("glyph", c.paint("solid", 1), order.index("smile.detail"))
+    layers = c.colr_layers([eyes, c.paint("solid", 0), eyes])
+    c.bases.append((order.index("smile"), c.paint("glyph", layers, order.index("smile.body"))))
+    return c
+
+
+def heavy(order):
+    """The smile: 3 layers, each of 165 layers filling the body (994 paint
+    operations, just under the budget of 1000)."""
+    c = RawColr()
+    item = c.paint("glyph", c.paint("solid", 0), order.index("smile.body"))
+    mid = c.colr_layers([item] * 165)
+    c.bases.append((order.index("smile"), c.colr_layers([mid] * 3)))
+    return c
+
+
+def heavy_composite(order):
+    """The smile: 70 layers, each a composite (multiply) of the body over the
+    body. A composite counts 10 operations, so this is 1 + 70 * (10 + 2 + 2) =
+    981, just under the budget of 1000."""
+    c = RawColr()
+    body = c.paint("glyph", c.paint("solid", 0), order.index("smile.body"))
+    item = c.paint("composite", body, body, 24)
+    c.bases.append((order.index("smile"), c.colr_layers([item] * 70)))
+    return c
+
+
 def build_cbdt_patched(src, path, patch):
     """A copy of the CBDT font with every embedded PNG changed by `patch`, which
     gets the PNG bytes and returns new bytes of the same length."""
@@ -473,6 +573,12 @@ def main():
     build_colr_fanout(
         os.path.join(here, "FFTestEmoji-COLRv1.ttf"),
         os.path.join(here, "FFTestEmoji-COLRv1Fanout.ttf"),
+    )
+    colr1 = os.path.join(here, "FFTestEmoji-COLRv1.ttf")
+    build_raw_colr(colr1, os.path.join(here, "FFTestEmoji-COLRv1NestedClip.ttf"), nested_clip)
+    build_raw_colr(colr1, os.path.join(here, "FFTestEmoji-COLRv1Heavy.ttf"), heavy)
+    build_raw_colr(
+        colr1, os.path.join(here, "FFTestEmoji-COLRv1HeavyComposite.ttf"), heavy_composite
     )
     cbdt = os.path.join(here, "FFTestEmoji-CBDT.ttf")
     build_cbdt_patched(cbdt, os.path.join(here, "FFTestEmoji-CBDTHuge.ttf"), huge)

@@ -12,9 +12,20 @@ pub(crate) struct Shaped {
     pub y_offset: i32,
 }
 
+/// Which ligature features a run turns off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Joining {
+    /// The font's defaults.
+    All,
+    /// `liga` and `clig` off (letter-spaced text).
+    Spaced,
+    /// `liga`, `clig`, `dlig` and `calt` off (`ligatures: false`).
+    None,
+}
+
 /// Shapes a paragraph. `graphemes` holds `(byte_start, font, run)` per grapheme cluster,
 /// in order. `style(run)` gives what of a run matters to shaping: its size (as bits)
-/// and whether it may form `liga`/`clig` ligatures. Consecutive clusters with the same
+/// and which ligatures it may form. Consecutive clusters with the same
 /// font and shaping style are shaped together with the default features of their
 /// script, so kerning and ligatures continue across runs that differ only in paint
 /// (fill, decorations); a glyph belongs to the cluster of its first character.
@@ -22,18 +33,21 @@ pub(crate) fn shape(
     faces: &[Option<rustybuzz::Face>],
     text: &str,
     graphemes: &[(usize, FontId, usize)],
-    style: impl Fn(usize) -> (u32, bool),
+    style: impl Fn(usize) -> (u32, Joining),
 ) -> Vec<Shaped> {
-    let no_ligatures: Vec<rustybuzz::Feature> = ["liga", "clig"]
-        .iter()
-        .map(|t| {
-            rustybuzz::Feature::new(
-                rustybuzz::ttf_parser::Tag::from_bytes_lossy(t.as_bytes()),
-                0,
-                ..,
-            )
-        })
-        .collect();
+    let off = |tags: &[&str]| -> Vec<rustybuzz::Feature> {
+        tags.iter()
+            .map(|t| {
+                rustybuzz::Feature::new(
+                    rustybuzz::ttf_parser::Tag::from_bytes_lossy(t.as_bytes()),
+                    0,
+                    ..,
+                )
+            })
+            .collect()
+    };
+    let spaced = off(&["liga", "clig"]);
+    let none = off(&["liga", "clig", "dlig", "calt"]);
     let mut out = Vec::new();
     let mut i = 0;
     while i < graphemes.len() {
@@ -42,7 +56,11 @@ pub(crate) fn shape(
         while j < graphemes.len() && graphemes[j].1 == font && style(graphemes[j].2) == key {
             j += 1;
         }
-        let features: &[rustybuzz::Feature] = if key.1 { &[] } else { &no_ligatures };
+        let features: &[rustybuzz::Feature] = match key.1 {
+            Joining::All => &[],
+            Joining::Spaced => &spaced,
+            Joining::None => &none,
+        };
         let run_start = graphemes[i].0;
         let run_end = if j < graphemes.len() {
             graphemes[j].0

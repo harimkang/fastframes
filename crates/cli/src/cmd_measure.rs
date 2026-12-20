@@ -147,6 +147,7 @@ fn single(content: &str, style: TextStyle) -> (Runs, ParaStyle) {
         fonts: style.fonts,
         size: style.size,
         letter_spacing: style.letter_spacing,
+        ligatures: true,
     };
     (vec![(content.to_string(), run)], para)
 }
@@ -170,6 +171,7 @@ fn runs_of(db: &FontDb, t: &SText) -> Result<(Runs, ParaStyle), Failure> {
                 fonts,
                 size: span.size,
                 letter_spacing: span.letter_spacing,
+                ligatures: span.ligatures,
             },
         ));
     }

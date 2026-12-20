@@ -88,6 +88,7 @@ impl Lower<'_> {
                 .line_height
                 .map_or(1.2, |v| self.positive(e, "/line_height", v, "line_height")),
             letter_spacing: p.letter_spacing.unwrap_or(0.0) as f32,
+            ligatures: p.ligatures.unwrap_or(true),
             break_mode: p.break_.unwrap_or(BreakMode::Word),
             overflow: p.overflow.unwrap_or(Overflow::Error),
             min_size,
@@ -163,6 +164,7 @@ impl Lower<'_> {
                 strike: props.strike,
                 highlight: props.highlight,
                 letter_spacing: props.letter_spacing,
+                ligatures: props.ligatures,
             });
         } else {
             for (k, span) in n.spans.iter().flatten().enumerate() {
@@ -252,6 +254,7 @@ impl Lower<'_> {
             letter_spacing: span
                 .letter_spacing
                 .map_or(props.letter_spacing, |v| v as f32),
+            ligatures: span.ligatures.unwrap_or(props.ligatures),
         }
     }
 

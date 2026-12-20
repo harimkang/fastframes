@@ -23,6 +23,7 @@ fn one_run(db: &FontDb, text: &str, s: &TextStyle, w: Option<f32>) -> TextLayout
             fonts: s.fonts.clone(),
             size: s.size,
             letter_spacing: s.letter_spacing,
+            ligatures: true,
         },
     };
     let para = ParaStyle {
@@ -50,6 +51,7 @@ fn run(text: &str, fonts: Vec<FontId>, size: f32) -> Run<'_> {
             fonts,
             size,
             letter_spacing: 0.0,
+            ligatures: true,
         },
     }
 }
@@ -282,4 +284,20 @@ fn runs_of_different_sizes_shape_apart() {
     .unwrap();
     let a = layout_runs(&db, &[run("A", vec![regular], 64.0)], &para(), None).unwrap();
     assert_eq!(l.glyphs[1].x, a.width);
+}
+
+/// A run with `ligatures: false` keeps "->" as two glyphs, and starts a new
+/// shaping segment so no ligature forms across its boundary.
+#[test]
+fn ligatures_can_be_turned_off_per_run() {
+    let (db, regular, _) = db();
+    let lay = |runs: &[Run<'_>]| layout_runs(&db, runs, &para(), None).unwrap();
+    let l = lay(&[run("a->b", vec![regular], 40.0)]);
+    assert_eq!(l.glyphs.len(), 3);
+    let mut off = run("a->b", vec![regular], 40.0);
+    off.style.ligatures = false;
+    assert_eq!(lay(&[off]).glyphs.len(), 4);
+    let mut tail = run(">b", vec![regular], 40.0);
+    tail.style.ligatures = false;
+    assert_eq!(lay(&[run("a-", vec![regular], 40.0), tail]).glyphs.len(), 4);
 }

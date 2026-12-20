@@ -34,6 +34,7 @@ fn lay(db: &FontDb, fonts: Vec<FontId>, text: &str, size: f32) -> Result<TextLay
             fonts,
             size,
             letter_spacing: 0.0,
+            ligatures: true,
         },
     };
     layout_runs(db, &[run], &para(), None)
@@ -286,4 +287,19 @@ fn oversized_bitmap_is_not_drawable() {
     ));
     let l = lay(&db, vec![huge, good], "\u{1F600}", 40.0).unwrap();
     assert_eq!(l.glyphs[0].font, good);
+}
+
+/// Glyphs just under the operation budget (994 operations of layers and glyphs;
+/// 70 composites counted at 10 operations each, 981 in all) are drawn.
+#[test]
+fn glyphs_just_under_the_budget_are_drawable() {
+    for name in ["COLRv1Heavy", "COLRv1HeavyComposite", "COLRv1NestedClip"] {
+        let Some(font) = common::emoji_font(name) else {
+            return;
+        };
+        let mut db = FontDb::new();
+        let font = db.add("emoji", font).unwrap();
+        let l = lay(&db, vec![font], "\u{1F600}", 40.0).unwrap();
+        assert_eq!(l.glyphs[0].color, ColorKind::Colr1, "{name}");
+    }
 }

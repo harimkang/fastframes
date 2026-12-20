@@ -404,6 +404,7 @@ pub struct STextProps {
     pub line_height: f32,
     /// Pixels.
     pub letter_spacing: f32,
+    pub ligatures: bool,
     pub break_mode: BreakMode,
     pub overflow: Overflow,
     pub min_size: Option<f32>,
@@ -434,6 +435,7 @@ pub struct SSpan {
     pub strike: bool,
     pub highlight: Option<Rgba>,
     pub letter_spacing: f32,
+    pub ligatures: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

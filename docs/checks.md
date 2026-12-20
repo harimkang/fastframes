@@ -173,6 +173,18 @@ Only checked when a safe zone is selected.
   same numbers.
 - How to fix: move the text toward the center of the frame.
 
+### `span_splits_ligature` (layout)
+
+A ligature joins the last character of one span and the first character of the
+next, so the joined glyph is drawn in the style of the earlier span and the
+later span's fill, highlight or decorations do not show on it.
+
+- Reported once when the text is laid out (not per sampled frame), only when the
+  two spans look different (fill, highlight, underline or strikethrough).
+- How to fix: set `ligatures: false` on the spans (or the node) so the
+  characters stay separate glyphs, or move the span boundary so the joined
+  characters are in one span.
+
 ## Transforms
 
 Positions and sizes come from the transformed layout, so text inside a scaled or

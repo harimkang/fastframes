@@ -101,6 +101,7 @@ fn pretendard(spans: &[(&str, f32)]) -> TextLayout {
                 fonts: vec![f],
                 size: *s,
                 letter_spacing: 0.0,
+                ligatures: true,
             },
         })
         .collect();
@@ -527,6 +528,127 @@ fn colr_fanout_falls_back_to_the_next_font() {
     };
     let img = render(&r, 0);
     assert!(count(&img, |_, _, p| p[2] > 128 || p[0] > 128) > 500);
+}
+
+/// The nested clip smile is drawn whole: a paint with no glyph of its own fills
+/// the body that clips it, all the way to the body's edge.
+#[test]
+fn a_paint_inside_a_glyph_clip_fills_the_clip() {
+    let Some(emoji) = emoji_font("COLRv1NestedClip") else {
+        return;
+    };
+    let json = emoji_doc(&[
+        r##"{"type": "text", "id": "t", "dur": 1, "font": ["regular", "emoji"],
+        "size": 250, "box": {"x": 0, "y": 0, "w": 270}, "text": "😀"}"##,
+    ]);
+    let (r, _) = emoji_renderer(&json, emoji);
+    let img = render(&r, 0);
+    // The body: a circle of radius 105 px around (125, 125) below the top of the
+    // em box; palette color 0 is #ff3060.
+    let pink = |x: u32, y: u32| {
+        let p = px(&img, x, y);
+        p[0] > 240 && p[1] < 70 && p[2] > 70 && p[2] < 120
+    };
+    let pinks = count(&img, |x, y, _| pink(x, y));
+    // pi * 105^2 = 34636, less the eyes.
+    assert!(pinks > 28000, "{pinks} pink pixels");
+    // Near the bottom and the sides of the body, far from the eyes.
+    let lit_rows: Vec<u32> = (0..img.height)
+        .filter(|y| (0..img.width).any(|x| pink(x, *y)))
+        .collect();
+    let (top, bottom) = (lit_rows[0], *lit_rows.last().unwrap());
+    assert!(bottom - top > 200, "rows {top}..{bottom}");
+}
+
+/// Repeated color glyphs whole pixels apart draw exactly the same pixels (one
+/// raster is reused for all of them).
+#[test]
+fn repeated_color_glyphs_draw_the_same_pixels() {
+    let Some(emoji) = emoji_font("COLRv1Heavy") else {
+        return;
+    };
+    // 1000 units per em at 40 px: every smile is 40 px after the previous one.
+    let json = emoji_doc(&[
+        r##"{"type": "text", "id": "t", "dur": 1, "font": ["regular", "emoji"],
+        "size": 40, "box": {"x": 10, "y": 10, "w": 260}, "text": "😀😀😀😀😀😀"}"##,
+    ]);
+    let (r, _) = emoji_renderer(&json, emoji);
+    let img = render(&r, 0);
+    let block = |x0: u32| -> Vec<[u8; 4]> {
+        (0..60)
+            .flat_map(|y| (0..40).map(move |x| (x0 + x, y)))
+            .map(|(x, y)| px(&img, x, y))
+            .collect()
+    };
+    let first = block(10);
+    assert!(first.iter().any(|p| p[0] > 200), "the first smile is drawn");
+    for k in 1..6 {
+        assert_eq!(block(10 + 40 * k), first, "smile {k}");
+    }
+}
+
+/// "->" forms one glyph in Pretendard; with the ">" in a span of its own look,
+/// that look is lost on the joined glyph, so the layout warns.
+#[test]
+fn a_ligature_across_spans_with_different_looks_warns() {
+    let report = |later: &str| {
+        let json = text_doc(
+            30,
+            "#000000",
+            &[&format!(
+                r##"{{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 40,
+                    "box": {{"x": 0, "y": 0, "w": 1000}},
+                    "spans": [{{"text": "x-"}}, {later}, {{"text": "y"}}]}}"##
+            )],
+        );
+        let (_, report) = text_renderer(&json);
+        report
+    };
+    let r = report(r##"{"text": ">", "fill": "#ff0000", "highlight": "#0000ff"}"##);
+    let d = r
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "span_splits_ligature")
+        .unwrap_or_else(|| panic!("{:#?}", r.diagnostics));
+    assert_eq!(d.path, "/tracks/0/clips/0/spans/1");
+    assert!(
+        d.next.iter().any(|n| n.contains("ligatures")),
+        "{:?}",
+        d.next
+    );
+    // The same look, or no ligatures, is fine.
+    for later in [
+        r##"{"text": ">"}"##,
+        r##"{"text": ">", "fill": "#ff0000", "highlight": "#0000ff", "ligatures": false}"##,
+    ] {
+        let r = report(later);
+        assert!(
+            !codes(&r).contains(&"span_splits_ligature".to_string()),
+            "{later}"
+        );
+    }
+}
+
+/// `ligatures: false` keeps the characters as separate glyphs.
+#[test]
+fn ligatures_false_keeps_characters_apart() {
+    let glyphs = |extra: &str| {
+        let json = text_doc(
+            30,
+            "#000000",
+            &[&format!(
+                r##"{{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 40,
+                    "box": {{"x": 0, "y": 0, "w": 1000}}, "text": "a->b"{extra}}}"##
+            )],
+        );
+        let s = scene(&json);
+        let t = text_of(&s).clone();
+        t.spans[0].ligatures
+    };
+    assert!(glyphs(""));
+    assert!(!glyphs(r#", "ligatures": false"#));
+    let joined = pretendard(&[("a->b", 40.0)]).glyphs.len();
+    assert_eq!(joined, 3);
 }
 
 /// A bitmap whose PNG data is damaged, or whose image is larger than the limit,

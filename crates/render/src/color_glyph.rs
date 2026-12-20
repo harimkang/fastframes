@@ -49,10 +49,27 @@ struct Measure<'a> {
     font: FontId,
     transforms: Vec<Transform>,
     outline: Option<(u16, Transform)>,
-    /// Clip boxes (with their transform) of the open clips; `None` for glyph clips.
-    clips: Vec<Option<([f32; 4], Transform)>>,
+    /// Bounds (font units, y up, transformed) of the open clips; `None` for a
+    /// clip without a known region.
+    clips: Vec<Option<[f32; 4]>>,
     bounds: Option<[f32; 4]>,
     layers: Vec<u16>,
+    /// What each layer covers, in `push_layer` order.
+    layer_bounds: Vec<Option<[f32; 4]>>,
+    /// Indices into `layer_bounds` of the open layers.
+    open: Vec<usize>,
+}
+
+fn union(a: Option<[f32; 4]>, r: [f32; 4]) -> [f32; 4] {
+    match a {
+        Some(a) => [
+            a[0].min(r[0]),
+            a[1].min(r[1]),
+            a[2].max(r[2]),
+            a[3].max(r[3]),
+        ],
+        None => r,
+    }
 }
 
 impl Measure<'_> {
@@ -62,15 +79,16 @@ impl Measure<'_> {
 
     fn add(&mut self, b: [f32; 4], t: &Transform) {
         let r = crate::layout::rect_bounds(t, b[0], b[1], b[2] - b[0], b[3] - b[1]);
-        self.bounds = Some(match self.bounds {
-            Some(a) => [
-                a[0].min(r[0]),
-                a[1].min(r[1]),
-                a[2].max(r[2]),
-                a[3].max(r[3]),
-            ],
-            None => r,
-        });
+        self.bounds = Some(union(self.bounds, r));
+        if let Some(&i) = self.open.last() {
+            self.layer_bounds[i] = Some(union(self.layer_bounds[i], r));
+        }
+    }
+
+    /// Bounds of the outline of `glyph` (font units, y up, untransformed).
+    fn outline_box(&self, glyph: u16) -> Option<[f32; 4]> {
+        let mut b = BoxSink([0.0; 4], false);
+        (self.db.outline(self.font, glyph, &mut b) && b.1).then_some(b.0)
     }
 }
 
@@ -120,28 +138,47 @@ impl ColrSink for Measure<'_> {
     }
     fn paint(&mut self, _: ColrPaint) {
         if let Some((g, t)) = self.outline {
-            let mut b = BoxSink([0.0; 4], false);
-            if self.db.outline(self.font, g, &mut b) && b.1 {
-                self.add(b.0, &t);
+            if let Some(b) = self.outline_box(g) {
+                self.add(b, &t);
             }
-        } else if let Some(Some((b, t))) = self.clips.last().copied() {
-            // A paint without its own glyph fills the clip box.
-            self.add(b, &t);
+        } else if let Some(b) = self.clips.iter().rev().find_map(|c| *c) {
+            // A paint without its own glyph fills the innermost known clip.
+            self.add(b, &Transform::identity());
         }
     }
     fn push_clip(&mut self) {
-        self.clips.push(None);
+        let clip = self.outline.and_then(|(g, t)| {
+            let b = self.outline_box(g)?;
+            Some(crate::layout::rect_bounds(
+                &t,
+                b[0],
+                b[1],
+                b[2] - b[0],
+                b[3] - b[1],
+            ))
+        });
+        self.clips.push(clip);
     }
     fn push_clip_box(&mut self, b: [f32; 4]) {
         let t = self.current();
-        self.clips.push(Some((b, t)));
+        let r = crate::layout::rect_bounds(&t, b[0], b[1], b[2] - b[0], b[3] - b[1]);
+        self.clips.push(Some(r));
     }
     fn pop_clip(&mut self) {
         self.clips.pop();
         self.outline = None;
     }
-    fn push_layer(&mut self, _: ColrComposite) {}
-    fn pop_layer(&mut self) {}
+    fn push_layer(&mut self, _: ColrComposite) {
+        self.open.push(self.layer_bounds.len());
+        self.layer_bounds.push(None);
+    }
+    fn pop_layer(&mut self) {
+        if let Some(i) = self.open.pop() {
+            if let (Some(&parent), Some(b)) = (self.open.last(), self.layer_bounds[i]) {
+                self.layer_bounds[parent] = Some(union(self.layer_bounds[parent], b));
+            }
+        }
+    }
     fn push_transform(&mut self, t: [f32; 6]) {
         let next = self.current().pre_concat(row(t));
         self.transforms.push(next);
@@ -151,16 +188,21 @@ impl ColrSink for Measure<'_> {
     }
 }
 
-/// Bounds `[x0, y0, x1, y1]` (font units, y down) of a color glyph drawn as
-/// `kind`, and the glyphs whose outlines it uses.
-pub(crate) fn bounds(
-    db: &FontDb,
-    font: FontId,
-    glyph: u16,
-    kind: ColorKind,
-) -> (Option<[f32; 4]>, Vec<u16>) {
+/// What measuring a color glyph found.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ColorInfo {
+    /// `[x0, y0, x1, y1]`, font units, y down.
+    pub bounds: Option<[f32; 4]>,
+    /// Glyphs whose outlines COLR paints use.
+    pub outlines: Vec<u16>,
+    /// What each COLR layer covers, in `push_layer` order (font units, y up).
+    pub layers: Vec<Option<[f32; 4]>>,
+}
+
+/// Measures a color glyph drawn as `kind`.
+pub(crate) fn measure(db: &FontDb, font: FontId, glyph: u16, kind: ColorKind) -> ColorInfo {
     match kind {
-        ColorKind::Outline => (None, Vec::new()),
+        ColorKind::Outline => ColorInfo::default(),
         ColorKind::Colr0 | ColorKind::Colr1 => {
             let mut m = Measure {
                 db,
@@ -170,17 +212,22 @@ pub(crate) fn bounds(
                 clips: Vec::new(),
                 bounds: None,
                 layers: Vec::new(),
+                layer_bounds: Vec::new(),
+                open: Vec::new(),
             };
             if !db.paint_colr(font, glyph, [0, 0, 0, 255], &mut m) {
-                return (None, Vec::new());
+                return ColorInfo::default();
             }
-            // y up to y down.
-            let b = m.bounds.map(|b| [b[0], -b[3], b[2], -b[1]]);
-            (b, m.layers)
+            ColorInfo {
+                // y up to y down.
+                bounds: m.bounds.map(|b| [b[0], -b[3], b[2], -b[1]]),
+                outlines: m.layers,
+                layers: m.layer_bounds,
+            }
         }
         ColorKind::Bitmap { strike_ppem } => {
             let Some(b) = db.bitmap(font, glyph, strike_ppem as f32) else {
-                return (None, Vec::new());
+                return ColorInfo::default();
             };
             let upem = db.units_per_em(font) as f32;
             let u = upem / b.ppem.max(1) as f32;
@@ -190,14 +237,41 @@ pub(crate) fn bounds(
             let x1 = (b.x as f32 + b.width as f32) * u;
             let y0 = -(b.y as f32 + b.height as f32) * u;
             let y1 = -(b.y as f32) * u;
-            (Some([x0 - pad, y0 - pad, x1 + pad, y1 + pad]), Vec::new())
+            ColorInfo {
+                bounds: Some([x0 - pad, y0 - pad, x1 + pad, y1 + pad]),
+                ..ColorInfo::default()
+            }
         }
     }
 }
 
+/// Color glyphs already rasterized during one draw of a text leaf, for reuse by
+/// later occurrences that differ only by a whole-pixel offset.
+#[derive(Default)]
+pub(crate) struct Rasters {
+    map: std::collections::HashMap<RasterKey, Option<Pixmap>>,
+    bytes: usize,
+}
+
+/// Most bytes of rasterized color glyphs kept for reuse in one leaf draw.
+const RASTER_BYTES: usize = 32 << 20;
+
+/// What a raster depends on: the glyph, how it is drawn, the foreground color,
+/// the transform from font units to the raster (bits), and the raster size.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RasterKey {
+    font: u32,
+    glyph: u16,
+    kind: ColorKind,
+    foreground: [u8; 4],
+    local: [u32; 6],
+    size: (u32, u32),
+}
+
 /// Draws the color glyph `glyph` of `font` with the transform `ts` (font units,
 /// y down, to `pm`) and `opacity`. `foreground` is the text color, used by COLR
-/// palette index 0xFFFF. Returns false when nothing could be drawn.
+/// palette index 0xFFFF. A glyph that lies wholly inside `pm` is rasterized once
+/// per (glyph, color, transform up to a whole-pixel offset) in `rasters`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw(
     engine: &TextEngine,
@@ -208,8 +282,9 @@ pub(crate) fn draw(
     ts: Transform,
     foreground: [u8; 4],
     opacity: f32,
+    rasters: &mut Rasters,
 ) {
-    if opacity <= 0.0 {
+    if opacity <= 0.0 || kind == ColorKind::Outline {
         return;
     }
     let Some(b) = engine.glyph_bounds(font, glyph, kind) else {
@@ -219,41 +294,48 @@ pub(crate) fn draw(
     if !r.iter().all(|v| v.is_finite()) {
         return;
     }
-    // The device rectangle of the glyph, clipped to the target.
-    let x0 = (r[0].floor() - 1.0).max(0.0);
-    let y0 = (r[1].floor() - 1.0).max(0.0);
-    let x1 = (r[2].ceil() + 1.0).min(pm.width() as f32);
-    let y1 = (r[3].ceil() + 1.0).min(pm.height() as f32);
+    // The device rectangle of the glyph, and that rectangle clipped to the target.
+    let full = [
+        r[0].floor() - 1.0,
+        r[1].floor() - 1.0,
+        r[2].ceil() + 1.0,
+        r[3].ceil() + 1.0,
+    ];
+    let (pw, ph) = (pm.width() as f32, pm.height() as f32);
+    let x0 = full[0].max(0.0);
+    let y0 = full[1].max(0.0);
+    let x1 = full[2].min(pw);
+    let y1 = full[3].min(ph);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
     let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
-    let Some(mut glyph_pm) = Pixmap::new(w, h) else {
-        return;
-    };
     let local = Transform::from_translate(-x0, -y0).pre_concat(ts);
-    match kind {
-        ColorKind::Outline => return,
-        ColorKind::Colr0 | ColorKind::Colr1 => {
-            let upem = engine.units_per_em(font);
-            let outline = |g: u16| engine.glyph(font, g).map(|p| p.into_owned());
-            let mut canvas = Canvas {
-                glyph: &outline,
-                base: local.pre_concat(flip()),
-                transforms: Vec::new(),
-                outline: Outline::Unset,
-                clips: Vec::new(),
-                layers: Vec::new(),
-                skipped_layers: 0,
-                target: &mut glyph_pm,
-                reach: upem * 4.0,
-            };
-            engine.db.paint_colr(font, glyph, foreground, &mut canvas);
+    let inside = full[0] >= 0.0 && full[1] >= 0.0 && full[2] <= pw && full[3] <= ph;
+    let key = RasterKey {
+        font: font.0,
+        glyph,
+        kind,
+        foreground,
+        local: [local.sx, local.kx, local.ky, local.sy, local.tx, local.ty].map(f32::to_bits),
+        size: (w, h),
+    };
+    let fresh;
+    let raster: &Pixmap = match inside.then(|| rasters.map.get(&key)).flatten() {
+        Some(Some(p)) => p,
+        Some(None) => return,
+        None => {
+            fresh = rasterize(engine, font, glyph, kind, local, foreground, w, h);
+            if inside && rasters.bytes + (w * h * 4) as usize <= RASTER_BYTES {
+                rasters.bytes += (w * h * 4) as usize;
+                rasters.map.insert(key, fresh.clone());
+            }
+            match &fresh {
+                Some(p) => p,
+                None => return,
+            }
         }
-        ColorKind::Bitmap { strike_ppem } => {
-            draw_bitmap(engine, &mut glyph_pm, font, glyph, strike_ppem, local)
-        }
-    }
+    };
     let paint = PixmapPaint {
         opacity,
         ..PixmapPaint::default()
@@ -261,11 +343,63 @@ pub(crate) fn draw(
     pm.draw_pixmap(
         x0 as i32,
         y0 as i32,
-        glyph_pm.as_ref(),
+        raster.as_ref(),
         &paint,
         Transform::identity(),
         None,
     );
+}
+
+/// Paints a color glyph into a new `w` x `h` pixmap with `local` (font units, y
+/// down, to the pixmap).
+#[allow(clippy::too_many_arguments)]
+fn rasterize(
+    engine: &TextEngine,
+    font: FontId,
+    glyph: u16,
+    kind: ColorKind,
+    local: Transform,
+    foreground: [u8; 4],
+    w: u32,
+    h: u32,
+) -> Option<Pixmap> {
+    let mut glyph_pm = Pixmap::new(w, h)?;
+    match kind {
+        ColorKind::Outline => return None,
+        ColorKind::Colr0 | ColorKind::Colr1 => {
+            let upem = engine.units_per_em(font);
+            let outline = |g: u16| engine.glyph(font, g).map(|p| p.into_owned());
+            let measured;
+            let layers: &[Option<[f32; 4]>] = match engine.colr_layers(font, glyph, kind) {
+                Some(l) => l,
+                None => {
+                    measured = measure(&engine.db, font, glyph, kind).layers;
+                    &measured
+                }
+            };
+            let mut canvas = Canvas {
+                glyph: &outline,
+                base: local.pre_concat(flip()),
+                transforms: Vec::new(),
+                outline: Outline::Unset,
+                serial: 0,
+                clips: Vec::new(),
+                layers: Vec::new(),
+                layer_bounds: layers,
+                next_layer: 0,
+                skipped_layers: 0,
+                target: &mut glyph_pm,
+                reach: upem * 4.0,
+                mask: None,
+                generation: 0,
+            };
+            engine.db.paint_colr(font, glyph, foreground, &mut canvas);
+        }
+        ColorKind::Bitmap { strike_ppem } => {
+            draw_bitmap(engine, &mut glyph_pm, font, glyph, strike_ppem, local)
+        }
+    }
+    Some(glyph_pm)
 }
 
 /// A decoded bitmap glyph: its image (premultiplied) and placement.
@@ -377,27 +511,85 @@ enum Outline {
     Unset,
     /// A glyph without an outline: paints fill nothing.
     Empty,
-    /// Font units, y down, and the COLR transform it was set under.
-    Path(Path, Transform),
+    /// Font units, y down, the COLR transform it was set under and its serial
+    /// number (which `outline_glyph` call set it).
+    Path(Path, Transform, u32),
+}
+
+/// An open clip. Masks are only made when a paint needs them.
+enum Clip {
+    /// An invalid clip box, a glyph clip with no outline set, or a clip past
+    /// `MAX_CLIPS`: it does not clip.
+    Ignored,
+    /// A glyph without an outline: nothing inside is painted.
+    Nothing,
+    /// `path` and its bounds `rect` in target pixels. `serial` is the outline
+    /// serial for a glyph clip, `None` for a clip box.
+    Path {
+        path: Path,
+        rect: [f32; 4],
+        serial: Option<u32>,
+    },
+}
+
+/// A pixmap paints go to: the target or an offscreen layer covering the
+/// rectangle at `(x, y)` (target pixels) of its size. `pm` is `None` when the
+/// layer covers nothing.
+struct Surface {
+    pm: Option<Pixmap>,
+    x: i32,
+    y: i32,
+    mode: ColrComposite,
 }
 
 /// Paints COLR operations into a pixmap.
 struct Canvas<'a> {
     /// The outline of a glyph of the font (font units, y down).
     glyph: &'a dyn Fn(u16) -> Option<Path>,
-    /// Font units, y up, to the pixmap.
+    /// Font units, y up, to target pixels.
     base: Transform,
     /// Nested COLR transforms (font units, y up); empty is the identity.
     transforms: Vec<Transform>,
     outline: Outline,
-    /// One entry per open clip: its mask (intersected with the clips under it),
-    /// or `None` for a clip that is ignored (invalid, or past `MAX_CLIPS`).
-    clips: Vec<Option<Mask>>,
-    layers: Vec<(Pixmap, ColrComposite)>,
+    serial: u32,
+    clips: Vec<Clip>,
+    /// Open offscreen layers, innermost last.
+    layers: Vec<Surface>,
+    /// What each layer covers, in `push_layer` order (font units, y up), from
+    /// [`measure`]; a missing entry covers the layer below.
+    layer_bounds: &'a [Option<[f32; 4]>],
+    next_layer: usize,
     skipped_layers: usize,
     target: &'a mut Pixmap,
     /// Radius of the sweep wedges, in font units.
     reach: f32,
+    /// The last clip mask made: for which clip stack state (`generation`, and
+    /// whether the innermost clip was left to the outline) and surface.
+    mask: Option<(u64, bool, Mask)>,
+    generation: u64,
+}
+
+/// Blend modes that change the destination where the source is transparent,
+/// so their layer must cover everything below it.
+fn unbounded(mode: ColrComposite) -> bool {
+    use ColrComposite as C;
+    matches!(
+        mode,
+        C::Clear | C::Source | C::SourceIn | C::DestinationIn | C::SourceOut | C::DestinationAtop
+    )
+}
+
+fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
+}
+
+fn is_empty(r: [f32; 4]) -> bool {
+    !(r[2] > r[0] && r[3] > r[1])
 }
 
 impl Canvas<'_> {
@@ -405,78 +597,168 @@ impl Canvas<'_> {
         self.transforms.last().copied().unwrap_or_default()
     }
 
-    fn surface(&mut self) -> &mut Pixmap {
-        match self.layers.last_mut() {
-            Some((pm, _)) => pm,
-            None => self.target,
+    /// Origin and size of the surface paints go to now.
+    fn surface_rect(&self) -> (i32, i32, u32, u32, bool) {
+        match self.layers.last() {
+            Some(s) => match &s.pm {
+                Some(pm) => (s.x, s.y, pm.width(), pm.height(), true),
+                None => (s.x, s.y, 0, 0, false),
+            },
+            None => (0, 0, self.target.width(), self.target.height(), true),
         }
     }
 
-    /// The device transform of the current outline path (stored y down).
+    /// Target pixels to the current surface.
+    fn to_surface(&self) -> Transform {
+        let (x, y, ..) = self.surface_rect();
+        Transform::from_translate(-x as f32, -y as f32)
+    }
+
+    /// The device transform of an outline path (stored y down).
     fn outline_ts(&self, t: &Transform) -> Transform {
         self.base.pre_concat(*t).pre_concat(flip())
     }
 
-    fn size(&self) -> (u32, u32) {
-        (self.target.width(), self.target.height())
-    }
-
-    /// The mask of the innermost clip in effect.
-    fn mask(&self) -> Option<&Mask> {
-        self.clips.iter().rev().find_map(Option::as_ref)
-    }
-
-    fn push_mask(&mut self, path: Option<&Path>, ts: Transform) {
-        let active = self.clips.iter().filter(|m| m.is_some()).count();
-        let mask = if active >= MAX_CLIPS {
-            None
-        } else {
-            let (w, h) = self.size();
-            match (self.mask(), path) {
-                (Some(m), Some(path)) => {
-                    let mut m = m.clone();
-                    m.intersect_path(path, FillRule::Winding, true, ts);
-                    Some(m)
-                }
-                (None, Some(path)) => Mask::new(w, h).map(|mut m| {
-                    m.fill_path(path, FillRule::Winding, true, ts);
-                    m
-                }),
-                // Clipping to nothing.
-                (_, None) => Mask::new(w, h),
+    /// The intersection of the rectangles of all open clips, in target pixels;
+    /// `None` when a clip lets nothing through.
+    fn clip_rect(&self) -> Option<[f32; 4]> {
+        let mut r = [
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+        ];
+        for c in &self.clips {
+            match c {
+                Clip::Ignored => {}
+                Clip::Nothing => return None,
+                Clip::Path { rect, .. } => r = intersect(r, *rect),
             }
+        }
+        (!is_empty(r)).then_some(r)
+    }
+
+    fn push(&mut self, clip: Clip) {
+        let active = self
+            .clips
+            .iter()
+            .filter(|c| matches!(c, Clip::Path { .. }))
+            .count();
+        let clip = match clip {
+            Clip::Path { .. } if active >= MAX_CLIPS => Clip::Ignored,
+            c => c,
         };
-        self.clips.push(mask);
+        self.clips.push(clip);
+        self.generation += 1;
+    }
+
+    /// The mask of the open clips for the current surface, leaving out the
+    /// innermost clip when `skip_last` (the outline being filled is that clip).
+    fn clip_mask(&mut self, skip_last: bool) -> Option<&Mask> {
+        let n = self.clips.len() - usize::from(skip_last);
+        if !self.clips[..n]
+            .iter()
+            .any(|c| matches!(c, Clip::Path { .. }))
+        {
+            return None;
+        }
+        let fresh =
+            matches!(&self.mask, Some((g, s, _)) if *g == self.generation && *s == skip_last);
+        if !fresh {
+            let (_, _, w, h, _) = self.surface_rect();
+            let ts = self.to_surface();
+            let mut mask: Option<Mask> = None;
+            for c in &self.clips[..n] {
+                let Clip::Path { path, .. } = c else {
+                    continue;
+                };
+                match &mut mask {
+                    Some(m) => m.intersect_path(path, FillRule::Winding, true, ts),
+                    None => {
+                        let mut m = Mask::new(w, h)?;
+                        m.fill_path(path, FillRule::Winding, true, ts);
+                        mask = Some(m);
+                    }
+                }
+            }
+            self.mask = Some((self.generation, skip_last, mask?));
+        }
+        self.mask.as_ref().map(|(_, _, m)| m)
     }
 
     fn fill(&mut self, shader: Shader<'_>) {
+        let (sx, sy, w, h, live) = self.surface_rect();
+        if !live {
+            return;
+        }
+        let Some(clip) = self.clip_rect() else {
+            return;
+        };
+        let surface = [
+            sx as f32,
+            sy as f32,
+            (sx + w as i32) as f32,
+            (sy + h as i32) as f32,
+        ];
+        let region = intersect(clip, surface);
+        if is_empty(region) {
+            return;
+        }
+        let (path, skip_last) = match &self.outline {
+            Outline::Path(p, t, serial) => {
+                // A glyph clip on the outline being filled clips nothing more.
+                let skip = matches!(self.clips.last(), Some(Clip::Path { serial: Some(s), .. }) if s == serial);
+                let ts = self.to_surface().pre_concat(self.outline_ts(t));
+                (p.clone().transform(ts), skip)
+            }
+            Outline::Empty => return,
+            Outline::Unset => {
+                if !self.clips.iter().any(|c| matches!(c, Clip::Path { .. })) {
+                    // Nothing bounds the paint.
+                    return;
+                }
+                (None, false)
+            }
+        };
+        if matches!(self.outline, Outline::Path(..)) && path.is_none() {
+            return;
+        }
         let paint = Paint {
             shader,
             anti_alias: true,
             ..Paint::default()
         };
-        let path = match &self.outline {
-            Outline::Path(p, t) => Some((p.clone(), self.outline_ts(t))),
-            Outline::Empty => return,
-            Outline::Unset => None,
+        let rect = Rect::from_ltrb(
+            region[0] - sx as f32,
+            region[1] - sy as f32,
+            region[2] - sx as f32,
+            region[3] - sy as f32,
+        );
+        // Borrow the mask and the surface apart.
+        self.clip_mask(skip_last);
+        let mask = match &self.mask {
+            Some((g, s, m)) if *g == self.generation && *s == skip_last => {
+                let needed = self.clips[..self.clips.len() - usize::from(skip_last)]
+                    .iter()
+                    .any(|c| matches!(c, Clip::Path { .. }));
+                needed.then_some(m)
+            }
+            _ => None,
         };
-        let (w, h) = self.size();
-        let mask = self.clips.iter().rev().find_map(Option::as_ref);
-        let surface = match self.layers.last_mut() {
-            Some((pm, _)) => pm,
+        let pm = match self.layers.last_mut() {
+            Some(s) => match s.pm.as_mut() {
+                Some(pm) => pm,
+                None => return,
+            },
             None => &mut *self.target,
         };
         match path {
-            // The path goes to device space first: a fill's transform would
-            // also apply to the shader, whose transform is already final.
-            Some((p, ts)) => {
-                if let Some(p) = p.transform(ts) {
-                    surface.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), mask);
-                }
-            }
+            // The path is already in surface pixels: a fill transform would also
+            // move the shader, whose transform is final.
+            Some(p) => pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), mask),
             None => {
-                if let Some(r) = Rect::from_xywh(0.0, 0.0, w as f32, h as f32) {
-                    surface.fill_rect(r, &paint, Transform::identity(), mask);
+                if let Some(r) = rect {
+                    pm.fill_rect(r, &paint, Transform::identity(), mask);
                 }
             }
         }
@@ -486,8 +768,14 @@ impl Canvas<'_> {
     /// `SWEEP_WEDGES` solid wedges around `center`, each the color at its middle
     /// angle.
     fn sweep(&mut self, center: [f32; 2], start: f32, end: f32, extend: Extend, stops: &[Stop]) {
-        let ts = self.base.pre_concat(self.current());
-        let (w, h) = self.size();
+        let (_, _, w, h, live) = self.surface_rect();
+        if !live {
+            return;
+        }
+        let ts = self
+            .to_surface()
+            .pre_concat(self.base)
+            .pre_concat(self.current());
         let Some(mut layer) = Pixmap::new(w, h) else {
             return;
         };
@@ -629,18 +917,18 @@ fn solid_of(stops: &[Stop]) -> Option<Shader<'static>> {
 impl ColrSink for Canvas<'_> {
     fn outline_glyph(&mut self, glyph: u16) {
         let t = self.current();
+        self.serial += 1;
         self.outline = match (self.glyph)(glyph) {
-            Some(p) => Outline::Path(p, t),
+            Some(p) => Outline::Path(p, t, self.serial),
             None => Outline::Empty,
         };
     }
 
     fn paint(&mut self, paint: ColrPaint) {
-        if matches!(self.outline, Outline::Unset) && self.mask().is_none() {
-            // Nothing bounds the paint.
-            return;
-        }
-        let ts = self.base.pre_concat(self.current());
+        let ts = self
+            .to_surface()
+            .pre_concat(self.base)
+            .pre_concat(self.current());
         let shader = match &paint {
             ColrPaint::Solid(c) => Some(Shader::SolidColor(rgba(*c, 1.0))),
             ColrPaint::Linear {
@@ -718,40 +1006,111 @@ impl ColrSink for Canvas<'_> {
     }
 
     fn push_clip(&mut self) {
-        match self.outline.clone() {
-            Outline::Path(path, t) => {
-                let ts = self.outline_ts(&t);
-                self.push_mask(Some(&path), ts);
+        let clip = match &self.outline {
+            Outline::Path(path, t, serial) => {
+                let ts = self.outline_ts(t);
+                match path.clone().transform(ts) {
+                    Some(path) => {
+                        let b = path.bounds();
+                        Clip::Path {
+                            rect: [b.left(), b.top(), b.right(), b.bottom()],
+                            path,
+                            serial: Some(*serial),
+                        }
+                    }
+                    None => Clip::Nothing,
+                }
             }
-            Outline::Empty => self.push_mask(None, Transform::identity()),
-            Outline::Unset => self.clips.push(None),
-        }
+            Outline::Empty => Clip::Nothing,
+            Outline::Unset => Clip::Ignored,
+        };
+        self.push(clip);
     }
 
     fn push_clip_box(&mut self, r: [f32; 4]) {
         let ts = self.base.pre_concat(self.current());
-        match Rect::from_ltrb(r[0], r[1], r[2], r[3]).map(PathBuilder::from_rect) {
-            Some(path) => self.push_mask(Some(&path), ts),
-            None => self.clips.push(None),
-        }
+        let path = Rect::from_ltrb(r[0], r[1], r[2], r[3])
+            .map(PathBuilder::from_rect)
+            .and_then(|p| p.transform(ts));
+        let clip = match path {
+            Some(path) => {
+                let b = path.bounds();
+                Clip::Path {
+                    rect: [b.left(), b.top(), b.right(), b.bottom()],
+                    path,
+                    serial: None,
+                }
+            }
+            None => Clip::Ignored,
+        };
+        self.push(clip);
     }
 
     fn pop_clip(&mut self) {
         self.clips.pop();
+        self.generation += 1;
         // The outline belonged to the clip just closed; a later paint without a
         // glyph of its own fills the clip that is now current.
         self.outline = Outline::Unset;
     }
 
     fn push_layer(&mut self, mode: ColrComposite) {
-        let (w, h) = self.size();
-        match (self.layers.len() < MAX_LAYERS)
-            .then(|| Pixmap::new(w, h))
-            .flatten()
-        {
-            Some(pm) => self.layers.push((pm, mode)),
-            None => self.skipped_layers += 1,
+        let index = self.next_layer;
+        self.next_layer += 1;
+        if self.layers.len() >= MAX_LAYERS {
+            self.skipped_layers += 1;
+            return;
         }
+        let (px, py, pw, ph, live) = self.surface_rect();
+        let parent = [
+            px as f32,
+            py as f32,
+            (px + pw as i32) as f32,
+            (py + ph as i32) as f32,
+        ];
+        // A layer covers what its paints reach (within the open clips) unless
+        // its blend mode also changes what lies outside.
+        let mut region = parent;
+        if !unbounded(mode) {
+            if let Some(Some(b)) = self.layer_bounds.get(index) {
+                let r =
+                    crate::layout::rect_bounds(&self.base, b[0], b[1], b[2] - b[0], b[3] - b[1]);
+                let r = [
+                    r[0].floor() - 1.0,
+                    r[1].floor() - 1.0,
+                    r[2].ceil() + 1.0,
+                    r[3].ceil() + 1.0,
+                ];
+                region = intersect(region, r);
+            }
+            match self.clip_rect() {
+                Some(c) => {
+                    let c = [
+                        c[0].floor() - 1.0,
+                        c[1].floor() - 1.0,
+                        c[2].ceil() + 1.0,
+                        c[3].ceil() + 1.0,
+                    ];
+                    region = intersect(region, c);
+                }
+                None => region = [0.0; 4],
+            }
+        }
+        let pm = if live && !is_empty(region) && region.iter().all(|v| v.is_finite()) {
+            Pixmap::new(
+                (region[2] - region[0]) as u32,
+                (region[3] - region[1]) as u32,
+            )
+        } else {
+            None
+        };
+        self.layers.push(Surface {
+            x: region[0] as i32,
+            y: region[1] as i32,
+            pm,
+            mode,
+        });
+        self.generation += 1;
     }
 
     fn pop_layer(&mut self) {
@@ -759,15 +1118,30 @@ impl ColrSink for Canvas<'_> {
             self.skipped_layers -= 1;
             return;
         }
-        let Some((top, mode)) = self.layers.pop() else {
+        let Some(top) = self.layers.pop() else {
+            return;
+        };
+        self.generation += 1;
+        let (px, py, ..) = self.surface_rect();
+        let parent = match self.layers.last_mut() {
+            Some(s) => s.pm.as_mut(),
+            None => Some(&mut *self.target),
+        };
+        let (Some(parent), Some(pm)) = (parent, top.pm) else {
             return;
         };
         let paint = PixmapPaint {
-            blend_mode: blend(mode),
+            blend_mode: blend(top.mode),
             ..PixmapPaint::default()
         };
-        self.surface()
-            .draw_pixmap(0, 0, top.as_ref(), &paint, Transform::identity(), None);
+        parent.draw_pixmap(
+            top.x - px,
+            top.y - py,
+            pm.as_ref(),
+            &paint,
+            Transform::identity(),
+            None,
+        );
     }
 
     fn push_transform(&mut self, t: [f32; 6]) {
@@ -824,16 +1198,47 @@ mod tests {
             base: Transform::identity(),
             transforms: Vec::new(),
             outline: Outline::Unset,
+            serial: 0,
             clips: Vec::new(),
             layers: Vec::new(),
+            layer_bounds: &[],
+            next_layer: 0,
             skipped_layers: 0,
             target,
             reach: 100.0,
+            mask: None,
+            generation: 0,
         }
     }
 
     fn lit(pm: &Pixmap, x: u32, y: u32) -> bool {
         pm.pixel(x, y).is_some_and(|p| p.alpha() > 0)
+    }
+
+    fn fixture(name: &str) -> Option<(FontDb, FontId)> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../text/tests/fonts")
+            .join(format!("FFTestEmoji-{name}.ttf"));
+        let data = std::fs::read(path).ok()?;
+        let mut db = FontDb::new();
+        let font = db.add("emoji", Arc::new(data)).ok()?;
+        Some((db, font))
+    }
+
+    /// A paint without a glyph of its own inside a glyph clip covers that
+    /// glyph's outline: the smile of the nested clip fixture measures as its
+    /// whole body (a circle of radius 420 around (500, 300)), not just the eyes.
+    #[test]
+    fn a_glyph_clip_bounds_the_paints_inside_it() {
+        let Some((db, font)) = fixture("COLRv1NestedClip") else {
+            return;
+        };
+        let info = measure(&db, font, 3, ColorKind::Colr1);
+        let b = info.bounds.expect("bounds");
+        let want = [80.0, -720.0, 920.0, 120.0];
+        for (got, want) in b.iter().zip(want) {
+            assert!((got - want).abs() < 2.0, "{b:?}");
+        }
     }
 
     /// An ignored clip box keeps its place on the clip stack: closing the clip
