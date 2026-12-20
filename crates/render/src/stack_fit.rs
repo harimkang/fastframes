@@ -17,7 +17,7 @@ use fastframes_doc::{
 };
 
 use super::{
-    check_bitmaps, checks_frames, dynamic_overflow, dynamic_samples, fit_text, node_runs, Diags,
+    check_colors, checks_frames, dynamic_overflow, dynamic_samples, fit_text, node_runs, Diags,
     Fitted, Prepared, Sample, TextEngine, PER_SEGMENT,
 };
 use crate::layout::{frame_time, is_active};
@@ -424,11 +424,22 @@ fn refit(
         }
     };
     let blocks = vec![block];
-    if !failed {
-        if let Some(diag) = check_bitmaps(engine, node, &texts, &blocks) {
-            failed = true;
-            diags.push(diag);
-        }
+    if !failed
+        && check_colors(
+            engine,
+            &d,
+            node,
+            props,
+            &texts,
+            &blocks,
+            dynamic,
+            Some(w0),
+            h,
+            fps,
+            diags,
+        )
+    {
+        failed = true;
     }
     let animated_h = node
         .common

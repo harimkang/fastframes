@@ -1,0 +1,271 @@
+//! Color glyph budgets: the drawing cost of a color glyph is estimated at the
+//! size it is drawn at, and text over a budget is refused with a diagnostic
+//! when the document is checked (or a render error when only scaling makes
+//! it too large), never dropped silently.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use common::{scene, test_fonts, NoMedia};
+use fastframes_doc::{Diagnostic, Report};
+use fastframes_render::{FrameCache, RenderError, Renderer};
+
+/// The generated color font `FFTestEmoji-<name>.ttf`, or `None` with a printed note.
+fn emoji_font(name: &str) -> Option<Arc<Vec<u8>>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../text/tests/fonts")
+        .join(format!("FFTestEmoji-{name}.ttf"));
+    match std::fs::read(&path) {
+        Ok(b) => Some(Arc::new(b)),
+        Err(_) => {
+            println!(
+                "skipping: {} not available (run crates/text/tests/fonts/make_color_fonts.py)",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// A `side` x `side` document declaring `regular`, `emoji` (the font under
+/// test) and `colr` (the plain COLRv1 fixture), with one clip.
+fn doc(side: u32, clip: &str) -> String {
+    format!(
+        r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": {side}, "height": {side}, "fps": 30, "background": "#000000"}},
+            "assets": {{"fonts": {{"regular": {{"src": "fonts/Pretendard-Regular.otf"}},
+                                   "emoji": {{"src": "fonts/emoji.ttf"}},
+                                   "colr": {{"src": "fonts/colr.ttf"}}}}}},
+            "tracks": [{{"id": "t", "clips": [{clip}]}}]}}"##
+    )
+}
+
+/// A text clip of `text` at `size` in `fonts`, `extra` added to its fields.
+fn text(fonts: &str, size: u32, text: &str, extra: &str) -> String {
+    format!(
+        r##"{{"type": "text", "id": "x", "dur": 1, "font": {fonts}, "size": {size},
+             "box": {{"x": 0, "y": 0, "w": 4000}}, "text": "{text}"{extra}}}"##
+    )
+}
+
+fn build(json: &str, emoji: Arc<Vec<u8>>) -> Result<Renderer, Report> {
+    let mut fonts = test_fonts();
+    fonts.push(("emoji".to_string(), emoji));
+    fonts.push((
+        "colr".to_string(),
+        emoji_font("COLRv1").expect("COLRv1 fixture"),
+    ));
+    Renderer::new(scene(json), fonts).map(|(r, _)| r)
+}
+
+fn missing(report: &Report) -> &Diagnostic {
+    report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "missing_glyph")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics))
+}
+
+/// Checking a document that is refused, and how long it took.
+fn refused(json: &str, emoji: Arc<Vec<u8>>) -> (Diagnostic, f64) {
+    let start = Instant::now();
+    let report = match build(json, emoji) {
+        Ok(_) => panic!("renderer built"),
+        Err(r) => r,
+    };
+    (missing(&report).clone(), start.elapsed().as_secs_f64())
+}
+
+/// How long it takes to build `json` and render its first frame.
+fn render_time(json: &str, emoji: Arc<Vec<u8>>) -> f64 {
+    let start = Instant::now();
+    let r = build(json, emoji).unwrap_or_else(|r| panic!("{:#?}", r.diagnostics));
+    r.render_frame(0, &NoMedia, &mut FrameCache::new(false))
+        .expect("frame renders");
+    start.elapsed().as_secs_f64()
+}
+
+/// A clip outline is rasterized again every time a mask is built from it: a
+/// 2,000-point zigzag around 100 blocks that each need a new mask is too
+/// complex at any size the text could use, and the glyph comes from the next
+/// font when there is one.
+#[test]
+fn rebuilt_clip_masks_are_too_complex() {
+    let Some(font) = emoji_font("COLRv1Remask") else {
+        return;
+    };
+    let json = doc(1080, &text(r#"["regular", "emoji"]"#, 100, "A😀", ""));
+    let (d, _) = refused(&json, font.clone());
+    assert!(d.message.contains("U+1F600"), "{}", d.message);
+    assert!(
+        d.message.contains("too complex to draw at 100 px"),
+        "{}",
+        d.message
+    );
+    assert!(
+        d.next.iter().any(|n| n.contains("smaller size")),
+        "{:?}",
+        d.next
+    );
+    let json = doc(
+        1080,
+        &text(r#"["regular", "emoji", "colr"]"#, 100, "A😀", ""),
+    );
+    let r = build(&json, font).unwrap_or_else(|r| panic!("{:#?}", r.diagnostics));
+    r.render_frame(0, &NoMedia, &mut FrameCache::new(false))
+        .expect("the fallback draws");
+}
+
+/// An outline whose edges cross one another everywhere (three fills of a
+/// 3,000-point star) is too complex at any size: smaller text does not help.
+#[test]
+fn tangled_outlines_are_too_complex_at_any_size() {
+    let Some(font) = emoji_font("COLRv1Tangled") else {
+        return;
+    };
+    let json = doc(270, &text(r#"["regular", "emoji"]"#, 10, "😀", ""));
+    let (d, _) = refused(&json, font.clone());
+    assert!(d.message.contains("at any size"), "{}", d.message);
+    assert!(
+        !d.next.iter().any(|n| n.contains("smaller size")),
+        "{:?}",
+        d.next
+    );
+    let json = doc(270, &text(r#"["emoji", "colr"]"#, 40, "😀", ""));
+    assert!(build(&json, font).is_ok());
+}
+
+/// Twelve glyphs of 110 radial gradient fills each: fine together at 300 px,
+/// too much for one node at 900 px (though each fits on its own), and a
+/// single one is too complex at 2,000 px.
+#[test]
+fn gradient_heavy_glyphs_are_bounded_per_glyph_and_per_node() {
+    let Some(font) = emoji_font("COLRv1Gradients") else {
+        return;
+    };
+    let line: String = (0..12)
+        .map(|i| char::from_u32(0x1F900 + i).unwrap())
+        .collect();
+    let json = doc(1080, &text(r#"["emoji"]"#, 300, &line, ""));
+    assert!(build(&json, font.clone()).is_ok());
+    let json = doc(1080, &text(r#"["emoji"]"#, 900, &line, ""));
+    let (d, _) = refused(&json, font.clone());
+    assert!(
+        d.message.contains("drawn together at 900 px"),
+        "{}",
+        d.message
+    );
+    let json = doc(2048, &text(r#"["emoji"]"#, 2000, "\u{1F900}", ""));
+    let (d, _) = refused(&json, font.clone());
+    assert!(
+        d.message.contains("too complex to draw at 2000 px"),
+        "{}",
+        d.message
+    );
+    let json = doc(2048, &text(r#"["emoji"]"#, 900, "\u{1F900}", ""));
+    assert!(build(&json, font).is_ok());
+}
+
+/// Sixteen nested composites hold sixteen layers at once: at 4,000 px that
+/// is more memory than one glyph may hold; at 2,000 px it is not.
+#[test]
+fn nested_layers_are_bounded_by_memory() {
+    let Some(font) = emoji_font("COLRv1Nested") else {
+        return;
+    };
+    let json = doc(4096, &text(r#"["emoji"]"#, 4000, "😀", ""));
+    let (d, _) = refused(&json, font.clone());
+    assert!(
+        d.message.contains("too complex to draw at 4000 px"),
+        "{}",
+        d.message
+    );
+    let json = doc(4096, &text(r#"["emoji"]"#, 2000, "😀", ""));
+    assert!(build(&json, font).is_ok());
+}
+
+/// An animated size is checked at the largest size it reaches.
+#[test]
+fn an_animated_size_is_checked_at_its_largest() {
+    let Some(font) = emoji_font("COLRv1Gradients") else {
+        return;
+    };
+    let anim = r#", "animate": [{"prop": "size", "from": 100, "to": 2000, "dur": 1}]"#;
+    let json = doc(2048, &text(r#"["emoji"]"#, 100, "\u{1F900}", anim));
+    let (d, _) = refused(&json, font);
+    assert!(d.message.contains("at 2000 px"), "{}", d.message);
+}
+
+/// Text checked at its own size can still be scaled up by its parents; the
+/// frame that would draw a glyph over the budget is a render error.
+#[test]
+fn text_scaled_past_the_budget_is_a_render_error() {
+    let Some(font) = emoji_font("COLRv1Gradients") else {
+        return;
+    };
+    // The group scales about the canvas center, where the glyph is.
+    let clip = format!(
+        r#"{{"type": "group", "id": "g", "dur": 1, "transform": {{"scale": 10}},
+            "children": [{{"type": "text", "id": "x", "dur": 1, "font": "emoji", "size": 200,
+                "box": {{"x": 924, "y": 904, "w": 300}}, "text": "{}"}}]}}"#,
+        '\u{1F900}'
+    );
+    let r = build(&doc(2048, &clip), font).unwrap_or_else(|r| panic!("{:#?}", r.diagnostics));
+    match r.render_frame(0, &NoMedia, &mut FrameCache::new(false)) {
+        Err(RenderError::MissingGlyph { id, what }) => {
+            assert_eq!(id, "x");
+            assert!(what.contains("U+1F900"), "{what}");
+            assert!(what.contains("at 2000 px"), "{what}");
+        }
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("frame rendered"),
+    }
+}
+
+/// Wall-clock checks of the attacks above on this machine: an accepted frame
+/// stays within a few seconds and a refusal is quick. Run with `--ignored`
+/// on an otherwise idle machine.
+#[test]
+#[ignore]
+fn budget_attacks_are_quick() {
+    let fonts = [
+        "COLRv1Remask",
+        "COLRv1Tangled",
+        "COLRv1Gradients",
+        "COLRv1Nested",
+    ];
+    let Some(fonts) = fonts
+        .iter()
+        .map(|f| emoji_font(f))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    let line: String = (0..12)
+        .map(|i| char::from_u32(0x1F900 + i).unwrap())
+        .collect();
+    let refusals = [
+        (0, doc(1080, &text(r#"["emoji"]"#, 100, "😀", ""))),
+        (1, doc(1080, &text(r#"["emoji"]"#, 100, "😀", ""))),
+        (2, doc(1080, &text(r#"["emoji"]"#, 900, &line, ""))),
+        (3, doc(4096, &text(r#"["emoji"]"#, 4000, "😀", ""))),
+    ];
+    for (i, json) in &refusals {
+        let (_, took) = refused(json, fonts[*i].clone());
+        println!("refused {i}: {took:.3} s");
+        assert!(took < 0.5, "{i}: {took}");
+    }
+    let accepted = [
+        (2, doc(1080, &text(r#"["emoji"]"#, 300, &line, ""))),
+        (2, doc(2048, &text(r#"["emoji"]"#, 900, "\u{1F900}", ""))),
+        (3, doc(2048, &text(r#"["emoji"]"#, 2000, "😀", ""))),
+    ];
+    for (i, json) in &accepted {
+        let took = render_time(json, fonts[*i].clone());
+        println!("accepted {i}: {took:.3} s");
+        assert!(took < 3.0, "{i}: {took}");
+    }
+}

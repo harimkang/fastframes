@@ -3,11 +3,12 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::bidi;
 use crate::color::{self, ColorKind, ColorProblem};
 use crate::font::{FontDb, FontId};
 use crate::linebreak;
 use crate::script;
-use crate::shape::{self, Shaped};
+use crate::shape::{self, Pick, Shaped};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BreakMode {
@@ -120,8 +121,32 @@ pub struct Line {
     pub ascent: f32,
     /// Source bytes of the line, including trailing whitespace but not the newline.
     pub byte_range: Range<u32>,
-    /// Indices into `TextLayout::glyphs`.
+    /// Indices into `TextLayout::glyphs`, in visual order (left to right).
     pub glyphs: Range<u32>,
+    /// Whether the line's paragraph is right-to-left.
+    pub rtl: bool,
+}
+
+/// Something about a layout that is drawn, but maybe not as intended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextWarning {
+    /// Text of a script that needs the font's shaping rules (joining, reordering) was
+    /// shaped with a font whose `GSUB` table has no record for that script.
+    FontLacksScript {
+        font: FontId,
+        /// The script's Unicode name, such as `Arabic`.
+        script: String,
+        /// The first run with such text.
+        run: u32,
+    },
+    /// Letter spacing was not added between letters that the script joins (Arabic,
+    /// Syriac, N'Ko and other cursive scripts), so joined words stay joined.
+    SpacingInCursiveScript {
+        /// The script's Unicode name.
+        script: String,
+        /// The first run where spacing was left out.
+        run: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +159,8 @@ pub struct TextLayout {
     pub glyphs: Vec<Glyph>,
     pub words: u32,
     pub chars: u32,
+    /// Each warning once, in order of appearance.
+    pub warnings: Vec<TextWarning>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -202,6 +229,17 @@ struct Cluster {
     word_index: u32,
     /// Index of the run the cluster belongs to.
     run: usize,
+    /// Bidi embedding level.
+    level: u8,
+    /// The script of the cluster's own characters.
+    script: unicode_script::Script,
+    /// The cluster is a tab (a segment separator for the bidi algorithm).
+    tab: bool,
+    /// The cluster holds only bidi formatting characters.
+    control: bool,
+    /// The cluster holds only invisible format characters (see `invisible`): it
+    /// takes no letter spacing and does not separate joined letters.
+    transparent: bool,
     /// Letter spacing of the cluster's run.
     spacing: f32,
     /// Glyphs of this cluster inside `Para::glyphs`.
@@ -212,6 +250,8 @@ struct Cluster {
 
 struct Para {
     offset: usize,
+    /// Paragraph embedding level (odd: right-to-left).
+    level: u8,
     clusters: Vec<Cluster>,
     glyphs: Vec<Shaped>,
     /// How each glyph of `glyphs` is drawn.
@@ -246,7 +286,27 @@ struct RawLine {
 
 fn ignorable(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
+        || bidi_control(c)
         || c.is_control()
+}
+
+/// Explicit bidi formatting characters: the Arabic letter mark, embeddings,
+/// overrides and isolates. They draw nothing and need no font, but the bidi
+/// algorithm sees them.
+fn bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Format characters that draw nothing and take no part in shaping: bidi controls,
+/// the left-to-right and right-to-left marks, the zero-width space, the word joiner
+/// and the byte order mark. The joiners (U+200C, U+200D) are not among them: they
+/// change how their neighbours join.
+pub(crate) fn invisible(c: char) -> bool {
+    bidi_control(c)
+        || matches!(
+            c,
+            '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{2060}' | '\u{FEFF}'
+        )
 }
 
 /// Default-ignorable code points (Unicode `Default_Ignorable_Code_Point`): they draw
@@ -299,6 +359,45 @@ pub fn layout(
     layout_runs(db, std::slice::from_ref(&run), &para, max_width)
 }
 
+fn regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+/// Grapheme clusters `(start, end, run)` of the paragraph `text[from..to]`,
+/// relative to `from`. A cluster never crosses a run boundary (the text on
+/// each side is segmented on its own), except a pair of regional indicators:
+/// they pair up over the whole paragraph, and a pair split by a boundary
+/// belongs to the run of its first letter.
+fn segment(
+    text: &str,
+    from: usize,
+    to: usize,
+    run_at: &dyn Fn(usize) -> usize,
+    run_end: &dyn Fn(usize) -> usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for (i, g) in text[from..to].grapheme_indices(true) {
+        let (a, b) = (from + i, from + i + g.len());
+        let r = run_at(a);
+        if b <= run_end(r) || g.chars().all(regional_indicator) {
+            out.push((a - from, b - from, r));
+            continue;
+        }
+        let (mut p, mut rr) = (a, r);
+        while p < b {
+            while run_end(rr) <= p {
+                rr += 1;
+            }
+            let e = run_end(rr).min(b);
+            for (j, h) in text[p..e].grapheme_indices(true) {
+                out.push((p - from + j, p - from + j + h.len(), rr));
+            }
+            p = e;
+        }
+    }
+    out
+}
+
 /// Vertical metrics of one run, in pixels.
 struct RunMetrics {
     line_h: f32,
@@ -333,13 +432,36 @@ fn run_metrics(db: &FontDb, run: &Run<'_>, line_height: f32) -> RunMetrics {
 /// Lines are aligned inside `max_width`, or inside the widest line when `max_width` is
 /// `None`.
 ///
-/// `para.direction` is accepted for bidirectional text; lines are laid out left to
-/// right.
+/// Bidirectional text: each paragraph's direction comes from `para.direction`. Lines
+/// are broken in logical order (widths do not depend on direction) and each line is
+/// then reordered for display on its own (UAX #9 L1-L2); `Line::glyphs` and the
+/// glyphs in it are in visual order, while `byte`, `char_index` and `word_index` stay
+/// logical. Runs are shaped per font, bidi level and script, with explicit direction
+/// and script. Alignment is physical.
 pub fn layout_runs(
     db: &FontDb,
     runs: &[Run<'_>],
     para: &ParaStyle,
     max_width: Option<f32>,
+) -> Result<TextLayout, TextError> {
+    layout_runs_with(db, runs, para, max_width, &|_, _, _, _| None)
+}
+
+/// What a caller says about drawing a color glyph: `refuse(font, glyph, kind,
+/// size)` gives the reason a glyph shaped from `font` at `size` pixels cannot
+/// be drawn, or `None` when it can.
+pub type Refuse<'a> = &'a dyn Fn(FontId, u16, ColorKind, f32) -> Option<ColorProblem>;
+
+/// [`layout_runs`], where `refuse` may turn down color glyphs the layout would
+/// use. A refused glyph is treated like one whose color data cannot be drawn:
+/// its grapheme cluster takes the next font of its run that can draw it, and
+/// when none can, its characters are missing with the first reason given.
+pub fn layout_runs_with(
+    db: &FontDb,
+    runs: &[Run<'_>],
+    para: &ParaStyle,
+    max_width: Option<f32>,
+    refuse: Refuse<'_>,
 ) -> Result<TextLayout, TextError> {
     let invalid = |m: &str| Err(TextError::InvalidStyle(m.to_string()));
     for run in runs {
@@ -380,6 +502,7 @@ pub fn layout_runs(
             glyphs: Vec::new(),
             words: 0,
             chars: 0,
+            warnings: Vec::new(),
         });
     }
     if let Some((script, chars)) = script::find_unsupported(&text) {
@@ -407,6 +530,8 @@ pub fn layout_runs(
             c => c,
         });
     }
+    // The text as given, for the bidi algorithm (a tab separates segments).
+    let source: &str = &text;
     let text = normalized.as_str();
     // The run holding byte `b`: the last run starting at or before it, so empty runs
     // are skipped.
@@ -453,6 +578,7 @@ pub fn layout_runs(
         })
     };
     let mut unusable: Vec<(char, ColorProblem)> = Vec::new();
+    let mut warnings: Vec<TextWarning> = Vec::new();
 
     let mut paras: Vec<Para> = Vec::new();
     let mut missing: Vec<char> = Vec::new();
@@ -461,42 +587,51 @@ pub fn layout_runs(
     for raw in text.split('\n') {
         let para_text = raw.strip_suffix('\r').unwrap_or(raw);
         let para_end = offset + para_text.len();
-        let mut in_word = false;
-        let mut clusters = Vec::new();
-        let mut picks: Vec<(usize, FontId, usize)> = Vec::new();
-        // Grapheme clusters never cross a run boundary.
-        let mut r = run_at(offset);
-        let mut pos = offset;
-        while pos < para_end {
-            while run_end(r) <= pos {
-                r += 1;
-            }
-            let piece_end = run_end(r).min(para_end);
-            let fonts = &runs[r].style.fonts;
-            let ppem = color::ppem_of(runs[r].style.size);
-            for (i, g) in text[pos..piece_end].grapheme_indices(true) {
-                let start = pos - offset + i;
+        let segments = segment(text, offset, para_end, &run_at, &run_end);
+        let source_para = &source[offset..para_end];
+        let base = bidi::paragraph_level(source_para, para.direction);
+        let levels = bidi::levels(source_para, base);
+        // Fonts a cluster may not use (by cluster start) because the glyph
+        // they shape it to cannot be drawn, and the first such reason.
+        let mut banned: Vec<(usize, u32)> = Vec::new();
+        let mut refused: std::collections::BTreeMap<usize, ColorProblem> = Default::default();
+        let (words0, chars0, warnings0) = (words, chars_n, warnings.len());
+        let (clusters, glyphs, kinds) = loop {
+            (words, chars_n) = (words0, chars0);
+            warnings.truncate(warnings0);
+            let mut in_word = false;
+            let mut clusters = Vec::new();
+            let mut picks: Vec<Pick> = Vec::new();
+            // The script of each picked cluster's own characters.
+            let mut own_scripts = Vec::new();
+            let mut lost = false;
+            for &(start, end, r) in &segments {
+                let fonts = &runs[r].style.fonts;
+                let ppem = color::ppem_of(runs[r].style.size);
+                let g = &para_text[start..end];
                 let required: Vec<char> = g.chars().filter(|c| !ignorable(*c)).collect();
-                let font = fonts
-                    .iter()
-                    .copied()
-                    .find(|f| required.iter().all(|c| has_char(*f, *c, ppem)));
+                let font = fonts.iter().copied().find(|f| {
+                    !banned.contains(&(start, f.0))
+                        && required.iter().all(|c| has_char(*f, *c, ppem))
+                });
                 let Some(font) = font else {
-                    let mut any = false;
+                    lost = true;
                     let mut found: Vec<char> = Vec::new();
-                    for c in &required {
-                        if !fonts.iter().any(|f| has_char(*f, *c, ppem)) {
-                            any = true;
-                            found.push(*c);
+                    let why = refused.get(&start).copied();
+                    if why.is_none() {
+                        for c in &required {
+                            if !fonts.iter().any(|f| has_char(*f, *c, ppem)) {
+                                found.push(*c);
+                            }
                         }
                     }
-                    if !any {
+                    if found.is_empty() {
                         found = required;
                     }
                     for c in found {
                         if !missing.contains(&c) {
                             missing.push(c);
-                            if let Some(p) = problem_of(fonts, c, ppem) {
+                            if let Some(p) = why.or_else(|| problem_of(fonts, c, ppem)) {
                                 unusable.push((c, p));
                             }
                         }
@@ -504,33 +639,114 @@ pub fn layout_runs(
                     continue;
                 };
                 let whitespace = g.chars().all(char::is_whitespace);
+                // Bidi controls are invisible: neither characters nor word breaks.
+                let control = g.chars().all(bidi_control);
                 if whitespace {
                     in_word = false;
-                } else if !in_word {
+                } else if !in_word && !control {
                     in_word = true;
                     words += 1;
                 }
                 let char_index = chars_n;
-                if !whitespace {
+                if !whitespace && !control {
                     chars_n += 1;
                 }
-                picks.push((start, font, r));
+                let level = levels.get(start).copied().unwrap_or(base);
+                let own = script::cluster_script(g);
+                let transparent = g.chars().all(invisible);
+                own_scripts.push(own);
+                picks.push(Pick {
+                    start,
+                    font,
+                    run: r,
+                    level,
+                    script: own,
+                    transparent,
+                });
                 clusters.push(Cluster {
                     start,
-                    end: start + g.len(),
+                    end,
                     whitespace,
                     char_index,
                     word_index: words.saturating_sub(1),
                     run: r,
-                    spacing: runs[r].style.letter_spacing,
+                    level,
+                    script: own,
+                    tab: source.as_bytes()[offset + start] == b'\t',
+                    control,
+                    transparent,
+                    spacing: if transparent {
+                        0.0
+                    } else {
+                        runs[r].style.letter_spacing
+                    },
                     glyphs: 0..0,
                     advance: 0.0,
                 });
             }
-            pos = piece_end;
-        }
-        let glyphs = if missing.is_empty() {
-            shape::shape(&buzz_faces, para_text, &picks, |r| {
+            for (p, s) in picks
+                .iter_mut()
+                .zip(script::itemize(own_scripts.iter().copied()))
+            {
+                p.script = s;
+            }
+            for ((p, own), c) in picks.iter().zip(&own_scripts).zip(&clusters) {
+                // Only letters and marks need the font's rules; digits and
+                // punctuation of the script do not.
+                let letters = para_text[c.start..c.end].chars().any(char::is_alphabetic);
+                let lacks = letters
+                    && ttf_faces[p.font.0 as usize]
+                        .as_ref()
+                        .is_some_and(|face| script::lacks_script(face, *own));
+                if lacks {
+                    let script = own.full_name().to_string();
+                    let known = warnings.iter().any(|w| {
+                        matches!(w, TextWarning::FontLacksScript { font, script: s, .. }
+                            if *font == p.font && *s == script)
+                    });
+                    if !known {
+                        warnings.push(TextWarning::FontLacksScript {
+                            font: p.font,
+                            script,
+                            run: p.run as u32,
+                        });
+                    }
+                }
+            }
+            // No letter spacing between two letters of a cursive script in one word
+            // (nor next to a tatweel): spacing would pull the joined letters apart.
+            // Invisible format characters between them do not separate them.
+            let mut prev: Option<usize> = None;
+            for i in 0..clusters.len() {
+                if clusters[i].transparent {
+                    continue;
+                }
+                let Some(h) = prev.replace(i) else { continue };
+                let (a, b) = (&clusters[h], &clusters[i]);
+                let tatweel = |c: &Cluster| para_text[c.start..c.end].contains('\u{0640}');
+                let joins =
+                    |c: &Cluster| !c.whitespace && (script::is_cursive(c.script) || tatweel(c));
+                let joined =
+                    joins(a) && joins(b) && (a.script == b.script || tatweel(a) || tatweel(b));
+                if joined && a.spacing != 0.0 {
+                    let script = if tatweel(a) { b.script } else { a.script };
+                    let script = script.full_name().to_string();
+                    let known = warnings.iter().any(|w| {
+                        matches!(w, TextWarning::SpacingInCursiveScript { script: s, .. } if *s == script)
+                    });
+                    if !known {
+                        warnings.push(TextWarning::SpacingInCursiveScript {
+                            script,
+                            run: a.run as u32,
+                        });
+                    }
+                    clusters[h].spacing = 0.0;
+                }
+            }
+            if lost || !missing.is_empty() {
+                break (clusters, Vec::new(), Vec::new());
+            }
+            let glyphs = shape::shape(&buzz_faces, para_text, &picks, |r| {
                 let s = &runs[r].style;
                 let joining = if !s.ligatures {
                     shape::Joining::None
@@ -540,36 +756,45 @@ pub fn layout_runs(
                     shape::Joining::All
                 };
                 (s.size.to_bits(), joining)
-            })
-        } else {
-            Vec::new()
-        };
-        // How each glyph is drawn; a glyph with color data that cannot be drawn
-        // makes the characters of its cluster missing.
-        let mut kinds = Vec::with_capacity(glyphs.len());
-        for g in &glyphs {
-            let c = &clusters[g.grapheme];
-            let ppem = color::ppem_of(runs[c.run].style.size);
-            let state = *states.entry((g.font.0, g.id, ppem)).or_insert_with(|| {
-                ttf_faces[g.font.0 as usize]
-                    .as_ref()
-                    .map_or(Ok(ColorKind::Outline), |face| {
-                        color::glyph_state(face, g.id, ppem)
-                    })
             });
-            match state {
-                Ok(k) => kinds.push(k),
-                Err(p) => {
-                    kinds.push(ColorKind::Outline);
-                    for ch in para_text[c.start..c.end].chars().filter(|c| !ignorable(*c)) {
-                        if !missing.contains(&ch) {
-                            missing.push(ch);
-                            unusable.push((ch, p));
+            // How each glyph is drawn. A glyph with color data that cannot be
+            // drawn sends its cluster to the next font of its run.
+            let mut kinds = Vec::with_capacity(glyphs.len());
+            let mut bans = Vec::new();
+            for g in &glyphs {
+                let c = &clusters[g.grapheme];
+                let size = runs[c.run].style.size;
+                let ppem = color::ppem_of(size);
+                let state = *states.entry((g.font.0, g.id, ppem)).or_insert_with(|| {
+                    ttf_faces[g.font.0 as usize]
+                        .as_ref()
+                        .map_or(Ok(ColorKind::Outline), |face| {
+                            color::glyph_state(face, g.id, ppem)
+                        })
+                });
+                let state = match state {
+                    Ok(k) if k != ColorKind::Outline => match refuse(g.font, g.id, k, size) {
+                        Some(p) => Err(p),
+                        None => Ok(k),
+                    },
+                    s => s,
+                };
+                match state {
+                    Ok(k) => kinds.push(k),
+                    Err(p) => {
+                        kinds.push(ColorKind::Outline);
+                        refused.entry(c.start).or_insert(p);
+                        if !bans.contains(&(c.start, g.font.0)) {
+                            bans.push((c.start, g.font.0));
                         }
                     }
                 }
             }
-        }
+            if bans.is_empty() {
+                break (clusters, glyphs, kinds);
+            }
+            banned.extend(bans);
+        };
         let first = clusters.first().map_or(0.0, |c: &Cluster| c.spacing);
         let uniform = clusters
             .iter()
@@ -589,6 +814,7 @@ pub fn layout_runs(
         };
         paras.push(Para {
             offset,
+            level: base,
             clusters,
             glyphs,
             kinds,
@@ -672,6 +898,7 @@ pub fn layout_runs(
         glyphs: Vec::new(),
         words,
         chars: chars_n,
+        warnings,
     };
     let mut next_top = 0.0f32;
     for (li, rl) in raw_lines.iter().enumerate() {
@@ -690,15 +917,16 @@ pub fn layout_runs(
         let baseline = top + baseline_in_line;
         let first_glyph = out.glyphs.len() as u32;
         let content_end = trimmed_end(p, rl.from, rl.to);
-        let mut pen = 0.0f32;
-        for ci in rl.from..rl.to {
+        let rtl = p.level % 2 == 1;
+        let place = |out: &mut Vec<Glyph>, ci: usize, pen: f32| -> f32 {
             let c = &p.clusters[ci];
             let size = runs[c.run].style.size;
-            for gi in c.glyphs.clone() {
+            let mut pen = pen;
+            // Glyphs of a right-to-left cluster are stored in reverse visual order.
+            let mut put = |gi: usize| {
                 let g = &p.glyphs[gi];
                 let adv = scale(g.advance, size, db, g.font);
-                let color = p.kinds[gi];
-                out.glyphs.push(Glyph {
+                out.push(Glyph {
                     font: g.font,
                     id: g.id,
                     x: x + pen + scale(g.x_offset, size, db, g.font),
@@ -709,12 +937,115 @@ pub fn layout_runs(
                     word_index: c.word_index,
                     run: c.run as u32,
                     size,
-                    color,
+                    color: p.kinds[gi],
                 });
                 pen += adv;
+            };
+            if c.level % 2 == 1 {
+                c.glyphs.clone().rev().for_each(&mut put);
+            } else {
+                c.glyphs.clone().for_each(&mut put);
             }
-            if ci + 1 < content_end {
-                pen += c.spacing;
+            pen
+        };
+        // Trailing whitespace takes the paragraph direction (UAX #9 L1) and sits
+        // outside the line's width: after the content, or before it when
+        // right-to-left.
+        if rtl && content_end < rl.to {
+            let ws: f32 = p.clusters[content_end..rl.to]
+                .iter()
+                .map(|c| c.advance)
+                .sum();
+            let mut pen = -ws;
+            for ci in (content_end..rl.to).rev() {
+                pen = place(&mut out.glyphs, ci, pen);
+            }
+        }
+        // The content in visual order (UAX #9 L2). Rule L1 first: a tab, and the
+        // whitespace and bidi controls before it, take the paragraph level.
+        let mut levels: Vec<u8> = p.clusters[rl.from..content_end]
+            .iter()
+            .map(|c| c.level)
+            .collect();
+        for k in 0..levels.len() {
+            if p.clusters[rl.from + k].tab {
+                levels[k] = p.level;
+                let mut j = k;
+                while j > 0 {
+                    let c = &p.clusters[rl.from + j - 1];
+                    if !(c.whitespace || c.control) {
+                        break;
+                    }
+                    levels[j - 1] = p.level;
+                    j -= 1;
+                }
+            }
+        }
+        // Letter spacing: every visible content cluster but the logically last
+        // one adds its spacing to exactly one gap between visible clusters, so
+        // the drawn width is the measured width. Invisible clusters (see
+        // `invisible`) are placed but neither own a gap nor split one. Inside a
+        // level run a gap takes the spacing of the logically earlier of its two
+        // clusters (the one on its left in a left-to-right run, on its right in
+        // a right-to-left one). Each run's logically last visible cluster gives
+        // its spacing to the gap at the edge of its run that faces the run
+        // holding the line's logically last visible cluster.
+        let vruns = bidi::visual_runs(&levels, 0..levels.len());
+        let visible = |ci: usize| !p.clusters[ci].transparent;
+        // Per run: its clusters in visual order and its logically last visible one.
+        let runs_v: Vec<(Vec<usize>, Option<usize>)> = vruns
+            .iter()
+            .map(|(r, level)| {
+                let ids: Vec<usize> = if level % 2 == 1 {
+                    r.clone().rev().map(|k| rl.from + k).collect()
+                } else {
+                    r.clone().map(|k| rl.from + k).collect()
+                };
+                let last = r.clone().rev().map(|k| rl.from + k).find(|&ci| visible(ci));
+                (ids, last)
+            })
+            .collect();
+        let last_visible = (rl.from..content_end).rev().find(|&ci| visible(ci));
+        let home = runs_v
+            .iter()
+            .position(|(ids, _)| last_visible.is_some_and(|l| ids.contains(&l)))
+            .unwrap_or(0);
+        // Visible clusters in visual order, with the index of their run.
+        let seq: Vec<(usize, usize)> = runs_v
+            .iter()
+            .enumerate()
+            .flat_map(|(j, (ids, _))| {
+                ids.iter()
+                    .filter(|&&ci| visible(ci))
+                    .map(move |&ci| (ci, j))
+            })
+            .collect();
+        let mut pen = 0.0f32;
+        let mut s = 0;
+        for (ids, _) in &runs_v {
+            for &ci in ids {
+                pen = place(&mut out.glyphs, ci, pen);
+                if !visible(ci) {
+                    continue;
+                }
+                let (_, j) = seq[s];
+                s += 1;
+                let Some(&(next, nj)) = seq.get(s) else {
+                    continue;
+                };
+                let owner = if nj == j {
+                    ci.min(next)
+                } else if j < home {
+                    runs_v[j].1.unwrap_or(ci)
+                } else {
+                    runs_v[nj].1.unwrap_or(next)
+                };
+                pen += p.clusters[owner].spacing;
+            }
+        }
+        if !rtl {
+            for ci in content_end..rl.to {
+                pen = place(&mut out.glyphs, ci, pen);
             }
         }
         let (bs, be) = if rl.from < rl.to {
@@ -734,6 +1065,7 @@ pub fn layout_runs(
             ascent,
             byte_range: bs as u32..be as u32,
             glyphs: first_glyph..out.glyphs.len() as u32,
+            rtl,
         });
     }
     Ok(out)
@@ -756,6 +1088,16 @@ fn trimmed_end(p: &Para, from: usize, to: usize) -> usize {
     e
 }
 
+/// End (exclusive) of the clusters of `[from, end)` that take letter spacing: up
+/// to the last visible one, as invisible clusters at the end add none.
+fn spaced_end(p: &Para, from: usize, end: usize) -> usize {
+    let mut e = end;
+    while e > from && p.clusters[e - 1].transparent {
+        e -= 1;
+    }
+    e
+}
+
 fn line_width(p: &Para, from: usize, to: usize) -> f32 {
     let e = trimmed_end(p, from, to);
     if e == from {
@@ -765,7 +1107,7 @@ fn line_width(p: &Para, from: usize, to: usize) -> f32 {
     for c in &p.clusters[from..e] {
         w += c.advance;
     }
-    w + p.spacing(from, e)
+    w + p.spacing(from, spaced_end(p, from, e))
 }
 
 fn break_paragraph(
@@ -879,6 +1221,9 @@ struct Running {
     sum_trim: f32,
     /// End (exclusive) of the content without trailing whitespace.
     trim_end: usize,
+    /// End (exclusive) of the content without trailing whitespace and invisible
+    /// clusters (see `spaced_end`).
+    spaced_end: usize,
 }
 
 impl Running {
@@ -889,6 +1234,7 @@ impl Running {
             sum_all: 0.0,
             sum_trim: 0.0,
             trim_end: start,
+            spaced_end: start,
         }
     }
 
@@ -900,6 +1246,9 @@ impl Running {
             if !c.whitespace {
                 self.sum_trim = self.sum_all;
                 self.trim_end = self.pos;
+                if !c.transparent {
+                    self.spaced_end = self.pos;
+                }
             }
         }
     }
@@ -909,6 +1258,6 @@ impl Running {
         if self.trim_end == self.start {
             return 0.0;
         }
-        self.sum_trim + p.spacing(self.start, self.trim_end)
+        self.sum_trim + p.spacing(self.start, self.spaced_end)
     }
 }

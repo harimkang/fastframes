@@ -39,6 +39,7 @@ and are checked by the test suite. They expect the two Pretendard fonts in a
 - [Transitions](#transitions)
 - [Text](#text)
 - [Rich text](#rich-text)
+- [Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text)
 - [Emoji and color fonts](#emoji-and-color-fonts)
 - [Captions](#captions)
 - [Images, video and audio](#images-video-and-audio)
@@ -586,7 +587,7 @@ A clip on a track may enter over the clip before it:
 | `strike` | bool | `false` | Strike the text through. |
 | `highlight` | color | none | A rectangle of this color behind each line of the text. |
 | `text_transform` | `none`, `uppercase`, `lowercase`, `capitalize` | `none` | Changes letter case before layout. |
-| `direction` | `auto`, `ltr`, `rtl` | `auto` | The paragraph direction. Accepted and stored; text is still laid out left to right (see [Limitations](#limitations)). |
+| `direction` | `auto`, `ltr`, `rtl` | `auto` | The paragraph direction for bidirectional text: `auto` takes it from the first letter with a strong direction in each paragraph (left to right when there is none). See [Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text). |
 | `overflow` | `error`, `shrink`, `visible` | `error` | What happens when the text does not fit. |
 | `min_size` | px | `size / 2` | The smallest size `shrink` may use. |
 | `stroke` | stroke | none | An outline; takes `cap` and `join`, not dashes or trims ([Stroke styling](#stroke-styling)). |
@@ -639,11 +640,12 @@ U+007F to U+009F, for example the vertical tab some office software uses for
 a soft line break) is `control_character`, naming the code points, because no
 font draws it.
 
-**Scripts.** Text is laid out left to right without complex shaping. That
-covers Latin, Greek, Cyrillic, Hangul, Kana, Han and similar scripts. Scripts
-that need right-to-left layout or complex shaping (Arabic, Hebrew, the Indic
-scripts, Thai, Khmer, Myanmar, Tibetan, Mongolian and others) are rejected
-with `unsupported_script` rather than drawn wrong.
+**Scripts.** Text in every horizontal script is shaped with the font's own
+rules, including right-to-left scripts (Arabic, Hebrew) and scripts that join
+or reorder letters (the Indic scripts, Thai, Khmer, Myanmar, Tibetan); see
+[Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text).
+The vertical scripts Mongolian and Phags-pa are rejected with
+`unsupported_script` rather than drawn wrong.
 
 **Plates.** `background` with `mode: "block"` draws one rectangle around all
 lines; `mode: "line"` draws one per line, each as wide as its line. `padding`
@@ -690,7 +692,9 @@ interrupt it. A glyph formed from characters of two spans (a ligature across
 the boundary) takes the color, decorations and letter spacing of the span of
 its first character. When that hides a different look of the later span, the
 warning `span_splits_ligature` says so; set `ligatures: false` on the spans or
-move the boundary.
+move the boundary. Some joins are required by the script and happen even with
+`ligatures: false` (an Indic syllable, Arabic lam-alef in many fonts); for
+those only moving the boundary helps.
 
 ```json
 {
@@ -740,6 +744,106 @@ Decorations follow staggered units and the active caption word.
 For captions it is applied to each cue and its words, so word timing still
 matches.
 
+## Complex scripts and bidirectional text
+
+Each run of text is shaped with its script and direction set explicitly, so
+the font's rules apply: Arabic letters take their joining forms, Indic vowel
+signs move before their consonants and conjuncts form, Thai marks stack on
+their base. Runs are cut wherever the font, the size, the script or the
+direction changes; spaces, digits and punctuation belong to the script of the
+text before them. Spans that differ only in color or decorations are shaped
+together, so nothing changes at their boundaries. Where a cut is real (another
+font or size, or a change of `ligatures`), the shaper still sees the
+neighbouring letters, so Arabic letters keep their joining forms on both
+sides; but rules that replace letters on both sides of the cut with one form
+cannot apply across it. For example, lam followed by alef takes its required
+lam-alef shape only when both letters are in the same font and size.
+
+```json
+{
+  "id": "hello", "type": "text", "dur": 3, "box": { "x": 64, "y": 300, "w": 900 },
+  "font": ["arabic", "regular"], "size": 72, "align": "right",
+  "text": "مرحبا fastframes 2026"
+}
+```
+
+**Direction.** Text may mix left-to-right and right-to-left writing. Every
+paragraph (text between line feeds) has a direction: `direction: "ltr"` or
+`"rtl"` sets it, and `auto` takes the direction of the paragraph's first
+letter that has one (left to right when there is none, for example only
+digits). Within a paragraph the Unicode Bidirectional Algorithm decides which
+pieces read right to left; numbers keep reading left to right inside Arabic or
+Hebrew text. The explicit formatting characters work as defined there: the
+isolates U+2066 to U+2069, the embeddings and overrides U+202A to U+202E and
+the Arabic letter mark U+061C. They draw nothing, take no space and are not
+counted as characters for `stagger` or as letters for `text_transform:
+"capitalize"`. They, the marks U+200E and U+200F, the zero-width space U+200B,
+the word joiner U+2060 and U+FEFF do not cut the text into separate shaping
+runs, so letters on both sides of one keep joining, kerning and forming
+ligatures (lam-alef included) as if it were not there; they take no letter
+spacing either. Only where a control changes the direction of the text after
+it (it opens an isolate, an embedding or an override) is the text cut there,
+since the two sides are then laid out apart. A tab separates segments: it and
+the spaces before it take the paragraph's direction, so the text on either side
+of a tab is ordered on its own.
+
+**Lines.** Lines are broken in reading (logical) order, and a line's width
+does not depend on direction, so the same text breaks at the same places in
+either direction. Each line is then put in display order on its own: in a
+right-to-left paragraph the first word is on the right. Spaces at the end of
+a line are left out of its width, as for left-to-right text.
+
+**Alignment** is physical: `left`, `center` and `right` mean the same in both
+directions, so right-to-left text usually wants `"align": "right"`.
+
+**Logical order.** Stagger units (`char`, `word`), caption word timing and
+everything that counts characters follow reading order, not screen position:
+staggered Arabic or Hebrew appears from right to left, and the active caption
+word is the spoken one. A grapheme cluster (an Indic syllable with its vowel
+signs, a Thai letter with its marks) is one `char` unit.
+
+**Letter spacing** is not added between two letters of a cursive script
+(Arabic, Syriac, N'Ko, Mandaic, Adlam, Hanifi Rohingya, Manichaean, Psalter
+Pahlavi, Sogdian, Old Uyghur) within one word, whether the font joins that
+particular pair or not, nor between such a letter and a tatweel (U+0640, the
+Arabic joining stroke), since spacing would pull joined letters apart. It is
+still added around spaces, digits and letters of other scripts. When spacing
+is left out this way, the warning `letter_spacing_in_cursive_script` says so.
+
+Where the spacing goes on a line: invisible characters (the controls, marks
+and zero-width characters listed under Direction) are left out, as if they
+were not there; every other character but the line's last in reading order
+adds its spacing to exactly one gap, so the drawn line is
+exactly as wide as the measured one. Within a stretch of one direction, a gap
+takes the spacing of the character that comes first in reading order (the
+one on its left in left-to-right text, on its right in right-to-left text), as
+in plain text. At a gap where the direction changes, the two characters on
+either side are usually not neighbours in reading order; such a gap takes the
+spacing of the character that ends, in reading order, the stretch on one side:
+the stretch on its left when the stretch holding the line's last character
+lies further right, otherwise the stretch on its right. For example, an Arabic
+word between two English words in a left-to-right line is spaced like any
+other word on both sides, and nothing is added inside it.
+
+**Decorations and highlights** follow the glyphs on screen. A span whose text
+crosses a change of direction can show as two or more pieces on one line, and
+each piece gets its own underline, strikethrough and highlight.
+
+**Fonts.** A script that needs the font's rules (Arabic, Syriac, N'Ko, the
+Indic scripts, Sinhala, Myanmar, Khmer, Tibetan) shaped with a font whose
+`GSUB` table has no entry for it is still drawn, without joining or
+reordering, and reported with the warning `font_lacks_script`, naming the font
+and the script and pointing at the `font` field to change (the span's, when
+the span sets its own font). Digits and punctuation of such a script need no
+rules and do not trigger it. Fallback picks fonts per character cluster by whether they
+have the glyphs, not by their rules, so list the font made for the script
+first for that text.
+
+**Line breaks** follow the Unicode line breaking rules. Thai, Lao, Khmer and
+Myanmar write words without spaces and need a dictionary to find word
+boundaries, which fastframes does not have: their text breaks only at spaces
+(or, when a single word is wider than the box, between characters).
+
 ## Emoji and color fonts
 
 Emoji are drawn from declared fonts like any other character: list a color
@@ -760,20 +864,54 @@ is the text color of the span. Sweep gradients are approximated with 64
 solid wedges. A bitmap glyph uses the smallest strike at least as large as the
 glyph's size on screen, or the largest one, and is scaled with bilinear
 filtering. Color glyphs are not stroked; their shadow follows their alpha.
-A glyph that a font maps but cannot draw is `missing_glyph`, or comes from the
-next font that can draw it. That covers a glyph with no outline, color layers
-or bitmap, and color data that is refused:
+A glyph that a font maps but cannot draw comes from the next font of the list
+that can draw it; when no font can, the character is `missing_glyph`. That
+covers a glyph with no outline, color layers or bitmap, and color data that is
+refused:
 
-- a `COLR` paint graph that expands to 1,000 paint operations or more (paints
+- a `COLR` paint graph that expands to 16,384 paint operations or more (paints
   shared by several layers count at every use; a composite counts 10 because
   it paints through two offscreen layers, and so does a sweep gradient, which
   is drawn into a layer of its own), nests deeper than 64 levels, loops, or
-  cannot be read. Real emoji glyphs use tens of operations;
+  cannot be read. Most emoji glyphs use tens of operations, the most detailed
+  flags of a full emoji font about 6,700;
+- a `COLR` glyph that fills or clips with an outline of more than 36,000
+  points (the largest outline of a full emoji font has about 14,700);
+- a color glyph that would take too long to draw, or too much memory, at the
+  size it is drawn at. The drawing cost is estimated from the paint graph: for
+  every outline filled, and again for every clip mask built from it, its
+  points, the rows of pixels its edges cross, how often its edges may cross
+  each other, and the pixels it covers, weighted by the paint (a linear
+  gradient 3 times a solid color, a radial or sweep gradient 6 times); and
+  the pixels of every offscreen layer and clip mask. One glyph may cost about
+  a second of drawing on a desktop computer and hold 256 MB at once; every
+  glyph of a full emoji font fits at 2,000 px with room to spare, but a very
+  large or very elaborate emoji may be refused. The cost grows with the size,
+  so a glyph refused at one size may be drawn smaller; a glyph whose cost
+  alone, without its pixels, is over the limit is refused at any size;
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
   pixels on a side.
 
-The `missing_glyph` hints say which of these applies to each character: too
-complex, too large, or damaged.
+The `missing_glyph` message says which of these applies to each character:
+too complex at any size, too complex at a given size, too large, or damaged.
+
+The color glyphs of one text node (or caption cue) are also bounded together:
+every distinct raster it draws in a frame (a glyph at one size and sub-pixel
+position is drawn once) adds to the node's cost, which may reach about three
+times that of one glyph (twice as much with a shadow, which draws the glyphs
+again). A node over it is `missing_glyph` with the size it was checked at.
+
+The text's own size is checked when the document is checked: the laid-out
+size after `shrink`, and for an animated `size` the largest it reaches at its
+keyframes and the frames checked for overflow. A glyph drawn larger than that
+(a node or parent `transform` scaling it up, stagger units or the active word
+of captions growing) is checked again with the scale it is drawn at, and a
+frame where it is over a limit fails with `missing_glyph`.
+
+Regional indicator letters pair up from the start of a run of them in the
+paragraph, also across spans (a pair split by a span boundary is drawn in the
+style of the earlier span), and each pair is drawn on its own: a font's flag
+for two letters is used only when the two form one pair.
 
 While a `COLR` glyph is drawn, at most 16 offscreen layers and 16 clips are
 open at once; each layer is only as large as what it paints (within its
@@ -1657,8 +1795,10 @@ Codes by stage:
   `trim_out_of_range`, `video_too_short`, `audio_shorter_than_clip` (warning),
   `unsupported_node`.
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`
-  (captions), `shrink_needs_width`, `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
-  `text_shrunk` (warning), `span_splits_ligature` (warning).
+  (captions), `shrink_needs_width`, `missing_glyph`, `control_character`,
+  `unsupported_script`, `text_overflow`, `text_shrunk` (warning),
+  `span_splits_ligature` (warning), `font_lacks_script` (warning,
+  legibility), `letter_spacing_in_cursive_script` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`,
   `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
@@ -1690,9 +1830,10 @@ Version 1 deliberately leaves these out:
   always read as a binding, so such a literal text cannot be written in
   version 1. Strings like `"$5off"` (a digit after `$`), `"$5 off"` or
   `"Price: $name"` are not bindings and stay literal.
-- **Scripts.** Only horizontal left-to-right text without complex shaping;
-  see [Text](#text). No vertical text, no bidirectional text; `direction` is
-  stored but does not reorder text yet.
+- **Scripts.** Only horizontal text; vertical scripts (Mongolian, Phags-pa)
+  are rejected. Thai, Lao, Khmer and Myanmar break lines only at spaces (no
+  dictionary); see
+  [Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text).
 - **Emoji** need a declared font that contains them; there is no color emoji
   font built in. `SVG` color glyphs and bitmap formats other than PNG are not
   drawn.

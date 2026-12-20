@@ -16,8 +16,15 @@ Fonts (1000 units per em, ascender 800, descender -200, every emoji 1000 wide):
 - sbix: PNG strikes at 32 and 64 ppem.
 - CBDT: CBDT/CBLC with format 17 PNG bitmaps at 109 ppem, compiled from TTX XML.
 - Empty: U+1F600 maps to a glyph with no outline and no color data.
+- Flags: outline glyphs for regional indicators A to D (U+1F1E6..U+1F1E9) and a
+  `ccmp` ligature for B followed by C only (no color data).
 - COLRv1Sweep: smile fills its body with one sweep gradient (red at 0 degrees
-  to blue at 360); man stacks 100 sweep layers, too complex to draw.
+  to blue at 360); man stacks 100 sweep layers, too costly to draw very large.
+- COLRv1Fanout, COLRv1NestedClip, COLRv1Heavy, COLRv1HeavyComposite, CBDTHuge,
+  CBDTCorrupt: hostile or edge-case variants, described in README.md.
+- COLRv1Remask, COLRv1Tangled, COLRv1Gradients, COLRv1Nested: fonts built to be
+  slow or memory-hungry to draw (rebuilt clip masks, self-crossing outlines,
+  stacked radial gradients, nested layers), for the drawing-cost limits.
 
 All fonts map U+1F600 smile, U+1F468 man, U+1F469 woman, U+1F467 girl,
 U+1F44D thumbs and U+1F3FD tone3; U+200D and U+FE0F map to an empty glyph of zero
@@ -320,6 +327,34 @@ def build_colr1_sweep(path):
     fb.save(path)
 
 
+def build_flags(path):
+    """Outline glyphs for regional indicators A to D and a flag ligature for B+C only."""
+    letters = "abcd"
+    order = [".notdef"] + ["ri_" + c for c in letters] + ["flag_bc"]
+    fb = FontBuilder(UPEM, isTTF=True)
+    fb.setupGlyphOrder(order)
+    fb.setupCharacterMap({0x1F1E6 + i: "ri_" + c for i, c in enumerate(letters)})
+    glyphs = {".notdef": draw([("rect", 100, 0, 500, 700)])}
+    for i, c in enumerate(letters):
+        glyphs["ri_" + c] = draw([("rect", 100, 0, 200 + 150 * i, 700)])
+    glyphs["flag_bc"] = draw([("rect", 50, 100, 1950, 600)])
+    fb.setupGlyf(glyphs)
+    metrics = {g: (2000 if g == "flag_bc" else ADV, 0) for g in order}
+    metrics[".notdef"] = (600, 0)
+    fb.setupHorizontalMetrics(metrics)
+    fb.setupHorizontalHeader(ascent=800, descent=-200)
+    fb.setupOS2(sTypoAscender=800, sTypoDescender=-200, usWinAscent=800, usWinDescent=200)
+    fb.setupPost()
+    fb.setupNameTable({"familyName": "FFTestEmoji Flags", "styleName": "Regular"})
+    addOpenTypeFeaturesFromString(
+        fb.font,
+        "languagesystem DFLT dflt;\nfeature ccmp { sub ri_b ri_c by flag_bc; } ccmp;\n",
+    )
+    fb.font["head"].created = fb.font["head"].modified = TIMESTAMP
+    fb.font.recalcTimestamp = False
+    fb.save(path)
+
+
 def build_sbix(path):
     fb = base_font("FFTestEmoji sbix", False)
     font = fb.font
@@ -470,7 +505,8 @@ class RawColr:
     reject or flatten. Paints are added with `paint`, which returns an index;
     references to other paints are indices and become offsets in `data`."""
 
-    SIZES = {"solid": 5, "glyph": 6, "layers": 6, "composite": 8}
+    # A radial gradient is written with its two-stop color line right after it.
+    SIZES = {"solid": 5, "glyph": 6, "layers": 6, "composite": 8, "radial": 31}
 
     def __init__(self):
         self.paints = []
@@ -513,6 +549,11 @@ class RawColr:
             elif kind == "composite":  # source, backdrop, mode
                 out += bytes([32]) + (at[args[0]] - me).to_bytes(3, "big") + bytes([args[2]])
                 out += (at[args[1]] - me).to_bytes(3, "big")
+            elif kind == "radial":  # from palette color 0 to 1 over the body
+                out += bytes([6]) + (16).to_bytes(3, "big")
+                out += struct.pack(">hhHhhH", 500, 300, 0, 500, 300, 420)
+                out += struct.pack(">BH", 0, 2)
+                out += struct.pack(">hHh", 0, 0, 1 << 14) + struct.pack(">hHh", 1 << 14, 1, 1 << 14)
         base_list = struct.pack(">I", len(self.bases))
         for glyph, paint in sorted(self.bases):
             base_list += struct.pack(">HI", glyph, at[paint] - list_off)
@@ -522,9 +563,26 @@ class RawColr:
         return header + base_list + layer_list + out
 
 
-def build_raw_colr(src, path, make):
-    """A copy of the COLRv1 font whose COLR table is `make(order)`'s RawColr."""
+def build_raw_colr(src, path, make, outlines=None, cmap=None):
+    """A copy of the COLRv1 font whose COLR table is `make(order)`'s RawColr,
+    with the outline glyphs `outlines` (name: function drawing with a pen)
+    added and `cmap` (code point: glyph name) mapped."""
     f = TTFont(src, recalcTimestamp=False)
+    if outlines:
+        order = f.getGlyphOrder()[:]
+        for name, outline in outlines.items():
+            pen = TTGlyphPen(None)
+            outline(pen)
+            f["glyf"][name] = pen.glyph()
+            f["hmtx"][name] = (ADV, 0)
+            order.append(name)
+        f.setGlyphOrder(order)
+        f["glyf"].glyphOrder = order
+        f["maxp"].numGlyphs = len(order)
+    for table in f["cmap"].tables if cmap else []:
+        # Only the format 12 subtable reaches past U+FFFF.
+        if table.format == 12:
+            table.cmap.update(cmap)
     raw = make(f.getGlyphOrder())
     table = DefaultTable("COLR")
     table.data = raw.data()
@@ -546,7 +604,7 @@ def nested_clip(order):
 
 def heavy(order):
     """The smile: 3 layers, each of 165 layers filling the body (994 paint
-    operations, just under the budget of 1000)."""
+    operations: within the operation budget, but too much drawing work)."""
     c = RawColr()
     item = c.paint("glyph", c.paint("solid", 0), order.index("smile.body"))
     mid = c.colr_layers([item] * 165)
@@ -557,11 +615,98 @@ def heavy(order):
 def heavy_composite(order):
     """The smile: 70 layers, each a composite (multiply) of the body over the
     body. A composite counts 10 operations, so this is 1 + 70 * (10 + 2 + 2) =
-    981, just under the budget of 1000."""
+    981 operations: within the operation budget, but too much drawing work."""
     c = RawColr()
     body = c.paint("glyph", c.paint("solid", 0), order.index("smile.body"))
     item = c.paint("composite", body, body, 24)
     c.bases.append((order.index("smile"), c.colr_layers([item] * 70)))
+    return c
+
+
+def zigzag(n, x0, y0, x1, y1):
+    """An outline of `n` points going back and forth between x0 and x1 at
+    scattered heights, so that most of its edges cross each other."""
+
+    def draw_zigzag(pen):
+        pts = [(x0 if i % 2 == 0 else x1, y0 + (y1 - y0) * ((i * 7919) % n) // n) for i in range(n)]
+        pen.moveTo(pts[0])
+        for p in pts[1:]:
+            pen.lineTo(p)
+        pen.closePath()
+
+    return draw_zigzag
+
+
+def star(n, cx=500, cy=300, r=420):
+    """A star polygon of `n` points joining nearly opposite points of a circle:
+    every edge crosses most others."""
+    k = n // 2 - 1 if (n // 2 - 1) % 2 == 1 else n // 2 - 2
+
+    def draw_star(pen):
+        pts = []
+        for i in range(n):
+            a = 2 * math.pi * ((i * k) % n) / n
+            pts.append((round(cx + r * math.cos(a)), round(cy + r * math.sin(a))))
+        pen.moveTo(pts[0])
+        for p in pts[1:]:
+            pen.lineTo(p)
+        pen.closePath()
+
+    return draw_star
+
+
+def square(x0, y0, x1, y1):
+    return lambda pen: rect(pen, x0, y0, x1, y1)
+
+
+def remask(order):
+    """The smile: a 2,000-point zigzag clips 100 blocks; each block is a small
+    square clip around a square fill and a paint without a glyph of its own,
+    so every block builds a new mask of both clips, zigzag included."""
+    c = RawColr()
+    blocks = []
+    for _ in range(100):
+        fill = c.paint("glyph", c.paint("solid", 0), order.index("sq.inner"))
+        layers = c.colr_layers([fill, c.paint("solid", 1)])
+        blocks.append(c.paint("glyph", layers, order.index("sq.outer")))
+    outer = c.paint("glyph", c.colr_layers(blocks), order.index("zigzag"))
+    c.bases.append((order.index("smile"), outer))
+    return c
+
+
+def tangled(order):
+    """The smile: three fills of a 3,000-point star; its edges cross so often
+    that it is too complex to draw at any size."""
+    c = RawColr()
+    fill = c.paint("glyph", c.paint("solid", 0), order.index("star"))
+    c.bases.append((order.index("smile"), c.colr_layers([fill] * 3)))
+    return c
+
+
+# Code points of the glyphs of the `gradients` fixture.
+GRADIENT_GLYPHS = [0x1F900 + i for i in range(12)]
+
+
+def gradients(order):
+    """Twelve glyphs (U+1F900 to U+1F90B) of 110 radial gradient fills of the
+    body each: fine at small sizes, too much for one node at large ones."""
+    c = RawColr()
+    fill = c.paint("glyph", c.paint("radial"), order.index("smile.body"))
+    layers = c.colr_layers([fill] * 110)
+    for i in range(len(GRADIENT_GLYPHS)):
+        c.bases.append((order.index("g%d" % i), layers))
+    return c
+
+
+def nested_layers(order):
+    """The smile: 16 composites (multiply) nested in one another, each over
+    the body, so 16 offscreen layers are open at once."""
+    c = RawColr()
+    node = c.paint("glyph", c.paint("solid", 0), order.index("smile.body"))
+    for _ in range(16):
+        body = c.paint("glyph", c.paint("solid", 1), order.index("smile.body"))
+        node = c.paint("composite", node, body, 24)
+    c.bases.append((order.index("smile"), node))
     return c
 
 
@@ -617,6 +762,7 @@ def main():
     build_cbdt(os.path.join(here, "FFTestEmoji-CBDT.ttf"))
     build_empty(os.path.join(here, "FFTestEmoji-Empty.ttf"))
     build_colr1_sweep(os.path.join(here, "FFTestEmoji-COLRv1Sweep.ttf"))
+    build_flags(os.path.join(here, "FFTestEmoji-Flags.ttf"))
     # Hostile fonts: color data that must be refused rather than drawn.
     build_colr_fanout(
         os.path.join(here, "FFTestEmoji-COLRv1.ttf"),
@@ -628,6 +774,27 @@ def main():
     build_raw_colr(
         colr1, os.path.join(here, "FFTestEmoji-COLRv1HeavyComposite.ttf"), heavy_composite
     )
+    build_raw_colr(
+        colr1,
+        os.path.join(here, "FFTestEmoji-COLRv1Remask.ttf"),
+        remask,
+        {
+            "zigzag": zigzag(2000, 80, -120, 920, 720),
+            "sq.outer": square(440, 240, 560, 360),
+            "sq.inner": square(470, 270, 530, 330),
+        },
+    )
+    build_raw_colr(
+        colr1, os.path.join(here, "FFTestEmoji-COLRv1Tangled.ttf"), tangled, {"star": star(3000)}
+    )
+    build_raw_colr(
+        colr1,
+        os.path.join(here, "FFTestEmoji-COLRv1Gradients.ttf"),
+        gradients,
+        {"g%d" % i: (lambda pen: None) for i in range(len(GRADIENT_GLYPHS))},
+        {cp: "g%d" % i for i, cp in enumerate(GRADIENT_GLYPHS)},
+    )
+    build_raw_colr(colr1, os.path.join(here, "FFTestEmoji-COLRv1Nested.ttf"), nested_layers)
     cbdt = os.path.join(here, "FFTestEmoji-CBDT.ttf")
     build_cbdt_patched(cbdt, os.path.join(here, "FFTestEmoji-CBDTHuge.ttf"), huge)
     build_cbdt_patched(cbdt, os.path.join(here, "FFTestEmoji-CBDTCorrupt.ttf"), corrupt)

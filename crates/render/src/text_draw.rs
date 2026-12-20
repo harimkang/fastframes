@@ -15,10 +15,15 @@ use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
 use crate::eval::{explicit_size, node_state, value_at, NodeState};
 use crate::layout::{rect_bounds, TextBox};
-use crate::paint::{color, shader, Target};
+use crate::paint::{color, shader, IRect, Target};
 use crate::raster::rect_path;
 use crate::stack::ChildBox;
 use crate::text_prep::{node_runs, Block, TextEngine};
+use crate::RenderError;
+
+/// Largest gap or overlap, in pixels, between two decoration rectangles that are
+/// still drawn as one.
+const SEAM_EPS: f32 = 0.001;
 
 /// One glyph ready to paint.
 #[derive(Clone, Debug)]
@@ -35,6 +40,8 @@ struct GlyphDraw {
     unit: u32,
     /// Font units per pixel of the glyph's font size, for stroke widths.
     units_per_px: f32,
+    /// Start of the glyph's cluster in the text.
+    byte: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +83,11 @@ pub(crate) struct TextFrame {
     plate_radius: f32,
     /// The content exceeds the box (only in `visible` mode).
     overflow: bool,
+    /// The block shown (0 for `text`, the cue for `captions`).
+    index: usize,
+    /// Why the text cannot be drawn at this frame: laid out again at an
+    /// animated size, some of it has no font that can draw it.
+    failure: Option<String>,
 }
 
 fn grow(b: [f32; 4], r: f32) -> [f32; 4] {
@@ -192,23 +204,59 @@ pub(crate) fn text_block(
     width: Option<f32>,
     height: Option<f32>,
 ) -> Option<Block> {
+    laid_block(engine, node, t, width, height).map(|(b, _)| b)
+}
+
+/// [`text_block`], and why it is empty when the text cannot be laid out at
+/// this frame's size (then the block is empty).
+fn laid_block(
+    engine: &TextEngine,
+    node: &SNode,
+    t: Ticks,
+    width: Option<f32>,
+    height: Option<f32>,
+) -> Option<(Block, Option<String>)> {
     let props = props_of(node)?;
     let prepared = engine.prepared(&node.id)?;
     let local = Ticks(t.0 - node.start.0);
     let (index, _) = shown(node, local)?;
     if !prepared.dynamic {
         if width == prepared.width {
-            return prepared.blocks.get(index).cloned();
+            return Some((prepared.blocks.get(index)?.clone(), None));
         }
         // Text a stack stretches, measured at its natural width.
         if let (None, Some(b)) = (width, &prepared.natural) {
-            return Some(b.clone());
+            return Some((b.clone(), None));
         }
     }
     let size = num(&node.common.anims, Prop::Size, local, props.size);
     let pieces = node_runs(node, &prepared.fonts);
     let (_, runs) = pieces.get(index)?;
-    engine.relayout(&node.id, index, runs, props, size, width, height)
+    Some(
+        match engine.relayout(&node.id, index, runs, props, size, width, height) {
+            Ok(b) => (b, None),
+            Err(e) => (
+                Block {
+                    layout: std::sync::Arc::new(fastframes_text::TextLayout {
+                        width: 0.0,
+                        height: 0.0,
+                        lines: Vec::new(),
+                        glyphs: Vec::new(),
+                        words: 0,
+                        chars: 0,
+                        warnings: Vec::new(),
+                    }),
+                    size,
+                    key: 0,
+                },
+                Some(format!(
+                    "at {} px, {}",
+                    crate::text_prep::size_px(size),
+                    crate::text_prep::missing_reason(&e)
+                )),
+            ),
+        },
+    )
 }
 
 /// The width text is laid out in at `t`: the stack's when it stretches the
@@ -229,9 +277,9 @@ fn frame(
     let local = Ticks(t.0 - node.start.0);
 
     // The block shown now, and the active word of a cue.
-    let (_, active_word) = shown(node, local)?;
+    let (index, active_word) = shown(node, local)?;
     let height = explicit_size(node, t)[1];
-    let block = text_block(engine, node, t, layout_width(node, t, stretched), height)?;
+    let (block, failure) = laid_block(engine, node, t, layout_width(node, t, stretched), height)?;
     let l = &block.layout;
     // Per run: color, whether it follows the node fill, decorations, and the
     // primary font.
@@ -307,6 +355,7 @@ fn frame(
         ink: Option<[f32; 4]>,
         unit: u32,
         word: u32,
+        byte: u32,
         units_per_px: f32,
         /// Pixels per font unit.
         k: f32,
@@ -334,6 +383,7 @@ fn frame(
             ink,
             unit,
             word: g.word_index,
+            byte: g.byte,
             units_per_px: if k > 0.0 { 1.0 / k } else { 0.0 },
             k,
         });
@@ -456,32 +506,50 @@ fn frame(
             opacity,
             unit: b.unit,
             units_per_px: b.units_per_px,
+            byte: b.byte,
         });
     }
 
     // Highlights, underlines and strikeouts: per line, one rectangle per
-    // cluster from its x to the next cluster of the same run (or its own end),
-    // merged while the clusters share a transform and opacity.
+    // cluster from its left edge to the next cluster on its right when that is
+    // of the same run (or its own right edge), merged while the clusters share a
+    // transform and opacity. Lines are in visual order, so a run that a direction
+    // change splits gets one rectangle per piece. A cluster's edges are those of
+    // its glyphs: a mark or dot may come before its base.
     let mut decos: Vec<Deco> = Vec::new();
     for line in &l.lines {
+        let line_start = decos.len();
         let line_end = line.x + line.width;
         let range = line.glyphs.start as usize..(line.glyphs.end as usize).min(bases.len());
+        let cluster_end = |from: usize| {
+            let mut end = from + 1;
+            while end < range.end && l.glyphs[end].byte == l.glyphs[from].byte {
+                end += 1;
+            }
+            end
+        };
+        let left_of = |from: usize, end: usize| {
+            l.glyphs[from..end]
+                .iter()
+                .map(|g| g.x)
+                .fold(f32::INFINITY, f32::min)
+        };
         let mut gi = range.start;
         while gi < range.end {
             let b = &bases[gi];
             let g = &l.glyphs[gi];
             // The cluster: glyphs sharing this source byte.
-            let mut end = gi + 1;
-            while end < range.end && l.glyphs[end].byte == g.byte {
-                end += 1;
-            }
-            let last = &l.glyphs[end - 1];
+            let end = cluster_end(gi);
             let next_same_run = end < range.end && bases[end].run == b.run;
-            let x0 = g.x;
+            // Trailing whitespace of a right-to-left line sits before `line.x`.
+            let x0 = left_of(gi, end).max(line.x);
             let x1 = if next_same_run {
-                l.glyphs[end].x
+                left_of(end, cluster_end(end))
             } else {
-                last.x + last.advance
+                l.glyphs[gi..end]
+                    .iter()
+                    .map(|g| g.x + g.advance)
+                    .fold(f32::NEG_INFINITY, f32::max)
             }
             .min(line_end);
             let look = &looks[b.run];
@@ -496,16 +564,23 @@ fn frame(
                 let k = g.size / engine.units_per_em(look.font);
                 let baseline = line.baseline + offset_y;
                 let mut push = |kind: DecoKind, y0: f32, y1: f32, color: Rgba| {
-                    if let Some(prev) = decos.last_mut() {
-                        if prev.kind == kind
-                            && prev.color == color
+                    // The latest rectangle of this kind on the line: one that
+                    // ends where this one starts (within rounding) grows, so a
+                    // decoration over a visual segment is one rectangle without
+                    // seams.
+                    if let Some(prev) = decos[line_start..]
+                        .iter_mut()
+                        .rev()
+                        .find(|d| d.kind == kind)
+                    {
+                        if prev.color == color
                             && prev.opacity == opacity
                             && prev.place == place
-                            && prev.rect[2] == x0
+                            && (prev.rect[2] - x0).abs() <= SEAM_EPS
                             && prev.rect[1] == y0
                             && prev.rect[3] == y1
                         {
-                            prev.rect[2] = x1;
+                            prev.rect[2] = prev.rect[2].max(x1);
                             return;
                         }
                     }
@@ -608,6 +683,8 @@ fn frame(
         plates,
         plate_radius,
         overflow,
+        index,
+        failure,
     })
 }
 
@@ -673,16 +750,28 @@ impl TextFrame {
         }
     }
 
-    /// Draws the text placed by the canvas transform `m` into `target` with
-    /// `opacity`, through the leaf cache.
+    /// Draws the text of `node` placed by the canvas transform `m` into
+    /// `target` with `opacity`, through the leaf cache. Text that cannot be
+    /// drawn at this frame (see [`TextFrame::check_colors`]) is an error.
     pub fn draw(
         &self,
         engine: &TextEngine,
+        node: &SNode,
         cache: &RefCell<FrameCache>,
         target: &mut Target,
         m: Transform,
         opacity: f32,
-    ) {
+    ) -> Result<(), RenderError> {
+        let problem = match &self.failure {
+            Some(f) => Some(f.clone()),
+            None => self.check_colors(engine, node, &m, target.rect()).err(),
+        };
+        if let Some(what) = problem {
+            return Err(RenderError::MissingGlyph {
+                id: node.id.clone(),
+                what,
+            });
+        }
         draw_leaf(
             cache,
             target,
@@ -692,6 +781,104 @@ impl TextFrame {
             |h| self.key(h),
             |leaf, mf| self.paint_leaf(engine, leaf, mf),
         );
+        Ok(())
+    }
+
+    /// Checks the color glyphs drawn under `m` into a target covering `t`
+    /// (canvas pixels) against the budgets of [`crate::color_glyph`]: each
+    /// raster on its own, and all distinct rasters together (a raster is
+    /// reused for the same glyph, color and transform up to whole pixels, as
+    /// drawing does). The text's own size is checked while preparing; this
+    /// catches what scaling (the node's, its parents', stagger units', the
+    /// active word's) adds.
+    fn check_colors(
+        &self,
+        engine: &TextEngine,
+        node: &SNode,
+        m: &Transform,
+        t: IRect,
+    ) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut kept = 0.0;
+        let mut total = 0.0;
+        for g in self.glyphs.iter().filter(|g| g.kind != ColorKind::Outline) {
+            let dev = m.pre_concat(g.ts);
+            let Some(b) = engine.glyph_bounds(g.font, g.id, g.kind) else {
+                continue;
+            };
+            let r = rect_bounds(&dev, b[0], b[1], b[2] - b[0], b[3] - b[1]);
+            if !r.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let full = [
+                r[0].floor() - 1.0,
+                r[1].floor() - 1.0,
+                r[2].ceil() + 1.0,
+                r[3].ceil() + 1.0,
+            ];
+            let (tx0, ty0) = (t.x as f32, t.y as f32);
+            let (tx1, ty1) = (tx0 + t.w as f32, ty0 + t.h as f32);
+            let w = (full[2].min(tx1) - full[0].max(tx0)) as f64;
+            let h = (full[3].min(ty1) - full[1].max(ty0)) as f64;
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            let inside = full[0] >= tx0 && full[1] >= ty0 && full[2] <= tx1 && full[3] <= ty1;
+            let fraction = |v: f32| (v - v.floor()).to_bits();
+            let key = (
+                g.font.0,
+                g.id,
+                g.kind,
+                g.color,
+                [dev.sx, dev.kx, dev.ky, dev.sy].map(f32::to_bits),
+                fraction(dev.tx),
+                fraction(dev.ty),
+            );
+            if inside && seen.contains(&key) {
+                continue;
+            }
+            let info = engine.color_info(g.font, g.id, g.kind);
+            let e = info.estimate(&dev.pre_concat(crate::color_glyph::flip()), w, h);
+            if info.refused || !e.fits() {
+                // Device pixels per em.
+                let scale = (dev.sx * dev.sy - dev.kx * dev.ky).abs().sqrt();
+                let px = crate::text_prep::size_px(scale * engine.units_per_em(g.font));
+                return Err(format!(
+                    "the color glyph for {} is too complex to draw at {px} px",
+                    self.describe_char(engine, node, g.byte)
+                ));
+            }
+            // Drawing keeps rasters for reuse up to a byte budget.
+            if inside && kept + 4.0 * w * h <= crate::color_glyph::RASTER_BYTES as f64 {
+                kept += 4.0 * w * h;
+                seen.insert(key);
+            }
+            total += e.cost;
+        }
+        if self.shadow.is_some() {
+            total *= 2.0;
+        }
+        if total > crate::color_glyph::NODE_BUDGET {
+            return Err(
+                "its color glyphs are too complex to draw together at this size and scale"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The character at `byte` of the text this frame shows, described.
+    fn describe_char(&self, engine: &TextEngine, node: &SNode, byte: u32) -> String {
+        let c = engine.prepared(&node.id).and_then(|p| {
+            let pieces = node_runs(node, &p.fonts);
+            let (_, runs) = pieces.get(self.index)?;
+            let text: String = runs.iter().map(|r| r.text).collect();
+            text.get(byte as usize..)?.chars().next()
+        });
+        match c {
+            Some(c) => format!("'{c}' U+{:04X}", c as u32),
+            None => "a character".to_string(),
+        }
     }
 
     fn key(&self, h: &mut Fnv) {

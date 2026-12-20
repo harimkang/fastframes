@@ -300,7 +300,40 @@ later span's fill, highlight or decorations do not show on it.
   that sets the same color look alike, unless the node's fill is animated.
 - How to fix: set `ligatures: false` on the spans (or the node) so the
   characters stay separate glyphs, or move the span boundary so the joined
-  characters are in one span.
+  characters are in one span. When the spans already have `ligatures: false`,
+  the join is required by the script (an Indic syllable, a required ligature)
+  and only moving the boundary helps; the hint then says only that.
+
+### `font_lacks_script` (legibility)
+
+Text in a script that needs the font's shaping rules (Arabic, Syriac, N'Ko,
+Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada,
+Malayalam, Sinhala, Myanmar, Khmer, Tibetan) was shaped with a font whose
+`GSUB` table has no entry for that script. The letters are drawn, but without
+joining forms, conjuncts or reordering, which readers of the script see as
+broken text.
+
+- Reported once per font and script when the text is laid out, also by
+  `render` (it is a warning, so rendering goes on). The path is the `font`
+  field to change: the span's when the span sets its own fonts, else the
+  node's. Only letters and marks count; digits and punctuation of the script
+  need no rules.
+- How to fix: use a font made for the script and list it before the other
+  fonts for that text (in the node's or the span's `font` list).
+
+### `letter_spacing_in_cursive_script` (layout)
+
+The text has `letter_spacing` and letters of a cursive script (Arabic, Syriac,
+N'Ko, Mandaic, Adlam, Hanifi Rohingya, Manichaean, Psalter Pahlavi, Sogdian,
+Old Uyghur) next to each other in a word, or such a letter next to a tatweel
+(U+0640). Spacing is not added between them, because it would break the joins, so those words look tighter than the
+setting suggests. Spacing still applies around spaces and other characters.
+
+- Reported once per script when the text is laid out. The path is the
+  `letter_spacing` field that applies: the span's when the span sets its own,
+  else the node's.
+- How to fix: remove `letter_spacing` from the joined text, or keep it if the
+  rest of the text should be spaced and the joined words may stay tight.
 
 ## Transforms
 

@@ -55,6 +55,9 @@ pub enum RenderError {
     Unsupported { id: String, what: String },
     /// The frame's pixel buffer could not be allocated.
     Canvas { width: u32, height: u32 },
+    /// Text whose color glyphs cannot be drawn at this frame: too complex at
+    /// the size and scale they are drawn at, with no font to fall back to.
+    MissingGlyph { id: String, what: String },
 }
 
 impl fmt::Display for RenderError {
@@ -63,6 +66,9 @@ impl fmt::Display for RenderError {
             RenderError::MissingAsset(src) => write!(f, "asset \"{src}\" is not available"),
             RenderError::Unsupported { id, what } => {
                 write!(f, "node \"{id}\" cannot be rendered: {what}")
+            }
+            RenderError::MissingGlyph { id, what } => {
+                write!(f, "text \"{id}\" cannot be drawn: {what}")
             }
             RenderError::Canvas { width, height } => {
                 write!(f, "cannot allocate a {width}x{height} frame")
@@ -104,10 +110,11 @@ impl Renderer {
     /// supplied (`font_not_loaded`) or cannot be parsed (`invalid_font`),
     /// text without `box.w` (`missing_box_width`), characters no font has
     /// (`missing_glyph`), control characters (`control_character`),
-    /// unsupported scripts (`unsupported_script`) and text
+    /// unsupported (vertical) scripts (`unsupported_script`) and text
     /// that does not fit its box (`text_overflow`). Any error makes this
-    /// return `Err` with the report; warnings (`text_shrunk`) come back
-    /// next to the renderer.
+    /// return `Err` with the report; warnings (`text_shrunk`,
+    /// `span_splits_ligature`, `font_lacks_script`) come back next to the
+    /// renderer.
     pub fn new(
         scene: Scene,
         fonts: Vec<(String, Arc<Vec<u8>>)>,
