@@ -41,14 +41,15 @@ subset from [`crates/text/tests/fonts`](../../crates/text/tests/fonts). Pass a
 directory to write them somewhere else. Only `render` needs FFmpeg.
 
 `check --safe-zone shorts` reports no errors and no warnings. It lists eight
-skipped contrast checks: text with effects, or over a blurred, masked or
-rotated background, has no single background color to judge.
+skipped contrast checks: text that has effects (or sits in a node that has
+them), or whose background has effects or is rotated, has no single
+background color to judge.
 
-On the machine of the [benchmarks](../../bench/README.md) (Apple M5, 10
-CPUs), the 240 frames render in about 8.5 s with the default 5 workers while
-the machine was busy with other work (load average about 22); the blurs
-(the blobs, the title, the glass card and the comet's glow) are most of
-that time.
+A version of this document with its timing scaled to six seconds is one of the
+[benchmark scenes](../../bench/README.md#the-expressive-scene): on an Apple
+M5 (10 CPUs) with the default 5 workers it renders in 2.75 s (65 frames per
+second), most of it drawing the blurs (the blobs, the title, the glass
+card's backdrop and the glow of the moving dot).
 
 ## Files
 

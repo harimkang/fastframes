@@ -167,28 +167,35 @@ process or thread work and build for `wasm32-unknown-unknown`.
 
 ## Performance
 
-Three short scenes rendered with fastframes and with
-[HyperFrames](https://github.com/heygen-com/hyperframes) 0.10.56, which
-renders HTML compositions in headless Chrome. Same canvas, frame rate,
-duration, fonts, video clip and animation timings; both with default
-settings, H.264 at CRF 20; medians of five interleaved runs on an Apple M5
-(10 CPUs), 2026-12-20. Memory is the peak of the whole process tree,
-FFmpeg included.
+Three short scenes rendered natively by fastframes, by
+[HyperFrames](https://github.com/heygen-com/hyperframes) 0.10.56 (HTML
+compositions in headless Chrome), and by fastframes from those same
+HyperFrames compositions through an `html` layer (imported with
+`import-html`, html frame cache off). Same canvas, frame rate, duration,
+fonts, video clip and animation timings; default settings, H.264 at CRF 20;
+medians of three interleaved runs on an Apple M5 (10 CPUs), 2026-12-21.
+Memory is the peak of the whole process tree, FFmpeg and Chrome included.
 
-| Scene | fastframes | HyperFrames |
-| --- | ---: | ---: |
-| Animated shape, 1080x1920, 5 s | 0.78 s, 934 MB | 4.88 s, 2528 MB |
-| Kinetic typography, 1920x1080, 4 s | 0.67 s, 1018 MB | 4.84 s, 2526 MB |
-| Video layer with Korean text, 1080x1920, 6 s | 2.02 s, 1191 MB | 7.33 s, 3723 MB |
+| Scene | fastframes | HyperFrames | fastframes, html layer |
+| --- | ---: | ---: | ---: |
+| Animated shape, 1080x1920, 5 s | 0.63 s, 938 MB | 3.67 s, 2539 MB | 5.97 s, 2661 MB |
+| Kinetic typography, 1920x1080, 4 s | 0.51 s, 1033 MB | 4.03 s, 2510 MB | 5.35 s, 2837 MB |
+| Video layer with Korean text, 1080x1920, 6 s | 1.64 s, 1225 MB | 5.47 s, 3723 MB | 11.71 s, 3098 MB |
 
-The two tools do different jobs: HyperFrames can render anything a browser
-draws, fastframes only what its document format describes. The clips are
-short, so the fixed cost of starting a browser weighs heavily, and the
-machine was under other load during the runs. The method, the caveats and
-the scripts to repeat the measurement are in
+Native drawing is 3.3 to 7.9 times faster than HyperFrames here. The html
+layer is the slowest of the three (1.3 to 2.1 times HyperFrames' time),
+because every frame is a screenshot taken through Chrome's DevTools
+protocol; it is there for what the format cannot draw. A second render of
+an unchanged page reads its frames from the html frame cache and does not
+start Chrome. HyperFrames and the html layer can render anything a browser
+draws, native fastframes only what its document format describes; the clips
+are short, so starting a browser weighs heavily; and the machine was under
+other load during the runs. The method, the caveats, the expressive scene's
+numbers and the scripts to repeat the measurement are in
 [bench/README.md](bench/README.md).
 
-The release binary is 4.9 MB and needs only FFmpeg at run time.
+The release binary is 7.0 MiB and needs only FFmpeg at run time (and
+Chrome for html layers).
 
 ## License
 

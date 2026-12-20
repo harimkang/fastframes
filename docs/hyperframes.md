@@ -192,9 +192,14 @@ As a HyperFrames-style page, imported with `import-html`:
 ```
 
 The two look alike, but they are made differently. The native document is
-drawn by fastframes alone: no browser, the same pixels on every machine,
-text laid out by fastframes' own engine, and each frame independent and
-cheap. The HTML page needs Chrome and GSAP, renders more slowly, and its
-pixels follow the Chrome build, but anything a browser can draw is
-available. Both can live in one document: put an `html` node for what only a
+drawn by fastframes alone: no browser, the same pixels on every run on a
+platform, text laid out by fastframes' own engine, and each frame
+independent and cheap. The HTML page needs Chrome and GSAP, renders more
+slowly, and its pixels follow the Chrome build, but anything a browser can
+draw is available. How much more slowly was measured on three such scenes
+(see [bench/README.md](../bench/README.md#comparison-with-hyperframes)):
+through an html layer they took 7 to 11 times as long as the native
+documents, and 1.3 to 2.1 times as long as HyperFrames itself, when every
+frame was captured; a second render of an unchanged page comes from the
+html frame cache. Both can live in one document: put an `html` node for what only a
 browser can do among native nodes for the rest.
