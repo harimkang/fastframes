@@ -329,10 +329,10 @@ fn unknown_field_is_reported_on_every_object() {
             "/tracks/0/clips/0/children/0/extra",
         ),
         (
-            "wiggle ease",
+            "wiggle",
             json!({"type": "rect", "id": "a", "dur": 1, "animate": [
-                {"prop": "opacity", "to": 1, "dur": 1, "ease": {"type": "wiggle", "freq": 2, "seed": 1, "extra": 1}}]}),
-            "/tracks/0/clips/0/animate/0/ease/extra",
+                {"prop": "opacity", "wiggle": {"amp": 0.1, "freq": 2, "extra": 1}}]}),
+            "/tracks/0/clips/0/animate/0/wiggle/extra",
         ),
     ];
     for (name, clip, ptr) in clip_cases {
@@ -803,7 +803,10 @@ fn repeats_and_loops_validate_structurally() {
         "children": [{"type": "rect", "id": "a", "dur": 2, "animate": [
             {"prop": "opacity", "from": 0, "to": 1, "dur": 1, "repeat": "forever", "yoyo": true},
             {"prop": "box.x", "repeat": 2, "keyframes": [{"t": 0, "value": 0},
-                {"t": 1, "value": 5, "ease": {"type": "wiggle", "freq": 4, "seed": 4294967295u32}}]}]}],
+                {"t": 1, "value": 5, "ease": "out-cubic"}]},
+            {"prop": "box.y", "wiggle": {"amp": 4, "freq": 4, "seed": 4294967295u32},
+                "at": "start + 0.5", "dur": 1, "fade": 0.25},
+            {"prop": "transform.rotate", "wiggle": {"amp": 3, "freq": 4}}]}],
         "animate": [{"prop": "offset.rotate", "from": 0, "to": 90, "dur": 2}]
     }));
     let diags = validate_structure(SchemaKind::Document, &ok);
@@ -826,6 +829,11 @@ fn repeats_and_loops_validate_structurally() {
             json!({"type": "rect", "id": "a", "dur": 1, "animate": [
                 {"prop": "opacity", "to": 1, "dur": 1, "yoyo": 1}]}),
             "/tracks/0/clips/0/animate/0/yoyo",
+        ),
+        (
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
+                {"prop": "opacity", "to": 1, "dur": 1, "ease": {"type": "wiggle", "freq": 2, "seed": 1}}]}),
+            "/tracks/0/clips/0/animate/0/ease",
         ),
     ] {
         let diags = validate_structure(SchemaKind::Document, &doc_with_clip(clip));
@@ -884,5 +892,157 @@ fn stacks_validate_structurally() {
             diags.iter().any(|d| d.path.starts_with(ptr)),
             "expected a problem at {ptr}: {diags:#?}"
         );
+    }
+}
+
+/// An entry with a `wiggle` is checked as a wiggle only: its problems are
+/// reported exactly where they are, not as a tween or keyframes that lack
+/// their fields.
+#[test]
+fn wiggle_entries_are_validated_as_wiggles() {
+    let at = "/tracks/0/clips/0/animate/0";
+    for (entry, want) in [
+        (
+            json!({"prop": "opacity", "wiggle": {}}),
+            vec![
+                ("missing_field", format!("{at}/wiggle"), "Add \"amp\"."),
+                ("missing_field", format!("{at}/wiggle"), "Add \"freq\"."),
+            ],
+        ),
+        (
+            json!({"prop": "opacity", "wiggle": {"amp": 1}}),
+            vec![("missing_field", format!("{at}/wiggle"), "Add \"freq\".")],
+        ),
+        (
+            json!({"prop": "opacity", "wiggle": {"amp": 1, "freq": 2},
+                   "keyframes": [{"t": 0, "value": 1}]}),
+            vec![(
+                "unknown_field",
+                format!("{at}/keyframes"),
+                "Remove \"keyframes\"; it belongs to a keyframe animation, not a wiggle animation.",
+            )],
+        ),
+        (
+            json!({"prop": "opacity", "wiggle": {"amp": 1, "freq": 2}, "to": 1}),
+            vec![(
+                "unknown_field",
+                format!("{at}/to"),
+                "Remove \"to\"; it belongs to a tween, not a wiggle animation.",
+            )],
+        ),
+        (
+            json!({"prop": "opacity", "wiggle": {"amp": 1, "freq": 2}, "ease": "linear"}),
+            vec![(
+                "unknown_field",
+                format!("{at}/ease"),
+                "Remove \"ease\"; it belongs to a tween, not a wiggle animation.",
+            )],
+        ),
+        // A broken wiggle next to a tween's field is still a wiggle.
+        (
+            json!({"prop": "opacity", "wiggle": {"amp": "big", "freq": 2}, "to": 1}),
+            vec![
+                ("wrong_type", format!("{at}/wiggle/amp"), ""),
+                (
+                    "unknown_field",
+                    format!("{at}/to"),
+                    "Remove \"to\"; it belongs to a tween, not a wiggle animation.",
+                ),
+            ],
+        ),
+    ] {
+        let clip = json!({"type": "rect", "id": "a", "dur": 1, "animate": [entry]});
+        let diags = validate_structure(SchemaKind::Document, &doc_with_clip(clip));
+        let got: Vec<_> = diags
+            .iter()
+            .map(|d| {
+                // The way out of a type error is not pinned here.
+                let next = if d.code == "wrong_type" {
+                    ""
+                } else {
+                    d.next.last().unwrap().as_str()
+                };
+                (d.code.as_str(), d.path.clone(), next)
+            })
+            .collect();
+        // No spelling hint toward a field of the wiggle itself.
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.next.iter().any(|n| n.starts_with("Did you mean"))),
+            "{diags:#?}"
+        );
+        let want: Vec<_> = want.iter().map(|(c, p, n)| (*c, p.clone(), *n)).collect();
+        assert_eq!(got, want, "{entry}: {diags:#?}");
+    }
+}
+
+#[test]
+fn repeat_counts_carry_their_bounds_in_the_schema() {
+    let schema = json_schema(SchemaKind::Document);
+    let defs = &schema["$defs"];
+    // The integer schema itself, or its branch of a union.
+    let integer = |v: &Value| {
+        if v["type"] == "integer" {
+            return v.clone();
+        }
+        v["anyOf"]
+            .as_array()
+            .and_then(|a| a.iter().find(|b| b["type"] == "integer"))
+            .cloned()
+            .unwrap_or_else(|| panic!("{v:#}"))
+    };
+    let repeat = defs["Node"]["oneOf"]
+        .as_array()
+        .and_then(|a| a.iter().find(|n| n["properties"]["count"].is_object()))
+        .expect("the repeat node");
+    let count = integer(&repeat["properties"]["count"]);
+    assert_eq!(
+        (&count["minimum"], &count["maximum"]),
+        (&json!(1), &json!(1000)),
+        "{count:#}"
+    );
+    let times = integer(&defs["AnimRepeat"]);
+    assert_eq!(
+        (&times["minimum"], &times["maximum"]),
+        (&json!(0), &json!(10000)),
+        "{times:#}"
+    );
+    // Out of range values are reported once, where they are, naming the
+    // field and the value, with a way out.
+    for (clip, ptr, message, next) in [
+        (
+            json!({"type": "repeat", "id": "r", "dur": 1, "count": 0, "children": []}),
+            "/tracks/0/clips/0/count",
+            "`count` must be at least 1, got 0",
+            "Use a count from 1 to 1000.",
+        ),
+        (
+            json!({"type": "repeat", "id": "r", "dur": 1, "count": 1001, "children": []}),
+            "/tracks/0/clips/0/count",
+            "`count` must be at most 1000, got 1001",
+            "Use a count from 1 to 1000.",
+        ),
+        (
+            json!({"type": "repeat", "id": "r", "dur": 1, "count": 99_999_999_999u64, "children": []}),
+            "/tracks/0/clips/0/count",
+            "`count` must be at most 1000, got 99999999999",
+            "Use a count from 1 to 1000.",
+        ),
+        (
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
+                {"prop": "opacity", "to": 1, "dur": 1, "repeat": 10001}]}),
+            "/tracks/0/clips/0/animate/0/repeat",
+            "`repeat` must be at most 10000, got 10001",
+            "Use a repeat from 0 to 10000.",
+        ),
+    ] {
+        let diags = validate_structure(SchemaKind::Document, &doc_with_clip(clip));
+        let at: Vec<_> = diags.iter().filter(|d| d.path == ptr).collect();
+        assert_eq!(at.len(), 1, "one problem at {ptr}: {diags:#?}");
+        let d = at[0];
+        assert_eq!(d.code, "invalid_value", "{d:#?}");
+        assert_eq!(d.message, message);
+        assert_eq!(d.next, [next]);
     }
 }

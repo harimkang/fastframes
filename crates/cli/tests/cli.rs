@@ -1776,8 +1776,7 @@ fn inspect_reports_repeats_loops_and_wiggle() {
                      "box": {"x": 0, "y": 0, "w": 40, "h": 40},
                      "animate": [
                          {"prop": "opacity", "from": 0, "to": 1, "dur": 0.5, "repeat": "forever", "yoyo": true},
-                         {"prop": "box.y", "from": 0, "to": 20, "dur": 2,
-                          "ease": {"type": "wiggle", "freq": 3, "seed": 7}}]}]}
+                         {"prop": "box.y", "wiggle": {"amp": 10, "freq": 3, "seed": 7}}]}]}
             ]}]}"##,
     );
     let o = p.run(&[
@@ -1947,4 +1946,34 @@ fn measure_node_uses_the_width_its_stack_gives() {
             None => assert_eq!(t["lines"], 1, "{id}: {t}"),
         }
     }
+}
+
+#[test]
+fn wiggles_hash_the_same_with_and_without_the_cache() {
+    let p = Project::new();
+    p.write(
+        "w.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30, "background": "#101010"},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "rect", "id": "card", "dur": 1, "fill": "#3366ff",
+                 "box": {"x": 60, "y": 120, "w": 150, "h": 150},
+                 "effects": [{"type": "blur", "radius": 4}],
+                 "animate": [
+                     {"prop": "box.x", "wiggle": {"amp": 12, "freq": 3, "seed": 1}},
+                     {"prop": "transform.rotate", "wiggle": {"amp": 6, "freq": 2, "seed": 2}},
+                     {"prop": "opacity", "wiggle": {"amp": 0.3, "freq": 4, "seed": 3}, "at": 0.2, "dur": 0.6},
+                     {"prop": "effects.0.radius", "wiggle": {"amp": 3, "freq": 5, "seed": 4}}]}
+            ]}]}"##,
+    );
+    let a = p.run(&["hash", "w.ff.json", "--frames", "0..30"]);
+    assert_eq!(code(&a), 0, "{}", stderr(&a));
+    let b = p.run(&["hash", "w.ff.json", "--frames", "0..30", "--no-cache"]);
+    assert_eq!(code(&b), 0, "{}", stderr(&b));
+    assert_eq!(stdout(&a), stdout(&b));
+    // The frames do change while it shakes.
+    let out = stdout(&a);
+    let lines: Vec<&str> = out.lines().collect();
+    let distinct: std::collections::BTreeSet<_> = lines.iter().collect();
+    assert!(distinct.len() > 20, "{lines:?}");
 }

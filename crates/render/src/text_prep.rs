@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use fastframes_doc::{
-    Align as DocAlign, AnimValue, BreakMode as DocBreak, Category, Diagnostic, Fps, Overflow, Prop,
-    SAnim, SKind, SNode, STextProps, Scene, Severity, Skipped, Target as DiagTarget, Ticks,
+    Align as DocAlign, BreakMode as DocBreak, Category, Diagnostic, Fps, Overflow, Prop, SAnim,
+    SKind, SNode, STextProps, Scene, Severity, Skipped, Target as DiagTarget, Ticks,
     TICKS_PER_SECOND,
 };
 use fastframes_text::{
@@ -500,7 +500,7 @@ fn prepare_node(
         .common
         .anims
         .iter()
-        .any(|a| a.prop == Prop::BoxW && !a.keys.is_empty());
+        .any(|a| a.prop == Prop::BoxW && a.animates());
     let w = node.common.boxx.w;
     // Text in a column that stretches it gets its width from the stack: it
     // is laid out at its natural width here, and fitted and checked at the
@@ -546,7 +546,9 @@ fn prepare_node(
     // An animated width without a static one starts from its first value.
     let w = match (w, animated_w) {
         (Some(w), _) => Some(w),
-        (None, true) => Some(anim_num(&node.common.anims, Prop::BoxW, Ticks(0), 0.0)),
+        (None, true) => {
+            Some(crate::eval::wiggle_span(&node.common.anims, Prop::BoxW, Ticks(0), 0.0).0)
+        }
         (None, false) => None,
     };
     if !fonts_ok {
@@ -587,7 +589,7 @@ fn prepare_node(
         .common
         .anims
         .iter()
-        .any(|a| matches!(a.prop, Prop::Size | Prop::BoxW) && !a.keys.is_empty());
+        .any(|a| matches!(a.prop, Prop::Size | Prop::BoxW) && a.animates());
     let mut blocks = Vec::new();
     let mut failed = false;
     let mut shrunk: Vec<(usize, f32)> = Vec::new();
@@ -645,15 +647,21 @@ fn prepare_node(
         .common
         .anims
         .iter()
-        .any(|a| a.prop == Prop::BoxH && !a.keys.is_empty());
+        .any(|a| a.prop == Prop::BoxH && a.animates());
     let check_frames = !deferred && checks_frames(props, dynamic, animated_h);
     if check_frames && !failed {
         let samples = dynamic_samples(node, fps);
         let anims = &node.common.anims;
-        let at: Vec<(Ticks, Option<f32>)> = samples
+        let at: Vec<(Ticks, Option<(f32, f32)>)> = samples
             .times
             .iter()
-            .map(|&t| (t, w.map(|w| anim_num(anims, Prop::BoxW, t, w))))
+            .map(|&t| {
+                let width = w.map(|w| {
+                    let base = crate::eval::wiggle_span(anims, Prop::BoxW, t, w).0;
+                    (worst(anims, Prop::BoxW, t, w, -1.0), base)
+                });
+                (t, width)
+            })
             .collect();
         let found = dynamic_overflow(engine, node, props, &texts, h, &at, &d);
         if let Some(diag) = found {
@@ -779,10 +787,19 @@ fn check_bitmaps(
 /// every one.
 const PER_SEGMENT: u64 = 48;
 
-fn anim_num(anims: &[SAnim], prop: Prop, local: Ticks, v: f32) -> f32 {
-    match crate::eval::value_at(anims, prop, local, AnimValue::Number(v)) {
-        AnimValue::Number(n) if n.is_finite() => n,
-        _ => v,
+/// `prop` at `local` without its wiggles, moved by their full amplitude in
+/// direction `sign` (not below 0); the animated value without wiggles.
+fn worst(anims: &[SAnim], prop: Prop, local: Ticks, v: f32, sign: f32) -> f32 {
+    let (base, reach) = crate::eval::wiggle_span(anims, prop, local, v);
+    let n = if reach > 0.0 {
+        (base + sign * reach).max(0.0)
+    } else {
+        base
+    };
+    if n.is_finite() {
+        n
+    } else {
+        v
     }
 }
 
@@ -797,9 +814,10 @@ struct Samples {
 }
 
 /// Times, relative to the node's start, at which an animated text node is
-/// checked: every keyframe of `size`, `box.w` and `box.h`, and between two
-/// breakpoints (the node's ends and those keyframes) each frame, or
-/// [`PER_SEGMENT`] evenly spaced frames when there are more.
+/// checked: every keyframe and wiggle start of `size`, `box.w` and `box.h`,
+/// and between two breakpoints (the node's ends and those times) each frame,
+/// or [`PER_SEGMENT`] evenly spaced frames when there are more. Wiggles are
+/// taken at their full amplitude at each of these times.
 fn dynamic_samples(node: &SNode, fps: Fps) -> Samples {
     let (start, end) = (node.start, node.end);
     let len = end.0 - start.0;
@@ -810,6 +828,7 @@ fn dynamic_samples(node: &SNode, fps: Fps) -> Samples {
                 a.keys
                     .iter()
                     .map(|k| k.t.0)
+                    .chain(a.wiggle.iter().map(|w| w.start.0))
                     .filter(|t| (0..len).contains(t)),
             );
         }
@@ -865,22 +884,21 @@ fn dynamic_samples(node: &SNode, fps: Fps) -> Samples {
 /// For a node whose `size` or width changes, the overflow at the first
 /// checked frame where the text does not fit (with `shrink`: not even at
 /// `min_size`), as render time would lay it out. `samples` are times
-/// relative to the node's start with the width the text has then.
+/// relative to the node's start with the width the text has then: the
+/// narrowest its wiggles can make it, and the width without them.
 fn dynamic_overflow(
     engine: &TextEngine,
     node: &SNode,
     props: &STextProps,
     texts: &[(String, Vec<RunIn<'_>>)],
     h: Option<f32>,
-    samples: &[(Ticks, Option<f32>)],
+    samples: &[(Ticks, Option<(f32, f32)>)],
     d: &Diags<'_>,
 ) -> Option<Diagnostic> {
     let anims = &node.common.anims;
-    let animated_h = anims
-        .iter()
-        .any(|a| a.prop == Prop::BoxH && !a.keys.is_empty());
+    let animated_h = anims.iter().any(|a| a.prop == Prop::BoxH && a.animates());
     let mut seen = std::collections::BTreeSet::new();
-    for &(local, w_t) in samples {
+    for &(local, width) in samples {
         let (k, cue) = match &node.kind {
             SKind::Captions(c) => {
                 // Between cues nothing is shown.
@@ -898,9 +916,13 @@ fn dynamic_overflow(
         let Some((_, runs)) = texts.get(k) else {
             continue;
         };
-        let size = anim_num(anims, Prop::Size, local, props.size);
+        // A wiggle can peak between the checked frames, so it is taken at
+        // its full amplitude in the direction that fits worse: the text as
+        // large and its box as small as the wiggles can make them.
+        let size = worst(anims, Prop::Size, local, props.size, 1.0);
+        let w_t = width.map(|w| w.0);
         let h_t = if h.is_some() || animated_h {
-            Some(anim_num(anims, Prop::BoxH, local, h.unwrap_or(0.0)))
+            Some(worst(anims, Prop::BoxH, local, h.unwrap_or(0.0), -1.0))
         } else {
             None
         };
@@ -918,6 +940,27 @@ fn dynamic_overflow(
                 let mut diag = d.overflow(props, &b, w_t, h_t, cue);
                 diag.message = format!("{} (at {} px while it animates)", diag.message, b.size);
                 diag.at = at;
+                // When the text fits without its wiggles, no single checked
+                // time shows the overflow: name the span the wiggles run in.
+                if let Some((a, z)) = wiggle_window(node, local) {
+                    let base =
+                        |prop: Prop, v: f32| crate::eval::wiggle_span(anims, prop, local, v).0;
+                    let h_b = h_t.map(|_| base(Prop::BoxH, h.unwrap_or(0.0)));
+                    let size_b = base(Prop::Size, props.size);
+                    let w_b = width.map(|w| w.1);
+                    if matches!(
+                        fit_text(engine, runs, props, size_b, w_b, h_b),
+                        Fitted::Fits(_) | Fitted::Shrunk(_)
+                    ) {
+                        let mut diag = d.overflow(props, &b, w_t, h_t, cue);
+                        diag.message = format!(
+                            "{} (at {} px while it wiggles between {a:.2} s and {z:.2} s)",
+                            diag.message, b.size
+                        );
+                        diag.at = None;
+                        return Some(diag);
+                    }
+                }
                 return Some(diag);
             }
             Fitted::Failed(e) => {
@@ -929,6 +972,20 @@ fn dynamic_overflow(
         }
     }
     None
+}
+
+/// The scene seconds from the earliest start to the latest end of the
+/// wiggles of `size`, `box.w` and `box.h` running at `local`.
+fn wiggle_window(node: &SNode, local: Ticks) -> Option<(f64, f64)> {
+    let secs = |t: i64| (node.start.0 + t) as f64 / TICKS_PER_SECOND as f64;
+    node.common
+        .anims
+        .iter()
+        .filter(|a| matches!(a.prop, Prop::Size | Prop::BoxW | Prop::BoxH))
+        .filter_map(|a| a.wiggle.as_ref())
+        .filter(|w| w.start <= local && local.0 < w.start.0 + w.dur.0)
+        .map(|w| (secs(w.start.0), secs(w.start.0 + w.dur.0)))
+        .reduce(|(a0, z0), (a1, z1)| (a0.min(a1), z0.max(z1)))
 }
 
 /// A run of text to lay out: a span of a `text` node or a whole cue.

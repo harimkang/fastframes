@@ -169,7 +169,8 @@ fastframes sheet <doc> -o out.png [--count N=8] [--at t1,t2,...] [--columns C=4]
 
 Renders a contact sheet. Without `--at`, the times are the settled sample of
 each top-level clip (halfway between the end of the clip's own animations and
-the end of the clip), deduplicated by frame, in time order, and evenly thinned
+the end of the clip; a repeating animation ends with its last play, and one
+that repeats forever runs to the end of the clip), deduplicated by frame, in time order, and evenly thinned
 to `--count`. Cells are scaled to 360 px wide (box filter) and placed on a
 `#111111` background with an 8 px gutter around and between them, so the sheet
 is `columns * 360 + (columns + 1) * 8` pixels wide. No labels are drawn; the
@@ -233,7 +234,7 @@ groups, repeats, stacks and components are listed too, with a `parent`. `feature
 node types in use plus `animation`, `transition`, `clip`, `stagger`,
 `component`, `gradient` and `shadow` when used, `svg` when an `image`
 shows an SVG file, `anim_repeat` when an animation has a `repeat`, `wiggle`
-when one uses the wiggle easing (a `repeat` node shows up as the node type
+when one has a wiggle animation (a `repeat` node shows up as the node type
 `repeat`, and a `stack` as `stack`), `spans` when a `text` node has more than one span,
 `text_decoration` when text is underlined, struck through or highlighted, and
 `color_glyphs` when some laid-out glyph is drawn from COLR or bitmap color

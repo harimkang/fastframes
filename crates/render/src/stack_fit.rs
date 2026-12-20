@@ -136,9 +136,13 @@ fn sample_times(root: &SNode, tree: &[&SNode], stretched: &[&SNode], fps: Fps) -
         breaks.push(n.start.0);
         breaks.push(n.end.0);
         for a in &n.common.anims {
-            if LAYOUT_PROPS.contains(&a.prop) && !a.keys.is_empty() {
+            if LAYOUT_PROPS.contains(&a.prop) && a.animates() {
                 animated = true;
                 breaks.extend(a.keys.iter().map(|k| n.start.0.saturating_add(k.t.0)));
+                if let Some(w) = &a.wiggle {
+                    let from = n.start.0.saturating_add(w.start.0);
+                    breaks.extend([from, from.saturating_add(w.dur.0)]);
+                }
             }
         }
     }
@@ -160,7 +164,7 @@ fn sample_times(root: &SNode, tree: &[&SNode], stretched: &[&SNode], fps: Fps) -
             .common
             .anims
             .iter()
-            .any(|a| matches!(a.prop, Prop::Size | Prop::BoxH) && !a.keys.is_empty());
+            .any(|a| matches!(a.prop, Prop::Size | Prop::BoxH) && a.animates());
         if own {
             let local = dynamic_samples(n, fps).times;
             times.extend(local.iter().map(|t| Ticks(n.start.0.saturating_add(t.0))));
@@ -296,12 +300,12 @@ fn refit(
         .common
         .anims
         .iter()
-        .any(|a| a.prop == Prop::BoxH && !a.keys.is_empty());
+        .any(|a| a.prop == Prop::BoxH && a.animates());
     let varies = widths.iter().any(|(_, w)| w.to_bits() != w0.to_bits());
     if !failed && checks_frames(props, dynamic || varies, animated_h) {
-        let samples: Vec<(Ticks, Option<f32>)> = widths
+        let samples: Vec<(Ticks, Option<(f32, f32)>)> = widths
             .iter()
-            .map(|&(t, w)| (Ticks(t.0 - node.start.0), Some(w)))
+            .map(|&(t, w)| (Ticks(t.0 - node.start.0), Some((w, w))))
             .collect();
         if let Some(diag) = dynamic_overflow(engine, node, props, &texts, h, &samples, &d) {
             diags.push(diag);

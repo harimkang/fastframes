@@ -388,6 +388,9 @@ A **keyframe** animation lists values at times from the node start:
 A keyframe's `ease` shapes the segment that arrives at it. Times must not go
 backwards (`invalid_keyframes`).
 
+A **wiggle** shakes a numeric property around its value (see
+[Wiggle](#wiggle) below).
+
 **Animatable properties** (a closed list; anything else is a schema error):
 
 | `prop` | Nodes |
@@ -418,9 +421,10 @@ Animating a property the node does not have is `invalid_anim_prop`. Colors
 interpolate per channel in sRGB.
 
 **Several animations of one property.** The value comes from the last
-animation in the list that has started; before any has started, it is the
-first animation's first value. An animated property replaces the static value.
-After its last key an animation holds its final value.
+tween or keyframe animation in the list that has started; before any has
+started, it is the first animation's first value. An animated property
+replaces the static value. After its last key an animation holds its final
+value. Wiggles are then added on top (see below).
 
 ### Looping animations
 
@@ -457,9 +461,7 @@ whose keys all sit at one time (a single keyframe, for example) is
 - `cubic-bezier(x1, y1, x2, y2)`, as in CSS, with `x1` and `x2` within 0..1;
 - `steps(n)`, `n` from 1 to 10,000: jumps at the end of each of `n` equal steps;
 - `spring`, or `{"type": "spring", "stiffness": 170, "damping": 26, "mass": 1}`
-  (those are the defaults; all three must be above zero);
-- `{"type": "wiggle", "freq": 4, "seed": 1}`: a smooth random wobble (see
-  below).
+  (those are the defaults; all three must be above zero).
 
 **The spring** describes a weight on a spring, released at the start value and
 pulled toward the end value. Depending on the parameters it either glides in
@@ -470,24 +472,62 @@ the animation's `dur`. So a spring animation always lasts `dur` and ends
 exactly on its `to` value; the parameters change the shape of the motion, not
 its length.
 
-**The wiggle** does not travel from the start value to the end value: it
-wobbles around the value halfway between them, reaching at most the start
-value on one side and the end value on the other. Animate from `-a` to `a`
-to shake by up to `a` around 0, or from `x - a` to `x + a` around `x`.
+### Wiggle
 
-| Field | Meaning |
-| --- | --- |
-| `freq` | Wiggles per second, above 0 and at most 60 (`invalid_value` otherwise). |
-| `seed` | An integer from 0 to 4,294,967,295 that picks the shape of the wobble. The same seed always gives the same motion; two seeds give unrelated ones. |
+A wiggle adds a smooth random shake to a numeric property, around whatever
+value the property has (its static value and its tweens and keyframes). A
+title shaking by up to ±3° for its whole life:
 
-The wobble is one-dimensional gradient noise: at every whole number of
-wiggles since the segment started it passes exactly through the middle value,
-and between those points it swings smoothly to a random height. A segment of
-`d` seconds therefore makes `freq * d` wiggles; it starts at the middle
-value, and when the segment ends the next key's value takes over, as with
-any easing. Give two animated properties different seeds so they do not
-wobble in step. The wiggle is computed with fixed integer hashing and the
-same arithmetic everywhere, so it is identical on every machine and frame.
+```json
+{ "prop": "transform.rotate", "wiggle": { "amp": 3, "freq": 4 } }
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `wiggle.amp` | required | The largest distance from the value, in the property's own units: pixels for `box.*` and `transform.translate.*`, degrees for `transform.rotate`, plain numbers for scales, opacity and the like. Above 0 and at most 1,000,000. |
+| `wiggle.freq` | required | Wiggles per second, above 0 and at most 60. |
+| `wiggle.seed` | 0 | An integer from 0 to 4,294,967,295 that picks the shape of the shake. The same seed always gives the same motion; two seeds give unrelated ones. |
+| `at` | 0 | When the shake starts, in the same forms as a tween's `at`. |
+| `dur` | until the node ends | Seconds above 0. Like a tween, the wiggle must fit inside the node. |
+| `fade` | `1 / freq`, at most half of `dur` | Seconds over which the shake grows at its start and dies down at its end; at most half of `dur`. `0` starts and stops at once. |
+
+With `tau` the seconds since the wiggle started, the property's value is
+
+```
+value + amp * n(tau * freq) * env(tau)       while the wiggle runs
+env(tau) = smoothstep(tau / fade) * smoothstep((dur - tau) / fade)
+```
+
+where `smoothstep(x)` is `3x² - 2x³` of `x` clamped to 0..1 (and `env` is 1
+when `fade` is 0). `n` is one-dimensional gradient noise in -1..1: it passes
+through 0 at every whole number of wiggles and swings smoothly to a random
+height in between. So the value starts exactly at the property's value, stays
+within `amp` of it, averages out to it over time and is back on it exactly
+when the wiggle ends; outside its span a wiggle adds nothing. With `fade: 0`
+the shake stops at once, a jump of at most `amp`.
+
+Several wiggles of one property add up, and a wiggle adds to a tween or
+keyframe animation of the same property rather than replacing it. The sum is
+clamped to the property's range, as an overshooting easing is. A wiggle
+needs the property to be set on the node or animated by a tween or keyframes
+on the same node; defaults such as opacity 1, rotate 0 and scale 1 count.
+Otherwise, for example for `box.h` of text that takes its height from its
+lines, or `transform.scale` when the scale differs between x and y, it is
+`invalid_anim_prop`.
+Colors cannot wiggle (`invalid_anim_prop`). An entry with a `wiggle` is read
+as a wiggle: a `from`, `to`, `keyframes`, `ease`, `repeat` or `yoyo` next to
+it is `unknown_field` on that field, and a `wiggle` without `amp` or `freq` is
+`missing_field`. `amp`, `freq` and `fade` out of range are `invalid_value`;
+a wiggle that starts after the node ends is reported at its `at`, one that
+runs past the end at its `dur`. Give two wiggling properties different seeds so
+they do not shake in step. Inside a [repeat](#repeaters) with a `delay`, each
+copy shakes on its own clock, so the copies are out of step.
+
+The noise is computed with fixed integer hashing and 64-bit arithmetic, so it
+is identical on every machine and stays precise late in long videos. Because
+it passes through the value at every whole wiggle, a `freq` above half the
+frame rate is caught too rarely by the frames and freezes or flickers; the
+lint warns about it (`wiggle_aliases`).
 
 ## Transitions
 
@@ -580,7 +620,12 @@ overshooting ease. It reports `text_overflow` with `at` set to the first
 tested frame that does not fit. When some frames were not tested, the report
 says so under `skipped` (`"check": "text_overflow"`, with how many frames
 were tested). An animated `box.h` is tested the same way under
-`overflow: "error"`.
+`overflow: "error"`. A wiggle counts as an animation here (its start is
+tested like a keyframe), and because it can peak between tested frames it is
+taken at its full `amp` in the direction that fits worse: the text larger and
+its box narrower and lower by the sum of the amplitudes running at that
+frame. When the text fits without its wiggles, the report has no `at` and
+the message names the span the wiggles run in instead.
 
 **Fonts.** Fonts are OpenType or TrueType files declared in `assets.fonts`.
 Nothing else is used: there are no system fonts and no implicit fallback. Each
@@ -1554,7 +1599,7 @@ diagnostics:
 | --- | --- |
 | `code` | A stable identifier to branch on. |
 | `severity` | `error` (the document is not rendered) or `warning` (it is). |
-| `category` | `structure`, `layout`, `legibility` or `safe_zone`. |
+| `category` | `structure`, `layout`, `legibility`, `safe_zone` or `animation`. |
 | `path` | JSON pointer into the document (or the job) where the problem is. For nodes that come from a component it is the instance's pointer. |
 | `target` | What it is about: `{"kind", "id"}`, where `kind` is `node`, `track`, `marker`, `input`, `token`, `component` or `document`. |
 | `message` | What is wrong, with the values involved. |
@@ -1606,8 +1651,9 @@ Codes by stage:
   (captions), `shrink_needs_width`, `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
   `text_shrunk` (warning), `span_splits_ligature` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
-  `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`, `text_overlap`, `low_contrast`, `small_text`,
-  `reading_speed`, `outside_safe_zone`.
+  `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`,
+  `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
+  `outside_safe_zone`, `wiggle_aliases`.
 
 ## Determinism
 

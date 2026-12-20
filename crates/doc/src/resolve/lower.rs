@@ -23,9 +23,7 @@ use crate::time::{Fps, Ticks};
 use super::anim::{Lowering, Target};
 use super::flatten::Entry;
 use super::times::{media_spec, Times};
-
-/// The most copies a repeat may draw.
-pub(crate) const MAX_REPEAT_COUNT: u32 = 1000;
+pub(crate) use crate::model::MAX_REPEAT_COUNT;
 
 pub(crate) struct Lower<'a> {
     pub entries: &'a [Entry],
@@ -895,12 +893,8 @@ impl Lower<'_> {
         let row = st.direction == StackDirection::Row;
         // Axis 0 is x/w, axis 1 is y/h; the main axis is 0 in a row.
         let main = if row { 0 } else { 1 };
-        let animated = |n: &SNode, p: Prop| {
-            n.common
-                .anims
-                .iter()
-                .any(|a| a.prop == p && !a.keys.is_empty())
-        };
+        let animated =
+            |n: &SNode, p: Prop| n.common.anims.iter().any(|a| a.prop == p && a.animates());
         for child in &st.children {
             let Some(ce) = e
                 .children

@@ -397,20 +397,34 @@ impl<'a> Walker<'a> {
         let Some(n) = inst.as_f64().filter(|_| inst.is_number()) else {
             return;
         };
-        if let Some(min) = obj.get("minimum").and_then(Value::as_f64) {
-            if n < min {
-                out.push(range_error(path, format!("must be at least {min}")));
-            }
+        let min = obj.get("minimum").and_then(Value::as_f64);
+        let mut max = obj.get("maximum").and_then(Value::as_f64);
+        if obj.get("format").and_then(Value::as_str) == Some("uint32") {
+            let cap = f64::from(u32::MAX);
+            max = Some(max.map_or(cap, |m| m.min(cap)));
         }
-        if let Some(max) = obj.get("maximum").and_then(Value::as_f64) {
-            if n > max {
-                out.push(range_error(path, format!("must be at most {max}")));
-            }
-        }
-        if obj.get("format").and_then(Value::as_str) == Some("uint32")
-            && inst.as_u64().is_some_and(|v| v > u64::from(u32::MAX))
-        {
-            out.push(range_error(path, format!("must be at most {}", u32::MAX)));
+        // One out-of-range value is one problem, whichever bound it breaks.
+        let broken = match (min, max) {
+            (Some(lo), _) if n < lo => Some(format!("at least {lo}")),
+            (_, Some(hi)) if n > hi => Some(format!("at most {hi}")),
+            _ => None,
+        };
+        if let Some(bound) = broken {
+            let (name, what) = match field_name(path) {
+                Some(f) => (format!("`{f}`"), f),
+                None => ("the value".to_string(), "value".to_string()),
+            };
+            let next = match (min, max) {
+                (Some(lo), Some(hi)) => format!("Use a {what} from {lo} to {hi}."),
+                (Some(lo), None) => format!("Use a {what} of at least {lo}."),
+                (None, Some(hi)) => format!("Use a {what} of at most {hi}."),
+                (None, None) => unreachable!("a bound was broken"),
+            };
+            out.push(range_error(
+                path,
+                format!("{name} must be {bound}, got {inst}"),
+                next,
+            ));
         }
     }
 
@@ -436,7 +450,11 @@ impl<'a> Walker<'a> {
             if (items.len() as u64) < min {
                 out.push(range_error(
                     path,
-                    format!("must have at least {min} items, found {}", items.len()),
+                    format!(
+                        "value must have at least {min} items, found {}",
+                        items.len()
+                    ),
+                    format!("Give at least {min} items."),
                 ));
             }
         }
@@ -444,7 +462,8 @@ impl<'a> Walker<'a> {
             if (items.len() as u64) > max {
                 out.push(range_error(
                     path,
-                    format!("must have at most {max} items, found {}", items.len()),
+                    format!("value must have at most {max} items, found {}", items.len()),
+                    format!("Give at most {max} items."),
                 ));
             }
         }
@@ -550,6 +569,16 @@ impl<'a> Walker<'a> {
             out.push(wrong_type(path, &accepted, inst));
             return;
         }
+        // A field only one branch knows says which branch is meant, however
+        // many problems that branch then has; the last such branch wins, so
+        // an animation entry with a `wiggle` (listed last) is a wiggle.
+        if let Some(branch) = self.keyed_branches(branches, inst).pop() {
+            let mut errs = Vec::new();
+            self.check(branch, inst, path, None, &mut errs);
+            self.name_foreign_fields(branches, branch, inst, path, &mut errs);
+            out.extend(errs);
+            return;
+        }
         let mut best: Option<Vec<Diagnostic>> = None;
         for branch in branches {
             let mut types = Vec::new();
@@ -562,11 +591,117 @@ impl<'a> Walker<'a> {
             if errs.is_empty() {
                 return;
             }
+            // Fewest problems; between equals, the earlier branch.
             if best.as_ref().is_none_or(|b| errs.len() < b.len()) {
                 best = Some(errs);
             }
         }
         out.extend(best.unwrap_or_default());
+    }
+
+    /// Rewrites the way out of an unknown field of `inst` that another
+    /// branch of the union knows: it belongs there (`to` belongs to a
+    /// tween), so no spelling hint toward a field of `chosen`.
+    fn name_foreign_fields(
+        &self,
+        branches: &'a [Value],
+        chosen: &'a Value,
+        inst: &Value,
+        path: &str,
+        errs: &mut [Diagnostic],
+    ) {
+        let Some(map) = inst.as_object() else {
+            return;
+        };
+        for key in map.keys() {
+            let ptr = child_pointer(path, key);
+            let Some(owner) = branches.iter().find(|b| {
+                !std::ptr::eq(*b, chosen) && self.properties(b).is_some_and(|p| p.contains_key(key))
+            }) else {
+                continue;
+            };
+            let (Some(owner), Some(this)) = (self.branch_word(owner), self.branch_word(chosen))
+            else {
+                continue;
+            };
+            for d in errs
+                .iter_mut()
+                .filter(|d| d.code == "unknown_field" && d.path == ptr)
+            {
+                d.next = vec![format!(
+                    "Remove \"{key}\"; it belongs to {owner}, not {this}."
+                )];
+            }
+        }
+    }
+
+    /// "a tween", "a keyframe animation": a branch's definition name in
+    /// words, from `Tween` or `KeyframeAnim`.
+    fn branch_word(&self, branch: &'a Value) -> Option<String> {
+        let (name, _) = self.deref(branch.get("$ref")?.as_str()?)?;
+        let (stem, tail) = match name.strip_suffix("Anim") {
+            Some(stem) => (stem, " animation"),
+            None => (name, ""),
+        };
+        let mut words = String::new();
+        for (i, c) in stem.chars().enumerate() {
+            if c.is_uppercase() && i > 0 {
+                words.push(' ');
+            }
+            words.extend(c.to_lowercase());
+        }
+        let article = if words.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            "an"
+        } else {
+            "a"
+        };
+        Some(format!("{article} {words}{tail}"))
+    }
+
+    /// A branch with all `$ref`s followed.
+    fn resolved(&self, branch: &'a Value) -> &'a Value {
+        let mut target = branch;
+        while let Some((_, t)) = target
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|r| self.deref(r))
+        {
+            target = t;
+        }
+        target
+    }
+
+    fn properties(&self, branch: &'a Value) -> Option<&'a serde_json::Map<String, Value>> {
+        self.resolved(branch).get("properties")?.as_object()
+    }
+
+    /// For an object, the object branches that require a field the object
+    /// has and no other branch knows: such a field says which branch is
+    /// meant (`wiggle` for a wiggle animation, `keyframes` for keyframes),
+    /// in schema order. Empty when no field decides.
+    fn keyed_branches(&self, branches: &'a [Value], inst: &Value) -> Vec<&'a Value> {
+        let Some(map) = inst.as_object() else {
+            return Vec::new();
+        };
+        let known = |key: &str| {
+            branches
+                .iter()
+                .filter(|b| self.properties(b).is_some_and(|p| p.contains_key(key)))
+                .count()
+        };
+        branches
+            .iter()
+            .filter(|b| {
+                self.resolved(b)
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|req| {
+                        req.iter()
+                            .filter_map(Value::as_str)
+                            .any(|k| map.contains_key(k) && known(k) == 1)
+                    })
+            })
+            .collect()
     }
 
     /// For a `oneOf` whose branches all pin `type` with a `const`, the
@@ -752,8 +887,17 @@ fn wrong_type(path: &str, expected: &[String], found: &Value) -> Diagnostic {
     )
 }
 
-fn range_error(path: &str, what: String) -> Diagnostic {
-    error("invalid_value", path, format!("value {what}"), vec![])
+/// The field a JSON pointer ends at, unless it ends at an array item.
+fn field_name(path: &str) -> Option<String> {
+    let last = path.rsplit('/').next()?;
+    if last.is_empty() || last.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(last.replace("~1", "/").replace("~0", "~"))
+}
+
+fn range_error(path: &str, what: String, next: String) -> Diagnostic {
+    error("invalid_value", path, what, vec![next])
 }
 
 fn unknown_field(path: &str, key: &str, allowed: &BTreeSet<String>) -> Diagnostic {
