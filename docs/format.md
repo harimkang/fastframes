@@ -623,8 +623,16 @@ is `trim_out_of_range`. A video clip that needs more source than there is is
 the stream the node uses: a file whose picture ends before its sound has a
 shorter video than audio.
 
-Video is decoded with FFmpeg. Images and video frames are scaled with a
-bilinear filter.
+Stream lengths come from ffprobe: a stream's own duration, else its frame
+count divided by its rate, else the container's duration. Containers that do
+not report per-stream durations (Matroska, for example) are therefore checked
+against the container length, so a video stream that is shorter than its file
+is only found during `render`, which then stops with `video_too_short`.
+
+Video is decoded with FFmpeg. To start reading in the middle of a file, the
+decoder seeks to up to 10 seconds before the wanted frame and decodes forward,
+which gives exact frames as long as the file has a keyframe at least every 10
+seconds. Images and video frames are scaled with a bilinear filter.
 
 ## Groups and components
 
@@ -732,7 +740,10 @@ A value of the wrong type is `invalid_input`, a value for an undeclared input
 ### Bindings
 
 A string that is **exactly** `"$<input>"` is replaced by the input's value, and
-`"$tokens.<name>"` by the token's. The value keeps its type, so `"$count"` can
+`"$tokens.<name>"` by the token's. A name starts with a letter or `_` and
+continues with letters, digits, `_` or `-` (`[A-Za-z_][A-Za-z0-9_-]*`). Any
+other string is literal text: `"$5off"`, `"$5 off"`, `"Only $9"` and `"$"` are
+shown as written. The value keeps its type, so `"$count"` can
 stand where a number is expected. Bindings are whole strings only: there is no
 interpolation, so `"Hello $name"` is just text. Unknown names are
 `unknown_binding`; `"$tokens"` on its own is reserved.
@@ -803,7 +814,7 @@ id:
 | `set_keyframes` | `id`, `prop`, `animate` | Replaces every animation of `prop` with `animate` (`null` removes them). |
 | `add_track` | `id`, `index?` | Adds an empty track. |
 | `remove_track` | `id` | Removes a track and its clips. |
-| `set_marker` | `name`, `time`, `ripple?` | Creates or moves a marker; with `ripple`, markers at later (numeric) times move by the same amount. |
+| `set_marker` | `name`, `time`, `ripple?` | Creates or moves a marker; with `ripple`, markers at later times move by the same amount. `ripple` needs plain numbers: it fails when the marker's old or new time is an expression. |
 
 ```json
 [
@@ -916,9 +927,11 @@ FFmpeg build. Everything else in a frame does not.
 
 Version 1 deliberately leaves these out:
 
-- **Bindings are whole strings.** A literal string that starts with `$`
-  followed by a name (such as `"$5off"` or `"$name"`) is always read as a
-  binding; there is no way to escape it in version 1.
+- **Bindings are whole strings, without escapes.** A string that is exactly
+  `$` followed by a name (`"$name"`, `"$sale_2026"`) or `"$tokens.<name>"` is
+  always read as a binding, so such a literal text cannot be written in
+  version 1. Strings like `"$5off"` (a digit after `$`), `"$5 off"` or
+  `"Price: $name"` are not bindings and stay literal.
 - **Scripts.** Only horizontal left-to-right text without complex shaping;
   see [Text](#text). No vertical text, no bidirectional text.
 - **Emoji** need a declared font that contains them; there is no color emoji

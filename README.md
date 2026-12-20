@@ -29,12 +29,17 @@ badge and background music. See [examples/short-9x16](examples/short-9x16).
 
 ## A document
 
-```json
+This is [`docs/examples/hello.ff.json`](docs/examples/hello.ff.json), which the
+test suite checks (it expects the fonts in a `fonts/` folder next to it):
+
+```json title="docs/examples/hello.ff.json"
 {
   "format": "fastframes",
   "version": 1,
   "canvas": { "width": 1080, "height": 1920, "fps": 30, "background": "#101418" },
-  "assets": { "fonts": { "bold": { "src": "fonts/Pretendard-Bold.otf" } } },
+  "assets": {
+    "fonts": { "bold": { "src": "fonts/Pretendard-Bold.otf" } }
+  },
   "tracks": [
     {
       "id": "main",
@@ -42,8 +47,12 @@ badge and background music. See [examples/short-9x16](examples/short-9x16).
         {
           "id": "title", "type": "text", "dur": 3,
           "box": { "x": 90, "y": 860, "w": 900 },
-          "text": "Hello, fastframes", "font": "bold", "size": 96, "align": "center",
-          "animate": [{ "prop": "opacity", "from": 0, "to": 1, "dur": 0.4, "ease": "out-cubic" }]
+          "text": "Hello, fastframes", "font": "bold", "size": 96,
+          "align": "center",
+          "animate": [
+            { "prop": "opacity", "from": 0, "to": 1, "dur": 0.4, "ease": "out-cubic" },
+            { "prop": "transform.translate.y", "from": 60, "to": 0, "dur": 0.8, "ease": "spring" }
+          ]
         }
       ]
     }
@@ -106,8 +115,7 @@ The workspace has five crates:
 `fastframes-doc`, `fastframes-text` and `fastframes-render` do no file,
 process or thread work and build for `wasm32-unknown-unknown`.
 
-Performance numbers will be published under `bench/`, measured on a stated
-machine.
+For measured performance numbers, see [bench/README.md](bench/README.md).
 
 ## License
 

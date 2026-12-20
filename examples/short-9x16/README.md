@@ -9,8 +9,8 @@ An 8-second, 1080x1920, 30 fps short that uses most of the format:
 - word-timed Korean captions whose active word turns the accent color;
 - the built-in `std/lower-third@1` component;
 - a local component, [`components/cta-badge@1.ffc.json`](components/cta-badge@1.ffc.json),
-  that springs in at the marker `cta`, which is itself anchored on the caption
-  word "구독도";
+  that springs in at the marker `cta`, which is itself anchored on a caption
+  word (the word for "subscribe" in the last cue);
 - a music bed at low volume with fades;
 - `tokens` for the palette, a named style (`headline`), and the inputs `title`
   and `cta_label`, which [`short.job.json`](short.job.json) fills in.

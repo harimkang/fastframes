@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -69,6 +70,18 @@ fn example_project() -> Option<&'static Path> {
         .as_deref()
 }
 
+/// The tests that use [`example_project`].
+const EXAMPLE_TESTS: usize = 3;
+
+/// Called at the end of each example test that passed; the last one removes
+/// the temporary copy. A failed test leaves it in place for inspection.
+fn example_test_passed(dir: &Path) {
+    static PASSED: AtomicUsize = AtomicUsize::new(0);
+    if PASSED.fetch_add(1, Ordering::SeqCst) + 1 == EXAMPLE_TESTS {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_fastframes"))
         .args(args)
@@ -101,6 +114,7 @@ fn example_short_checks_clean_for_shorts() {
     assert_eq!(report["errors"], 0, "{report:#}");
     assert_eq!(report["warnings"], 0, "{report:#}");
     assert_eq!(out.status.code(), Some(0));
+    example_test_passed(dir);
 }
 
 #[test]
@@ -163,6 +177,7 @@ fn example_short_renders_to_the_expected_stream() {
         streams.iter().any(|s| s["codec_type"] == "audio"),
         "an audio stream: {probe:#}"
     );
+    example_test_passed(dir);
 }
 
 #[test]
@@ -184,6 +199,7 @@ fn example_short_makes_a_sheet() {
     let v = json(&out);
     assert!(!v["cells"].as_array().expect("cells").is_empty());
     assert!(dir.join("sheet.png").exists());
+    example_test_passed(dir);
 }
 
 /// The documents under `docs/examples`, sorted by name.
@@ -294,4 +310,54 @@ fn format_reference_json_blocks_parse() {
         count += 1;
     }
     assert!(count > 10, "docs/format.md has json examples");
+}
+
+/// Only `$` + a name is a binding; strings such as `"$5off"` stay literal text,
+/// as docs/format.md says.
+#[test]
+fn dollar_strings_that_are_not_names_stay_literal() {
+    let dir = std::env::temp_dir().join(format!("fastframes-dollar-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&example_dir().join("fonts"), &dir.join("fonts"));
+    let doc = r##"{"format": "fastframes", "version": 1,
+        "canvas": {"width": 1080, "height": 1920, "fps": 30, "background": "#101418"},
+        "assets": {"fonts": {"bold": {"src": "fonts/Pretendard-Bold.otf"}}},
+        "tracks": [
+          {"id": "a", "clips": [{"id": "price", "type": "text", "dur": 3,
+            "box": {"x": 90, "y": 400, "w": 900}, "text": "$5off", "font": "bold", "size": 96}]},
+          {"id": "b", "clips": [{"id": "spaced", "type": "text", "dur": 3,
+            "box": {"x": 90, "y": 900, "w": 900}, "text": "$5 off", "font": "bold", "size": 96}]}
+        ]}"##;
+    std::fs::write(dir.join("doc.ff.json"), doc).unwrap();
+    let report = json(&run(&dir, &["check", "doc.ff.json", "--json"]));
+    assert_eq!(report["errors"], 0, "{report:#}");
+    let inspect = json(&run(
+        &dir,
+        &["measure", "doc.ff.json", "--node", "price", "--json"],
+    ));
+    assert_eq!(inspect["lines"][0]["text"], "$5off", "{inspect:#}");
+
+    // `$` followed by a name is a binding, here to an undeclared input.
+    std::fs::write(dir.join("bound.ff.json"), doc.replace("$5off", "$name")).unwrap();
+    let report = json(&run(&dir, &["check", "bound.ff.json", "--json"]));
+    assert_eq!(
+        report["diagnostics"][0]["code"], "unknown_binding",
+        "{report:#}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn readme_embeds_doc_examples_verbatim() {
+    let text = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let blocks = titled_json_blocks(&text);
+    assert!(!blocks.is_empty(), "README.md embeds a docs example");
+    for (title, body) in &blocks {
+        let on_disk = std::fs::read_to_string(repo().join(title))
+            .unwrap_or_else(|e| panic!("README.md embeds {title}: {e}"));
+        assert_eq!(
+            *body, on_disk,
+            "the README block {title} differs from the file"
+        );
+    }
 }

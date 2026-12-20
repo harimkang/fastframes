@@ -9,14 +9,14 @@
 # Usage: ./make-assets.sh [output directory]   (default: assets/ next to this script)
 set -eu
 
-here=$(cd "$(dirname "$0")" && pwd)
-out=${1:-"$here/assets"}
-mkdir -p "$out"
-
 if ! command -v ffmpeg >/dev/null 2>&1; then
     echo "make-assets.sh: ffmpeg was not found on PATH; install FFmpeg 4.4 or later" >&2
     exit 1
 fi
+
+here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-"$here/assets"}
+mkdir -p "$out"
 
 ff() {
     ffmpeg -hide_banner -loglevel error -nostdin -y "$@"

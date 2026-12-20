@@ -56,6 +56,7 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # Already part of the workspace tests; a step of its own makes a cross-platform layout difference visible at a glance.
       - name: Layout goldens (exact, cross-platform)
         run: cargo test -p fastframes-render --test layout_golden
 
