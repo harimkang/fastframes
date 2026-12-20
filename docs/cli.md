@@ -141,10 +141,12 @@ as an error.
 `fixed` and `job_sha256_updated` are only present with `--fix`. A document with
 an `external` node is an error (`unsupported_node`): external layers are not
 supported by this version, so a clean `check` with nothing skipped means the
-document renders, with one exception: color glyphs are checked at the text's
-own size, and a frame where transforms scale one past the drawing limits
-fails while rendering with `missing_glyph` (see the color glyph limits in
-[format.md](format.md)). Exit 0 when there are no errors
+document renders. Color glyphs are checked at the largest size they are
+drawn at, transforms included, and the color glyphs on screen together are
+bounded per frame (`color_glyphs_too_heavy`); drawing still checks each
+frame and stops with `missing_glyph` should a glyph be over the limits all
+the same (see the color glyph limits in [format.md](format.md)). Exit 0 when
+there are no errors
 (warnings do not fail), 2 otherwise.
 
 ## frame
@@ -365,8 +367,8 @@ What happens, in order:
    assets, text layout, design lint). Any error stops the render with exit 2
    and nothing is written; warnings are printed on stderr and the render goes
    on. `external` nodes are `unsupported_node` errors. A frame whose color
-   glyphs are scaled past the drawing limits stops the render with exit 2
-   (`missing_glyph`).
+   glyphs turn out to be over the drawing limits all the same stops the
+   render with exit 2 (`missing_glyph`).
 3. Every video and audio file is probed once. Lengths are those of the
    stream a node uses, not of the file: a file whose video ends before its
    sound has a shorter video than the file. A clip samples its source once

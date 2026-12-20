@@ -327,6 +327,40 @@ pub(crate) fn ppem_of(size: f32) -> u16 {
 /// The PNG bitmap of `glyph` from the strike chosen for `ppem`: the smallest strike
 /// of at least `ppem` pixels per em, else the largest. sbix first, then CBDT.
 pub(crate) fn bitmap_of(face: &ttf_parser::Face<'_>, glyph: u16, ppem: u16) -> Option<BitmapGlyph> {
+    let image = raster_of(face, glyph, ppem)?;
+    Some(BitmapGlyph {
+        png: image.data.to_vec(),
+        x: image.x,
+        y: image.y,
+        width: image.width,
+        height: image.height,
+        ppem: image.pixels_per_em,
+    })
+}
+
+/// Where a bitmap glyph's PNG lies in the font file and the image size its
+/// PNG header gives, read without decoding it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitmapHeader {
+    /// Byte offset and length of the PNG in the font data: glyphs that share
+    /// one image share these.
+    pub offset: usize,
+    pub len: usize,
+    /// The image size its PNG header gives.
+    pub width: u32,
+    pub height: u32,
+    /// Where the strike places the image, as in [`BitmapGlyph`].
+    pub x: i16,
+    pub y: i16,
+    pub placed: (u16, u16),
+    pub ppem: u16,
+}
+
+fn raster_of<'a>(
+    face: &ttf_parser::Face<'a>,
+    glyph: u16,
+    ppem: u16,
+) -> Option<ttf_parser::RasterGlyphImage<'a>> {
     let tables = face.tables();
     let image = tables
         .sbix
@@ -342,14 +376,7 @@ pub(crate) fn bitmap_of(face: &ttf_parser::Face<'_>, glyph: u16, ppem: u16) -> O
     if image.pixels_per_em == 0 || image.data.is_empty() {
         return None;
     }
-    Some(BitmapGlyph {
-        png: image.data.to_vec(),
-        x: image.x,
-        y: image.y,
-        width: image.width,
-        height: image.height,
-        ppem: image.pixels_per_em,
-    })
+    Some(image)
 }
 
 /// Most paint operations a COLR glyph may expand to (layers, nested glyphs and
@@ -630,11 +657,12 @@ pub(crate) fn glyph_state(
             ColorKind::Colr0
         });
     }
-    match bitmap_of(face, glyph, ppem) {
-        Some(b) => {
-            png_check(&b.png)?;
+    // The PNG header only: the image is neither copied nor decoded here.
+    match raster_of(face, glyph, ppem) {
+        Some(image) => {
+            png_check(image.data)?;
             Ok(ColorKind::Bitmap {
-                strike_ppem: b.ppem,
+                strike_ppem: image.pixels_per_em,
             })
         }
         None => Ok(ColorKind::Outline),
@@ -683,6 +711,26 @@ impl FontDb {
     /// The PNG bitmap of `glyph` from the strike chosen for `ppem` pixels per em.
     pub fn bitmap(&self, font: FontId, glyph: u16, ppem: f32) -> Option<BitmapGlyph> {
         bitmap_of(&self.ttf_face(font)?, glyph, ppem_of(ppem))
+    }
+
+    /// The header of the PNG [`FontDb::bitmap`] gives, without copying or
+    /// decoding the image; `None` without one or with a damaged header.
+    pub fn bitmap_header(&self, font: FontId, glyph: u16, ppem: f32) -> Option<BitmapHeader> {
+        let face = self.ttf_face(font)?;
+        let image = raster_of(&face, glyph, ppem_of(ppem))?;
+        png_check(image.data).ok()?;
+        let base = face.raw_face().data.as_ptr() as usize;
+        let at = image.data.as_ptr() as usize;
+        Some(BitmapHeader {
+            offset: at.checked_sub(base)?,
+            len: image.data.len(),
+            width: read_u32(image.data, 16)?,
+            height: read_u32(image.data, 20)?,
+            x: image.x,
+            y: image.y,
+            placed: (image.width, image.height),
+            ppem: image.pixels_per_em,
+        })
     }
 
     /// Feeds the COLR paint operations of `glyph` (palette 0) to `painter`.

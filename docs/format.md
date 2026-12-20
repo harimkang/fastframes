@@ -878,35 +878,74 @@ refused:
 - a `COLR` glyph that fills or clips with an outline of more than 36,000
   points (the largest outline of a full emoji font has about 14,700);
 - a color glyph that would take too long to draw, or too much memory, at the
-  size it is drawn at. The drawing cost is estimated from the paint graph: for
-  every outline filled, and again for every clip mask built from it, its
-  points, the rows of pixels its edges cross, how often its edges may cross
-  each other, and the pixels it covers, weighted by the paint (a linear
-  gradient 3 times a solid color, a radial or sweep gradient 6 times); and
-  the pixels of every offscreen layer and clip mask. One glyph may cost about
-  a second of drawing on a desktop computer and hold 256 MB at once; every
-  glyph of a full emoji font fits at 2,000 px with room to spare, but a very
-  large or very elaborate emoji may be refused. The cost grows with the size,
-  so a glyph refused at one size may be drawn smaller; a glyph whose cost
-  alone, without its pixels, is over the limit is refused at any size;
+  largest size it is drawn at (see below). The drawing cost is estimated from
+  the paint graph: for every outline filled, and again for every clip mask
+  built from it, its points, the rows of pixels its edges cross, the line
+  segments its curves are flattened into, how often its edges may cross each
+  other, and the pixels it covers, weighted by the paint (a linear gradient 3
+  times a solid color, a radial or sweep gradient 6 times); the pixels of
+  every offscreen layer and clip mask; and for a bitmap, decoding its image
+  (read from the PNG header, so a refused image is never decoded). One glyph
+  may cost about half a second of drawing on a desktop computer and hold
+  256 MB at once; every glyph of a full emoji font fits at 2,000 px with room
+  to spare, but a very large or very elaborate emoji may be refused. The cost
+  grows with the size, so a glyph refused at one size may be drawn smaller; a
+  glyph whose cost alone, without its pixels, is over the limit is refused at
+  any size. A glyph far larger than the canvas (zoomed in) is charged only for
+  the outlines near the part of it the canvas can show;
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
-  pixels on a side.
+  pixels on a side. Small images are decoded while laying out; large ones
+  once the text is within the budgets, and text using a damaged one is laid
+  out again without it.
 
 The `missing_glyph` message says which of these applies to each character:
 too complex at any size, too complex at a given size, too large, or damaged.
 
-The color glyphs of one text node (or caption cue) are also bounded together:
-every distinct raster it draws in a frame (a glyph at one size and sub-pixel
-position is drawn once) adds to the node's cost, which may reach about three
-times that of one glyph (twice as much with a shadow, which draws the glyphs
-again). A node over it is `missing_glyph` with the size it was checked at.
+Glyphs are checked at the largest size they are drawn at, which `check`
+works out from the document alone: the text's size (after `shrink`; for an
+animated `size`, the largest it reaches) times every scale on the way to the
+canvas — the node's own `transform.scale`, those of its groups, stacks and
+repeats (a repeat's last copy adds `offset.scale` once per copy), the scale
+of stagger units and of the active word of captions — each at the largest
+its value, keyframes (with the overshoot of their easing) and wiggle
+amplitudes reach over the node's life. A rotation makes the glyph's box
+larger: a fixed angle is checked at that angle, and an animated or wiggled
+one (or a motion path that turns the node) at every angle. A font's glyph is
+chosen once for the whole animation: when it is refused at the largest size,
+the next font draws the character at every frame, and `check` warns with
+`color_glyph_fallback`. The `missing_glyph` message names the size and what
+makes it that large, such as "at 2400 px after its group "g"'s scale 1.6
+and its group "g"'s rotation". Drawing checks each glyph again at the scale
+of the frame and fails with `missing_glyph` should it be over a limit that
+`check` did not see.
 
-The text's own size is checked when the document is checked: the laid-out
-size after `shrink`, and for an animated `size` the largest it reaches at its
-keyframes and the frames checked for overflow. A glyph drawn larger than that
-(a node or parent `transform` scaling it up, stagger units or the active word
-of captions growing) is checked again with the scale it is drawn at, and a
-frame where it is over a limit fails with `missing_glyph`.
+The color glyphs of one text node (or caption cue) are also bounded together,
+at that largest size: every raster it draws in a frame adds to the node's
+cost, which may reach about three times that of one glyph (twice as much with
+a shadow, which draws the glyphs again). A glyph repeated at the same size
+and sub-pixel position is drawn once when nothing scales, turns or moves the
+glyphs apart; otherwise each counts. Each distinct bitmap image is decoded
+once a frame, if the node's images fit in 64 MB decoded, else once per
+glyph. A node over its budget is `missing_glyph`.
+
+Last, the color glyphs that can be on screen at the same time are bounded per
+frame: the cost of every text node, times its copies in repeats, summed over
+the nodes whose times overlap (later copies of a repeat by its `delay`), at
+the worst moment. That may reach about sixteen times the cost of one glyph
+at the limit, a few seconds of drawing; above it, `check` and `render` fail
+with `color_glyphs_too_heavy`, naming the time and the nodes that weigh most.
+
+These are estimates, made to stay on the safe side, and they have limits:
+
+- The cost per unit was measured on one desktop computer; a slower machine
+  takes proportionally longer for the same accepted document.
+- Copies of a repeat and nodes on screen together are counted separately,
+  even when drawing could reuse a raster from the frame cache.
+- A turned glyph is charged for its bounding box at the widest angle, and a
+  zoomed-in glyph that is also turned is charged as if every outline could be
+  on the canvas, so such text may be refused although it would draw quickly.
+- A zoomed-in glyph is charged for the boxes of the outlines near the canvas;
+  thin shapes with large boxes count as if they filled them.
 
 Regional indicator letters pair up from the start of a run of them in the
 paragraph, also across spans (a pair split by a span boundary is drawn in the
@@ -918,7 +957,8 @@ open at once; each layer is only as large as what it paints (within its
 clips). A deeper layer paints directly into the one below it (its blend
 mode is lost), and a deeper clip is ignored (its paint is bounded by the outer
 clips only). A bitmap glyph is drawn from the strike chosen for the laid-out
-size, also when the node is scaled.
+size, also when the node is scaled: scaling it up shows the strike's pixels
+enlarged.
 
 ## Captions
 
@@ -1798,7 +1838,8 @@ Codes by stage:
   (captions), `shrink_needs_width`, `missing_glyph`, `control_character`,
   `unsupported_script`, `text_overflow`, `text_shrunk` (warning),
   `span_splits_ligature` (warning), `font_lacks_script` (warning,
-  legibility), `letter_spacing_in_cursive_script` (warning).
+  legibility), `letter_spacing_in_cursive_script` (warning),
+  `color_glyph_fallback` (warning, legibility), `color_glyphs_too_heavy`.
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`,
   `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,

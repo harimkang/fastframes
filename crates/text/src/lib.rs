@@ -14,8 +14,8 @@ mod shape;
 
 pub use bidi::needs_bidi;
 pub use color::{
-    BitmapGlyph, ColorKind, ColorProblem, ColrComposite, ColrPaint, ColrSink, Decorations, Extend,
-    Stop, COLR_MAX_OPERATIONS, MAX_BITMAP_SIDE,
+    BitmapGlyph, BitmapHeader, ColorKind, ColorProblem, ColrComposite, ColrPaint, ColrSink,
+    Decorations, Extend, Stop, COLR_MAX_OPERATIONS, MAX_BITMAP_SIDE,
 };
 pub use font::{FontDb, FontId, FontMetrics, OutlineSink};
 pub use layout::{

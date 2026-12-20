@@ -782,6 +782,10 @@ impl TextFrame {
                 what,
             });
         }
+        #[cfg(test)]
+        if engine.dry.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         draw_leaf(
             cache,
             target,
@@ -811,6 +815,10 @@ impl TextFrame {
         let mut seen = std::collections::HashSet::new();
         let mut kept = 0.0;
         let mut total = 0.0;
+        // For text that nothing scales, turns or moves apart, preparing
+        // counted each raster once, wherever its glyphs are: a glyph that
+        // the target cuts is drawn again, but only those along its edges.
+        let exact = engine.reach(&node.id).exact;
         for g in self.glyphs.iter().filter(|g| g.kind != ColorKind::Outline) {
             let dev = m.pre_concat(g.ts);
             let Some(b) = engine.glyph_bounds(g.font, g.id, g.kind) else {
@@ -844,11 +852,23 @@ impl TextFrame {
                 fraction(dev.tx),
                 fraction(dev.ty),
             );
-            if inside && seen.contains(&key) {
+            let reused = inside || exact;
+            if reused && seen.contains(&key) {
                 continue;
             }
             let info = engine.color_info(g.font, g.id, g.kind);
-            let e = info.estimate(&dev.pre_concat(crate::color_glyph::flip()), w, h);
+            // Estimated as checking did: as large as the glyph or the canvas
+            // (what the target shows of it may be less).
+            let (cw, ch) = engine.canvas();
+            let (ew, eh) = (
+                ((r[2] - r[0]) as f64 + 3.0).min(cw),
+                ((r[3] - r[1]) as f64 + 3.0).min(ch),
+            );
+            let e = info.estimate(
+                &dev.pre_concat(crate::color_glyph::flip()),
+                ew.max(w),
+                eh.max(h),
+            );
             if info.refused || !e.fits() {
                 // Device pixels per em.
                 let scale = (dev.sx * dev.sy - dev.kx * dev.ky).abs().sqrt();
@@ -859,7 +879,7 @@ impl TextFrame {
                 ));
             }
             // Drawing keeps rasters for reuse up to a byte budget.
-            if inside && kept + 4.0 * w * h <= crate::color_glyph::RASTER_BYTES as f64 {
+            if reused && kept + 4.0 * w * h <= crate::color_glyph::RASTER_BYTES as f64 {
                 kept += 4.0 * w * h;
                 seen.insert(key);
             }

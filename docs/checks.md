@@ -345,6 +345,20 @@ setting suggests. Spacing still applies around spaces and other characters.
 - How to fix: remove `letter_spacing` from the joined text, or keep it if the
   rest of the text should be spaced and the joined words may stay tight.
 
+### `color_glyph_fallback` (legibility)
+
+A font's color glyph (an emoji) would take too long to draw at the largest
+size the text reaches (its size, animated size and every scale on the way to
+the canvas; see the color font section of [format.md](format.md)), so a later
+font of the list draws that character instead, at every frame of the node.
+The character still shows, but not in the font that was asked for first.
+
+- Reported once per character and font when the text is laid out, also by
+  `render`. The message names the character, the size, what makes the text
+  that large and the font that draws it. The path is the `font` field: the
+  span's when the span sets its own fonts, else the node's.
+- How to fix: use a smaller size or scale, or accept the other font's glyph.
+
 ## Transforms
 
 Positions and sizes come from the transformed layout, so text inside a scaled or

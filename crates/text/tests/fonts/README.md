@@ -36,6 +36,7 @@ fixed timestamps, so running it again gives byte-identical files.
 | `FFTestEmoji-Flags.ttf` | no color data: outline glyphs for regional indicators A to D and a `ccmp` ligature for B followed by C only |
 | `FFTestEmoji-CBDTHuge.ttf` | hostile: the CBDT font with every PNG header declaring 20000 x 20000 pixels |
 | `FFTestEmoji-CBDTCorrupt.ttf` | hostile: the CBDT font with valid PNG headers but garbled compressed pixels |
+| `FFTestEmoji-sbixLarge.ttf` | hostile: U+1FA00 to U+1FA77 map to 120 sbix glyphs at 64 ppem whose PNG headers declare 2048 x 2048 pixels, each image different, with almost no pixel data (decoding fails): a hundred of them are over one text node's budget for decoding, refused from their headers |
 
 `make_color_fonts.py` builds the hostile fonts with the attack shape at the
 smallest counts that still cross the limits, to keep them small.
@@ -53,7 +54,9 @@ FASTFRAMES_COLR_FONT=/path/to/emoji.ttf cargo test -p fastframes-render --lib --
 `colr_cost_distribution` prints the estimated cost of every COLR glyph at each
 size of `FASTFRAMES_COLR_SIZES` (default `100,900,2000`) and the largest
 outline any of them uses; `colr_cost_timing` times drawing each glyph (or the
-glyph ids of `FASTFRAMES_COLR_GLYPHS`) against its estimate. The text crate's
+glyph ids of `FASTFRAMES_COLR_GLYPHS`) against its estimate, turned by
+`FASTFRAMES_COLR_ROTATE` degrees if set, slowest first (with
+`FASTFRAMES_COLR_ORDER=rate`, by time per cost unit). The text crate's
 `colr_cost_distribution` prints the paint operation counts of the font at
 `FASTFRAMES_COLR_FONT` (one path).
 

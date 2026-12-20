@@ -22,6 +22,7 @@ use tiny_skia::{Path, PathBuilder};
 
 use crate::cache::{Fnv, Generations};
 use crate::color_glyph::{Bitmap, ColorInfo};
+use crate::reach::{Reach, Turn};
 
 #[path = "stack_fit.rs"]
 mod stack_fit;
@@ -54,6 +55,9 @@ pub(crate) struct Prepared {
     /// For text a stack stretches: the text laid out without a width, its
     /// natural size in the stack.
     pub natural: Option<Block>,
+    /// The estimated cost of the color glyphs one copy of the node draws in
+    /// a frame, at the largest size and scale it reaches.
+    pub color_cost: f64,
 }
 
 /// Layouts made while rendering (animated sizes, text stretched by a stack),
@@ -153,13 +157,21 @@ pub(crate) struct TextEngine {
     /// Layouts made by [`TextEngine::relayout`] (memo misses), for tests.
     #[cfg(test)]
     pub fits: std::sync::atomic::AtomicUsize,
+    /// Text is checked against the color glyph budgets but not drawn, for
+    /// tests that render many frames of costly text.
+    #[cfg(test)]
+    pub dry: std::sync::atomic::AtomicBool,
     /// Canvas width and height: no color glyph raster is larger.
     canvas: (f64, f64),
+    /// How far each text node's glyphs can be scaled and turned.
+    reaches: BTreeMap<String, Arc<Reach>>,
 }
 
 #[derive(Default)]
 struct Bitmaps {
-    states: BTreeMap<(u32, u16, u16), BitmapState>,
+    states: BTreeMap<BitmapId, BitmapState>,
+    /// Decoded images kept between frames, oldest first.
+    kept: std::collections::VecDeque<(BitmapId, Arc<Bitmap>)>,
     bytes: usize,
 }
 
@@ -182,36 +194,87 @@ impl TextEngine {
         self.db.units_per_em(font) as f32
     }
 
-    /// The decoded bitmap of `glyph` from strike `strike`, when it is kept.
+    /// Which image the bitmap of `glyph` from strike `strike` is, and its
+    /// size, from its PNG header (nothing is decoded).
+    pub fn bitmap_id(&self, font: FontId, glyph: u16, strike: u16) -> Option<(BitmapId, u32, u32)> {
+        let h = self.db.bitmap_header(font, glyph, strike as f32)?;
+        Some(((font.0, h.offset, h.len), h.width, h.height))
+    }
+
+    /// The decoded bitmap of `glyph` from strike `strike`: kept from an
+    /// earlier frame, or decoded now and kept (the oldest images give way
+    /// when the cache is full). `None` when it does not decode.
     pub fn bitmap(&self, font: FontId, glyph: u16, strike: u16) -> Option<Arc<Bitmap>> {
-        let b = self.bitmaps.lock().unwrap_or_else(|e| e.into_inner());
-        match b.states.get(&(font.0, glyph, strike))? {
-            BitmapState::Cached(b) => Some(b.clone()),
-            _ => None,
+        let (id, ..) = self.bitmap_id(font, glyph, strike)?;
+        {
+            let b = self.bitmaps.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) = b.kept.iter().find(|k| k.0 == id) {
+                return Some(found.1.clone());
+            }
+            if b.states.get(&id) == Some(&BitmapState::Invalid) {
+                return None;
+            }
+        }
+        let decoded = crate::color_glyph::load_bitmap(&self.db, font, glyph, strike).map(Arc::new);
+        let mut b = self.bitmaps.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(bm) = decoded else {
+            b.states.insert(id, BitmapState::Invalid);
+            return None;
+        };
+        b.states.insert(id, BitmapState::Valid);
+        let bytes = bm.image.data().len();
+        if bytes <= BITMAP_CACHE_BYTES {
+            while b.bytes + bytes > BITMAP_CACHE_BYTES {
+                let Some((_, old)) = b.kept.pop_front() else {
+                    break;
+                };
+                b.bytes -= old.image.data().len();
+            }
+            b.bytes += bytes;
+            b.kept.push_back((id, bm.clone()));
+        }
+        Some(bm)
+    }
+
+    /// Whether the bitmap of `glyph` from strike `strike` is known not to
+    /// decode (it is decoded only by [`TextEngine::bitmap`]).
+    ///
+    /// A small image (up to 512 by 512 pixels) is decoded now: that is
+    /// quick, and the layout can then give a damaged one to the next font.
+    fn bitmap_damaged(&self, font: FontId, glyph: u16, strike: u16) -> bool {
+        let Some((id, w, h)) = self.bitmap_id(font, glyph, strike) else {
+            return true;
+        };
+        let state = {
+            let b = self.bitmaps.lock().unwrap_or_else(|e| e.into_inner());
+            b.states.get(&id).map(|s| *s == BitmapState::Invalid)
+        };
+        match state {
+            Some(damaged) => damaged,
+            None if w <= 512 && h <= 512 => self.bitmap(font, glyph, strike).is_none(),
+            None => false,
         }
     }
 
-    /// Decodes the bitmap of `glyph` from strike `strike` once; whether it can
-    /// be drawn.
-    fn check_bitmap(&self, font: FontId, glyph: u16, strike: u16) -> bool {
-        let key = (font.0, glyph, strike);
-        let mut b = self.bitmaps.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = b.states.get(&key) {
-            return !matches!(s, BitmapState::Invalid);
+    /// Decodes every bitmap of `ids` not decoded yet; whether one of them
+    /// turned out damaged.
+    fn find_damaged(&self, ids: &[(FontId, u16, u16)]) -> bool {
+        let mut damaged = false;
+        for &(font, glyph, strike) in ids {
+            let Some((id, ..)) = self.bitmap_id(font, glyph, strike) else {
+                continue;
+            };
+            let known = self
+                .bitmaps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .states
+                .contains_key(&id);
+            if !known && self.bitmap(font, glyph, strike).is_none() {
+                damaged = true;
+            }
         }
-        let Some(bm) = crate::color_glyph::load_bitmap(&self.db, font, glyph, strike) else {
-            b.states.insert(key, BitmapState::Invalid);
-            return false;
-        };
-        let bytes = bm.image.data().len();
-        let state = if b.bytes + bytes <= BITMAP_CACHE_BYTES {
-            b.bytes += bytes;
-            BitmapState::Cached(Arc::new(bm))
-        } else {
-            BitmapState::Valid
-        };
-        b.states.insert(key, state);
-        true
+        damaged
     }
 
     /// What measuring the color glyph `glyph` drawn as `kind` finds, measured
@@ -225,22 +288,36 @@ impl TextEngine {
             .clone()
     }
 
+    /// Canvas width and height.
+    pub fn canvas(&self) -> (f64, f64) {
+        self.canvas
+    }
+
+    /// The reach of node `id` (identity for nodes without one).
+    pub fn reach(&self, id: &str) -> Arc<Reach> {
+        self.reaches
+            .get(id)
+            .cloned()
+            .unwrap_or_else(crate::reach::identity)
+    }
+
     /// Why the color glyph `glyph` of `font`, drawn as `kind` at `size`
-    /// pixels per em, cannot be drawn, if it cannot: its bitmap does not
-    /// decode, its paint graph uses too large an outline, or the estimated
-    /// cost or memory of drawing it once is over the budget. The raster is
-    /// taken as large as the glyph or the canvas, whichever is smaller.
+    /// pixels per em and then scaled and turned as far as `reach` allows,
+    /// cannot be drawn, if it cannot: its bitmap is known not to decode, its
+    /// paint graph uses too large an outline, or the estimated cost or memory
+    /// of drawing it once is over the budget.
     pub fn refusal(
         &self,
         font: FontId,
         glyph: u16,
         kind: ColorKind,
         size: f32,
+        reach: &Reach,
     ) -> Option<ColorProblem> {
         match kind {
             ColorKind::Outline => return None,
             ColorKind::Bitmap { strike_ppem } => {
-                if !self.check_bitmap(font, glyph, strike_ppem) {
+                if self.bitmap_damaged(font, glyph, strike_ppem) {
                     return Some(ColorProblem::Damaged);
                 }
             }
@@ -251,31 +328,87 @@ impl TextEngine {
             return Some(ColorProblem::TooComplex);
         }
         let k = size / self.units_per_em(font);
-        let base = tiny_skia::Transform::from_scale(k, k);
-        let (w, h) = self.raster_size(&info, k);
-        let e = info.estimate(&base, w, h);
-        (!e.fits()).then_some(ColorProblem::TooMuchWork { px: size_px(size) })
+        let e = self.estimate(font, glyph, kind, &info, k, reach);
+        (!e.fits()).then_some(ColorProblem::TooMuchWork {
+            px: size_px(size * reach.norm),
+        })
     }
 
-    /// The raster of a glyph drawn at `k` pixels per font unit: as large as
-    /// its bounds or the canvas, whichever is smaller.
-    fn raster_size(&self, info: &ColorInfo, k: f32) -> (f64, f64) {
+    /// The estimate of drawing a color glyph once at `k` pixels per font
+    /// unit, scaled and turned as far as `reach` allows (the worst of its
+    /// angles), into a raster as large as the glyph or the canvas. A bitmap
+    /// adds decoding its image.
+    fn estimate(
+        &self,
+        font: FontId,
+        glyph: u16,
+        kind: ColorKind,
+        info: &ColorInfo,
+        k: f32,
+        reach: &Reach,
+    ) -> crate::color_glyph::Estimate {
         let Some(b) = info.bounds else {
-            return (0.0, 0.0);
+            return Default::default();
         };
-        let w = ((b[2] - b[0]) * k) as f64 + 3.0;
-        let h = ((b[3] - b[1]) * k) as f64 + 3.0;
-        (w.clamp(0.0, self.canvas.0), h.clamp(0.0, self.canvas.1))
+        let (bw, bh) = (b[2] - b[0], b[3] - b[1]);
+        let clamp = |w: f64, h: f64| (w.clamp(0.0, self.canvas.0), h.clamp(0.0, self.canvas.1));
+        let mut e = match &reach.turn {
+            Turn::None => {
+                let (kx, ky) = (k * reach.axis[0], k * reach.axis[1]);
+                let (w, h) = clamp((bw * kx) as f64 + 3.0, (bh * ky) as f64 + 3.0);
+                info.estimate(&tiny_skia::Transform::from_scale(kx, ky), w, h)
+            }
+            Turn::Angles(angles) => {
+                let kk = k * reach.norm;
+                let mut worst = crate::color_glyph::Estimate::default();
+                for a in angles {
+                    let (cos, sin) = crate::layout::cos_sin(*a);
+                    let base = tiny_skia::Transform::from_row(cos, sin, -sin, cos, 0.0, 0.0)
+                        .pre_scale(kk, kk)
+                        .pre_concat(crate::color_glyph::flip());
+                    let r = crate::layout::rect_bounds(&base, b[0], -b[3], bw, bh);
+                    let (w, h) = clamp((r[2] - r[0]) as f64 + 3.0, (r[3] - r[1]) as f64 + 3.0);
+                    let e = info.estimate(&base, w, h);
+                    worst.cost = worst.cost.max(e.cost);
+                    worst.bytes = worst.bytes.max(e.bytes);
+                }
+                worst
+            }
+            Turn::Any => {
+                let kk = k * reach.norm;
+                let d = libm::hypotf(bw, bh) * kk + 3.0;
+                let (w, h) = clamp(d as f64, d as f64);
+                info.estimate_with(&tiny_skia::Transform::from_scale(kk, kk), w, h, true)
+            }
+        };
+        if let ColorKind::Bitmap { strike_ppem } = kind {
+            if let Some((_, w, h)) = self.bitmap_id(font, glyph, strike_ppem) {
+                e.cost += w as f64 * h as f64 * crate::color_glyph::W_DECODE;
+                e.bytes += 4.0 * w as f64 * h as f64;
+            }
+        }
+        e
     }
 
     /// The estimated cost of drawing the color glyph `glyph` once at `k`
-    /// pixels per font unit, with a raster as large as the glyph or the
-    /// canvas.
-    pub fn color_cost(&self, font: FontId, glyph: u16, kind: ColorKind, k: f32) -> f64 {
+    /// pixels per font unit as far as `reach` takes it, its image's decoding
+    /// not included.
+    pub fn color_cost(
+        &self,
+        font: FontId,
+        glyph: u16,
+        kind: ColorKind,
+        k: f32,
+        reach: &Reach,
+    ) -> f64 {
         let info = self.color_info(font, glyph, kind);
-        let (w, h) = self.raster_size(&info, k);
-        info.estimate(&tiny_skia::Transform::from_scale(k, k), w, h)
-            .cost
+        let mut e = self.estimate(font, glyph, kind, &info, k, reach);
+        if let ColorKind::Bitmap { strike_ppem } = kind {
+            if let Some((_, w, h)) = self.bitmap_id(font, glyph, strike_ppem) {
+                e.cost -= w as f64 * h as f64 * crate::color_glyph::W_DECODE;
+            }
+        }
+        e.cost
     }
 
     /// Whether any prepared layout has a glyph drawn in color.
@@ -332,7 +465,7 @@ impl TextEngine {
         }
         #[cfg(test)]
         self.fits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let b = match fit_text(self, runs, props, size, w, h) {
+        let b = match fit_text(self, runs, props, size, w, h, &self.reach(id)) {
             Fitted::Fits(b) | Fitted::Shrunk(b) | Fitted::Overflows(b) => b,
             Fitted::Failed(e) => return Err(e),
         };
@@ -357,7 +490,9 @@ impl TextEngine {
 /// A font size in whole pixels, rounded up.
 pub(crate) fn size_px(size: f32) -> u32 {
     if size.is_finite() && size > 0.0 {
-        size.ceil().min(u32::MAX as f32) as u32
+        // Products of scales are rounded first: 800 x 2.4 is 1,920 px.
+        let size = (size as f64 * 1000.0).round() / 1000.0;
+        size.ceil().min(u32::MAX as f64) as u32
     } else {
         0
     }
@@ -441,15 +576,16 @@ fn split_ligature(
     None
 }
 
-/// What preparing found about a bitmap glyph.
-#[derive(Debug)]
+/// Whether a bitmap glyph's image decodes, once known.
+#[derive(Debug, PartialEq, Eq)]
 enum BitmapState {
-    /// It cannot be decoded.
     Invalid,
-    /// It decodes, but the cache was full: it is decoded again when drawn.
     Valid,
-    Cached(Arc<crate::color_glyph::Bitmap>),
 }
+
+/// A bitmap glyph's image: font, and offset and length of its PNG in the
+/// font data. Glyphs that share an image share it.
+pub(crate) type BitmapId = (u32, usize, usize);
 
 /// Most bytes of decoded bitmap glyphs kept between frames.
 const BITMAP_CACHE_BYTES: usize = 64 << 20;
@@ -525,8 +661,14 @@ pub(crate) fn prepare(
         ))),
         #[cfg(test)]
         fits: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        dry: std::sync::atomic::AtomicBool::new(false),
         deferred: std::collections::BTreeSet::new(),
         canvas: (scene.canvas.width as f64, scene.canvas.height as f64),
+        reaches: crate::reach::reaches(scene)
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect(),
     };
     let fonts_ok = !diags.iter().any(|d| d.severity == Severity::Error);
     let fps = scene.canvas.fps;
@@ -536,6 +678,7 @@ pub(crate) fn prepare(
         }
     }
     stack_fit::fit_stretched(&mut engine, scene, diags, skipped);
+    check_frame_colors(&engine, scene, diags);
     // Outlines of every glyph the prepared layouts use (with the layers of color
     // glyphs) and the bounds of color glyphs, built once.
     let mut wanted: Vec<(FontId, u16)> = Vec::new();
@@ -604,7 +747,10 @@ fn prepare_node(
         SKind::Captions(c) => &c.props,
         _ => return,
     };
-    let d = Diags { node };
+    let d = Diags {
+        node,
+        reach: engine.reach(&node.id),
+    };
     let animated_w = node
         .common
         .anims
@@ -699,51 +845,98 @@ fn prepare_node(
         .anims
         .iter()
         .any(|a| matches!(a.prop, Prop::Size | Prop::BoxW) && a.animates());
+    // Color glyphs are chosen and checked at the largest size the node
+    // reaches.
+    if node
+        .common
+        .anims
+        .iter()
+        .any(|a| a.prop == Prop::Size && a.animates())
+        && props.size > 0.0
+    {
+        let grow = (largest_size(node, props, fps) / props.size).max(1.0);
+        let mut r = (*engine.reach(&node.id)).clone();
+        r.grow = if grow.is_finite() { grow } else { f32::MAX };
+        engine.reaches.insert(node.id.clone(), Arc::new(r));
+    }
+    let reach = engine.reach(&node.id);
+    let d = Diags {
+        node,
+        reach: reach.clone(),
+    };
     let mut blocks = Vec::new();
     let mut failed = false;
     let mut shrunk: Vec<(usize, f32)> = Vec::new();
-    for (k, (field, runs)) in texts.iter().enumerate() {
-        let at = cue_time(node, k);
-        let cue = matches!(node.kind, SKind::Captions(_)).then_some(k);
-        match fit_text(engine, runs, props, props.size, w, h) {
-            Fitted::Fits(b) => blocks.push(b),
-            Fitted::Shrunk(b) => {
-                if !deferred {
-                    shrunk.push((k, b.size));
-                }
-                blocks.push(b);
-            }
-            Fitted::Overflows(b) => {
-                match props.overflow {
-                    _ if deferred => {}
-                    Overflow::Visible => {}
-                    _ => {
-                        failed = true;
-                        let mut diag = d.overflow(props, &b, w, h, cue);
-                        diag.at = at;
-                        diags.push(diag);
+    let mut color_cost = 0.0;
+    // Laid out again when an image the layout uses turns out not to decode:
+    // the next layout gives it to the next font.
+    for attempt in 0..3 {
+        let mut found = Vec::new();
+        blocks.clear();
+        shrunk.clear();
+        failed = false;
+        for (k, (field, runs)) in texts.iter().enumerate() {
+            let at = cue_time(node, k);
+            let cue = matches!(node.kind, SKind::Captions(_)).then_some(k);
+            match fit_text(engine, runs, props, props.size, w, h, &reach) {
+                Fitted::Fits(b) => blocks.push(b),
+                Fitted::Shrunk(b) => {
+                    if !deferred {
+                        shrunk.push((k, b.size));
                     }
+                    blocks.push(b);
                 }
-                blocks.push(b);
-            }
-            Fitted::Failed(e) => {
-                failed = true;
-                let mut diag = d.text_error(&e, field);
-                diag.at = at;
-                diags.push(diag);
+                Fitted::Overflows(b) => {
+                    match props.overflow {
+                        _ if deferred => {}
+                        Overflow::Visible => {}
+                        _ => {
+                            failed = true;
+                            let mut diag = d.overflow(props, &b, w, h, cue);
+                            diag.at = at;
+                            found.push(diag);
+                        }
+                    }
+                    blocks.push(b);
+                }
+                Fitted::Failed(e) => {
+                    failed = true;
+                    let mut diag = d.text_error(&e, field);
+                    diag.at = at;
+                    found.push(diag);
+                }
             }
         }
-    }
-    // Every color glyph a layout uses can be drawn once at its size: the
-    // layout gave the others to the next font. Together, the distinct color
-    // glyph rasters of a node must stay within the node budget, also at the
-    // largest size an animated `size` reaches.
-    if !failed
-        && check_colors(
-            engine, &d, node, props, &texts, &blocks, dynamic, w, h, fps, diags,
-        )
-    {
-        failed = true;
+        // Every color glyph a layout uses can be drawn once at the largest
+        // size and scale the node reaches: the layout gave the others to the
+        // next font. Together, the distinct color glyph rasters of a node
+        // must stay within the node budget.
+        let mut images = Vec::new();
+        if !failed {
+            match check_colors(
+                engine,
+                &d,
+                node,
+                props,
+                &texts,
+                &blocks,
+                dynamic,
+                w,
+                h,
+                fps,
+                &mut found,
+                &mut images,
+            ) {
+                Some(c) => color_cost = c,
+                None => failed = true,
+            }
+        }
+        // Within the budget, the images are decoded once to find damaged
+        // ones.
+        if failed || attempt == 2 || !engine.find_damaged(&images) {
+            diags.extend(found);
+            break;
+        }
     }
     // A ligature across a span boundary draws in the style of the earlier span.
     if let (SKind::Text(t), Some(b)) = (&node.kind, blocks.first()) {
@@ -827,8 +1020,47 @@ fn prepare_node(
                         "Remove `letter_spacing` from the joined text, or keep it knowing joined words stay as tight as the font draws them.".into(),
                     ],
                 ),
+                TextWarning::ColorFallback {
+                    ch,
+                    refused,
+                    used,
+                    problem,
+                    run,
+                } => {
+                    // Only a refusal that depends on the size is worth a
+                    // warning: the others are never drawn from that font.
+                    let ColorProblem::TooMuchWork { px } = problem else {
+                        continue;
+                    };
+                    let mut next = vec![format!(
+                        "Use a smaller size to draw it with \"{}\", or keep the glyph of \"{}\".",
+                        engine.db.name(*refused),
+                        engine.db.name(*used)
+                    )];
+                    for hint in d.reach.hints() {
+                        next.push(format!("Or {hint}."));
+                    }
+                    d.make(
+                        "color_glyph_fallback",
+                        Severity::Warning,
+                        &field_of(*run, "font", &|s| s.fonts != node_fonts),
+                        format!(
+                            "{} \"{}\": the color glyph for {} in font \"{}\" is too complex to draw at {px} px{}, so font \"{}\" draws it at every frame",
+                            kind_word(node),
+                            node.id,
+                            describe_chars(&[*ch]),
+                            engine.db.name(*refused),
+                            d.reach.after(),
+                            engine.db.name(*used),
+                        ),
+                        next,
+                    )
+                }
             };
-            if diag.code == "font_lacks_script" {
+            if matches!(
+                diag.code.as_str(),
+                "font_lacks_script" | "color_glyph_fallback"
+            ) {
                 diag.category = Category::Legibility;
             }
             diags.push(diag);
@@ -908,6 +1140,7 @@ fn prepare_node(
                 blocks,
                 dynamic,
                 width: w,
+                color_cost,
             },
         );
         if deferred {
@@ -927,8 +1160,10 @@ fn checks_frames(props: &STextProps, changing: bool, animated_h: bool) -> bool {
 }
 
 /// `missing_glyph` when the distinct color glyph rasters of a block of
-/// `blocks` are over the node budget, also at the largest size an animated
-/// `size` reaches (laid out in `w` and `h`). Whether one was reported.
+/// `blocks` are over the node budget at the largest size an animated `size`
+/// reaches (laid out in `w` and `h`) and the largest scale its transforms
+/// reach. The most a block costs, or `None` when one was reported. The
+/// bitmap glyphs the blocks use are added to `images`.
 #[allow(clippy::too_many_arguments)]
 fn check_colors(
     engine: &TextEngine,
@@ -942,20 +1177,23 @@ fn check_colors(
     h: Option<f32>,
     fps: Fps,
     diags: &mut Vec<Diagnostic>,
-) -> bool {
+    images: &mut Vec<(FontId, u16, u16)>,
+) -> Option<f64> {
     let mut failed = false;
+    let mut most = 0.0f64;
     let largest = if dynamic {
         largest_size(node, props, fps)
     } else {
         props.size
     };
+    let reach = &d.reach;
     for (k, b) in blocks.iter().enumerate() {
         let Some((field, runs)) = texts.get(k) else {
             continue;
         };
         let grown;
         let block = if largest > b.size && dynamic {
-            match fit_text(engine, runs, props, largest, w, h) {
+            match fit_text(engine, runs, props, largest, w, h, reach) {
                 Fitted::Fits(b) | Fitted::Shrunk(b) | Fitted::Overflows(b) => {
                     grown = b;
                     &grown
@@ -971,50 +1209,191 @@ fn check_colors(
         } else {
             b
         };
+        for l in [&b.layout, &block.layout] {
+            for g in &l.glyphs {
+                if let ColorKind::Bitmap { strike_ppem } = g.color {
+                    if !images.contains(&(g.font, g.id, strike_ppem)) {
+                        images.push((g.font, g.id, strike_ppem));
+                    }
+                }
+            }
+        }
         let text: String = runs.iter().map(|r| r.text).collect();
-        let (cost, chars) = color_load(engine, &block.layout, &text, props.shadow.is_some());
+        let (cost, chars) = color_load(engine, &block.layout, &text, props.shadow.is_some(), reach);
+        most = most.max(cost);
         if cost > crate::color_glyph::NODE_BUDGET {
             failed = true;
+            let mut next = vec![
+                "Use a smaller size or fewer different color glyphs in this node.".to_string(),
+            ];
+            for hint in reach.hints() {
+                next.push(format!("Or {hint}."));
+            }
+            next.push("Or list a font that draws some of them without color first.".into());
             let mut diag = d.make(
                 "missing_glyph",
                 Severity::Error,
                 field,
                 format!(
-                    "{} \"{}\" has more color glyphs than can be drawn together at {} px: {}",
+                    "{} \"{}\" has more color glyphs than can be drawn together at {} px{}: {}",
                     kind_word(node),
                     node.id,
-                    size_px(block.size),
+                    size_px(block.size * reach.norm),
+                    reach.after(),
                     describe_chars(&chars)
                 ),
-                vec![
-                    "Use a smaller size or fewer different color glyphs in this node.".into(),
-                    "Or list a font that draws some of them without color first.".into(),
-                ],
+                next,
             );
             diag.at = cue_time(node, k);
             diags.push(diag);
         }
     }
-    failed
+    (!failed).then_some(most)
 }
 
-/// The estimated cost of the distinct color glyph rasters `layout` draws (a
-/// glyph at one size and sub-pixel position is rasterized once), doubled for
-/// a shadow, and the characters drawn in color.
+/// `color_glyphs_too_heavy` when the color glyphs of the text that can be on
+/// screen together cost more than [`crate::color_glyph::FRAME_BUDGET`]: the
+/// cost of each node at the largest size and scale it reaches, times its
+/// repeat copies, summed over the nodes whose times (later by repeat
+/// delays) overlap, at the worst moment.
+fn check_frame_colors(engine: &TextEngine, scene: &Scene, diags: &mut Vec<Diagnostic>) {
+    let mut events: Vec<(i64, i32, f64, &str)> = Vec::new();
+    for (id, p) in &engine.nodes {
+        if p.color_cost <= 0.0 {
+            continue;
+        }
+        let r = engine.reach(id);
+        let [from, to] = r.window;
+        if from >= to {
+            continue;
+        }
+        let cost = p.color_cost * r.copies;
+        // Ends sort before starts at the same time: the end is excluded.
+        events.push((from, 1, cost, id.as_str()));
+        events.push((to, 0, cost, id.as_str()));
+    }
+    events.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut on: Vec<(&str, f64)> = Vec::new();
+    let (mut worst, mut at, mut heaviest) = (0.0f64, 0i64, Vec::new());
+    for (t, start, cost, id) in events {
+        if start == 1 {
+            on.push((id, cost));
+            let total: f64 = on.iter().map(|o| o.1).sum();
+            if total > worst {
+                worst = total;
+                at = t;
+                heaviest = on.clone();
+            }
+        } else if let Some(i) = on.iter().position(|o| o.0 == id) {
+            on.remove(i);
+        }
+    }
+    if worst <= crate::color_glyph::FRAME_BUDGET {
+        return;
+    }
+    heaviest.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let seconds = at.max(0) as f64 / TICKS_PER_SECOND as f64;
+    let names: Vec<String> = heaviest
+        .iter()
+        .take(3)
+        .map(|(id, cost)| {
+            let r = engine.reach(id);
+            let copies = if r.copies > 1.0 {
+                format!(" ({} copies)", r.copies)
+            } else {
+                String::new()
+            };
+            format!("\"{id}\"{copies} {:.0}%", 100.0 * cost / worst)
+        })
+        .collect();
+    let first = heaviest.first().map_or("", |h| h.0);
+    let Some(node) = find_node(scene, first) else {
+        return;
+    };
+    let d = Diags {
+        node,
+        reach: engine.reach(first),
+    };
+    let mut diag = d.make(
+        "color_glyphs_too_heavy",
+        Severity::Error,
+        "",
+        format!(
+            "the color glyphs on screen together at {seconds:.2} s are estimated to take up to {:.0} s to draw in one frame, {:.1} times the most a frame may take; most of it: {}",
+            worst * 0.6e-9,
+            worst / crate::color_glyph::FRAME_BUDGET,
+            names.join(", ")
+        ),
+        vec![
+            "Use fewer or smaller color glyphs (emoji) in these nodes.".into(),
+            "Or draw fewer copies of them (a lower repeat `count`), or show them at different times.".into(),
+        ],
+    );
+    diag.at = Some(seconds);
+    diags.push(diag);
+}
+
+/// The node `id` of `scene`, searched through groups, stacks, repeats and
+/// masks.
+fn find_node<'a>(scene: &'a Scene, id: &str) -> Option<&'a SNode> {
+    fn find<'a>(n: &'a SNode, id: &str) -> Option<&'a SNode> {
+        if n.id == id {
+            return Some(n);
+        }
+        let kids: &[SNode] = match &n.kind {
+            SKind::Group { children, .. } => children,
+            SKind::Stack(st) => &st.children,
+            SKind::Repeat(r) => &r.children,
+            _ => &[],
+        };
+        let masks: &[SNode] = n.common.mask.as_ref().map_or(&[], |m| &m.nodes);
+        kids.iter().chain(masks).find_map(|k| find(k, id))
+    }
+    scene
+        .tracks
+        .iter()
+        .flat_map(|t| &t.nodes)
+        .find_map(|n| find(n, id))
+}
+
+/// Bytes of decoded bitmap images one draw of a text node keeps for reuse
+/// (the cache kept between frames holds as many).
+pub(crate) const DECODED_BYTES: usize = 64 << 20;
+
+/// The estimated cost of the color glyphs `layout` draws once scaled and
+/// turned as far as `reach` allows, doubled for a shadow, and the characters
+/// drawn in color. A glyph at one size and sub-pixel position is rasterized
+/// once when nothing moves glyphs apart (`reach.exact`); otherwise every
+/// glyph counts. Each bitmap image is decoded once when the images fit the
+/// draw's cache, else once per glyph.
 pub(crate) fn color_load(
     engine: &TextEngine,
     layout: &TextLayout,
     text: &str,
     shadow: bool,
+    reach: &Reach,
 ) -> (f64, Vec<char>) {
     let mut seen = std::collections::BTreeSet::new();
+    let (mut kept, mut full) = (0.0f64, false);
     let mut cost = 0.0;
     let mut chars: Vec<char> = Vec::new();
+    // Each image's decoding cost and bytes, and the glyphs that use it.
+    let mut images: BTreeMap<BitmapId, (f64, f64, f64)> = BTreeMap::new();
     for g in layout
         .glyphs
         .iter()
         .filter(|g| g.color != ColorKind::Outline)
     {
+        if let ColorKind::Bitmap { strike_ppem } = g.color {
+            if let Some((id, w, h)) = engine.bitmap_id(g.font, g.id, strike_ppem) {
+                let px = w as f64 * h as f64;
+                let e =
+                    images
+                        .entry(id)
+                        .or_insert((px * crate::color_glyph::W_DECODE, 4.0 * px, 0.0));
+                e.2 += 1.0;
+            }
+        }
         let fraction = |v: f32| (v - v.floor()).to_bits();
         let key = (
             g.font.0,
@@ -1024,18 +1403,33 @@ pub(crate) fn color_load(
             fraction(g.x),
             fraction(g.y),
         );
-        if !seen.insert(key) {
+        if reach.exact && !full && !seen.insert(key) {
             continue;
         }
         let k = g.size / engine.units_per_em(g.font);
-        cost += engine.color_cost(g.font, g.id, g.color, k);
+        let c = engine.color_cost(g.font, g.id, g.color, k, reach);
+        cost += c;
+        // Drawing keeps rasters for reuse up to a byte budget; past it,
+        // repeated glyphs are drawn again.
+        if reach.exact && !full {
+            if let Some(b) = engine.glyph_bounds(g.font, g.id, g.color) {
+                kept += 4.0 * ((b[2] - b[0]) * k + 3.0) as f64 * ((b[3] - b[1]) * k + 3.0) as f64;
+                full = kept > crate::color_glyph::RASTER_BYTES as f64;
+            }
+        }
         if let Some(c) = text.get(g.byte as usize..).and_then(|t| t.chars().next()) {
             if !chars.contains(&c) {
                 chars.push(c);
             }
         }
     }
-    (if shadow { 2.0 * cost } else { cost }, chars)
+    let bytes: f64 = images.values().map(|i| i.1).sum();
+    let decode: f64 = if bytes <= DECODED_BYTES as f64 {
+        images.values().map(|i| i.0).sum()
+    } else {
+        images.values().map(|i| i.0 * i.2).sum()
+    };
+    (if shadow { 2.0 * cost } else { cost } + decode, chars)
 }
 
 /// The largest `size` an animated text node reaches: its largest key plus
@@ -1230,7 +1624,7 @@ fn dynamic_overflow(
             continue;
         }
         let at = Some((node.start.0 + local.0) as f64 / TICKS_PER_SECOND as f64);
-        match fit_text(engine, runs, props, size, w_t, h_t) {
+        match fit_text(engine, runs, props, size, w_t, h_t, &engine.reach(&node.id)) {
             Fitted::Overflows(b) => {
                 let mut diag = d.overflow(props, &b, w_t, h_t, cue);
                 diag.message = format!("{} (at {} px while it animates)", diag.message, b.size);
@@ -1248,7 +1642,15 @@ fn dynamic_overflow(
                     let size_b = base(Prop::Size, props.size);
                     let w_b = width.map(|w| w.1);
                     if matches!(
-                        fit_text(engine, runs, props, size_b, w_b, h_b),
+                        fit_text(
+                            engine,
+                            runs,
+                            props,
+                            size_b,
+                            w_b,
+                            h_b,
+                            &engine.reach(&node.id)
+                        ),
                         Fitted::Fits(_) | Fitted::Shrunk(_)
                     ) {
                         let mut diag = d.overflow(props, &b, w_t, h_t, cue);
@@ -1361,6 +1763,8 @@ fn cue_time(node: &SNode, k: usize) -> Option<f64> {
 /// Diagnostics about one node.
 struct Diags<'a> {
     node: &'a SNode,
+    /// How far its glyphs can be scaled and turned, for messages.
+    reach: Arc<Reach>,
 }
 
 impl Diags<'_> {
@@ -1466,11 +1870,24 @@ impl Diags<'_> {
                         .to_string(),
                 ];
                 let mut reasons = Vec::new();
+                let mut sized = false;
                 for (these, why, hint) in color_reasons(unusable) {
+                    // A size it reaches through its transforms names them.
+                    let why = if why.ends_with(" px") {
+                        sized = true;
+                        format!("{why}{}", self.reach.after())
+                    } else {
+                        why
+                    };
                     reasons.push(format!("the color glyph for {these} {why}"));
                     next.push(format!(
                         "The font's color glyph for {these} {why}, and no later font draws it; {hint}."
                     ));
+                }
+                if sized {
+                    for hint in self.reach.hints() {
+                        next.push(format!("Or {hint}."));
+                    }
                 }
                 let mut message = format!(
                     "{} \"{}\" has characters no declared font can draw: {}",
@@ -1618,6 +2035,11 @@ fn fits(l: &TextLayout, w: Option<f32>, h: Option<f32>) -> bool {
 /// Lays out `text` at `size` in width `w` and applies the overflow mode:
 /// `shrink` finds the largest size, in steps of 0.01 px, between `min_size`
 /// (default half the size) and `size` that fits.
+///
+/// Whether a color glyph can be drawn is decided at the largest size the
+/// node reaches (`reach`: its animated size, its transforms and those of its
+/// parents), whatever `size` is, so a character keeps its font through an
+/// animation.
 pub(crate) fn fit_text(
     engine: &TextEngine,
     runs: &[RunIn<'_>],
@@ -1625,6 +2047,7 @@ pub(crate) fn fit_text(
     size: f32,
     w: Option<f32>,
     h: Option<f32>,
+    reach: &Reach,
 ) -> Fitted {
     let para = ParaStyle {
         line_height: props.line_height,
@@ -1670,7 +2093,11 @@ pub(crate) fn fit_text(
                 },
             })
             .collect();
-        let refuse = |f: FontId, g: u16, k: ColorKind, s: f32| engine.refusal(f, g, k, s);
+        // The run at the node's largest size.
+        let up = props.size * reach.grow.max(1.0) / size;
+        let refuse = |f: FontId, g: u16, k: ColorKind, s: f32| {
+            engine.refusal(f, g, k, (s * up).max(s), reach)
+        };
         let l = layout_runs_with(&engine.db, &styled, &para, w, &refuse)?;
         let mut k = Fnv::new();
         k.u128(engine.fonts_key);
