@@ -1640,9 +1640,10 @@ with or without `--allow-network`) is refused and is an error
 (`html_path_outside_project`).
 
 A file below the directory that does not exist is answered with "not
-found", as a web server would, and is **not** reported: a missing picture
-or script simply does not show or run, with no diagnostic. Look at a frame
-(`frame` or `sheet`) after adding a page.
+found", as a web server would, and the page goes on without it: a missing
+picture does not show and a missing script does not run, and the render
+still succeeds. After adding a page, look at a frame (`frame` or `sheet`)
+to see that everything it needs is in place.
 
 There is no network access by default. A request to any other host is
 refused and reported as a warning (`html_network_blocked`). Two command-line

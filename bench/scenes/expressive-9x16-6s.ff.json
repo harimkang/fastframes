@@ -189,9 +189,28 @@
               ]
             },
             {
+              "id": "comet-glow", "type": "ellipse", "dur": 4.5,
+              "box": { "w": 180, "h": 180 }, "blend": "screen",
+              "fill": {
+                "type": "radial", "center": [0.5, 0.5], "radius": 0.5,
+                "stops": [
+                  { "offset": 0, "color": "#99f6e4" },
+                  { "offset": 0.35, "color": "#2dd4bf99" },
+                  { "offset": 1, "color": "#2dd4bf00" }
+                ]
+              },
+              "motion": { "path": "M90 1240 C 240 1020 400 1300 600 1060" },
+              "animate": [
+                { "prop": "motion.progress", "from": 0, "to": 1, "at": 0.3, "dur": 1.35, "ease": "in-out-sine" }
+              ]
+            },
+            {
               "id": "comet", "type": "ellipse", "dur": 4.5,
               "box": { "w": 40, "h": 40 }, "fill": "#ffffff",
-              "effects": [{ "type": "drop_shadow", "dx": 0, "dy": 0, "blur": 30, "color": "#2dd4bfcc" }],
+              "effects": [
+                { "type": "drop_shadow", "dx": 0, "dy": 0, "blur": 24, "color": "#5eead4" },
+                { "type": "drop_shadow", "dx": 0, "dy": 0, "blur": 70, "color": "#2dd4bf" }
+              ],
               "motion": { "path": "M90 1240 C 240 1020 400 1300 600 1060" },
               "animate": [
                 { "prop": "motion.progress", "from": 0, "to": 1, "at": 0.3, "dur": 1.35, "ease": "in-out-sine" }

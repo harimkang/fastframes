@@ -13,7 +13,7 @@ fastframes itself: it needs no browser, no network and no media files.
 | The frosted card | `card` | a `stack` (column, `align: "stretch"`, padding, gap) with `backdrop` blur and saturation, `radius`, a translucent `fill` and a stroke |
 | Yellow underlined words, a bold word and ✨ | `card-body` | rich text `spans` with `underline`, their own `fill` and `font`, and a COLRv1 color emoji from a fallback font; the text wraps in the width the stack gives it |
 | 🚀 and a note side by side | `card-row` | a row `stack` inside the column stack, sized by its content |
-| A teal line drawn along a curve, with a glowing dot riding its tip | `trail`, `comet` | the same curve as a trimmed stroke and as a `motion` path animated through `motion.progress`; the dot glows with a `drop_shadow` effect |
+| A teal line drawn along a curve, with a glowing dot riding its tip | `trail`, `comet` | the same curve as a trimmed stroke and as a `motion` path animated through `motion.progress`; the dot has two `drop_shadow` effects, and a radial-gradient halo with `blend: "screen"` rides the same path |
 | The marching dashed ring | `ring` | a `dash` pattern moved by an animated `stroke.dash_offset` |
 | The twelve-dot loader | `loader` | a `repeat` of one dot, 12 copies turned 30 degrees apart, each 0.1 s behind the one before, with a looping (`"repeat": "forever"`) keyframe animation |
 | "Masks reveal anything." wipes in | `reveal` | an alpha `mask` whose rectangle (with a soft gradient edge) grows from the left |
@@ -47,8 +47,8 @@ background color to judge.
 
 A version of this document with its timing scaled to six seconds is one of the
 [benchmark scenes](../../bench/README.md#the-expressive-scene): on an Apple
-M5 (10 CPUs) with the default 5 workers it renders in 2.75 s (65 frames per
-second), most of it drawing the blurs (the blobs, the title, the glass
+M5 (10 CPUs) with the default 5 workers it renders in 2.48 s (73 frames per
+second) at a one-minute load average of about 5, most of it drawing the blurs (the blobs, the title, the glass
 card's backdrop and the glow of the moving dot).
 
 ## Files

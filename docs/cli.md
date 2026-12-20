@@ -272,14 +272,34 @@ Describes the resolved document.
 
 `canvas.fps` is a number, or `{"num", "den"}` for fractional rates. Nodes of
 groups, repeats, stacks and components are listed too, with a `parent`. `features` holds the
-node types in use plus `animation`, `transition`, `clip`, `stagger`,
-`component`, `gradient` and `shadow` when used, `svg` when an `image`
-shows an SVG file, `anim_repeat` when an animation has a `repeat`, `wiggle`
-when one has a wiggle animation (a `repeat` node shows up as the node type
-`repeat`, and a `stack` as `stack`), `spans` when a `text` node has more than one span,
-`text_decoration` when text is underlined, struck through or highlighted, and
-`color_glyphs` when some laid-out glyph is drawn from COLR or bitmap color
-data. To decide `color_glyphs`, `inspect` reads the declared fonts and lays
+node types in use (a `repeat` node shows up as `repeat`, a `stack` as
+`stack`) plus these names, each when the document uses it:
+
+| Feature | When |
+| --- | --- |
+| `animation` | a node has an animation |
+| `anim_repeat` | an animation has a `repeat` |
+| `wiggle` | a node has a wiggle animation |
+| `transition` | a clip has a transition |
+| `clip` | a node has a `clip` |
+| `effects` | a node has `effects` |
+| `blend` | a node's `blend` is not `normal` |
+| `backdrop` | a node has a `backdrop` |
+| `mask` | a node has a `mask` |
+| `motion` | a node has a `motion` path |
+| `stroke_dash` | a stroke has a `dash` |
+| `stroke_trim` | a stroke has a `trim` |
+| `gradient` | a fill is a gradient |
+| `shadow` | a node has a `shadow` |
+| `stagger` | text has a `stagger` |
+| `spans` | a `text` node has more than one span |
+| `text_decoration` | text is underlined, struck through or highlighted |
+| `bidi` | text or captions have `direction: "rtl"` or hold right-to-left characters |
+| `svg` | an `image` shows an SVG file |
+| `component` | a component instance is used |
+| `color_glyphs` | some laid-out glyph is drawn from COLR or bitmap color data |
+
+To decide `color_glyphs`, `inspect` reads the declared fonts and lays
 out the text whenever the document has `text` or `captions` nodes; if the
 fonts cannot be read or the text cannot be laid out, the feature is left out
 and nothing is reported.

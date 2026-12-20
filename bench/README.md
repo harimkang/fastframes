@@ -20,8 +20,9 @@ bench/run.sh target/release/fastframes
 
 The script needs FFmpeg. It copies the Pretendard fonts from
 `examples/short-9x16/fonts`, the expressive scene's Arabic and emoji fonts
-and logo, and the scenes into `bench/assets/` (ignored by git), generates the scene's video clip there once (`testsrc2`, 1920x1080,
-30 fps, 6 s, with a 440 Hz tone), renders every scene once to warm up and
+and logo, and the scenes into `bench/assets/` (ignored by git), generates
+the scene's video clip there once (`testsrc2`, 1920x1080, 30 fps, 6 s, with
+a 440 Hz tone), renders every scene once to warm up and
 then `RUNS` times (default 5), and prints the median and minimum wall time,
 the median peak RSS and one sampled RSS of the tool's own process.
 
@@ -68,7 +69,7 @@ run:
 
 ```sh
 bench/run.sh target/release/fastframes          # once: creates bench/assets
-npm install hyperframes                          # anywhere outside this repository
+npm install hyperframes@0.10.56                  # the version measured; outside this repository
 python3 bench/compare-hyperframes.py target/release/fastframes \
   /path/to/node_modules/.bin/hyperframes 3 --gsap /path/to/gsap.min.js
 ```
@@ -138,9 +139,15 @@ and scaling the video).
   and Chrome is a large part of the Chrome-based times. On longer videos
   the ratios will differ; a one-minute scene would be needed to say by how
   much.
-- The two Chrome-based paths do not use the same Chrome: HyperFrames brings
-  its own chrome-headless-shell 158, the html layer found the installed
-  Chrome 159.
+- The two Chrome-based paths did not use the same browser: HyperFrames
+  brings its own chrome-headless-shell 158, while the html layer found the
+  full Google Chrome 159 installed on the machine (run with
+  `--headless=new`). The two builds differ in version and in kind, so part
+  of the difference between those rows may be the browser. To compare like
+  with like, render the html layer with HyperFrames' browser, for example
+  `--chrome-path ~/.cache/hyperframes/chrome/chrome-headless-shell/mac_arm-158.0.8127.107/chrome-headless-shell-mac-arm64/chrome-headless-shell`
+  added to its command in `compare-hyperframes.py` (the path differs by
+  platform and version); that was not measured here.
 - Encoder settings are not identical. All encode with libx264 at CRF 20,
   but fastframes uses preset `fast` and HyperFrames a lighter one (its
   streams report `subme=4`, `rc_lookahead=20` against `subme=6`,
@@ -159,21 +166,24 @@ and scaling the video).
 
 `expressive-9x16-6s` measured with `bench/run.sh` (five runs after a
 warm-up, `SCENES="shapes-9x16-5s expressive-9x16-6s"`), on the same machine
-and commit, one-minute load average 4.8 at the start and 7.2 at the end:
+with the same binary (the code of commit `ac27aa8`) and the scene as
+committed (with the comet's halo), 2026-12-21; one-minute load average 4.9
+at the start and 6.3 at the end (the 15-minute average was still about 24
+from earlier builds):
 
 | scene | tool | wall median (s) | wall min (s) | fps (median) | peak RSS median, process tree (MB) | own RSS, sampled (MB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| shapes-9x16-5s | fastframes | 0.57 | 0.52 | 263 | 849 | 91 |
-| expressive-9x16-6s | fastframes | 2.75 | 2.69 | 65 | 678 | 215 |
+| shapes-9x16-5s | fastframes | 0.51 | 0.51 | 294 | 849 | 91 |
+| expressive-9x16-6s | fastframes | 2.48 | 2.39 | 73 | 678 | 211 |
 
 The scene is bound by drawing, not by the encoder: in a run with
 `--stats-json`, drawing (`render_seconds`, 5 workers in parallel) took
-2.67 s of the 2.79 s, while the encoder waited 0.96 s. The blurs (a 50 px blur over a group of large
+2.35 s of the 2.47 s, while the encoder waited 0.90 s. The blurs (a 50 px blur over a group of large
 shapes, the title's blur, the glass card's backdrop and the glow of the
 moving dot) are most of it. A first run of all four scenes, under a load
-average rising from 7 to 19, gave 5.66 s for this scene: drawing-bound
-scenes slow down with the machine's other work far more than encoder-bound
-ones.
+average rising from 7 to 19 and before the halo was added, gave 5.66 s for
+this scene: drawing-bound scenes slow down with the machine's other work
+far more than encoder-bound ones.
 
 ## Results: the render pipeline
 
