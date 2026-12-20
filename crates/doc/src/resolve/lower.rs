@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::scene::{
     Rgba, SActive, SAudio, SBackdrop, SBox, SCaptions, SClip, SCommon, SEffect, SFill, SKind,
-    SNode, SShadow, SStop, SStroke, SText, STransform, STransition, SVideo,
+    SNode, SShadow, SStop, SStroke, STransform, STransition, SVideo,
 };
 use crate::syntax::{parse_color, validate_path_data};
 use crate::time::{Fps, Ticks};
@@ -550,14 +550,10 @@ impl Lower<'_> {
                     shadow: self.opt_shadow(e, &n.shadow),
                 }
             }
-            Node::Text(n) => SKind::Text(SText {
-                text: n.text.clone(),
-                props: self.text_props(e, &n.props),
-                stagger: n.stagger.as_ref().map(|s| self.stagger(e, s, duration)),
-            }),
+            Node::Text(n) => SKind::Text(self.text_node(e, n, duration)),
             Node::Captions(n) => {
                 let props = self.text_props(e, &n.props);
-                let cues = self.cues(e, &n.cues, duration);
+                let cues = self.cues(e, &n.cues, duration, props.text_transform);
                 let active = n.active.as_ref().map(|a| SActive {
                     fill: a.fill.as_ref().map(|c| self.color(e, "/active/fill", c)),
                     scale: a

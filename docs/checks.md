@@ -94,7 +94,10 @@ Two text or captions nodes show text in the same place at the same time.
 The text color is too close to what is behind it.
 
 - Threshold: WCAG 2.x contrast ratio below 3.0 at the settled frame. For
-  captions each cue is checked, including the active-word color.
+  captions each cue is checked, including the active-word color. For text with
+  `spans` every span color is checked and the worst ratio counts; a span with
+  an opaque `highlight` is checked against the highlight color (a translucent
+  highlight skips the check).
 - The backdrop is, in order: the text's own `background` plate if it is opaque;
   otherwise the topmost opaque solid-color `rect` that fully covers the text, or
   the canvas background if nothing is in the way. Animated fills are evaluated
@@ -128,7 +131,8 @@ The text is drawn smaller than it can be read comfortably on a phone.
 - Threshold: rendered size below `32 * shorter side / 1080` px, where the
   shorter side is the smaller of the canvas width and height (32 px on 1080 x
   1920 and on 1920 x 1080, 16 px on 540 x 960). The size is the one used after any
-  `overflow: "shrink"` and after the node's and its groups' scale.
+  `overflow: "shrink"` and after the node's and its groups' scale; for text
+  with `spans` it is the smallest span.
 - How to fix: raise `size`, or shorten the text so that it fits at a larger
   size.
 

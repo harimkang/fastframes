@@ -3,6 +3,7 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::color::{self, ColorKind};
 use crate::font::{FontDb, FontId};
 use crate::linebreak;
 use crate::script;
@@ -21,6 +22,45 @@ pub enum Align {
     Left,
     Center,
     Right,
+}
+
+/// Paragraph direction for bidirectional text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Direction {
+    /// From the first strong character (UAX #9 P2-P3), left-to-right if none.
+    Auto,
+    Ltr,
+    Rtl,
+}
+
+/// The style of one run of text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunStyle {
+    /// Primary font first, then fallbacks. Each grapheme cluster uses the first font that
+    /// has drawable glyphs for all of its characters.
+    pub fonts: Vec<FontId>,
+    /// Font size in pixels.
+    pub size: f32,
+    /// Extra space in pixels added after each cluster of this run except the last one
+    /// on a line.
+    pub letter_spacing: f32,
+}
+
+/// A run of text in one style.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run<'a> {
+    pub text: &'a str,
+    pub style: RunStyle,
+}
+
+/// The style of the paragraph(s) made of all runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParaStyle {
+    /// Line box height as a multiple of each run's size.
+    pub line_height: f32,
+    pub align: Align,
+    pub break_mode: BreakMode,
+    pub direction: Direction,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +96,12 @@ pub struct Glyph {
     /// Index of the whitespace-separated word. Whitespace carries the index of the word it
     /// follows (0 before the first word).
     pub word_index: u32,
+    /// Index of the run the glyph's cluster belongs to.
+    pub run: u32,
+    /// Font size of the run in pixels.
+    pub size: f32,
+    /// How the glyph is drawn, with bitmaps chosen for `size` pixels per em.
+    pub color: ColorKind,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +113,8 @@ pub struct Line {
     /// Width excluding trailing whitespace.
     pub width: f32,
     pub height: f32,
+    /// Largest font ascender (hhea, in pixels) of the runs on the line.
+    pub ascent: f32,
     /// Source bytes of the line, including trailing whitespace but not the newline.
     pub byte_range: Range<u32>,
     /// Indices into `TextLayout::glyphs`.
@@ -77,7 +125,7 @@ pub struct Line {
 pub struct TextLayout {
     /// Width of the widest line.
     pub width: f32,
-    /// `lines * size * line_height`.
+    /// Sum of the line heights (`lines * size * line_height` for a single run).
     pub height: f32,
     pub lines: Vec<Line>,
     pub glyphs: Vec<Glyph>,
@@ -146,6 +194,10 @@ struct Cluster {
     whitespace: bool,
     char_index: u32,
     word_index: u32,
+    /// Index of the run the cluster belongs to.
+    run: usize,
+    /// Letter spacing of the cluster's run.
+    spacing: f32,
     /// Glyphs of this cluster inside `Para::glyphs`.
     glyphs: Range<usize>,
     /// Natural advance in pixels.
@@ -156,6 +208,24 @@ struct Para {
     offset: usize,
     clusters: Vec<Cluster>,
     glyphs: Vec<Shaped>,
+    /// The letter spacing every cluster shares, if they all share one.
+    uniform: Option<f32>,
+    /// `prefix[i]`: the letter spacing of clusters `0..i` summed (when not uniform).
+    prefix: Vec<f64>,
+}
+
+impl Para {
+    /// The letter spacing after the clusters `from..end - 1`: the spacing that sits
+    /// between the clusters of `from..end`.
+    fn spacing(&self, from: usize, end: usize) -> f32 {
+        if end <= from + 1 {
+            return 0.0;
+        }
+        match self.uniform {
+            Some(ls) => ls * (end - from - 1) as f32,
+            None => (self.prefix[end - 1] - self.prefix[from]) as f32,
+        }
+    }
 }
 
 /// A line before alignment: cluster range within a paragraph.
@@ -171,43 +241,139 @@ fn ignorable(c: char) -> bool {
         || c.is_control()
 }
 
-/// Lays out `text`.
-///
-/// Vertical model: every line box is `size * line_height` tall. The primary font's
-/// ascent+descent box (hhea, scaled to `size`) is centered vertically in the line box and the
-/// baseline sits at its ascent, so extra leading is split evenly above and below.
-///
-/// Horizontal model: advances are integer font units converted once per glyph
-/// (`units * size / units_per_em`) and summed in text order. Lines are aligned inside
-/// `max_width`, or inside the widest line when `max_width` is `None`.
+/// Default-ignorable code points (Unicode `Default_Ignorable_Code_Point`): they draw
+/// nothing, so a font may map them to an empty glyph.
+fn default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// Lays out `text` in one style. The same as [`layout_runs`] with a single run.
 pub fn layout(
     db: &FontDb,
     text: &str,
     style: &TextStyle,
     max_width: Option<f32>,
 ) -> Result<TextLayout, TextError> {
-    let invalid = |m: &str| Err(TextError::InvalidStyle(m.to_string()));
-    let Some(&primary) = style.fonts.first() else {
-        return invalid("no fonts supplied");
+    let run = Run {
+        text,
+        style: RunStyle {
+            fonts: style.fonts.clone(),
+            size: style.size,
+            letter_spacing: style.letter_spacing,
+        },
     };
-    if style.fonts.iter().any(|f| !db.contains(*f)) {
-        return invalid("font id is not registered in this database");
+    let para = ParaStyle {
+        line_height: style.line_height,
+        align: style.align,
+        break_mode: style.break_mode,
+        direction: Direction::Auto,
+    };
+    layout_runs(db, std::slice::from_ref(&run), &para, max_width)
+}
+
+/// Vertical metrics of one run, in pixels.
+struct RunMetrics {
+    line_h: f32,
+    /// Baseline below the top of the run's own line box.
+    baseline: f32,
+    ascent: f32,
+}
+
+fn run_metrics(db: &FontDb, run: &Run<'_>, line_height: f32) -> RunMetrics {
+    let size = run.style.size;
+    let line_h = size * line_height;
+    let m = db.metrics(run.style.fonts[0]);
+    let asc = scale_units(m.ascender as i32, size, m.units_per_em);
+    let desc = scale_units(-(m.descender as i32), size, m.units_per_em);
+    RunMetrics {
+        line_h,
+        baseline: (line_h - (asc + desc)) / 2.0 + asc,
+        ascent: asc,
     }
-    if !style.size.is_finite() || style.size < 0.0 {
-        return invalid("size must be finite and non-negative");
+}
+
+/// Lays out styled runs as one text: the runs are concatenated, broken into
+/// paragraphs at line feeds and into lines at break opportunities.
+///
+/// Vertical model: each run's line box is `size * line_height` tall, with its primary
+/// font's ascent+descent box (hhea, scaled to the run's size) centered in it. A line is
+/// as tall as the tallest line box of the runs on it, and its baseline is the lowest of
+/// their baselines, so runs of different sizes share one baseline.
+///
+/// Horizontal model: advances are integer font units converted once per glyph
+/// (`units * size / units_per_em`, with the glyph's run size) and summed in text order.
+/// Lines are aligned inside `max_width`, or inside the widest line when `max_width` is
+/// `None`.
+///
+/// `para.direction` is accepted for bidirectional text; lines are laid out left to
+/// right.
+pub fn layout_runs(
+    db: &FontDb,
+    runs: &[Run<'_>],
+    para: &ParaStyle,
+    max_width: Option<f32>,
+) -> Result<TextLayout, TextError> {
+    let invalid = |m: &str| Err(TextError::InvalidStyle(m.to_string()));
+    for run in runs {
+        let style = &run.style;
+        if style.fonts.is_empty() {
+            return invalid("no fonts supplied");
+        }
+        if style.fonts.iter().any(|f| !db.contains(*f)) {
+            return invalid("font id is not registered in this database");
+        }
+        if !style.size.is_finite() || style.size < 0.0 {
+            return invalid("size must be finite and non-negative");
+        }
+        if !style.letter_spacing.is_finite() {
+            return invalid("letter_spacing must be finite");
+        }
     }
-    if !style.line_height.is_finite() || style.line_height < 0.0 {
+    if !para.line_height.is_finite() || para.line_height < 0.0 {
         return invalid("line_height must be finite and non-negative");
-    }
-    if !style.letter_spacing.is_finite() {
-        return invalid("letter_spacing must be finite");
     }
     if let Some(w) = max_width {
         if !w.is_finite() || w < 0.0 {
             return invalid("max_width must be finite and non-negative");
         }
     }
-    if let Some((script, chars)) = script::find_unsupported(text) {
+    // The text of all runs and where each run starts in it.
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(runs.len());
+    for run in runs {
+        starts.push(text.len());
+        text.push_str(run.text);
+    }
+    if runs.is_empty() {
+        return Ok(TextLayout {
+            width: 0.0,
+            height: 0.0,
+            lines: Vec::new(),
+            glyphs: Vec::new(),
+            words: 0,
+            chars: 0,
+        });
+    }
+    if let Some((script, chars)) = script::find_unsupported(&text) {
         return Err(TextError::UnsupportedScript { script, chars });
     }
     // Line feed, carriage return and tab are the only control characters
@@ -233,22 +399,36 @@ pub fn layout(
         });
     }
     let text = normalized.as_str();
+    // The run holding byte `b`: the last run starting at or before it, so empty runs
+    // are skipped.
+    let run_at = |b: usize| starts.partition_point(|s| *s <= b).saturating_sub(1);
+    let run_end = |r: usize| starts.get(r + 1).copied().unwrap_or(text.len());
 
     // Parse each used face once per call.
     let mut ttf_faces: Vec<Option<rustybuzz::ttf_parser::Face>> =
         (0..db.len()).map(|_| None).collect();
     let mut buzz_faces: Vec<Option<rustybuzz::Face>> = (0..db.len()).map(|_| None).collect();
-    for f in &style.fonts {
+    for f in runs.iter().flat_map(|r| r.style.fonts.iter()) {
         let i = f.0 as usize;
         if ttf_faces[i].is_none() {
             ttf_faces[i] = db.ttf_face(*f);
             buzz_faces[i] = db.buzz_face(*f);
         }
     }
-    let has_char = |f: FontId, c: char| {
-        ttf_faces[f.0 as usize]
-            .as_ref()
-            .is_some_and(|face| face.glyph_index(c).is_some())
+    // A font covers a character when its cmap maps it to a glyph that draws
+    // something (outline, COLR or bitmap); whitespace and default-ignorable
+    // characters only need the mapping.
+    let mut covers: std::collections::BTreeMap<(u32, char), bool> = Default::default();
+    let mut has_char = |f: FontId, c: char| -> bool {
+        *covers.entry((f.0, c)).or_insert_with(|| {
+            let Some(face) = ttf_faces[f.0 as usize].as_ref() else {
+                return false;
+            };
+            match face.glyph_index(c) {
+                Some(g) => c.is_whitespace() || default_ignorable(c) || color::drawable(face, g.0),
+                None => false,
+            }
+        })
     };
 
     let mut paras: Vec<Para> = Vec::new();
@@ -257,66 +437,101 @@ pub fn layout(
     let mut offset = 0usize;
     for raw in text.split('\n') {
         let para_text = raw.strip_suffix('\r').unwrap_or(raw);
+        let para_end = offset + para_text.len();
         let mut in_word = false;
         let mut clusters = Vec::new();
-        let mut picks: Vec<(usize, FontId)> = Vec::new();
-        for (start, g) in para_text.grapheme_indices(true) {
-            let required: Vec<char> = g.chars().filter(|c| !ignorable(*c)).collect();
-            let font = style
-                .fonts
-                .iter()
-                .copied()
-                .find(|f| required.iter().all(|c| has_char(*f, *c)));
-            let Some(font) = font else {
-                let mut any = false;
-                for c in &required {
-                    if !style.fonts.iter().any(|f| has_char(*f, *c)) {
-                        any = true;
-                        if !missing.contains(c) {
-                            missing.push(*c);
-                        }
-                    }
-                }
-                if !any {
+        let mut picks: Vec<(usize, FontId, usize)> = Vec::new();
+        // Grapheme clusters never cross a run boundary.
+        let mut r = run_at(offset);
+        let mut pos = offset;
+        while pos < para_end {
+            while run_end(r) <= pos {
+                r += 1;
+            }
+            let piece_end = run_end(r).min(para_end);
+            let fonts = &runs[r].style.fonts;
+            for (i, g) in text[pos..piece_end].grapheme_indices(true) {
+                let start = pos - offset + i;
+                let required: Vec<char> = g.chars().filter(|c| !ignorable(*c)).collect();
+                let font = fonts
+                    .iter()
+                    .copied()
+                    .find(|f| required.iter().all(|c| has_char(*f, *c)));
+                let Some(font) = font else {
+                    let mut any = false;
                     for c in &required {
-                        if !missing.contains(c) {
-                            missing.push(*c);
+                        if !fonts.iter().any(|f| has_char(*f, *c)) {
+                            any = true;
+                            if !missing.contains(c) {
+                                missing.push(*c);
+                            }
                         }
                     }
+                    if !any {
+                        for c in &required {
+                            if !missing.contains(c) {
+                                missing.push(*c);
+                            }
+                        }
+                    }
+                    continue;
+                };
+                let whitespace = g.chars().all(char::is_whitespace);
+                if whitespace {
+                    in_word = false;
+                } else if !in_word {
+                    in_word = true;
+                    words += 1;
                 }
-                continue;
-            };
-            let whitespace = g.chars().all(char::is_whitespace);
-            if whitespace {
-                in_word = false;
-            } else if !in_word {
-                in_word = true;
-                words += 1;
+                let char_index = chars_n;
+                if !whitespace {
+                    chars_n += 1;
+                }
+                picks.push((start, font, r));
+                clusters.push(Cluster {
+                    start,
+                    end: start + g.len(),
+                    whitespace,
+                    char_index,
+                    word_index: words.saturating_sub(1),
+                    run: r,
+                    spacing: runs[r].style.letter_spacing,
+                    glyphs: 0..0,
+                    advance: 0.0,
+                });
             }
-            let char_index = chars_n;
-            if !whitespace {
-                chars_n += 1;
-            }
-            picks.push((start, font));
-            clusters.push(Cluster {
-                start,
-                end: start + g.len(),
-                whitespace,
-                char_index,
-                word_index: words.saturating_sub(1),
-                glyphs: 0..0,
-                advance: 0.0,
-            });
+            pos = piece_end;
         }
         let glyphs = if missing.is_empty() {
-            shape::shape(&buzz_faces, para_text, &picks, style.letter_spacing == 0.0)
+            shape::shape(&buzz_faces, para_text, &picks, |r| {
+                runs[r].style.letter_spacing == 0.0
+            })
         } else {
             Vec::new()
+        };
+        let first = clusters.first().map_or(0.0, |c: &Cluster| c.spacing);
+        let uniform = clusters
+            .iter()
+            .all(|c| c.spacing.to_bits() == first.to_bits())
+            .then_some(first);
+        let prefix = if uniform.is_some() {
+            Vec::new()
+        } else {
+            let mut acc = 0.0f64;
+            let mut v = Vec::with_capacity(clusters.len() + 1);
+            v.push(0.0);
+            for c in &clusters {
+                acc += c.spacing as f64;
+                v.push(acc);
+            }
+            v
         };
         paras.push(Para {
             offset,
             clusters,
             glyphs,
+            uniform,
+            prefix,
         });
         offset += raw.len() + 1;
     }
@@ -329,8 +544,9 @@ pub fn layout(
         let mut i = 0;
         for (ci, c) in p.clusters.iter_mut().enumerate() {
             let from = i;
+            let size = runs[c.run].style.size;
             while i < p.glyphs.len() && p.glyphs[i].grapheme == ci {
-                c.advance += scale(p.glyphs[i].advance, style.size, db, p.glyphs[i].font);
+                c.advance += scale(p.glyphs[i].advance, size, db, p.glyphs[i].font);
                 i += 1;
             }
             c.glyphs = from..i;
@@ -341,56 +557,102 @@ pub fn layout(
     let mut raw_lines: Vec<RawLine> = Vec::new();
     if !text.is_empty() {
         for (pi, p) in paras.iter().enumerate() {
-            break_paragraph(text, pi, p, style, max_width, &mut raw_lines);
+            break_paragraph(text, pi, p, para.break_mode, max_width, &mut raw_lines);
         }
     }
 
+    // Line boxes: the tallest run line box and the lowest run baseline per line.
+    let metrics: Vec<RunMetrics> = runs
+        .iter()
+        .map(|r| run_metrics(db, r, para.line_height))
+        .collect();
+    let mut boxes: Vec<(f32, f32, f32)> = Vec::with_capacity(raw_lines.len());
+    let mut seen: Vec<usize> = Vec::new();
+    for rl in &raw_lines {
+        let p = &paras[rl.para];
+        seen.clear();
+        for c in &p.clusters[rl.from..rl.to] {
+            if !seen.contains(&c.run) {
+                seen.push(c.run);
+            }
+        }
+        if seen.is_empty() {
+            seen.push(run_at(p.offset));
+        }
+        let (mut h, mut bl, mut asc) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &r in &seen {
+            let m = &metrics[r];
+            h = h.max(m.line_h);
+            bl = bl.max(m.baseline);
+            asc = asc.max(m.ascent);
+        }
+        boxes.push((h, bl, asc));
+    }
+    // With equal line heights (always for one run) the tops are multiples of it.
+    let uniform_h = boxes
+        .first()
+        .filter(|f| boxes.iter().all(|b| b.0.to_bits() == f.0.to_bits()))
+        .map(|f| f.0);
+    let height = match uniform_h {
+        Some(h) => raw_lines.len() as f32 * h,
+        None => boxes.iter().map(|b| b.0).sum(),
+    };
+
     let max_line = raw_lines.iter().fold(0.0f32, |m, l| m.max(l.width));
     let box_w = max_width.unwrap_or(max_line);
-    let line_h = style.size * style.line_height;
-    let m = db.metrics(primary);
-    let asc = scale_units(m.ascender as i32, style.size, m.units_per_em);
-    let desc = scale_units(-(m.descender as i32), style.size, m.units_per_em);
-    let baseline_in_line = (line_h - (asc + desc)) / 2.0 + asc;
-
     let mut out = TextLayout {
         width: max_line,
-        height: raw_lines.len() as f32 * line_h,
+        height,
         lines: Vec::with_capacity(raw_lines.len()),
         glyphs: Vec::new(),
         words,
         chars: chars_n,
     };
+    let mut next_top = 0.0f32;
     for (li, rl) in raw_lines.iter().enumerate() {
         let p = &paras[rl.para];
-        let x = match style.align {
+        let (line_h, baseline_in_line, ascent) = boxes[li];
+        let x = match para.align {
             Align::Left => 0.0,
             Align::Center => (box_w - rl.width) / 2.0,
             Align::Right => box_w - rl.width,
         };
-        let top = li as f32 * line_h;
+        let top = match uniform_h {
+            Some(h) => li as f32 * h,
+            None => next_top,
+        };
+        next_top = top + line_h;
         let baseline = top + baseline_in_line;
         let first_glyph = out.glyphs.len() as u32;
         let content_end = trimmed_end(p, rl.from, rl.to);
         let mut pen = 0.0f32;
         for ci in rl.from..rl.to {
             let c = &p.clusters[ci];
+            let size = runs[c.run].style.size;
             for g in &p.glyphs[c.glyphs.clone()] {
-                let adv = scale(g.advance, style.size, db, g.font);
+                let adv = scale(g.advance, size, db, g.font);
+                let color = ttf_faces[g.font.0 as usize]
+                    .as_ref()
+                    .map_or(ColorKind::Outline, |face| {
+                        color::kind_of(face, g.id, color::ppem_of(size))
+                    });
                 out.glyphs.push(Glyph {
                     font: g.font,
                     id: g.id,
-                    x: x + pen + scale(g.x_offset, style.size, db, g.font),
-                    y: baseline - scale(g.y_offset, style.size, db, g.font),
+                    x: x + pen + scale(g.x_offset, size, db, g.font),
+                    y: baseline - scale(g.y_offset, size, db, g.font),
                     advance: adv,
                     byte: (p.offset + c.start) as u32,
                     char_index: c.char_index,
                     word_index: c.word_index,
+                    run: c.run as u32,
+                    size,
+                    color,
                 });
                 pen += adv;
             }
             if ci + 1 < content_end {
-                pen += style.letter_spacing;
+                pen += c.spacing;
             }
         }
         let (bs, be) = if rl.from < rl.to {
@@ -407,6 +669,7 @@ pub fn layout(
             baseline,
             width: rl.width,
             height: line_h,
+            ascent,
             byte_range: bs as u32..be as u32,
             glyphs: first_glyph..out.glyphs.len() as u32,
         });
@@ -431,7 +694,7 @@ fn trimmed_end(p: &Para, from: usize, to: usize) -> usize {
     e
 }
 
-fn line_width(p: &Para, from: usize, to: usize, letter_spacing: f32) -> f32 {
+fn line_width(p: &Para, from: usize, to: usize) -> f32 {
     let e = trimmed_end(p, from, to);
     if e == from {
         return 0.0;
@@ -440,26 +703,25 @@ fn line_width(p: &Para, from: usize, to: usize, letter_spacing: f32) -> f32 {
     for c in &p.clusters[from..e] {
         w += c.advance;
     }
-    w + letter_spacing * (e - from - 1) as f32
+    w + p.spacing(from, e)
 }
 
 fn break_paragraph(
     text: &str,
     pi: usize,
     p: &Para,
-    style: &TextStyle,
+    break_mode: BreakMode,
     max_width: Option<f32>,
     out: &mut Vec<RawLine>,
 ) {
     let first_line = out.len();
     let n = p.clusters.len();
-    let ls = style.letter_spacing;
     let push = |out: &mut Vec<RawLine>, from: usize, to: usize| {
         out.push(RawLine {
             para: pi,
             from,
             to,
-            width: line_width(p, from, to, ls),
+            width: line_width(p, from, to),
         });
     };
     let Some(max) = max_width else {
@@ -473,7 +735,7 @@ fn break_paragraph(
 
     // Candidate cluster boundaries, ascending, ending with `n`.
     let para_text = &text[p.offset..p.offset + p.clusters[n - 1].end];
-    let mut cands: Vec<usize> = linebreak::opportunities(para_text, style.break_mode)
+    let mut cands: Vec<usize> = linebreak::opportunities(para_text, break_mode)
         .into_iter()
         .filter_map(|b| {
             let idx = p.clusters.partition_point(|c| c.start < b);
@@ -492,7 +754,7 @@ fn break_paragraph(
     for &c in &cands {
         loop {
             run.extend(p, c);
-            if run.width(ls) <= max {
+            if run.width(p) <= max {
                 last_ok = c;
                 break;
             }
@@ -512,14 +774,14 @@ fn break_paragraph(
                 while k < c {
                     let mut t = r.clone();
                     t.extend(p, k + 1);
-                    if t.width(ls) <= max {
+                    if t.width(p) <= max {
                         r = t;
                         k += 1;
                     } else {
                         break;
                     }
                 }
-                if k == c && r.width(ls) <= max {
+                if k == c && r.width(p) <= max {
                     line_start = g;
                     run = r;
                     last_ok = c;
@@ -580,11 +842,11 @@ impl Running {
         }
     }
 
-    /// Same value as `line_width(p, start, pos, ..)`.
-    fn width(&self, letter_spacing: f32) -> f32 {
+    /// Same value as `line_width(p, start, pos)`.
+    fn width(&self, p: &Para) -> f32 {
         if self.trim_end == self.start {
             return 0.0;
         }
-        self.sum_trim + letter_spacing * (self.trim_end - self.start - 1) as f32
+        self.sum_trim + p.spacing(self.start, self.trim_end)
     }
 }

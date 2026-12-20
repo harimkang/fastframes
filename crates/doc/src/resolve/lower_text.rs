@@ -2,9 +2,10 @@
 
 use crate::diag::Severity;
 use crate::model::{
-    Align, Background, BackgroundMode, BreakMode, Cues, Overflow, Stagger, TextProps, VAlign,
+    Align, Background, BackgroundMode, BreakMode, Cues, FontSpec, Overflow, Span, SpanSize,
+    Stagger, TextDirection, TextNode, TextProps, TextTransform, VAlign,
 };
-use crate::scene::{SBackground, SCue, SStagger, STextProps, SWord};
+use crate::scene::{SBackground, SCue, SSpan, SStagger, SText, STextProps, SWord};
 use crate::time::Ticks;
 
 use super::anim::{Lowering, Target};
@@ -13,42 +14,48 @@ use super::lower::Lower;
 
 impl Lower<'_> {
     pub(super) fn text_props(&mut self, e: &Entry, p: &TextProps) -> STextProps {
-        let declared = || {
-            if self.fonts.is_empty() {
-                "none declared".to_string()
-            } else {
-                self.fonts.keys().cloned().collect::<Vec<_>>().join(", ")
-            }
+        let (font, mut fallback, list) = match &p.font {
+            FontSpec::One(name) => (name.clone(), Vec::new(), false),
+            FontSpec::List(names) => match names.split_first() {
+                Some((first, rest)) => (first.clone(), rest.to_vec(), true),
+                None => {
+                    self.err(
+                        e,
+                        "invalid_value",
+                        "/font",
+                        format!("`font` of \"{}\" is an empty list", e.id),
+                        "Name at least one font declared in `assets.fonts`.",
+                    );
+                    (String::new(), Vec::new(), true)
+                }
+            },
         };
-        if !self.fonts.contains_key(&p.font) {
-            let msg = format!(
-                "font \"{}\" is not declared in assets.fonts ({})",
-                p.font,
-                declared()
-            );
+        if list && p.fallback.is_some() {
             self.err(
                 e,
-                "unknown_font",
-                "/font",
-                msg,
-                "Declare the font in `assets.fonts` or use a declared name.",
+                "font_fallback_conflict",
+                "/fallback",
+                format!(
+                    "\"{}\" gives fallbacks twice: `font` is a list and `fallback` is set",
+                    e.id
+                ),
+                "Move the `fallback` fonts to the end of the `font` list and remove `fallback`.",
             );
         }
-        let fallback = p.fallback.clone().unwrap_or_default();
+        if !list {
+            fallback = p.fallback.clone().unwrap_or_default();
+        }
+        if !font.is_empty() {
+            let field = if list { "/font/0" } else { "/font" };
+            self.check_font(e, field, &font, "font");
+        }
         for (k, name) in fallback.iter().enumerate() {
-            if !self.fonts.contains_key(name) {
-                let msg = format!(
-                    "fallback font \"{name}\" is not declared in assets.fonts ({})",
-                    declared()
-                );
-                self.err(
-                    e,
-                    "unknown_font",
-                    &format!("/fallback/{k}"),
-                    msg,
-                    "Declare the font in `assets.fonts` or remove it.",
-                );
-            }
+            let (field, what) = if list {
+                (format!("/font/{}", k + 1), "font")
+            } else {
+                (format!("/fallback/{k}"), "fallback font")
+            };
+            self.check_font(e, &field, name, what);
         }
         let size = self.positive(e, "/size", p.size, "size");
         let min_size = p.min_size.map(|m| {
@@ -68,7 +75,7 @@ impl Lower<'_> {
             m
         });
         STextProps {
-            font: p.font.clone(),
+            font,
             fallback,
             size,
             fill: match &p.fill {
@@ -87,6 +94,164 @@ impl Lower<'_> {
             stroke: self.opt_stroke(e, &p.stroke),
             shadow: self.opt_shadow(e, &p.shadow),
             background: p.background.as_ref().map(|b| self.background(e, b)),
+            underline: p.underline.unwrap_or(false),
+            strike: p.strike.unwrap_or(false),
+            highlight: p.highlight.as_ref().map(|c| self.color(e, "/highlight", c)),
+            text_transform: p.text_transform.unwrap_or(TextTransform::None),
+            direction: p.direction.unwrap_or(TextDirection::Auto),
+        }
+    }
+
+    /// Reports `name` at `field` when it is not a declared font.
+    fn check_font(&mut self, e: &Entry, field: &str, name: &str, what: &str) {
+        if self.fonts.contains_key(name) {
+            return;
+        }
+        let declared = if self.fonts.is_empty() {
+            "none declared".to_string()
+        } else {
+            self.fonts.keys().cloned().collect::<Vec<_>>().join(", ")
+        };
+        let next = if what == "font" {
+            "Declare the font in `assets.fonts` or use a declared name."
+        } else {
+            "Declare the font in `assets.fonts` or remove it."
+        };
+        self.err(
+            e,
+            "unknown_font",
+            field,
+            format!("{what} \"{name}\" is not declared in assets.fonts ({declared})"),
+            next,
+        );
+    }
+
+    /// Lowers a `text` node: its spans (one for `text`) resolved against the node,
+    /// with the text transform applied.
+    pub(super) fn text_node(&mut self, e: &Entry, n: &TextNode, duration: Option<Ticks>) -> SText {
+        let props = self.text_props(e, &n.props);
+        let mut spans = Vec::new();
+        match (&n.text, &n.spans) {
+            (Some(_), Some(_)) => self.err(
+                e,
+                "text_and_spans",
+                "/spans",
+                format!("text \"{}\" has both `text` and `spans`", e.id),
+                "Keep one of them: `text` for plain text, `spans` for styled pieces.",
+            ),
+            (None, None) => self.err(
+                e,
+                "missing_field",
+                "",
+                "missing required field \"text\" (or \"spans\")".to_string(),
+                "Add \"text\", or \"spans\" for styled pieces of text.",
+            ),
+            _ => {}
+        }
+        let mut prev: Option<char> = None;
+        if let Some(text) = &n.text {
+            let text = transform_text(text, props.text_transform, &mut prev);
+            spans.push(SSpan {
+                text,
+                fill: props.fill,
+                inherits_fill: true,
+                fonts: std::iter::once(props.font.clone())
+                    .chain(props.fallback.iter().cloned())
+                    .collect(),
+                size: props.size,
+                underline: props.underline,
+                strike: props.strike,
+                highlight: props.highlight,
+                letter_spacing: props.letter_spacing,
+            });
+        } else {
+            for (k, span) in n.spans.iter().flatten().enumerate() {
+                let s = self.span(e, k, span, &props, &mut prev);
+                spans.push(s);
+            }
+        }
+        SText {
+            text: spans.iter().map(|s| s.text.as_str()).collect(),
+            spans,
+            props,
+            stagger: n.stagger.as_ref().map(|s| self.stagger(e, s, duration)),
+        }
+    }
+
+    fn span(
+        &mut self,
+        e: &Entry,
+        k: usize,
+        span: &Span,
+        props: &STextProps,
+        prev: &mut Option<char>,
+    ) -> SSpan {
+        let at = format!("/spans/{k}");
+        let fonts = match &span.font {
+            None => std::iter::once(props.font.clone())
+                .chain(props.fallback.iter().cloned())
+                .collect(),
+            // A single name keeps the node's fallbacks.
+            Some(FontSpec::One(name)) => {
+                self.check_font(e, &format!("{at}/font"), name, "font");
+                std::iter::once(name.clone())
+                    .chain(props.fallback.iter().cloned())
+                    .collect()
+            }
+            Some(FontSpec::List(names)) => {
+                if names.is_empty() {
+                    self.err(
+                        e,
+                        "invalid_value",
+                        &format!("{at}/font"),
+                        format!("`font` of span {k} of \"{}\" is an empty list", e.id),
+                        "Name at least one font declared in `assets.fonts`, or remove `font` to use the node's.",
+                    );
+                }
+                for (j, name) in names.iter().enumerate() {
+                    self.check_font(e, &format!("{at}/font/{j}"), name, "font");
+                }
+                names.clone()
+            }
+        };
+        let size = match &span.size {
+            None => props.size,
+            Some(SpanSize::Px(v)) => self.positive(e, &format!("{at}/size"), *v, "span size"),
+            Some(SpanSize::Scale(s)) => match parse_scale(s) {
+                Some(k) if k > 0.0 => (k * f64::from(props.size)) as f32,
+                _ => {
+                    self.err(
+                        e,
+                        "invalid_value",
+                        &format!("{at}/size"),
+                        format!(
+                            "`size` of span {k} of \"{}\" must be pixels or a positive multiple of the node size like \"1.5x\", got \"{s}\"",
+                            e.id
+                        ),
+                        "Write a number of pixels, or a multiplier such as \"0.5x\" or \"2x\".",
+                    );
+                    props.size
+                }
+            },
+        };
+        SSpan {
+            text: transform_text(&span.text, props.text_transform, prev),
+            fill: match &span.fill {
+                Some(c) => self.color(e, &format!("{at}/fill"), c),
+                None => props.fill,
+            },
+            inherits_fill: span.fill.is_none(),
+            fonts,
+            size,
+            underline: span.underline.unwrap_or(props.underline),
+            strike: span.strike.unwrap_or(props.strike),
+            highlight: match &span.highlight {
+                Some(c) => Some(self.color(e, &format!("{at}/highlight"), c)),
+                None => props.highlight,
+            },
+            letter_spacing: span
+                .letter_spacing
+                .map_or(props.letter_spacing, |v| v as f32),
         }
     }
 
@@ -137,7 +302,13 @@ impl Lower<'_> {
         }
     }
 
-    pub(super) fn cues(&mut self, e: &Entry, source: &Cues, duration: Option<Ticks>) -> Vec<SCue> {
+    pub(super) fn cues(
+        &mut self,
+        e: &Entry,
+        source: &Cues,
+        duration: Option<Ticks>,
+        tt: TextTransform,
+    ) -> Vec<SCue> {
         let from_file = matches!(source, Cues::File(_));
         let eps = 1e-9;
         let mut out = Vec::with_capacity(e.cues.len());
@@ -252,8 +423,13 @@ impl Lower<'_> {
                 d.severity = Severity::Warning;
                 self.diags.push(d);
             }
+            // Word by word, so the words still match the cue's words by index.
+            let text = transform_words(&c.text, tt);
+            for w in &mut words {
+                w.text = transform_text(&w.text, tt, &mut None);
+            }
             out.push(SCue {
-                text: c.text.clone(),
+                text,
                 start: super::ticks(c.start),
                 end: super::ticks(c.end),
                 words,
@@ -261,4 +437,63 @@ impl Lower<'_> {
         }
         out
     }
+}
+
+/// `"1.5x"` -> 1.5: digits, an optional fraction, then `x`.
+fn parse_scale(s: &str) -> Option<f64> {
+    let num = s.strip_suffix('x')?;
+    let (int, frac) = match num.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (num, None),
+    };
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if !digits(int) || !frac.is_none_or(digits) {
+        return None;
+    }
+    num.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Applies `t` to `s`. `prev` is the character before `s` (`None` at the start of
+/// the text) and is updated to the last character of `s`.
+pub(crate) fn transform_text(s: &str, t: TextTransform, prev: &mut Option<char>) -> String {
+    let out = match t {
+        TextTransform::None => s.to_string(),
+        TextTransform::Uppercase => s.to_uppercase(),
+        TextTransform::Lowercase => s.to_lowercase(),
+        TextTransform::Capitalize => {
+            let mut out = String::with_capacity(s.len());
+            let mut p = *prev;
+            for c in s.chars() {
+                if p.is_none_or(char::is_whitespace) {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.push(c);
+                }
+                p = Some(c);
+            }
+            out
+        }
+    };
+    if let Some(c) = s.chars().next_back() {
+        *prev = Some(c);
+    }
+    out
+}
+
+/// Applies `t` to every whitespace-separated word of `s` on its own, keeping the
+/// whitespace as it is.
+fn transform_words(s: &str, t: TextTransform) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut word = String::new();
+    for c in s.chars() {
+        if c.is_whitespace() {
+            out.push_str(&transform_text(&word, t, &mut None));
+            word.clear();
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    out.push_str(&transform_text(&word, t, &mut None));
+    out
 }

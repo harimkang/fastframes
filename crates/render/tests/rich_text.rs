@@ -1,0 +1,661 @@
+//! Rich text: spans, font lists, decorations, highlights, text transform and color
+//! emoji.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use common::{
+    assert_golden, assert_px_near, px, render_text, scene, test_fonts, text_doc, text_renderer,
+    MemLoader, NoMedia,
+};
+use fastframes_doc::{build_scene, BindInputs, Report, SKind, Scene};
+use fastframes_render::{lint, FrameCache, Image, LintOptions, Renderer};
+use fastframes_text::{
+    layout_runs, Align, BreakMode, Direction, FontDb, ParaStyle, Run, RunStyle, TextLayout,
+};
+use serde_json::Value;
+
+// --- helpers -------------------------------------------------------------------
+
+/// The generated color font `FFTestEmoji-<name>.ttf`, or `None` with a printed note.
+fn emoji_font(name: &str) -> Option<Arc<Vec<u8>>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../text/tests/fonts")
+        .join(format!("FFTestEmoji-{name}.ttf"));
+    match std::fs::read(&path) {
+        Ok(b) => Some(Arc::new(b)),
+        Err(_) => {
+            println!(
+                "skipping {}: {} not available (run crates/text/tests/fonts/make_color_fonts.py)",
+                std::thread::current().name().unwrap_or("test"),
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// A 270x480, 30 fps, black document declaring the test fonts plus `emoji`, with
+/// each clip on its own track.
+fn emoji_doc(clips: &[&str]) -> String {
+    let tracks: Vec<String> = clips
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!(r#"{{"id": "t{i}", "clips": [{c}]}}"#))
+        .collect();
+    format!(
+        r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": 270, "height": 480, "fps": 30, "background": "#000000"}},
+            "assets": {{"fonts": {{"bold": {{"src": "fonts/Pretendard-Bold.otf"}},
+                                   "regular": {{"src": "fonts/Pretendard-Regular.otf"}},
+                                   "emoji": {{"src": "fonts/emoji.ttf"}}}}}},
+            "tracks": [{}]}}"##,
+        tracks.join(", ")
+    )
+}
+
+fn emoji_renderer(json: &str, emoji: Arc<Vec<u8>>) -> (Renderer, Report) {
+    let mut fonts = test_fonts();
+    fonts.push(("emoji".to_string(), emoji));
+    match Renderer::new(scene(json), fonts) {
+        Ok(r) => r,
+        Err(report) => panic!("renderer failed: {:#?}", report.diagnostics),
+    }
+}
+
+fn render(r: &Renderer, frame: u64) -> Image {
+    r.render_frame(frame, &NoMedia, &mut FrameCache::new(false))
+        .expect("frame renders")
+}
+
+/// The report of building the scene of `json` (resolve stage only).
+fn resolve(json: &str) -> (Option<Scene>, Report) {
+    let raw: Value = serde_json::from_str(json).unwrap();
+    build_scene(&raw, &BindInputs::default(), &MemLoader::default())
+}
+
+fn codes(report: &Report) -> Vec<String> {
+    report.diagnostics.iter().map(|d| d.code.clone()).collect()
+}
+
+fn text_of(scene: &Scene) -> &fastframes_doc::SText {
+    match &scene.tracks[0].nodes[0].kind {
+        SKind::Text(t) => t,
+        k => panic!("not text: {k:?}"),
+    }
+}
+
+/// Pretendard Regular laid out like a node with these `(text, size)` spans.
+fn pretendard(spans: &[(&str, f32)]) -> TextLayout {
+    let mut db = FontDb::new();
+    let f = db
+        .add("regular", common::font_bytes("Pretendard-Regular.otf"))
+        .unwrap();
+    let runs: Vec<Run> = spans
+        .iter()
+        .map(|(t, s)| Run {
+            text: t,
+            style: RunStyle {
+                fonts: vec![f],
+                size: *s,
+                letter_spacing: 0.0,
+            },
+        })
+        .collect();
+    let para = ParaStyle {
+        line_height: 1.2,
+        align: Align::Left,
+        break_mode: BreakMode::Word,
+        direction: Direction::Auto,
+    };
+    layout_runs(&db, &runs, &para, Some(250.0)).unwrap()
+}
+
+/// `[x0, x1]` of the glyphs of run `run` (first glyph x to last glyph x + advance).
+fn run_extent(l: &TextLayout, run: u32) -> [f32; 2] {
+    let gs: Vec<_> = l.glyphs.iter().filter(|g| g.run == run).collect();
+    let last = gs.last().unwrap();
+    [gs[0].x, last.x + last.advance]
+}
+
+/// Pixels that differ between two images.
+fn diff(a: &Image, b: &Image) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for y in 0..a.height {
+        for x in 0..a.width {
+            if px(a, x, y) != px(b, x, y) {
+                out.push((x, y));
+            }
+        }
+    }
+    out
+}
+
+fn count(img: &Image, pred: impl Fn(u32, u32, [u8; 4]) -> bool) -> usize {
+    let mut n = 0;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if pred(x, y, px(img, x, y)) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn lit(img: &Image, x0: u32, x1: u32, y0: u32, y1: u32) -> usize {
+    count(img, |x, y, p| {
+        (x0..x1).contains(&x) && (y0..y1).contains(&y) && p[..3] != [0, 0, 0]
+    })
+}
+
+// --- structure -----------------------------------------------------------------
+
+#[test]
+fn text_and_spans_together_is_an_error() {
+    let (_, report) = resolve(&text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 40,
+              "box": {"x": 0, "y": 0, "w": 200}, "text": "a", "spans": [{"text": "b"}]}"##,
+        ],
+    ));
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "text_and_spans")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert!(d.path.ends_with("/spans"), "{}", d.path);
+    assert!(!d.next.is_empty());
+}
+
+#[test]
+fn text_without_text_or_spans_is_missing_field() {
+    let (_, report) = resolve(&text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 40,
+              "box": {"x": 0, "y": 0, "w": 200}}"##,
+        ],
+    ));
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "missing_field")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert!(d.message.contains("\"text\""), "{}", d.message);
+}
+
+#[test]
+fn font_list_and_fallback_conflict() {
+    let (_, report) = resolve(&text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": ["bold", "regular"],
+              "fallback": ["regular"], "size": 40, "box": {"x": 0, "y": 0, "w": 200},
+              "text": "a"}"##,
+        ],
+    ));
+    assert!(codes(&report).contains(&"font_fallback_conflict".to_string()));
+    // A list alone is the font and its fallbacks.
+    let s = scene(&text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": ["bold", "regular"],
+              "size": 40, "box": {"x": 0, "y": 0, "w": 200}, "text": "a"}"##,
+        ],
+    ));
+    let t = text_of(&s);
+    assert_eq!(t.props.font, "bold");
+    assert_eq!(t.props.fallback, vec!["regular".to_string()]);
+    assert_eq!(
+        t.spans[0].fonts,
+        vec!["bold".to_string(), "regular".to_string()]
+    );
+    // Undeclared names in a list are reported with their index.
+    let (_, report) = resolve(&text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": ["bold", "nope"],
+              "size": 40, "box": {"x": 0, "y": 0, "w": 200}, "text": "a"}"##,
+        ],
+    ));
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "unknown_font")
+        .unwrap();
+    assert!(d.path.ends_with("/font/1"), "{}", d.path);
+}
+
+#[test]
+fn span_size_multiplier() {
+    let node = |size: &str| {
+        format!(
+            r##"{{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 40,
+                "box": {{"x": 0, "y": 0, "w": 260}},
+                "spans": [{{"text": "big", "size": {size}}}]}}"##
+        )
+    };
+    let json = text_doc(30, "#000000", &[&node("\"1.5x\"")]);
+    let s = scene(&json);
+    assert_eq!(text_of(&s).spans[0].size, 60.0);
+    let (r, _) = text_renderer(&json);
+    let tb = r.layout_at(0)[0].text.clone().unwrap();
+    assert!((tb.rendered_size - 60.0).abs() < 1e-4, "{tb:?}");
+    assert!(
+        (tb.content[3] - tb.content[1] - 72.0).abs() < 1e-3,
+        "{tb:?}"
+    );
+    for bad in [
+        "\"x1.5\"", "\"1.5\"", "\"-1x\"", "\"0x\"", "\".5x\"", "0", "-3",
+    ] {
+        let (_, report) = resolve(&text_doc(30, "#000000", &[&node(bad)]));
+        let d = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "invalid_value")
+            .unwrap_or_else(|| panic!("{bad}: {:#?}", report.diagnostics));
+        assert!(d.path.ends_with("/spans/0/size"), "{}", d.path);
+    }
+}
+
+#[test]
+fn text_transform_maps_case() {
+    let node = |tt: &str, text: &str| {
+        format!(
+            r##"{{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 30,
+                "box": {{"x": 0, "y": 0, "w": 260}}, "text_transform": "{tt}", "text": "{text}"}}"##
+        )
+    };
+    let s = scene(&text_doc(30, "#000000", &[&node("uppercase", "straße")]));
+    assert_eq!(text_of(&s).text, "STRASSE");
+    let (r, _) = text_renderer(&text_doc(30, "#000000", &[&node("uppercase", "straße")]));
+    let wide = r.layout_at(0)[0].text.clone().unwrap();
+    let (r, _) = text_renderer(&text_doc(30, "#000000", &[&node("none", "STRASSE")]));
+    let same = r.layout_at(0)[0].text.clone().unwrap();
+    assert_eq!(wide.content, same.content);
+    let s = scene(&text_doc(
+        30,
+        "#000000",
+        &[&node("capitalize", "hello  world")],
+    ));
+    assert_eq!(text_of(&s).text, "Hello  World");
+    let s = scene(&text_doc(30, "#000000", &[&node("lowercase", "ÀB")]));
+    assert_eq!(text_of(&s).text, "àb");
+    // Capitalize looks across span boundaries.
+    let s = scene(&text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 30,
+              "box": {"x": 0, "y": 0, "w": 260}, "text_transform": "capitalize",
+              "spans": [{"text": "one t"}, {"text": "wo "}, {"text": "three"}]}"##,
+        ],
+    ));
+    let t = text_of(&s);
+    assert_eq!(t.text, "One Two Three");
+    assert_eq!(t.spans[1].text, "wo ");
+}
+
+// --- decorations ---------------------------------------------------------------
+
+const SPANS_20: [(&str, f32); 2] = [("Plain ", 20.0), ("under", 20.0)];
+
+fn deco_node(field: &str, on: bool) -> String {
+    format!(
+        r##"{{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 20,
+            "box": {{"x": 10, "y": 10, "w": 250}},
+            "spans": [{{"text": "Plain "}}, {{"text": "under", "{field}": {on}}}]}}"##
+    )
+}
+
+#[test]
+fn underline_is_below_the_baseline_under_its_span_only() {
+    let off = render_text(
+        &text_doc(30, "#000000", &[&deco_node("underline", false)]),
+        0,
+    );
+    let on = render_text(
+        &text_doc(30, "#000000", &[&deco_node("underline", true)]),
+        0,
+    );
+    let l = pretendard(&SPANS_20);
+    let baseline = 10.0 + l.lines[0].baseline;
+    let [x0, x1] = run_extent(&l, 1);
+    let d = diff(&off, &on);
+    assert!(!d.is_empty());
+    for &(x, y) in &d {
+        let (x, y) = (x as f32, y as f32);
+        assert!(
+            y + 1.0 >= baseline && y <= baseline + 4.0,
+            "y {y}, baseline {baseline}"
+        );
+        assert!(
+            x + 1.0 >= 10.0 + x0 && x <= 10.0 + x1 + 1.0,
+            "x {x} outside {x0}..{x1}"
+        );
+    }
+    let b = baseline.floor() as u32;
+    assert!(d.iter().any(|&(_, y)| (b..=b + 3).contains(&y)));
+}
+
+#[test]
+fn strike_crosses_the_glyph_middle() {
+    let off = render_text(&text_doc(30, "#000000", &[&deco_node("strike", false)]), 0);
+    let on = render_text(&text_doc(30, "#000000", &[&deco_node("strike", true)]), 0);
+    let l = pretendard(&SPANS_20);
+    let baseline = 10.0 + l.lines[0].baseline;
+    let [x0, x1] = run_extent(&l, 1);
+    let d = diff(&off, &on);
+    assert!(!d.is_empty());
+    // Pretendard's x-height is about 0.53 em: its middle is about 5.3 px up at 20 px.
+    let middle = baseline - 5.3;
+    for &(x, y) in &d {
+        let (x, y) = (x as f32, y as f32);
+        assert!((y - middle).abs() <= 3.0, "y {y}, middle {middle}");
+        assert!(x + 1.0 >= 10.0 + x0 && x <= 10.0 + x1 + 1.0);
+    }
+    assert!(d.iter().any(|&(_, y)| (y as f32 - middle).abs() <= 1.0));
+}
+
+#[test]
+fn highlight_fills_behind_its_span_only() {
+    let json = text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 20,
+              "box": {"x": 10, "y": 10, "w": 250},
+              "spans": [{"text": "Plain "}, {"text": "under", "highlight": "#ffff00"}]}"##,
+        ],
+    );
+    let img = render_text(&json, 0);
+    let l = pretendard(&SPANS_20);
+    let [x0, x1] = run_extent(&l, 1);
+    let yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 80;
+    let inside = count(&img, |x, _, p| {
+        yellow(p) && (x as f32) >= 10.0 + x0 && (x as f32) < 10.0 + x1
+    });
+    let outside = count(&img, |x, _, p| {
+        yellow(p) && ((x as f32) < 10.0 + x0 - 1.0 || (x as f32) > 10.0 + x1 + 1.0)
+    });
+    assert!(inside > 100, "{inside}");
+    assert_eq!(outside, 0);
+}
+
+#[test]
+fn captions_draw_node_underline_under_the_active_cue() {
+    let doc = |u: bool| {
+        text_doc(
+            30,
+            "#000000",
+            &[&format!(
+                r##"{{"type": "captions", "id": "c", "dur": 3, "font": "bold", "size": 32,
+                   "underline": {u}, "box": {{"x": 10, "y": 300, "w": 250, "h": 120}},
+                   "cues": [{{"text": "first", "start": 0, "end": 1}},
+                            {{"text": "second", "start": 1.5, "end": 2.5}}]}}"##
+            )],
+        )
+    };
+    let (off, _) = text_renderer(&doc(false));
+    let (on, _) = text_renderer(&doc(true));
+    for frame in [15, 60] {
+        let d = diff(&render(&off, frame), &render(&on, frame));
+        assert!(!d.is_empty(), "frame {frame}");
+        assert!(d.iter().all(|&(_, y)| (300..420).contains(&y)));
+    }
+    // Between cues nothing is drawn.
+    assert!(diff(&render(&off, 36), &render(&on, 36)).is_empty());
+}
+
+#[test]
+fn shrink_keeps_span_ratios() {
+    let json = text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 80,
+              "overflow": "shrink", "min_size": 10, "box": {"x": 0, "y": 0, "w": 200, "h": 90},
+              "spans": [{"text": "Large"}, {"text": " small words", "size": 40}]}"##,
+        ],
+    );
+    let (r, report) = text_renderer(&json);
+    assert!(codes(&report).contains(&"text_shrunk".to_string()));
+    let tb = r.layout_at(0)[0].text.clone().unwrap();
+    assert!(tb.size < 80.0);
+    assert!((tb.size / tb.rendered_size - 2.0).abs() < 1e-4, "{tb:?}");
+}
+
+// --- emoji ---------------------------------------------------------------------
+
+#[test]
+fn stagger_counts_a_zwj_family_as_one_unit() {
+    let Some(emoji) = emoji_font("COLRv0") else {
+        return;
+    };
+    // 10 fps; unit i appears at i seconds.
+    let json = emoji_doc(&[
+        r##"{"type": "text", "id": "t", "dur": 5, "font": ["regular", "emoji"],
+        "size": 40, "box": {"x": 0, "y": 0, "w": 270},
+        "spans": [{"text": "Hi "}, {"text": "👨‍👩‍👧"}],
+        "stagger": {"unit": "char", "each": 1,
+                    "animate": [{"prop": "opacity", "from": 0, "to": 1, "dur": 0.03}]}}"##,
+    ]);
+    let (r, _) = emoji_renderer(&json, emoji);
+    // "Hi " is about 45 px wide at 40 px; the family glyph follows.
+    let family = |img: &Image| lit(img, 50, 120, 0, 60);
+    let hi = |img: &Image| lit(img, 0, 45, 0, 60);
+    let at = |s: f64| render(&r, (s * 30.0) as u64);
+    assert_eq!(family(&at(1.5)), 0);
+    assert!(hi(&at(1.5)) > 0);
+    assert!(family(&at(2.5)) > 100);
+    // Three units: nothing new appears after 2 s.
+    assert_eq!(at(2.5).rgba, at(4.5).rgba);
+}
+
+#[test]
+fn empty_color_glyph_is_missing_glyph() {
+    let Some(emoji) = emoji_font("Empty") else {
+        return;
+    };
+    let json = emoji_doc(&[
+        r##"{"type": "text", "id": "t", "dur": 1, "font": ["regular", "emoji"],
+        "size": 40, "box": {"x": 0, "y": 0, "w": 270}, "text": "A😀"}"##,
+    ]);
+    let mut fonts = test_fonts();
+    fonts.push(("emoji".to_string(), emoji));
+    let report = match Renderer::new(scene(&json), fonts) {
+        Ok(_) => panic!("renderer built"),
+        Err(r) => r,
+    };
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "missing_glyph")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert!(d.message.contains("U+1F600"), "{}", d.message);
+}
+
+/// A 100 px smile at (20, 20) in the emoji font alone; its face center is at
+/// (70, 80): the em box is 100 px wide and the face is centered 0.3 em above the
+/// baseline, which sits 0.9 em below the top.
+fn smile(emoji: Arc<Vec<u8>>) -> Image {
+    let json = emoji_doc(&[r##"{"type": "text", "id": "t", "dur": 1, "font": "emoji",
+        "size": 100, "box": {"x": 20, "y": 20, "w": 200}, "text": "😀"}"##]);
+    let (r, report) = emoji_renderer(&json, emoji);
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+    render(&r, 0)
+}
+
+#[test]
+fn colr0_smile_uses_the_palette_color() {
+    let Some(emoji) = emoji_font("COLRv0") else {
+        return;
+    };
+    assert_px_near(&smile(emoji), 70, 80, [255, 204, 0, 255], 2);
+}
+
+#[test]
+fn bitmap_smiles_are_not_the_text_fill() {
+    for name in ["CBDT", "sbix"] {
+        let Some(emoji) = emoji_font(name) else {
+            return;
+        };
+        let img = smile(emoji);
+        let p = px(&img, 70, 80);
+        assert_ne!(p, [255, 255, 255, 255], "{name}");
+        assert_eq!(p[3], 255, "{name}");
+        assert!(p[0] > 200 || p[1] > 150, "{name}: {p:?}");
+    }
+}
+
+#[test]
+fn colr1_smile_draws_its_gradient_and_foreground() {
+    let Some(emoji) = emoji_font("COLRv1") else {
+        return;
+    };
+    let img = smile(emoji);
+    // The body is a red-to-blue gradient: neither white nor black at the center.
+    let p = px(&img, 70, 80);
+    assert!(p[0] > 60 && p[2] > 60 && p[1] < 200, "{p:?}");
+    // The eyes use the foreground color (the text fill, white). Left eye center:
+    // (350, 420) font units.
+    assert_px_near(&img, 55, 68, [255, 255, 255, 255], 2);
+}
+
+// --- lint ----------------------------------------------------------------------
+
+fn lint_doc(clip: &str) -> String {
+    format!(
+        r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": 1080, "height": 1920, "fps": 30, "background": "#000000"}},
+            "assets": {{"fonts": {{"bold": {{"src": "fonts/Pretendard-Bold.otf"}},
+                                   "regular": {{"src": "fonts/Pretendard-Regular.otf"}}}}}},
+            "tracks": [{{"id": "t0", "clips": [{clip}]}}]}}"##
+    )
+}
+
+fn lint_codes(json: &str) -> Vec<String> {
+    let (r, _) = Renderer::new(scene(json), test_fonts()).expect("renderer builds");
+    codes(&lint(&r, &LintOptions::default()))
+}
+
+#[test]
+fn low_contrast_uses_the_worst_span() {
+    let node = |second: &str| {
+        format!(
+            r##"{{"type": "text", "id": "t", "dur": 2, "font": "bold", "size": 72,
+                "box": {{"x": 90, "y": 800, "w": 900}},
+                "spans": [{{"text": "Summer "}}, {{"text": "sale", "fill": "{second}"}}]}}"##
+        )
+    };
+    assert!(!lint_codes(&lint_doc(&node("#ffcc00"))).contains(&"low_contrast".to_string()));
+    assert!(lint_codes(&lint_doc(&node("#111111"))).contains(&"low_contrast".to_string()));
+    // A span's opaque highlight is its backdrop.
+    let lit = r##"{"type": "text", "id": "t", "dur": 2, "font": "bold", "size": 72,
+        "box": {"x": 90, "y": 800, "w": 900},
+        "spans": [{"text": "Summer "}, {"text": "sale", "fill": "#111111", "highlight": "#ffffff"}]}"##;
+    assert!(!lint_codes(&lint_doc(lit)).contains(&"low_contrast".to_string()));
+}
+
+#[test]
+fn small_text_uses_the_smallest_span() {
+    let node = |second: u32| {
+        format!(
+            r##"{{"type": "text", "id": "t", "dur": 2, "font": "bold", "size": 72,
+                "box": {{"x": 90, "y": 800, "w": 900}},
+                "spans": [{{"text": "Summer "}}, {{"text": "sale", "size": {second}}}]}}"##
+        )
+    };
+    assert!(lint_codes(&lint_doc(&node(20))).contains(&"small_text".to_string()));
+    assert!(!lint_codes(&lint_doc(&node(40))).contains(&"small_text".to_string()));
+}
+
+// --- cache ---------------------------------------------------------------------
+
+#[test]
+fn span_decorations_are_in_the_leaf_key() {
+    // Two nodes, identical but for one span's underline, shown one after the other
+    // at the same place.
+    let node = |id: &str, start: u32, u: bool| {
+        format!(
+            r##"{{"type": "text", "id": "{id}", "at": {start}, "dur": 1, "font": "regular",
+                "size": 30, "box": {{"x": 10, "y": 10, "w": 250}},
+                "spans": [{{"text": "Plain "}}, {{"text": "under", "underline": {u}}}]}}"##
+        )
+    };
+    let json = text_doc(30, "#000000", &[&node("a", 0, false), &node("b", 1, true)]);
+    let (r, _) = text_renderer(&json);
+    let mut cached = FrameCache::new(true);
+    let a = r.render_frame(0, &NoMedia, &mut cached).unwrap();
+    let b = r.render_frame(30, &NoMedia, &mut cached).unwrap();
+    assert_ne!(a.rgba, b.rgba, "a stale leaf was reused");
+    for f in 0..20 {
+        let frame = f * 3;
+        let on = r.render_frame(frame, &NoMedia, &mut cached).unwrap();
+        let off = r
+            .render_frame(frame, &NoMedia, &mut FrameCache::new(false))
+            .unwrap();
+        assert_eq!(on.rgba, off.rgba, "frame {frame}");
+    }
+}
+
+// --- goldens -------------------------------------------------------------------
+
+#[test]
+fn golden_text_spans_decorations() {
+    let json = text_doc(
+        30,
+        "#101820",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": "bold", "size": 34,
+              "line_height": 1.3, "box": {"x": 15, "y": 60, "w": 240},
+              "shadow": {"dx": 0, "dy": 3, "blur": 6, "color": "#00000099"},
+              "spans": [
+                {"text": "Big ", "size": "1.6x", "fill": "#ffcc00"},
+                {"text": "sale ", "underline": true},
+                {"text": "today", "strike": true, "fill": "#ff5a5a"},
+                {"text": " only ", "highlight": "#2a6df4", "font": "regular"},
+                {"text": "다 함께", "size": 26, "underline": true, "letter_spacing": 3}
+              ]}"##,
+        ],
+    );
+    assert_golden("text-spans-decorations", &render_text(&json, 0));
+}
+
+#[test]
+fn golden_text_emoji_colr1() {
+    let Some(emoji) = emoji_font("COLRv1") else {
+        return;
+    };
+    let json = emoji_doc(&[
+        r##"{"type": "text", "id": "t", "dur": 1, "font": ["bold", "emoji"],
+        "size": 48, "fill": "#ffffff", "box": {"x": 15, "y": 80, "w": 240},
+        "shadow": {"dx": 0, "dy": 4, "blur": 8, "color": "#000000aa"},
+        "text": "Hi 😀 👨‍👩‍👧\n👍🏽 좋아요"}"##,
+    ]);
+    let (r, _) = emoji_renderer(&json, emoji);
+    assert_golden("text-emoji-colr1", &render(&r, 0));
+}
+
+#[test]
+fn golden_text_emoji_cbdt() {
+    let Some(emoji) = emoji_font("CBDT") else {
+        return;
+    };
+    let json = emoji_doc(&[
+        r##"{"type": "text", "id": "t", "dur": 1, "font": ["bold", "emoji"],
+        "size": 48, "fill": "#ffffff", "box": {"x": 15, "y": 80, "w": 240},
+        "text": "Hi 😀 👨‍👩‍👧\n👍🏽 좋아요"}"##,
+    ]);
+    let (r, _) = emoji_renderer(&json, emoji);
+    assert_golden("text-emoji-cbdt", &render(&r, 0));
+}

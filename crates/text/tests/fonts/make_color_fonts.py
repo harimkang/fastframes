@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Builds the FFTestEmoji-*.ttf color-font fixtures used by the text and render tests.
+
+Run once, offline, from this directory:
+
+    python3 make_color_fonts.py
+
+It needs fontTools (with feaLib) and the `ttx` command on PATH. Every glyph and
+bitmap is drawn by this script; the fonts carry no third-party design.
+
+Fonts (1000 units per em, ascender 800, descender -200, every emoji 1000 wide):
+
+- COLRv0: two layers per emoji (CPAL palette 0 with two colors).
+- COLRv1: a linear gradient body (PaintLinearGradient inside PaintGlyph) and
+  details painted with the text color (palette index 0xFFFF).
+- sbix: PNG strikes at 32 and 64 ppem.
+- CBDT: CBDT/CBLC with format 17 PNG bitmaps at 109 ppem, compiled from TTX XML.
+- Empty: U+1F600 maps to a glyph with no outline and no color data.
+
+All fonts map U+1F600 smile, U+1F468 man, U+1F469 woman, U+1F467 girl,
+U+1F44D thumbs and U+1F3FD tone3; U+200D and U+FE0F map to an empty glyph of zero
+advance. A `ccmp` feature forms `family` from man ZWJ woman ZWJ girl and
+`thumbs_tone3` from thumbs tone3.
+"""
+
+import math
+import os
+import struct
+import subprocess
+import tempfile
+import zlib
+
+from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.ttLib import TTFont
+from fontTools.ttLib import newTable
+from fontTools.ttLib.tables.sbixGlyph import Glyph as SbixGlyph
+from fontTools.ttLib.tables.sbixStrike import Strike as SbixStrike
+
+UPEM = 1000
+# 2026-01-01T00:00:00Z in seconds since 1904-01-01.
+TIMESTAMP = 3850070400
+ADV = 1000
+
+EMOJI = [
+    ("smile", 0x1F600),
+    ("man", 0x1F468),
+    ("woman", 0x1F469),
+    ("girl", 0x1F467),
+    ("thumbs", 0x1F44D),
+    ("tone3", 0x1F3FD),
+]
+LIGATURES = ["family", "thumbs_tone3"]
+VISIBLE = [n for n, _ in EMOJI] + LIGATURES
+
+FEATURES = """
+languagesystem DFLT dflt;
+feature ccmp {
+    sub man zwj woman zwj girl by family;
+    sub thumbs tone3 by thumbs_tone3;
+} ccmp;
+"""
+
+# --- Shapes (font units, y up) ----------------------------------------------------
+
+def circle(pen, cx, cy, r, n=32, clockwise=True):
+    pts = []
+    for i in range(n):
+        a = 2 * math.pi * i / n
+        pts.append((round(cx + r * math.cos(a)), round(cy + r * math.sin(a))))
+    if clockwise:
+        pts.reverse()
+    pen.moveTo(pts[0])
+    for p in pts[1:]:
+        pen.lineTo(p)
+    pen.closePath()
+
+
+def rect(pen, x0, y0, x1, y1):
+    pen.moveTo((x0, y0))
+    pen.lineTo((x0, y1))
+    pen.lineTo((x1, y1))
+    pen.lineTo((x1, y0))
+    pen.closePath()
+
+
+# Body and detail shapes of each visible emoji: lists of ("circle", cx, cy, r) or
+# ("rect", x0, y0, x1, y1).
+BODY = {
+    "smile": [("circle", 500, 300, 420)],
+    "man": [("rect", 150, -100, 850, 700)],
+    "woman": [("circle", 500, 300, 400)],
+    "girl": [("circle", 500, 250, 300)],
+    "family": [("circle", 200, 300, 180), ("circle", 500, 300, 180), ("circle", 800, 300, 130)],
+    "thumbs": [("rect", 300, -100, 700, 700)],
+    "tone3": [("rect", 350, 0, 650, 300)],
+    "thumbs_tone3": [("rect", 250, -150, 750, 750)],
+}
+DETAIL = {
+    "smile": [("circle", 350, 420, 60), ("circle", 650, 420, 60)],
+    "man": [("rect", 300, 400, 400, 500), ("rect", 600, 400, 700, 500)],
+    "woman": [("circle", 380, 400, 50), ("circle", 620, 400, 50)],
+    "girl": [("circle", 420, 330, 40), ("circle", 580, 330, 40)],
+    "family": [("circle", 500, 300, 50)],
+    "thumbs": [("rect", 450, 500, 550, 650)],
+    "tone3": [("rect", 450, 100, 550, 200)],
+    "thumbs_tone3": [("rect", 400, 450, 600, 650)],
+}
+
+
+def draw(shapes):
+    pen = TTGlyphPen(None)
+    for s in shapes:
+        if s[0] == "circle":
+            circle(pen, *s[1:])
+        else:
+            rect(pen, *s[1:])
+    return pen.glyph()
+
+
+def empty():
+    return TTGlyphPen(None).glyph()
+
+
+# --- PNG writing (RGBA, no external libraries) ----------------------------------
+
+def png(width, height, pixel):
+    """`pixel(x, y)` returns (r, g, b, a) for pixel centers, y down."""
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            rows.extend(pixel(x, y))
+
+    def chunk(kind, data):
+        c = struct.pack(">I", len(data)) + kind + data
+        return c + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def bitmap(name, size, body_rgb, detail_rgb):
+    """Rasterizes the emoji `name` at `size` x `size` pixels (one em)."""
+
+    def inside(shapes, fx, fy):
+        for s in shapes:
+            if s[0] == "circle":
+                _, cx, cy, r = s
+                if (fx - cx) ** 2 + (fy - cy) ** 2 <= r * r:
+                    return True
+            else:
+                _, x0, y0, x1, y1 = s
+                if x0 <= fx <= x1 and y0 <= fy <= y1:
+                    return True
+        return False
+
+    def pixel(x, y):
+        # Pixel center in font units; the em box spans y -200..800.
+        fx = (x + 0.5) * UPEM / size
+        fy = 800 - (y + 0.5) * UPEM / size
+        if inside(DETAIL[name], fx, fy):
+            return (*detail_rgb, 255)
+        if inside(BODY[name], fx, fy):
+            return (*body_rgb, 255)
+        return (0, 0, 0, 0)
+
+    return png(size, size, pixel)
+
+
+# --- Fonts ----------------------------------------------------------------------
+
+def base_font(family, color_layers):
+    """A font with the cmap, metrics and ccmp feature shared by every fixture.
+
+    With `color_layers`, visible emoji have no outline of their own and `<name>.body`
+    / `<name>.detail` layer glyphs are added; otherwise visible emoji are empty
+    (bitmap fonts) when `color_layers` is False.
+    """
+    order = [".notdef", "space", "zwj"] + VISIBLE
+    if color_layers:
+        for n in VISIBLE:
+            order += [n + ".body", n + ".detail"]
+    fb = FontBuilder(UPEM, isTTF=True)
+    fb.setupGlyphOrder(order)
+    cmap = {0x20: "space", 0x200D: "zwj", 0xFE0F: "zwj"}
+    for name, cp in EMOJI:
+        cmap[cp] = name
+    fb.setupCharacterMap(cmap)
+    glyphs = {".notdef": draw([("rect", 100, 0, 500, 700)]), "space": empty(), "zwj": empty()}
+    for n in VISIBLE:
+        glyphs[n] = empty()
+        if color_layers:
+            glyphs[n + ".body"] = draw(BODY[n])
+            glyphs[n + ".detail"] = draw(DETAIL[n])
+    fb.setupGlyf(glyphs)
+    metrics = {}
+    for g in order:
+        adv = 0 if g == "zwj" else (300 if g == "space" else (600 if g == ".notdef" else ADV))
+        metrics[g] = (adv, 0)
+    fb.setupHorizontalMetrics(metrics)
+    fb.setupHorizontalHeader(ascent=800, descent=-200)
+    fb.setupOS2(
+        sTypoAscender=800,
+        sTypoDescender=-200,
+        usWinAscent=800,
+        usWinDescent=200,
+        yStrikeoutPosition=300,
+        yStrikeoutSize=50,
+    )
+    fb.setupPost(underlinePosition=-100, underlineThickness=50)
+    fb.setupNameTable({"familyName": family, "styleName": "Regular"})
+    addOpenTypeFeaturesFromString(fb.font, FEATURES)
+    # Fixed timestamps so that running the script again gives the same bytes.
+    fb.font["head"].created = fb.font["head"].modified = TIMESTAMP
+    fb.font.recalcTimestamp = False
+    return fb
+
+
+def build_colr0(path):
+    fb = base_font("FFTestEmoji COLRv0", True)
+    layers = {n: [(n + ".body", 0), (n + ".detail", 1)] for n in VISIBLE}
+    fb.setupCOLR(layers, version=0)
+    # Palette 0: body #ffcc00, detail #402000 (RGBA floats).
+    fb.setupCPAL([[(1.0, 0.8, 0.0, 1.0), (0.25, 0.125, 0.0, 1.0)]])
+    fb.save(path)
+
+
+def build_colr1(path):
+    fb = base_font("FFTestEmoji COLRv1", True)
+    glyphs = {}
+    for n in VISIBLE:
+        glyphs[n] = {
+            "Format": 1,  # PaintColrLayers
+            "Layers": [
+                {
+                    "Format": 10,  # PaintGlyph
+                    "Glyph": n + ".body",
+                    "Paint": {
+                        "Format": 4,  # PaintLinearGradient
+                        "ColorLine": {
+                            "Extend": "pad",
+                            "ColorStop": [
+                                {"StopOffset": 0.0, "PaletteIndex": 0, "Alpha": 1.0},
+                                {"StopOffset": 1.0, "PaletteIndex": 1, "Alpha": 1.0},
+                            ],
+                        },
+                        "x0": 0,
+                        "y0": -200,
+                        "x1": 0,
+                        "y1": 800,
+                        "x2": 1000,
+                        "y2": -200,
+                    },
+                },
+                {
+                    "Format": 10,  # PaintGlyph
+                    "Glyph": n + ".detail",
+                    "Paint": {"Format": 2, "PaletteIndex": 0xFFFF, "Alpha": 1.0},
+                },
+            ],
+        }
+    fb.setupCOLR(glyphs, version=1)
+    # Palette 0: gradient from #ff3060 at the bottom to #3060ff at the top.
+    fb.setupCPAL([[(1.0, 0.1875, 0.375, 1.0), (0.1875, 0.375, 1.0, 1.0)]])
+    fb.save(path)
+
+
+def build_sbix(path):
+    fb = base_font("FFTestEmoji sbix", False)
+    font = fb.font
+    sbix = newTable("sbix")
+    sbix.version = 1
+    sbix.flags = 1
+    for ppem in (32, 64):
+        strike = SbixStrike(ppem=ppem, resolution=72)
+        for n in VISIBLE:
+            data = bitmap(n, ppem, (255, 140, 0), (60, 30, 0))
+            # The image's bottom-left corner sits at the em box's bottom-left:
+            # 200 units below the baseline.
+            strike.glyphs[n] = SbixGlyph(
+                glyphName=n,
+                graphicType="png ",
+                originOffsetX=0,
+                originOffsetY=-round(200 * ppem / UPEM),
+                imageData=data,
+            )
+        sbix.strikes[ppem] = strike
+    font["sbix"] = sbix
+    fb.save(path)
+
+
+def build_cbdt(path):
+    fb = base_font("FFTestEmoji CBDT", False)
+    with tempfile.TemporaryDirectory() as tmp:
+        base = os.path.join(tmp, "base.ttf")
+        fb.save(base)
+        order = TTFont(base).getGlyphOrder()
+        ppem = 109
+        names = [n for n in order if n in VISIBLE]
+        ids = [order.index(n) for n in names]
+        assert ids == list(range(ids[0], ids[0] + len(ids))), "emoji glyph ids must be consecutive"
+        bearing_y = round(800 * ppem / UPEM)
+        strike = []
+        for n in names:
+            data = bitmap(n, ppem, (0, 200, 80), (0, 60, 20))
+            strike.append(
+                f"""      <cbdt_bitmap_format_17 name="{n}">
+        <SmallGlyphMetrics>
+          <height value="{ppem}"/>
+          <width value="{ppem}"/>
+          <BearingX value="0"/>
+          <BearingY value="{bearing_y}"/>
+          <Advance value="{ppem}"/>
+        </SmallGlyphMetrics>
+        <rawimagedata>
+          {data.hex()}
+        </rawimagedata>
+      </cbdt_bitmap_format_17>"""
+            )
+        locs = "\n".join(f'        <glyphLoc name="{n}"/>' for n in names)
+        line = "".join(
+            f'          <{k} value="{v}"/>\n'
+            for k, v in [
+                ("ascender", bearing_y),
+                ("descender", -(ppem - bearing_y)),
+                ("widthMax", ppem),
+                ("caretSlopeNumerator", 0),
+                ("caretSlopeDenominator", 0),
+                ("caretOffset", 0),
+                ("minOriginSB", 0),
+                ("minAdvanceSB", 0),
+                ("maxBeforeBL", 0),
+                ("minAfterBL", 0),
+                ("pad1", 0),
+                ("pad2", 0),
+            ]
+        )
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<ttFont sfntVersion="\\x00\\x01\\x00\\x00" ttLibVersion="4.0">
+  <CBDT>
+    <header version="3.0"/>
+    <strikedata index="0">
+{chr(10).join(strike)}
+    </strikedata>
+  </CBDT>
+  <CBLC>
+    <header version="3.0"/>
+    <strike index="0">
+      <bitmapSizeTable>
+        <sbitLineMetrics direction="hori">
+{line}        </sbitLineMetrics>
+        <sbitLineMetrics direction="vert">
+{line}        </sbitLineMetrics>
+        <colorRef value="0"/>
+        <startGlyphIndex value="{ids[0]}"/>
+        <endGlyphIndex value="{ids[-1]}"/>
+        <ppemX value="{ppem}"/>
+        <ppemY value="{ppem}"/>
+        <bitDepth value="32"/>
+        <flags value="1"/>
+      </bitmapSizeTable>
+      <eblc_index_sub_table_1 imageFormat="17" firstGlyphIndex="{ids[0]}" lastGlyphIndex="{ids[-1]}">
+{locs}
+      </eblc_index_sub_table_1>
+    </strike>
+  </CBLC>
+</ttFont>
+"""
+        ttx = os.path.join(tmp, "cbdt.ttx")
+        with open(ttx, "w") as f:
+            f.write(xml)
+        subprocess.run(["ttx", "-q", "--no-recalc-timestamp", "-m", base, "-o", path, ttx], check=True)
+
+
+def build_empty(path):
+    fb = base_font("FFTestEmoji Empty", False)
+    fb.save(path)
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    build_colr0(os.path.join(here, "FFTestEmoji-COLRv0.ttf"))
+    build_colr1(os.path.join(here, "FFTestEmoji-COLRv1.ttf"))
+    build_sbix(os.path.join(here, "FFTestEmoji-sbix.ttf"))
+    build_cbdt(os.path.join(here, "FFTestEmoji-CBDT.ttf"))
+    build_empty(os.path.join(here, "FFTestEmoji-Empty.ttf"))
+
+
+if __name__ == "__main__":
+    main()

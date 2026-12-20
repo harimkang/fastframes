@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::model::{
     Align, BackgroundMode, Blend, BreakMode, Direction, Fit, InputDecl, Overflow, Prop,
-    StaggerUnit, TransitionKind, VAlign,
+    StaggerUnit, TextDirection, TextTransform, TransitionKind, VAlign,
 };
 use crate::prop::EffectField;
 use crate::time::{Fps, Ticks};
@@ -392,7 +392,9 @@ pub enum SKind {
 /// Text styling shared by `text` and `captions`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct STextProps {
+    /// The primary font; with an array `font`, its first entry.
     pub font: String,
+    /// `fallback`, or the rest of an array `font`.
     pub fallback: Vec<String>,
     pub size: f32,
     pub fill: Rgba,
@@ -408,6 +410,30 @@ pub struct STextProps {
     pub stroke: Option<SStroke>,
     pub shadow: Option<SShadow>,
     pub background: Option<SBackground>,
+    pub underline: bool,
+    pub strike: bool,
+    pub highlight: Option<Rgba>,
+    /// Already applied to the text of the scene.
+    pub text_transform: TextTransform,
+    pub direction: TextDirection,
+}
+
+/// A styled piece of a text node, every field resolved against the node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SSpan {
+    /// After `text_transform`.
+    pub text: String,
+    pub fill: Rgba,
+    /// The span gives no `fill` of its own, so it follows the node's (animated) fill.
+    pub inherits_fill: bool,
+    /// Primary font first, then fallbacks.
+    pub fonts: Vec<String>,
+    /// Pixels, before any shrinking.
+    pub size: f32,
+    pub underline: bool,
+    pub strike: bool,
+    pub highlight: Option<Rgba>,
+    pub letter_spacing: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -420,8 +446,11 @@ pub struct SBackground {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SText {
-    /// May be empty, which renders nothing.
+    /// The text of all spans, after `text_transform`. May be empty, which renders
+    /// nothing.
     pub text: String,
+    /// One span when the node gives `text`; their texts concatenate to `text`.
+    pub spans: Vec<SSpan>,
     pub props: STextProps,
     pub stagger: Option<SStagger>,
 }

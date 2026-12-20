@@ -4,11 +4,18 @@
 //! `wasm32-unknown-unknown`. Fonts are supplied as byte buffers; there is no system font
 //! lookup and no implicit fallback.
 
+mod color;
 mod font;
 mod layout;
 mod linebreak;
 mod script;
 mod shape;
 
+pub use color::{
+    BitmapGlyph, ColorKind, ColrComposite, ColrPaint, ColrSink, Decorations, Extend, Stop,
+};
 pub use font::{FontDb, FontId, FontMetrics, OutlineSink};
-pub use layout::{layout, Align, BreakMode, Glyph, Line, TextError, TextLayout, TextStyle};
+pub use layout::{
+    layout, layout_runs, Align, BreakMode, Direction, Glyph, Line, ParaStyle, Run, RunStyle,
+    TextError, TextLayout, TextStyle,
+};

@@ -1,0 +1,226 @@
+//! Emoji: fallback per grapheme cluster, ZWJ and modifier sequences, color glyph kinds.
+
+mod common;
+
+use std::sync::Arc;
+
+use fastframes_text::{
+    layout_runs, Align, BreakMode, ColorKind, ColrComposite, ColrPaint, ColrSink, Direction,
+    FontDb, FontId, ParaStyle, Run, RunStyle, TextError, TextLayout,
+};
+
+fn para() -> ParaStyle {
+    ParaStyle {
+        line_height: 1.2,
+        align: Align::Left,
+        break_mode: BreakMode::Word,
+        direction: Direction::Auto,
+    }
+}
+
+/// A database with the Latin test font and `FFTestEmoji-<name>.ttf`.
+fn db(name: &str) -> Option<(FontDb, FontId, FontId)> {
+    let emoji = common::emoji_font(name)?;
+    let mut db = FontDb::new();
+    let latin = db.add("latin", common::latin()).unwrap();
+    let emoji = db.add("emoji", emoji).unwrap();
+    Some((db, latin, emoji))
+}
+
+fn lay(db: &FontDb, fonts: Vec<FontId>, text: &str, size: f32) -> Result<TextLayout, TextError> {
+    let run = Run {
+        text,
+        style: RunStyle {
+            fonts,
+            size,
+            letter_spacing: 0.0,
+        },
+    };
+    layout_runs(db, &[run], &para(), None)
+}
+
+fn glyph_id(data: &Arc<Vec<u8>>, c: char) -> u16 {
+    let mut db = FontDb::new();
+    let f = db.add("f", data.clone()).unwrap();
+    let l = lay(&db, vec![f], &c.to_string(), 40.0).unwrap();
+    l.glyphs[0].id
+}
+
+#[test]
+fn emoji_falls_back_to_the_emoji_font() {
+    let Some((db, latin, emoji)) = db("COLRv0") else {
+        return;
+    };
+    let l = lay(&db, vec![latin, emoji], "A\u{1F600}", 40.0).unwrap();
+    assert_eq!(l.glyphs.len(), 2);
+    assert_eq!(l.glyphs[0].font, latin);
+    assert_eq!(l.glyphs[1].font, emoji);
+    assert_eq!(l.glyphs[0].color, ColorKind::Outline);
+    assert_eq!(l.glyphs[1].color, ColorKind::Colr0);
+}
+
+#[test]
+fn zwj_family_is_one_cluster() {
+    let Some((db, latin, emoji)) = db("COLRv1") else {
+        return;
+    };
+    let text = "A\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}B";
+    let l = lay(&db, vec![latin, emoji], text, 40.0).unwrap();
+    assert_eq!(l.chars, 3);
+    let family: Vec<_> = l.glyphs.iter().filter(|g| g.char_index == 1).collect();
+    assert_eq!(family.len(), 1, "{:?}", l.glyphs);
+    assert_eq!(family[0].font, emoji);
+    assert_eq!(family[0].byte, 1);
+    assert_eq!(family[0].color, ColorKind::Colr1);
+    // `family` is the glyph after the six cmap-mapped emoji (see make_color_fonts.py).
+    assert_eq!(family[0].id, 9);
+    assert_eq!(l.glyphs.last().unwrap().font, latin);
+}
+
+#[test]
+fn skin_tone_modifier_forms_one_glyph() {
+    let Some((db, _, emoji)) = db("CBDT") else {
+        return;
+    };
+    let l = lay(&db, vec![emoji], "\u{1F44D}\u{1F3FD}", 40.0).unwrap();
+    assert_eq!(l.chars, 1);
+    assert_eq!(l.glyphs.len(), 1);
+    assert_eq!(l.glyphs[0].id, 10, "thumbs_tone3");
+}
+
+#[test]
+fn variation_selector_does_not_block_fallback() {
+    let Some((db, latin, emoji)) = db("COLRv0") else {
+        return;
+    };
+    // U+FE0F is ignored when testing coverage; the latin font lacks it.
+    let l = lay(&db, vec![latin, emoji], "A\u{1F600}\u{FE0F}", 40.0).unwrap();
+    assert_eq!(l.chars, 2);
+    assert!(l
+        .glyphs
+        .iter()
+        .filter(|g| g.char_index == 1)
+        .all(|g| g.font == emoji));
+}
+
+#[test]
+fn color_kinds_by_format() {
+    for (name, size, want) in [
+        ("COLRv1", 40.0, ColorKind::Colr1),
+        ("COLRv0", 40.0, ColorKind::Colr0),
+        ("sbix", 48.0, ColorKind::Bitmap { strike_ppem: 64 }),
+        ("sbix", 20.0, ColorKind::Bitmap { strike_ppem: 32 }),
+        ("sbix", 200.0, ColorKind::Bitmap { strike_ppem: 64 }),
+        ("CBDT", 48.0, ColorKind::Bitmap { strike_ppem: 109 }),
+    ] {
+        let Some(data) = common::emoji_font(name) else {
+            return;
+        };
+        let smile = glyph_id(&data, '\u{1F600}');
+        let mut db = FontDb::new();
+        let f = db.add(name, data).unwrap();
+        assert_eq!(db.color_kind(f, smile, size), want, "{name} at {size}");
+        let l = lay(&db, vec![f], "\u{1F600}", size).unwrap();
+        assert_eq!(l.glyphs[0].color, want, "{name} layout at {size}");
+        if let ColorKind::Bitmap { strike_ppem } = want {
+            let b = db.bitmap(f, smile, size).expect("bitmap");
+            assert_eq!(b.ppem, strike_ppem);
+            assert!(b.png.starts_with(b"\x89PNG"));
+        } else {
+            assert!(db.bitmap(f, smile, size).is_none());
+        }
+    }
+}
+
+#[test]
+fn empty_color_glyph_is_missing_glyph() {
+    let Some((db, latin, emoji)) = db("Empty") else {
+        return;
+    };
+    let err = lay(&db, vec![latin, emoji], "A\u{1F600}", 40.0).unwrap_err();
+    assert_eq!(
+        err,
+        TextError::MissingGlyph {
+            chars: vec!['\u{1F600}']
+        }
+    );
+    assert!(err.to_string().contains("U+1F600"));
+    // A font that draws it, later in the list, is used instead.
+    let colr = common::emoji_font("COLRv0").unwrap();
+    let mut db2 = db.clone();
+    let colr = db2.add("colr", colr).unwrap();
+    let l = lay(&db2, vec![latin, emoji, colr], "A\u{1F600}", 40.0).unwrap();
+    assert_eq!(l.glyphs[1].font, colr);
+}
+
+#[derive(Default)]
+struct Record(Vec<String>);
+
+impl ColrSink for Record {
+    fn outline_glyph(&mut self, glyph: u16) {
+        self.0.push(format!("outline {glyph}"));
+    }
+    fn paint(&mut self, paint: ColrPaint) {
+        self.0.push(match paint {
+            ColrPaint::Solid(c) => format!("solid {c:?}"),
+            ColrPaint::Linear { stops, .. } => format!("linear {}", stops.len()),
+            ColrPaint::Radial { .. } => "radial".into(),
+            ColrPaint::Sweep { .. } => "sweep".into(),
+        });
+    }
+    fn push_clip(&mut self) {
+        self.0.push("clip".into());
+    }
+    fn push_clip_box(&mut self, _: [f32; 4]) {
+        self.0.push("clip box".into());
+    }
+    fn pop_clip(&mut self) {
+        self.0.push("pop clip".into());
+    }
+    fn push_layer(&mut self, mode: ColrComposite) {
+        self.0.push(format!("layer {mode:?}"));
+    }
+    fn pop_layer(&mut self) {
+        self.0.push("pop layer".into());
+    }
+    fn push_transform(&mut self, _: [f32; 6]) {
+        self.0.push("transform".into());
+    }
+    fn pop_transform(&mut self) {
+        self.0.push("pop transform".into());
+    }
+}
+
+#[test]
+fn colr_paint_operations_are_reported() {
+    let Some(v0) = common::emoji_font("COLRv0") else {
+        return;
+    };
+    let Some(v1) = common::emoji_font("COLRv1") else {
+        return;
+    };
+    let smile = glyph_id(&v0, '\u{1F600}');
+    let mut db = FontDb::new();
+    let f0 = db.add("v0", v0).unwrap();
+    let f1 = db.add("v1", v1).unwrap();
+    let mut r = Record::default();
+    assert!(db.paint_colr(f0, smile, [1, 2, 3, 255], &mut r));
+    assert_eq!(
+        r.0,
+        vec![
+            "outline 11",
+            "solid [255, 204, 0, 255]",
+            "outline 12",
+            "solid [64, 32, 0, 255]"
+        ]
+    );
+    let mut r = Record::default();
+    assert!(db.paint_colr(f1, smile, [1, 2, 3, 255], &mut r));
+    assert!(r.0.iter().any(|s| s == "linear 2"), "{:?}", r.0);
+    // Palette index 0xFFFF is the foreground color.
+    assert!(r.0.iter().any(|s| s == "solid [1, 2, 3, 255]"), "{:?}", r.0);
+    // Glyphs without COLR data paint nothing.
+    let mut r = Record::default();
+    assert!(!db.paint_colr(f1, 1, [0; 4], &mut r));
+    assert!(r.0.is_empty());
+}

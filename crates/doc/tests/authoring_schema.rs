@@ -162,8 +162,9 @@ fn structural_errors_are_still_rejected() {
         json!([{"type": "rect", "id": "r", "dur": 1, "colour": "#fff"}]),
         // Unknown node type.
         json!([{"type": "blob", "id": "r", "dur": 1}]),
-        // Required field missing and no style to supply it.
-        json!([{"type": "text", "id": "t", "dur": 1, "font": "main", "size": 40}]),
+        // Required field missing and no style to supply it. (`text` is not
+        // required by the schema since `spans` may replace it.)
+        json!([{"type": "text", "id": "t", "dur": 1, "font": "main", "text": "Hi"}]),
         // A literal string where a number goes.
         json!([{"type": "rect", "id": "r", "dur": 1, "opacity": "half"}]),
         // A node without an id, even with a style.

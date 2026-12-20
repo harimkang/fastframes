@@ -774,6 +774,96 @@ fn measure_rejects_an_undeclared_font_and_missing_arguments() {
     assert_eq!(code(&o), 2);
 }
 
+/// A document with a two-span text node and an emoji text node.
+fn rich_doc(p: &Project, emoji: bool) {
+    let emoji_font =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../text/tests/fonts/FFTestEmoji-COLRv1.ttf");
+    let (font, clip) = if emoji && emoji_font.exists() {
+        std::fs::copy(&emoji_font, p.path("fonts/emoji.ttf")).unwrap();
+        (
+            r#", "emoji": {"src": "fonts/emoji.ttf"}"#,
+            r#"]}, {"id": "emoji", "clips": [{"id": "smile", "type": "text", "dur": 2,
+                 "text": "Hi \u{1F600}", "font": ["regular", "emoji"], "size": 64,
+                 "box": {"x": 90, "y": 400, "w": 900}}"#,
+        )
+    } else {
+        ("", "")
+    };
+    let doc = format!(
+        r##"{{
+  "format": "fastframes", "version": 1,
+  "canvas": {{"width": 1080, "height": 1920, "fps": 30, "background": "#101820"}},
+  "assets": {{"fonts": {{"bold": {{"src": "fonts/Pretendard-Bold.otf"}},
+                       "regular": {{"src": "fonts/Pretendard-Regular.otf"}}{font}}}}},
+  "tracks": [{{"id": "text", "clips": [
+    {{"id": "rich", "type": "text", "dur": 2, "font": "regular", "size": 64,
+     "box": {{"x": 90, "y": 800, "w": 900}},
+     "spans": [{{"text": "Big ", "font": "bold", "size": "2x"}},
+               {{"text": "sale today", "underline": true}}]}}{clip}]}}]
+}}"##
+    );
+    p.write("rich.ff.json", &doc.replace("\\u{1F600}", "\u{1F600}"));
+}
+
+#[test]
+fn measure_node_lays_out_spans_and_reports_line_text() {
+    let p = Project::new();
+    rich_doc(&p, false);
+    let o = p.run(&["measure", "rich.ff.json", "--node", "rich", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    assert_eq!(v["lines"][0]["text"], "Big sale today", "{v}");
+    // The 2x span makes the line taller than a 64 px line alone.
+    let plain = json(&p.run(&[
+        "measure",
+        "rich.ff.json",
+        "--text",
+        "Big sale today",
+        "--font",
+        "regular",
+        "--size",
+        "64",
+        "--json",
+    ]));
+    assert!(
+        v["height"].as_f64().unwrap() > plain["height"].as_f64().unwrap() * 1.5,
+        "{v} vs {plain}"
+    );
+}
+
+#[test]
+fn inspect_reports_spans_decorations_and_color_glyphs() {
+    let p = Project::new();
+    rich_doc(&p, true);
+    let features = |args: &[&str]| -> Vec<String> {
+        let o = p.run(args);
+        assert_eq!(code(&o), 0, "{} {}", stdout(&o), stderr(&o));
+        json(&o)["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_string())
+            .collect()
+    };
+    let f = features(&["inspect", "rich.ff.json", "--json"]);
+    assert!(
+        f.contains(&"spans".to_string()) && f.contains(&"text_decoration".to_string()),
+        "{f:?}"
+    );
+    let mut sorted = f.clone();
+    sorted.sort();
+    assert_eq!(f, sorted);
+    if p.path("fonts/emoji.ttf").exists() {
+        assert!(f.contains(&"color_glyphs".to_string()), "{f:?}");
+        let f = features(&["inspect", "rich.ff.json", "--layout", "--json"]);
+        assert!(f.contains(&"color_glyphs".to_string()), "{f:?}");
+        let human = stdout(&p.run(&["inspect", "rich.ff.json"]));
+        assert!(human.contains("color_glyphs"), "{human}");
+    } else {
+        eprintln!("skipping the color glyph part: the test emoji fonts are not generated");
+    }
+}
+
 // --- inspect ----------------------------------------------------------------
 
 #[test]
