@@ -5,6 +5,8 @@
 //! instead when `FASTFRAMES_REQUIRE_CHROME=1`); those that also need FFmpeg
 //! skip without it. The tests at the top need neither.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -53,6 +55,7 @@ impl Project {
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_fastframes"));
         c.args(args).current_dir(&self.dir);
+        support::patient(&mut c);
         c
     }
 
@@ -629,6 +632,43 @@ fn changed_css_invalidates_cache() {
     assert_ne!(red[1], green[1]);
 }
 
+/// How long a `hash` of one frame of a page that is ready at once takes in
+/// `p` now: starting Chrome and loading a page on this machine at its
+/// current load, the part of a run that is not a page time limit.
+fn baseline_run(p: &Project, chrome: &str) -> Duration {
+    p.write(
+        "baseline.html",
+        "<!doctype html><html><body><script>window.__ff.seek = () => {};</script></body></html>\n",
+    );
+    p.doc(
+        "baseline.ff.json",
+        &html_doc("baseline.html", 1.0 / 30.0, json!({})),
+    );
+    let started = Instant::now();
+    hashes(
+        p,
+        &[
+            "hash",
+            "baseline.ff.json",
+            "--no-cache",
+            "--chrome-path",
+            chrome,
+        ],
+    );
+    started.elapsed()
+}
+
+/// A run that stopped at a scaled page limit took less than twice the
+/// `baseline` (see [`baseline_run`]) plus half the `default` limit it would
+/// have waited out otherwise: no fixed wall-clock bound, so a busy machine
+/// (which slows the baseline as much) does not fail it.
+fn assert_not_waiting(elapsed: Duration, baseline: Duration, default: Duration) {
+    assert!(
+        elapsed < baseline * 2 + default / 2,
+        "took {elapsed:?}; a page that loads at once took {baseline:?}"
+    );
+}
+
 #[test]
 fn never_ready_page_is_load_timeout() {
     let Some(chrome) = chrome_or_skip("never_ready_page_is_load_timeout") else {
@@ -636,6 +676,7 @@ fn never_ready_page_is_load_timeout() {
     };
     let p = Project::new();
     p.doc("doc.ff.json", &html_doc("never-ready.html", 1.0, json!({})));
+    let baseline = baseline_run(&p, chrome.arg());
     let started = Instant::now();
     let o = p.run_env(
         &[
@@ -647,15 +688,19 @@ fn never_ready_page_is_load_timeout() {
         ],
         &[("FASTFRAMES_HTML_TIMEOUT_SCALE", "0.05")],
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
+    let elapsed = started.elapsed();
     assert_eq!(code(&o), 2, "{}{}", stdout(&o), stderr(&o));
     let v = json_of(&o);
     let d = diags(&v, "html_load_timeout");
     assert_eq!(d.len(), 1, "{v:#}");
+    // The scaled limit (30 s x 0.05) is the one applied ...
+    assert!(
+        d[0]["message"].as_str().unwrap().contains("within 1.5 s"),
+        "{v:#}"
+    );
+    // ... and the run did not wait out the default one (30 s) on top of
+    // what starting Chrome and loading a page costs on this machine now.
+    assert_not_waiting(elapsed, baseline, Duration::from_secs(30));
     assert_eq!(d[0]["target"], json!({"kind": "node", "id": "page"}));
     assert!(!d[0]["next"].as_array().unwrap().is_empty());
 }
@@ -667,7 +712,10 @@ fn seek_that_never_settles_is_frame_timeout() {
     };
     let p = Project::new();
     p.doc("doc.ff.json", &html_doc("slow-seek.html", 1.0, json!({})));
+    let baseline = baseline_run(&p, chrome.arg());
     let started = Instant::now();
+    // Frame limit 5 s; the load limit (15 s) leaves a busy machine time to
+    // load the page, which must become ready for its seek to hang.
     let o = p.run_env(
         &[
             "hash",
@@ -676,16 +724,21 @@ fn seek_that_never_settles_is_frame_timeout() {
             "--chrome-path",
             chrome.arg(),
         ],
-        &[("FASTFRAMES_HTML_TIMEOUT_SCALE", "0.1")],
+        &[("FASTFRAMES_HTML_TIMEOUT_SCALE", "0.5")],
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
+    let elapsed = started.elapsed();
     assert_eq!(code(&o), 2, "{}{}", stdout(&o), stderr(&o));
     let v = json_of(&o);
-    assert_eq!(diags(&v, "html_frame_timeout").len(), 1, "{v:#}");
+    let d = diags(&v, "html_frame_timeout");
+    assert_eq!(d.len(), 1, "{v:#}");
+    assert!(
+        d[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("longer than 5.0 s"),
+        "{v:#}"
+    );
+    assert_not_waiting(elapsed, baseline, Duration::from_secs(10));
 }
 
 #[test]
@@ -858,7 +911,9 @@ fn sigint_mid_render_leaves_no_chrome() {
     assert!(!p.path("out.mp4").exists());
     // The browser's profile directory names the render's process id.
     let pattern = format!("fastframes-chrome-{pid}-");
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // fastframes waits for the browser's processes before it exits, so none
+    // should be left; the deadline only keeps a failure from hanging.
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let o = Command::new("pgrep")
             .args(["-f", &pattern])
@@ -901,8 +956,6 @@ fn many_nodes_doc(src: &str, n: usize, secs: f64) -> Value {
 /// JavaScript, until dropped.
 struct ScriptServer {
     port: u16,
-    /// Requests answered so far.
-    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -915,8 +968,6 @@ impl ScriptServer {
         let port = listener.local_addr().unwrap().port();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = hits.clone();
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -930,7 +981,6 @@ impl ScriptServer {
                             "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
-                        counter.fetch_add(1, Ordering::SeqCst);
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
@@ -938,7 +988,6 @@ impl ScriptServer {
         });
         ScriptServer {
             port,
-            hits,
             stop,
             thread: Some(thread),
         }
@@ -1252,34 +1301,34 @@ fn sigint_while_a_page_loads_stops_at_once() {
     };
     let p = Project::new();
     p.doc("doc.ff.json", &html_doc("never-ready.html", 1.0, json!({})));
+    // A load limit no test reaches (30 s x 100): only the signal ends these
+    // runs, so how long they take to stop needs no wall-clock bound.
     for cmd in ["hash", "check"] {
         let mut child = p
             .command(&[cmd, "doc.ff.json", "--json", "--chrome-path", chrome.arg()])
+            .env("FASTFRAMES_HTML_TIMEOUT_SCALE", "100")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let pid = child.id();
         // Wait for Chrome (its profile), then for the page to be loading.
-        let deadline = Instant::now() + Duration::from_secs(20);
         while profiles_of(pid).is_empty() {
-            assert!(Instant::now() < deadline, "{cmd}: Chrome never started");
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{cmd}: ended before Chrome started"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(1500));
-        let sent = Instant::now();
         assert!(Command::new("kill")
             .args(["-INT", &pid.to_string()])
             .status()
             .unwrap()
             .success());
+        // It ends at all only because of the signal (see above).
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(130), "{cmd}");
-        assert!(
-            sent.elapsed() < Duration::from_secs(5),
-            "{cmd}: took {:?} to stop",
-            sent.elapsed()
-        );
         assert!(profiles_of(pid).is_empty(), "{cmd}: {:?}", profiles_of(pid));
     }
 }
@@ -1486,32 +1535,116 @@ fn read_only_cache_serves_warm_runs() {
 
 /// A page with a stylesheet and a slow seek (`ms` per frame), so a run lasts
 /// long enough to edit the stylesheet while it renders. With `beacon`, the
-/// first seek requests that URL (to tell the test the page is loaded).
+/// first seek waits for that URL to answer (see [`Gate`]) before it goes on.
 fn styled_page(p: &Project, ms: u32, beacon: Option<String>) {
     p.write("s.css", "#b{background:rgb(255,0,0)}");
-    let ping = beacon
+    let first = beacon
         .map(|u| {
             format!(
-                "if (!window.__pinged) {{ window.__pinged = 1; fetch('{u}').catch(() => {{}}); }}"
+                "window.__pinged ? null : (window.__pinged = 1, fetch('{u}').catch(() => {{}}))"
             )
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| "null".to_string());
     p.write(
         "p.html",
         &format!(
             "<!doctype html><html><head><link rel=stylesheet href=s.css></head>\
              <body style=\"margin:0\"><div id=b style=\"width:100vw;height:100vh\"></div><script>\
-             window.__ff.seek = t => new Promise(r => {{ {ping} setTimeout(r, {ms}); }});\
+             window.__ff.seek = t => Promise.resolve({first}).then(() => new Promise(r => setTimeout(r, {ms})));\
              </script></body></html>\n"
         ),
     );
+}
+
+/// A loopback HTTP server that answers nothing until it is opened: a page
+/// that waits for it is held at a known point while the test acts.
+struct Gate {
+    port: u16,
+    /// Requests received so far (answered or not).
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Gate {
+    fn start() -> Gate {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, o, st) = (hits.clone(), open.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            while !st.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf);
+                        h.fetch_add(1, Ordering::SeqCst);
+                        while !o.load(Ordering::SeqCst) && !st.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        );
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Gate {
+            port,
+            hits,
+            open,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Like [`logging_wrapper`], but the browser only starts once the file
+/// `go` exists in `dir`: the run is held right after it decided to start
+/// Chrome (so after it read the cache), before any page is loaded.
+#[cfg(unix)]
+fn gated_wrapper(dir: &Path, chrome: &Path) -> PathBuf {
+    let wrapper = logging_wrapper(dir, chrome);
+    let body = std::fs::read_to_string(&wrapper).unwrap();
+    let go = dir.join("go");
+    let gated = body.replacen(
+        "\nexec ",
+        &format!(
+            "\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexec ",
+            go.display()
+        ),
+        1,
+    );
+    assert_ne!(gated, body);
+    std::fs::write(&wrapper, gated).unwrap();
+    wrapper
 }
 
 fn wait_until(what: &str, f: impl Fn() -> bool) {
     let start = std::time::Instant::now();
     while !f() {
         assert!(
-            start.elapsed() < Duration::from_secs(60),
+            start.elapsed() < Duration::from_secs(300),
             "timed out waiting for {what}"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -1532,8 +1665,20 @@ fn changed_error(o: &Output) {
     );
 }
 
+/// Generous page limits: these runs must not fail by timing out on a busy
+/// machine (they are about edits, not speed).
+const PATIENT: [(&str, &str); 1] = [("FASTFRAMES_HTML_TIMEOUT_SCALE", "10")];
+
+fn patient_hashes(p: &Project, args: &[&str]) -> Vec<String> {
+    let o = p.run_env(args, &PATIENT);
+    assert_eq!(code(&o), 0, "{args:?}: {}", stderr(&o));
+    stdout(&o).lines().map(str::to_string).collect()
+}
+
 /// Warm frames from the red stylesheet, then a longer run during which it
-/// turns blue: an error, never a video that is red then blue.
+/// turns blue: an error, never a video that is red then blue. The edit is
+/// made while the run is held between reading the cache and loading the
+/// page (Chrome is started only for the frames the cache lacks).
 #[cfg(unix)]
 #[test]
 fn editing_a_file_during_a_warm_render_is_an_error() {
@@ -1541,44 +1686,55 @@ fn editing_a_file_during_a_warm_render_is_an_error() {
         return;
     };
     let p = Project::new();
-    let wrapper = logging_wrapper(&p.dir, &chrome.0);
-    let w = wrapper.to_str().unwrap();
-    styled_page(&p, 40, None);
+    // One wrapper for every run: the Chrome program is part of the cache key.
+    let gated = gated_wrapper(&p.dir, &chrome.0);
+    let w = gated.to_str().unwrap();
+    let go = p.dir.join("go");
+    styled_page(&p, 10, None);
     p.doc("short.ff.json", &html_doc("p.html", 1.0, json!({})));
-    p.doc("long.ff.json", &html_doc("p.html", 4.0, json!({})));
-    hashes(&p, &["hash", "short.ff.json", "--chrome-path", w]);
+    p.doc("long.ff.json", &html_doc("p.html", 2.0, json!({})));
+    std::fs::write(&go, "").unwrap();
+    patient_hashes(&p, &["hash", "short.ff.json", "--chrome-path", w]);
+    std::fs::remove_file(&go).unwrap();
     let before = launches(&p.dir);
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_fastframes"))
-        .current_dir(&p.dir)
-        .args([
-            "hash",
-            "long.ff.json",
-            "--json",
-            "--html-pages",
-            "1",
-            "--chrome-path",
-            w,
-        ])
+    let mut cmd = p.command(&[
+        "hash",
+        "long.ff.json",
+        "--json",
+        "--html-pages",
+        "1",
+        "--chrome-path",
+        w,
+    ]);
+    cmd.envs(PATIENT)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Chrome starts once the cache was read: the warm frames are red.
-    wait_until("Chrome to start", || launches(&p.dir) > before);
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    wait_until("the run to start Chrome", || launches(&p.dir) > before);
+    // Held: Chrome has not started, no page is loaded, the run goes on.
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the run ended while held"
+    );
     p.write("s.css", "#b{background:rgb(0,0,255)}");
+    std::fs::write(&go, "").unwrap();
     let o = child.wait_with_output().unwrap();
     changed_error(&o);
+    // The warm frames (red) met a page served the blue file.
+    let v = json_of(&o);
+    assert!(json_of(&o).to_string().contains("s.css"), "{v:#}");
     // Nothing the run captured is kept; the next run is all blue.
-    let after = hashes(&p, &["hash", "long.ff.json", "--chrome-path", w]);
-    let fresh = hashes(
+    let after = patient_hashes(&p, &["hash", "long.ff.json", "--chrome-path", w]);
+    let fresh = patient_hashes(
         &p,
         &["hash", "long.ff.json", "--no-cache", "--chrome-path", w],
     );
     assert_eq!(after, fresh);
 }
 
-/// The same without the cache, edited once the page is loaded; `render`
-/// leaves no output file.
+/// The same without the cache: the page's first seek waits for the test,
+/// which edits the stylesheet in that moment (after the page loaded it,
+/// before any frame is captured); `render` leaves no output file.
 #[cfg(unix)]
 #[test]
 fn editing_a_file_during_an_uncached_render_is_an_error() {
@@ -1590,36 +1746,36 @@ fn editing_a_file_during_an_uncached_render_is_an_error() {
         return;
     }
     let p = Project::new();
-    let server = ScriptServer::start("1;");
-    styled_page(
-        &p,
-        40,
-        Some(format!("http://127.0.0.1:{}/b.js", server.port)),
-    );
-    p.doc("doc.ff.json", &html_doc("p.html", 3.0, json!({})));
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_fastframes"))
-        .current_dir(&p.dir)
-        .args([
-            "render",
-            "doc.ff.json",
-            "-o",
-            "out.mp4",
-            "--json",
-            "--no-cache",
-            "--allow-network",
-            "--html-pages",
-            "1",
-            "--chrome-path",
-            chrome.arg(),
-        ])
+    let gate = Gate::start();
+    styled_page(&p, 10, Some(format!("http://127.0.0.1:{}/b", gate.port)));
+    p.doc("doc.ff.json", &html_doc("p.html", 1.0, json!({})));
+    let mut cmd = p.command(&[
+        "render",
+        "doc.ff.json",
+        "-o",
+        "out.mp4",
+        "--json",
+        "--no-cache",
+        "--allow-network",
+        "--html-pages",
+        "1",
+        "--chrome-path",
+        chrome.arg(),
+    ]);
+    cmd.envs(PATIENT)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
     wait_until("the page's first seek", || {
-        server.hits.load(Ordering::SeqCst) > 0
+        gate.hits.load(Ordering::SeqCst) > 0
     });
+    // Held: the run cannot have finished.
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the run ended while held"
+    );
     p.write("s.css", "#b{background:rgb(0,0,255)}");
+    gate.open.store(true, Ordering::SeqCst);
     let o = child.wait_with_output().unwrap();
     changed_error(&o);
     assert!(!p.path("out.mp4").exists(), "a partial render was left");

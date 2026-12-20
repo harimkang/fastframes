@@ -185,10 +185,55 @@ fn shutdown_process(
             let _ = h.join();
         }
     }
-    let _ = std::fs::remove_dir_all(&p.profile);
+    // Helpers of the killed group may still be exiting (and writing to the
+    // profile) on a busy machine: wait for the group to be gone, then remove
+    // the profile, again if something was still being written into it.
+    wait_group_gone(p.pid, PROFILE_WAIT);
+    remove_profile(&p.profile, PROFILE_WAIT);
     let tail = stderr_tail(&p.stderr);
     wait_result.map_err(WebError::Io)?;
     Ok(tail)
+}
+
+/// How long the end of a browser may take to remove its profile.
+const PROFILE_WAIT: Duration = Duration::from_secs(10);
+
+/// Waits up to `limit` until no process of the killed group `pgid` is left.
+#[cfg(unix)]
+fn wait_group_gone(pgid: u32, limit: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < limit {
+        let alive = std::process::Command::new("kill")
+            .arg("-0")
+            .arg(format!("-{pgid}"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            return;
+        }
+        // Only probed: the group was killed before the browser was reaped;
+        // after that its id could belong to someone else once it is empty.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_group_gone(_pgid: u32, _limit: Duration) {}
+
+/// Removes `dir`, retrying for up to `limit` while it keeps coming back
+/// non-empty (a process that was still writing into it).
+fn remove_profile(dir: &Path, limit: Duration) {
+    let started = Instant::now();
+    loop {
+        let _ = std::fs::remove_dir_all(dir);
+        if !dir.exists() || started.elapsed() >= limit {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(unix)]

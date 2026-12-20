@@ -27,3 +27,18 @@ pub fn chrome_or_skip(test: &str) -> Option<PathBuf> {
         }
     }
 }
+
+/// The page time-limit scale the Chrome tests run fastframes with, unless
+/// `FASTFRAMES_HTML_TIMEOUT_SCALE` is set for the test run: these tests are
+/// about what the pages draw and report, not about speed, and must pass on
+/// a busy machine (several builds at once). Tests of the limits themselves
+/// set their own scale.
+pub const PATIENT_SCALE: &str = "4";
+
+/// Sets the patient page limits (see [`PATIENT_SCALE`]) on `c`.
+pub fn patient(c: &mut std::process::Command) -> &mut std::process::Command {
+    if std::env::var_os("FASTFRAMES_HTML_TIMEOUT_SCALE").is_none() {
+        c.env("FASTFRAMES_HTML_TIMEOUT_SCALE", PATIENT_SCALE);
+    }
+    c
+}

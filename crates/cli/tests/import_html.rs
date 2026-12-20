@@ -75,6 +75,7 @@ impl Work {
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_fastframes"));
         c.args(args).current_dir(&self.dir);
+        support::patient(&mut c);
         c
     }
 
@@ -261,7 +262,7 @@ fn output_is_deterministic() {
     let first = std::fs::read(w.path("basic/composition.ff.json")).unwrap();
     // Again, from another directory, through the HTML file's own path.
     let mut c = Command::new(env!("CARGO_BIN_EXE_fastframes"));
-    let o = c
+    let o = support::patient(&mut c)
         .args(["import-html", "index.html", "--skip-html", "--force"])
         .current_dir(w.path("basic"))
         .output()

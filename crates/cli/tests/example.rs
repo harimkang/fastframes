@@ -86,7 +86,7 @@ fn example_test_passed(dir: &Path) {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fastframes"))
+    support::patient(&mut Command::new(env!("CARGO_BIN_EXE_fastframes")))
         .args(args)
         .current_dir(dir)
         .output()

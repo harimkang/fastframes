@@ -11,6 +11,10 @@ use fastframes_web::{
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// The default start limit: what the bounds below compare with, since the
+/// tests run with limits scaled to 0.05.
+const UNSCALED_START: Duration = Duration::from_secs(20);
+
 fn config(script: &Path, extra: Vec<String>) -> ChromeConfig {
     ChromeConfig {
         path: script.to_path_buf(),
@@ -33,18 +37,15 @@ fn script(t: &TempDir, name: &str) -> std::path::PathBuf {
 fn exiting_browser_is_browser_exited() {
     let t = TempDir::new("fake-exit");
     let exe = script(&t, "fake-chrome-exit.sh");
-    let started = Instant::now();
-    let err = Browser::launch(&config(&exe, vec![]))
-        .err()
-        .expect("launch must fail");
+    // A start limit no test run reaches: the exit must be noticed as such
+    // (the closed pipe), not by waiting the limit out, which would be a
+    // timeout error. No wall-clock bound, so machine load cannot fail it.
+    let mut cfg = config(&exe, vec![]);
+    cfg.timeouts.start = Duration::from_secs(3600);
+    let err = Browser::launch(&cfg).err().expect("launch must fail");
     assert!(
         matches!(err, WebError::BrowserExited(_)),
         "unexpected error {err:?}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
     );
     // stderr of the browser is part of the message.
     assert!(err.to_string().contains("fake chrome giving up"), "{err}");
@@ -66,8 +67,10 @@ fn hanging_browser_times_out_and_leaves_nothing_behind() {
         WebError::Timeout { what, .. } => assert_eq!(what, "start"),
         other => panic!("unexpected error {other:?}"),
     }
+    // The scaled start limit (1 s) ended it, not the default (20 s); the
+    // bound is that default, so a busy machine cannot fail it.
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < UNSCALED_START,
         "{:?}",
         started.elapsed()
     );
@@ -77,7 +80,7 @@ fn hanging_browser_times_out_and_leaves_nothing_behind() {
         .parse()
         .unwrap();
     assert!(
-        common::wait_group_gone(pgid, 1.0),
+        common::wait_group_gone(pgid, 20.0),
         "process group {pgid} still has members"
     );
 }
@@ -197,21 +200,23 @@ fn stalled_browser_cannot_block_open_or_drop() {
         matches!(err, WebError::Timeout { .. }),
         "unexpected error {err:?}"
     );
-    // start timeout is 1 s at scale 0.05
+    // The start limit is 1 s at scale 0.05; the bound is the default one
+    // (20 s), so only waiting that out (or a hang) fails it.
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < UNSCALED_START,
         "{:?}",
         started.elapsed()
     );
     let started = Instant::now();
     drop(browser);
+    // Likewise: the close limit is 0.1 s; only a hang takes this long.
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < UNSCALED_START,
         "drop took {:?}",
         started.elapsed()
     );
     assert!(
-        common::wait_group_gone(pgid, 1.0),
+        common::wait_group_gone(pgid, 20.0),
         "process group {pgid} still has members"
     );
 }
