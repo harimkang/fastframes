@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use unicode_script::Script;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::font::FontId;
 use crate::script;
@@ -42,13 +43,25 @@ pub(crate) struct Pick {
     pub script: Script,
 }
 
-/// Characters of context the shaper sees on each side of a segment.
+/// Clusters of context the shaper sees on each side of a segment (it keeps at most
+/// five characters).
 const CONTEXT_CHARS: usize = 5;
+
+/// What of a grapheme cluster matters as shaping context: its first character and
+/// any zero-width joiner or non-joiner.
+fn context_chars(cluster: &str) -> String {
+    cluster
+        .chars()
+        .enumerate()
+        .filter(|(i, c)| *i == 0 || matches!(c, '\u{200C}' | '\u{200D}'))
+        .map(|(_, c)| c)
+        .collect()
+}
 
 /// Shapes `text[range]` with explicit direction and script. Glyphs come in the shaper's
 /// visual order (right to left for `rtl`); `grapheme` holds the source byte (in `text`)
-/// of each glyph's cluster and `font` is left for the caller to set. Up to five
-/// characters on each side are passed as context, so joining continues across
+/// of each glyph's cluster and `font` is left for the caller to set. The bases of up
+/// to five clusters on each side are passed as context, so joining continues across
 /// segments.
 pub(crate) fn shape_run(
     face: &rustybuzz::Face,
@@ -60,19 +73,22 @@ pub(crate) fn shape_run(
 ) -> Vec<Shaped> {
     let mut buf = rustybuzz::UnicodeBuffer::new();
     buf.push_str(&text[range.clone()]);
-    let before = &text[..range.start];
-    let pre = before
-        .char_indices()
+    // Context counts clusters, not characters: of each cluster only its base and
+    // any joiners are passed, so marks never push a neighbouring letter out of
+    // the shaper's few characters of context.
+    let pre: Vec<String> = text[..range.start]
+        .graphemes(true)
         .rev()
-        .nth(CONTEXT_CHARS - 1)
-        .map_or(0, |(i, _)| i);
-    buf.set_pre_context(&before[pre..]);
-    let after = &text[range.end..];
-    let post = after
-        .char_indices()
-        .nth(CONTEXT_CHARS)
-        .map_or(after.len(), |(i, _)| i);
-    buf.set_post_context(&after[..post]);
+        .take(CONTEXT_CHARS)
+        .map(context_chars)
+        .collect();
+    buf.set_pre_context(&pre.into_iter().rev().collect::<String>());
+    let post: String = text[range.end..]
+        .graphemes(true)
+        .take(CONTEXT_CHARS)
+        .map(context_chars)
+        .collect();
+    buf.set_post_context(&post);
     buf.set_direction(if rtl {
         rustybuzz::Direction::RightToLeft
     } else {

@@ -136,6 +136,16 @@ pub enum TextWarning {
         font: FontId,
         /// The script's Unicode name, such as `Arabic`.
         script: String,
+        /// The first run with such text.
+        run: u32,
+    },
+    /// Letter spacing was not added between letters that the script joins (Arabic,
+    /// Syriac, N'Ko and other cursive scripts), so joined words stay joined.
+    SpacingInCursiveScript {
+        /// The script's Unicode name.
+        script: String,
+        /// The first run where spacing was left out.
+        run: u32,
     },
 }
 
@@ -221,6 +231,12 @@ struct Cluster {
     run: usize,
     /// Bidi embedding level.
     level: u8,
+    /// The script of the cluster's own characters.
+    script: unicode_script::Script,
+    /// The cluster is a tab (a segment separator for the bidi algorithm).
+    tab: bool,
+    /// The cluster holds only bidi formatting characters.
+    control: bool,
     /// Letter spacing of the cluster's run.
     spacing: f32,
     /// Glyphs of this cluster inside `Para::glyphs`.
@@ -267,7 +283,15 @@ struct RawLine {
 
 fn ignorable(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
+        || bidi_control(c)
         || c.is_control()
+}
+
+/// Explicit bidi formatting characters: the Arabic letter mark, embeddings,
+/// overrides and isolates. They draw nothing and need no font, but the bidi
+/// algorithm sees them.
+fn bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Default-ignorable code points (Unicode `Default_Ignorable_Code_Point`): they draw
@@ -433,6 +457,8 @@ pub fn layout_runs(
             c => c,
         });
     }
+    // The text as given, for the bidi algorithm (a tab separates segments).
+    let source: &str = &text;
     let text = normalized.as_str();
     // The run holding byte `b`: the last run starting at or before it, so empty runs
     // are skipped.
@@ -493,8 +519,9 @@ pub fn layout_runs(
         let mut picks: Vec<Pick> = Vec::new();
         // The script of each picked cluster's own characters.
         let mut own_scripts = Vec::new();
-        let base = bidi::paragraph_level(para_text, para.direction);
-        let levels = bidi::levels(para_text, base);
+        let source_para = &source[offset..para_end];
+        let base = bidi::paragraph_level(source_para, para.direction);
+        let levels = bidi::levels(source_para, base);
         // Grapheme clusters never cross a run boundary.
         let mut r = run_at(offset);
         let mut pos = offset;
@@ -535,14 +562,16 @@ pub fn layout_runs(
                     continue;
                 };
                 let whitespace = g.chars().all(char::is_whitespace);
+                // Bidi controls are invisible: neither characters nor word breaks.
+                let control = g.chars().all(bidi_control);
                 if whitespace {
                     in_word = false;
-                } else if !in_word {
+                } else if !in_word && !control {
                     in_word = true;
                     words += 1;
                 }
                 let char_index = chars_n;
-                if !whitespace {
+                if !whitespace && !control {
                     chars_n += 1;
                 }
                 let level = levels.get(start).copied().unwrap_or(base);
@@ -563,6 +592,9 @@ pub fn layout_runs(
                     word_index: words.saturating_sub(1),
                     run: r,
                     level,
+                    script: own,
+                    tab: source.as_bytes()[offset + start] == b'\t',
+                    control,
                     spacing: runs[r].style.letter_spacing,
                     glyphs: 0..0,
                     advance: 0.0,
@@ -576,18 +608,51 @@ pub fn layout_runs(
         {
             p.script = s;
         }
-        for (p, own) in picks.iter().zip(&own_scripts) {
-            let lacks = ttf_faces[p.font.0 as usize]
-                .as_ref()
-                .is_some_and(|face| script::lacks_script(face, *own));
+        for ((p, own), c) in picks.iter().zip(&own_scripts).zip(&clusters) {
+            // Only letters and marks need the font's rules; digits and
+            // punctuation of the script do not.
+            let letters = para_text[c.start..c.end].chars().any(char::is_alphabetic);
+            let lacks = letters
+                && ttf_faces[p.font.0 as usize]
+                    .as_ref()
+                    .is_some_and(|face| script::lacks_script(face, *own));
             if lacks {
-                let w = TextWarning::FontLacksScript {
-                    font: p.font,
-                    script: own.full_name().to_string(),
-                };
-                if !warnings.contains(&w) {
-                    warnings.push(w);
+                let script = own.full_name().to_string();
+                let known = warnings.iter().any(|w| {
+                    matches!(w, TextWarning::FontLacksScript { font, script: s, .. }
+                        if *font == p.font && *s == script)
+                });
+                if !known {
+                    warnings.push(TextWarning::FontLacksScript {
+                        font: p.font,
+                        script,
+                        run: p.run as u32,
+                    });
                 }
+            }
+        }
+        // No letter spacing between two letters of a cursive script in one word:
+        // spacing would pull the joined letters apart.
+        for i in 1..clusters.len() {
+            let (a, b) = (&clusters[i - 1], &clusters[i]);
+            let joined = script::is_cursive(a.script)
+                && a.script == b.script
+                && !a.whitespace
+                && !b.whitespace
+                && !a.control
+                && !b.control;
+            if joined && a.spacing != 0.0 {
+                let script = a.script.full_name().to_string();
+                let known = warnings.iter().any(|w| {
+                    matches!(w, TextWarning::SpacingInCursiveScript { script: s, .. } if *s == script)
+                });
+                if !known {
+                    warnings.push(TextWarning::SpacingInCursiveScript {
+                        script,
+                        run: a.run as u32,
+                    });
+                }
+                clusters[i - 1].spacing = 0.0;
             }
         }
         let glyphs = if missing.is_empty() {
@@ -797,11 +862,26 @@ pub fn layout_runs(
                 pen = place(&mut out.glyphs, ci, pen);
             }
         }
-        // The content in visual order (UAX #9 L2), letter spacing between clusters.
-        let levels: Vec<u8> = p.clusters[rl.from..content_end]
+        // The content in visual order (UAX #9 L2). Rule L1 first: a tab, and the
+        // whitespace and bidi controls before it, take the paragraph level.
+        let mut levels: Vec<u8> = p.clusters[rl.from..content_end]
             .iter()
             .map(|c| c.level)
             .collect();
+        for k in 0..levels.len() {
+            if p.clusters[rl.from + k].tab {
+                levels[k] = p.level;
+                let mut j = k;
+                while j > 0 {
+                    let c = &p.clusters[rl.from + j - 1];
+                    if !(c.whitespace || c.control) {
+                        break;
+                    }
+                    levels[j - 1] = p.level;
+                    j -= 1;
+                }
+            }
+        }
         let mut order = Vec::with_capacity(levels.len());
         for (r, level) in bidi::visual_runs(&levels, 0..levels.len()) {
             if level % 2 == 1 {
@@ -810,11 +890,22 @@ pub fn layout_runs(
                 order.extend(r.map(|k| rl.from + k));
             }
         }
+        // Letter spacing: every cluster but the logically last one adds its
+        // spacing to exactly one gap next to it, so the drawn width is the
+        // measured width. Gaps left of the logically last cluster take the
+        // spacing of the cluster on their left, gaps right of it that of the
+        // cluster on their right (left to right text: each cluster's spacing
+        // follows it; right to left: it precedes it).
+        let last = order
+            .iter()
+            .position(|&ci| ci + 1 == content_end)
+            .unwrap_or(order.len().saturating_sub(1));
         let mut pen = 0.0f32;
         for (k, &ci) in order.iter().enumerate() {
             pen = place(&mut out.glyphs, ci, pen);
             if k + 1 < order.len() {
-                pen += p.clusters[ci].spacing;
+                let owner = if k < last { ci } else { order[k + 1] };
+                pen += p.clusters[owner].spacing;
             }
         }
         if !rtl {

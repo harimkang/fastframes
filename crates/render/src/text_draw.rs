@@ -19,6 +19,10 @@ use crate::paint::{color, shader, Target};
 use crate::raster::rect_path;
 use crate::text_prep::{node_runs, Block, TextEngine};
 
+/// Largest gap or overlap, in pixels, between two decoration rectangles that are
+/// still drawn as one.
+const SEAM_EPS: f32 = 0.001;
+
 /// One glyph ready to paint.
 #[derive(Clone, Debug)]
 struct GlyphDraw {
@@ -424,6 +428,7 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
     // its glyphs: a mark or dot may come before its base.
     let mut decos: Vec<Deco> = Vec::new();
     for line in &l.lines {
+        let line_start = decos.len();
         let line_end = line.x + line.width;
         let range = line.glyphs.start as usize..(line.glyphs.end as usize).min(bases.len());
         let cluster_end = |from: usize| {
@@ -469,16 +474,23 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
                 let k = g.size / engine.units_per_em(look.font);
                 let baseline = line.baseline + offset_y;
                 let mut push = |kind: DecoKind, y0: f32, y1: f32, color: Rgba| {
-                    if let Some(prev) = decos.last_mut() {
-                        if prev.kind == kind
-                            && prev.color == color
+                    // The latest rectangle of this kind on the line: one that
+                    // ends where this one starts (within rounding) grows, so a
+                    // decoration over a visual segment is one rectangle without
+                    // seams.
+                    if let Some(prev) = decos[line_start..]
+                        .iter_mut()
+                        .rev()
+                        .find(|d| d.kind == kind)
+                    {
+                        if prev.color == color
                             && prev.opacity == opacity
                             && prev.place == place
-                            && prev.rect[2] == x0
+                            && (prev.rect[2] - x0).abs() <= SEAM_EPS
                             && prev.rect[1] == y0
                             && prev.rect[3] == y1
                         {
-                            prev.rect[2] = x1;
+                            prev.rect[2] = prev.rect[2].max(x1);
                             return;
                         }
                     }

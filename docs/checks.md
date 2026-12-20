@@ -228,9 +228,26 @@ joining forms, conjuncts or reordering, which readers of the script see as
 broken text.
 
 - Reported once per font and script when the text is laid out, also by
-  `render` (it is a warning, so rendering goes on).
+  `render` (it is a warning, so rendering goes on). The path is the `font`
+  field to change: the span's when the span sets its own fonts, else the
+  node's. Only letters and marks count; digits and punctuation of the script
+  need no rules.
 - How to fix: use a font made for the script and list it before the other
   fonts for that text (in the node's or the span's `font` list).
+
+### `letter_spacing_in_cursive_script` (layout)
+
+The text has `letter_spacing` and letters of a cursive script (Arabic, Syriac,
+N'Ko, Mandaic, Adlam, Hanifi Rohingya, Manichaean, Psalter Pahlavi, Sogdian,
+Old Uyghur) next to each other in a word. Spacing is not added between such
+letters, because it would break the joins, so those words look tighter than the
+setting suggests. Spacing still applies around spaces and other characters.
+
+- Reported once per script when the text is laid out. The path is the
+  `letter_spacing` field that applies: the span's when the span sets its own,
+  else the node's.
+- How to fix: remove `letter_spacing` from the joined text, or keep it if the
+  rest of the text should be spaced and the joined words may stay tight.
 
 ## Transforms
 

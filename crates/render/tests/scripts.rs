@@ -355,7 +355,7 @@ fn a_font_without_arabic_rules_is_a_warning() {
               "box": {"x": 10, "y": 10, "w": 250}, "text": "مرحبا"}"##,
         ],
     );
-    let (_, report) = build(&json, fonts).expect("a warning does not stop rendering");
+    let (_, report) = build(&json, fonts.clone()).expect("a warning does not stop rendering");
     let d = report
         .diagnostics
         .iter()
@@ -369,6 +369,23 @@ fn a_font_without_arabic_rules_is_a_warning() {
         d.message
     );
     assert!(!d.next.is_empty());
+    assert_eq!(d.path, "/tracks/0/clips/0/font");
+    // A span with its own font is pointed at.
+    let spans = script_doc(
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 40,
+              "box": {"x": 10, "y": 10, "w": 250},
+              "spans": [{"text": "Hi "}, {"text": "مرحبا", "font": "arabic"}]}"##,
+        ],
+    );
+    let (_, report) = build(&spans, fonts.clone()).unwrap();
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "font_lacks_script")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert_eq!(d.path, "/tracks/0/clips/0/spans/1/font");
     // With the font's rules, no warning.
     let (_, report) = build(&json, self::fonts().unwrap()).unwrap();
     assert!(!codes(&report).contains(&"font_lacks_script".to_string()));
@@ -523,4 +540,43 @@ fn golden_text_devanagari() {
         return;
     };
     assert_golden("text-devanagari", &render(&r, 0));
+}
+
+#[test]
+fn letter_spacing_in_arabic_is_a_warning_pointing_at_the_spacing() {
+    let Some(fonts) = fonts() else {
+        return;
+    };
+    let report = |extra: &str, spans: &str| {
+        let json = script_doc(
+            "#000000",
+            &[&format!(
+                r##"{{"type": "text", "id": "t", "dur": 1, "font": ["arabic", "regular"], "size": 40,
+                    "box": {{"x": 10, "y": 10, "w": 250}}{extra}, "spans": {spans}}}"##
+            )],
+        );
+        build(&json, fonts.clone()).unwrap().1
+    };
+    let find = |r: &Report| {
+        r.diagnostics
+            .iter()
+            .find(|d| d.code == "letter_spacing_in_cursive_script")
+            .cloned()
+    };
+    let r = report(r#", "letter_spacing": 6"#, r#"[{"text": "مرحبا"}]"#);
+    let d = find(&r).unwrap_or_else(|| panic!("{:#?}", r.diagnostics));
+    assert_eq!(d.path, "/tracks/0/clips/0/letter_spacing");
+    assert_eq!(d.severity, fastframes_doc::Severity::Warning);
+    assert!(!d.next.is_empty());
+    let r = report(
+        "",
+        r#"[{"text": "Hi "}, {"text": "مرحبا", "letter_spacing": 6}]"#,
+    );
+    assert_eq!(
+        find(&r).unwrap().path,
+        "/tracks/0/clips/0/spans/1/letter_spacing"
+    );
+    // Hebrew and Latin letters do not join: no warning.
+    let r = report(r#", "letter_spacing": 6"#, r#"[{"text": "fast 2026"}]"#);
+    assert!(find(&r).is_none());
 }

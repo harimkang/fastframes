@@ -55,6 +55,25 @@ pub(crate) fn cluster_script(cluster: &str) -> Script {
         .unwrap_or(Script::Common)
 }
 
+/// Scripts whose letters join within a word, so letter spacing would break them.
+pub(crate) fn is_cursive(script: Script) -> bool {
+    matches!(
+        script,
+        Script::Arabic
+            | Script::Syriac
+            | Script::Nko
+            | Script::Mandaic
+            | Script::Adlam
+            | Script::Hanifi_Rohingya
+            | Script::Manichaean
+            | Script::Psalter_Pahlavi
+            | Script::Sogdian
+            | Script::Old_Uyghur
+            | Script::Mongolian
+            | Script::Phags_Pa
+    )
+}
+
 /// The OpenType script tags a font may use for `script`, for the scripts that cannot be
 /// shown correctly without the font's own shaping rules; `None` for any other script.
 fn complex_tags(script: Script) -> Option<&'static [&'static [u8; 4]]> {

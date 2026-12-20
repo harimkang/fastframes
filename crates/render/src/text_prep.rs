@@ -523,33 +523,84 @@ fn prepare_node(
             }
         }
     }
-    // Complex-script text shaped with a font that has no rules for it.
+    // Complex-script text shaped with a font that has no rules for it, and
+    // letter spacing left out inside joined words.
     if !failed {
         let mut seen: Vec<&TextWarning> = Vec::new();
         for b in &blocks {
             for w in &b.layout.warnings {
-                if !seen.contains(&w) {
+                let same = |o: &&TextWarning| match (*o, w) {
+                    (
+                        TextWarning::FontLacksScript {
+                            font: a, script: s, ..
+                        },
+                        TextWarning::FontLacksScript {
+                            font: b, script: t, ..
+                        },
+                    ) => a == b && s == t,
+                    (
+                        TextWarning::SpacingInCursiveScript { script: s, .. },
+                        TextWarning::SpacingInCursiveScript { script: t, .. },
+                    ) => s == t,
+                    _ => false,
+                };
+                if !seen.iter().any(same) {
                     seen.push(w);
                 }
             }
         }
+        // The span that sets `field` itself, or the node.
+        let field_of = |run: u32, field: &str, own: &dyn Fn(&fastframes_doc::SSpan) -> bool| {
+            match &node.kind {
+                SKind::Text(t) => match t.spans.get(run as usize) {
+                    Some(span) if t.spans.len() > 1 && own(span) => {
+                        format!("/spans/{run}/{field}")
+                    }
+                    _ => format!("/{field}"),
+                },
+                _ => format!("/{field}"),
+            }
+        };
+        let node_fonts: Vec<String> = std::iter::once(props.font.clone())
+            .chain(props.fallback.iter().cloned())
+            .collect();
         for w in seen {
-            let TextWarning::FontLacksScript { font, script } = w;
-            let name = engine.db.name(*font);
-            let mut diag = d.make(
-                "font_lacks_script",
-                Severity::Warning,
-                "",
-                format!(
-                    "{} \"{}\": font \"{name}\" has no shaping rules for the {script} script, so its {script} text is drawn without joining or reordering",
-                    kind_word(node),
-                    node.id
+            let mut diag = match w {
+                TextWarning::FontLacksScript { font, script, run } => {
+                    let name = engine.db.name(*font);
+                    d.make(
+                        "font_lacks_script",
+                        Severity::Warning,
+                        &field_of(*run, "font", &|s| s.fonts != node_fonts),
+                        format!(
+                            "{} \"{}\": font \"{name}\" has no shaping rules for the {script} script, so its {script} text is drawn without joining or reordering",
+                            kind_word(node),
+                            node.id
+                        ),
+                        vec![format!(
+                            "Use a font made for the {script} script for this text, listed before \"{name}\" in the `font` list."
+                        )],
+                    )
+                }
+                TextWarning::SpacingInCursiveScript { script, run } => d.make(
+                    "letter_spacing_in_cursive_script",
+                    Severity::Warning,
+                    &field_of(*run, "letter_spacing", &|s| {
+                        s.letter_spacing != props.letter_spacing
+                    }),
+                    format!(
+                        "{} \"{}\": {script} letters join within a word, so `letter_spacing` is not added between them; it applies only around spaces and other characters",
+                        kind_word(node),
+                        node.id
+                    ),
+                    vec![
+                        "Remove `letter_spacing` from the joined text, or keep it knowing joined words stay as tight as the font draws them.".into(),
+                    ],
                 ),
-                vec![
-                    format!("Use a font made for the {script} script for this text, listed before \"{name}\" in the node's or span's `font` list."),
-                ],
-            );
-            diag.category = Category::Legibility;
+            };
+            if diag.code == "font_lacks_script" {
+                diag.category = Category::Legibility;
+            }
             diags.push(diag);
         }
     }

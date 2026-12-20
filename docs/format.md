@@ -696,8 +696,13 @@ the font's rules apply: Arabic letters take their joining forms, Indic vowel
 signs move before their consonants and conjuncts form, Thai marks stack on
 their base. Runs are cut wherever the font, the size, the script or the
 direction changes; spaces, digits and punctuation belong to the script of the
-text before them. Joining continues across such cuts and across span
-boundaries, because the shaper sees the neighbouring characters.
+text before them. Spans that differ only in color or decorations are shaped
+together, so nothing changes at their boundaries. Where a cut is real (another
+font or size, or a change of `ligatures`), the shaper still sees the
+neighbouring letters, so Arabic letters keep their joining forms on both
+sides; but rules that replace letters on both sides of the cut with one form
+cannot apply across it. For example, lam followed by alef takes its required
+lam-alef shape only when both letters are in the same font and size.
 
 ```json
 {
@@ -713,7 +718,12 @@ paragraph (text between line feeds) has a direction: `direction: "ltr"` or
 letter that has one (left to right when there is none, for example only
 digits). Within a paragraph the Unicode Bidirectional Algorithm decides which
 pieces read right to left; numbers keep reading left to right inside Arabic or
-Hebrew text.
+Hebrew text. The explicit formatting characters work as defined there: the
+isolates U+2066 to U+2069, the embeddings and overrides U+202A to U+202E and
+the Arabic letter mark U+061C. They draw nothing, take no space and are not
+counted as characters for `stagger`. A tab separates segments: it and the
+spaces before it take the paragraph's direction, so the text on either side of
+a tab is ordered on its own.
 
 **Lines.** Lines are broken in reading (logical) order, and a line's width
 does not depend on direction, so the same text breaks at the same places in
@@ -730,6 +740,15 @@ staggered Arabic or Hebrew appears from right to left, and the active caption
 word is the spoken one. A grapheme cluster (an Indic syllable with its vowel
 signs, a Thai letter with its marks) is one `char` unit.
 
+**Letter spacing** is not added between two letters of a cursive script
+(Arabic, Syriac, N'Ko, Mandaic, Adlam, Hanifi Rohingya, Manichaean, Psalter
+Pahlavi, Sogdian, Old Uyghur) within one word, whether the font joins that
+particular pair or not, since spacing would pull joined letters apart. It is
+still added around spaces, digits and letters of other scripts. When spacing
+is left out this way, the warning `letter_spacing_in_cursive_script` says so.
+In mixed-direction lines each character's spacing goes on the side that keeps
+the drawn line exactly as wide as the measured one.
+
 **Decorations and highlights** follow the glyphs on screen. A span whose text
 crosses a change of direction can show as two or more pieces on one line, and
 each piece gets its own underline, strikethrough and highlight.
@@ -738,7 +757,9 @@ each piece gets its own underline, strikethrough and highlight.
 Indic scripts, Sinhala, Myanmar, Khmer, Tibetan) shaped with a font whose
 `GSUB` table has no entry for it is still drawn, without joining or
 reordering, and reported with the warning `font_lacks_script`, naming the font
-and the script. Fallback picks fonts per character cluster by whether they
+and the script and pointing at the `font` field to change (the span's, when
+the span sets its own font). Digits and punctuation of such a script need no
+rules and do not trigger it. Fallback picks fonts per character cluster by whether they
 have the glyphs, not by their rules, so list the font made for the script
 first for that text.
 
@@ -1553,7 +1574,8 @@ Codes by stage:
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,
   `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
   `text_shrunk` (warning), `span_splits_ligature` (warning),
-  `font_lacks_script` (warning, legibility).
+  `font_lacks_script` (warning, legibility),
+  `letter_spacing_in_cursive_script` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `dash_too_dense`, `text_overlap`, `low_contrast`, `small_text`,
   `reading_speed`, `outside_safe_zone`.

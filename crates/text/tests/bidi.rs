@@ -380,7 +380,8 @@ fn a_font_without_arabic_rules_warns() {
         l.warnings,
         vec![TextWarning::FontLacksScript {
             font: bare,
-            script: "Arabic".into()
+            script: "Arabic".into(),
+            run: 0,
         }]
     );
     assert!(lay(&db, "مرحبا", &[full], Direction::Auto, None)
@@ -397,4 +398,295 @@ fn needs_bidi_finds_right_to_left_characters() {
     assert!(needs_bidi("abc אבג"));
     assert!(needs_bidi("مرحبا"));
     assert!(!needs_bidi("Hello 안녕 123"));
+}
+
+// --- explicit controls -----------------------------------------------------------
+
+#[test]
+fn bidi_controls_are_zero_width() {
+    let Some(f) = fonts() else { return };
+    let fonts = [f.latin, f.hebrew];
+    let plain = lay(&f.db, "abc אבג def", &fonts, Direction::Auto, None);
+    for text in [
+        "abc \u{2067}אבג\u{2069} def",
+        "abc \u{2066}אבג\u{2069} def",
+        "abc \u{2068}אבג\u{2069} def",
+        "abc \u{202B}אבג\u{202C} def",
+        "abc \u{202A}אבג\u{202C} def",
+        "abc \u{061C}אבג def",
+    ] {
+        let l = lay(&f.db, text, &fonts, Direction::Auto, None);
+        assert!((l.width - plain.width).abs() < 0.01, "{text:?}");
+        assert_eq!(
+            l.chars, plain.chars,
+            "controls are not characters: {text:?}"
+        );
+        for g in &l.glyphs {
+            let c = text[g.byte as usize..].chars().next().unwrap();
+            if matches!(c, '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+                assert_eq!(g.advance, 0.0, "{text:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_isolate_changes_the_visual_order() {
+    let Some(f) = fonts() else { return };
+    let fonts = [f.latin, f.hebrew];
+    // "abc " 0..4, RLI 4..7, d 7, ' ' 10, א 11, PDI 17..20, " ghi"
+    let isolated = lay(
+        &f.db,
+        "abc \u{2067}def אבג\u{2069} ghi",
+        &fonts,
+        Direction::Auto,
+        None,
+    );
+    assert!(
+        x_of(&isolated, 11) < x_of(&isolated, 7),
+        "right to left inside"
+    );
+    // Without the isolate "def" reads before the Hebrew word.
+    let plain = lay(&f.db, "abc def אבג ghi", &fonts, Direction::Auto, None);
+    assert!(x_of(&plain, 4) < x_of(&plain, 8));
+}
+
+#[test]
+fn an_override_reverses_latin() {
+    let Some(f) = fonts() else { return };
+    // RLO 0..3, a 3, b 4, c 5, PDF 6..9
+    let l = lay(
+        &f.db,
+        "\u{202E}abc\u{202C}",
+        &[f.latin],
+        Direction::Ltr,
+        None,
+    );
+    assert!(x_of(&l, 5) < x_of(&l, 4) && x_of(&l, 4) < x_of(&l, 3));
+}
+
+#[test]
+fn unmatched_controls_do_not_panic() {
+    let Some(f) = fonts() else { return };
+    for text in [
+        "abc \u{2067}אבג",
+        "\u{2069}abc",
+        "\u{202C}",
+        "\u{2067}\u{2067}\u{2067}",
+        "\u{202E}\u{202E}a\u{202C}\u{2069}",
+    ] {
+        lay(
+            &f.db,
+            text,
+            &[f.latin, f.hebrew],
+            Direction::Auto,
+            Some(50.0),
+        );
+    }
+}
+
+// --- letter spacing --------------------------------------------------------------
+
+fn spaced(
+    db: &FontDb,
+    runs: &[(&str, &[FontId], f32)],
+    direction: Direction,
+    align: Align,
+    width: Option<f32>,
+) -> TextLayout {
+    let runs: Vec<Run> = runs
+        .iter()
+        .map(|(t, f, ls)| {
+            let mut s = style(f, 40.0, true);
+            s.letter_spacing = *ls;
+            Run { text: t, style: s }
+        })
+        .collect();
+    let mut p = para(direction);
+    p.align = align;
+    layout_runs(db, &runs, &p, width).unwrap()
+}
+
+/// Asserts that the drawn glyphs of each line fill exactly `[x, x + width]`.
+fn drawn_matches_width(l: &TextLayout, text: &str) {
+    for line in &l.lines {
+        let gs: Vec<_> = l.glyphs[line.glyphs.start as usize..line.glyphs.end as usize]
+            .iter()
+            .filter(|g| !text[g.byte as usize..].starts_with(' '))
+            .collect();
+        let left = gs.iter().map(|g| g.x).fold(f32::MAX, f32::min);
+        let right = gs.iter().map(|g| g.x + g.advance).fold(f32::MIN, f32::max);
+        assert!(
+            (left - line.x).abs() < 0.01,
+            "{text:?}: left {left} vs {}",
+            line.x
+        );
+        assert!(
+            (right - (line.x + line.width)).abs() < 0.01,
+            "{text:?}: right {right} vs {}",
+            line.x + line.width
+        );
+    }
+}
+
+#[test]
+fn per_span_spacing_in_right_to_left_text_stays_inside_the_width() {
+    let Some(f) = fonts() else { return };
+    let h: &[FontId] = &[f.latin, f.hebrew];
+    for runs in [
+        vec![("אב", h, 0.0), ("ג", h, 20.0)],
+        vec![("אב", h, 20.0), ("ג", h, 0.0)],
+        vec![("ab ", h, 7.0), ("אב", h, 0.0), ("ג cd", h, 20.0)],
+        vec![("ab ", h, 20.0), ("אב", h, 3.0), ("ג cd", h, 0.0)],
+    ] {
+        let text: String = runs.iter().map(|r| r.0).collect();
+        for dir in [Direction::Ltr, Direction::Rtl] {
+            for align in [Align::Left, Align::Right, Align::Center] {
+                let l = spaced(&f.db, &runs, dir, align, Some(400.0));
+                drawn_matches_width(&l, &text);
+                if align == Align::Right {
+                    let line = &l.lines[0];
+                    assert!((line.x + line.width - 400.0).abs() < 0.01);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn letter_spacing_does_not_split_joined_arabic() {
+    let Some(f) = fonts() else { return };
+    let a: &[FontId] = &[f.arabic];
+    let tight = spaced(
+        &f.db,
+        &[("مرحبا", a, 0.0)],
+        Direction::Auto,
+        Align::Left,
+        None,
+    );
+    let wide = spaced(
+        &f.db,
+        &[("مرحبا", a, 10.0)],
+        Direction::Auto,
+        Align::Left,
+        None,
+    );
+    let pos = |l: &TextLayout| l.glyphs.iter().map(|g| (g.id, g.x)).collect::<Vec<_>>();
+    assert_eq!(pos(&wide), pos(&tight));
+    assert!(wide
+        .warnings
+        .contains(&TextWarning::SpacingInCursiveScript {
+            script: "Arabic".into(),
+            run: 0,
+        }));
+    assert!(!tight
+        .warnings
+        .iter()
+        .any(|w| matches!(w, TextWarning::SpacingInCursiveScript { .. })));
+    // Spacing still applies around the space between words.
+    let tight = spaced(
+        &f.db,
+        &[("مرحبا بالعالم", a, 0.0)],
+        Direction::Auto,
+        Align::Left,
+        None,
+    );
+    let wide = spaced(
+        &f.db,
+        &[("مرحبا بالعالم", a, 10.0)],
+        Direction::Auto,
+        Align::Left,
+        None,
+    );
+    assert!((wide.width - tight.width - 20.0).abs() < 0.01);
+    drawn_matches_width(&wide, "مرحبا بالعالم");
+    // Hebrew letters do not join: they are spaced.
+    let h: &[FontId] = &[f.hebrew];
+    let tight = spaced(
+        &f.db,
+        &[("שלום", h, 0.0)],
+        Direction::Auto,
+        Align::Left,
+        None,
+    );
+    let wide = spaced(
+        &f.db,
+        &[("שלום", h, 10.0)],
+        Direction::Auto,
+        Align::Left,
+        None,
+    );
+    assert!((wide.width - tight.width - 30.0).abs() < 0.01);
+    assert!(wide.warnings.is_empty());
+}
+
+// --- rule L1 at segment separators -----------------------------------------------
+
+#[test]
+fn a_tab_separates_left_to_right_runs_in_right_to_left_text() {
+    let Some(f) = fonts() else { return };
+    // א=0 ב=2 ' '=4 c=5 d=6 tab=7 e=8 f=9 ' '=10 ג=11 ש=13
+    let l = lay(
+        &f.db,
+        "אב cd\tef גש",
+        &[f.latin, f.hebrew],
+        Direction::Auto,
+        None,
+    );
+    assert!(l.lines[0].rtl);
+    assert!(x_of(&l, 8) < x_of(&l, 5), "ef is left of cd");
+    assert!(x_of(&l, 11) < x_of(&l, 8) && x_of(&l, 5) < x_of(&l, 0));
+}
+
+// --- shaping context ---------------------------------------------------------------
+
+#[test]
+fn joining_context_skips_marks() {
+    let Some(f) = fonts() else { return };
+    // ب, five harakat, ب: the second letter is the 13th byte.
+    let text = "بًٌٍَُب";
+    let whole = lay(&f.db, text, &[f.arabic], Direction::Auto, None);
+    let runs = [
+        Run {
+            text: "بًٌٍَُ",
+            style: style(&[f.arabic], 40.0, true),
+        },
+        Run {
+            text: "ب",
+            style: style(&[f.arabic], 60.0, true),
+        },
+    ];
+    let split = layout_runs(&f.db, &runs, &para(Direction::Auto), None).unwrap();
+    assert_eq!(cluster_ids(&split, 0), cluster_ids(&whole, 0));
+    assert_eq!(cluster_ids(&split, 12), cluster_ids(&whole, 12));
+}
+
+#[test]
+fn lam_alef_split_by_paint_only_is_one_shaping_run() {
+    let Some(f) = fonts() else { return };
+    let whole = lay(&f.db, "لا", &[f.arabic], Direction::Auto, None);
+    let runs = [
+        Run {
+            text: "ل",
+            style: style(&[f.arabic], 40.0, true),
+        },
+        Run {
+            text: "ا",
+            style: style(&[f.arabic], 40.0, true),
+        },
+    ];
+    let split = layout_runs(&f.db, &runs, &para(Direction::Auto), None).unwrap();
+    assert_eq!(ids(&split), ids(&whole));
+}
+
+#[test]
+fn arabic_digits_alone_need_no_rules() {
+    let Some(arabic) = common::script_font("Arabic") else {
+        return;
+    };
+    let mut db = FontDb::new();
+    let bare = db.add("bare", common::without_gsub(&arabic)).unwrap();
+    // Digits are not letters of the script: nothing to join or reorder.
+    let l = lay(&db, "2026", &[bare], Direction::Auto, None);
+    assert!(l.warnings.is_empty());
 }
