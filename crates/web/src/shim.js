@@ -59,7 +59,11 @@
   if (!cfg.network) {
     window.addEventListener("securitypolicyviolation", function (e) {
       var d = String(e.effectiveDirective || e.violatedDirective || "");
-      if (/^(connect-src|script-src|worker-src)/.test(d)) report("blocked", e.blockedURI);
+      // Only refused URLs: `eval`, `inline` and the like are not requests.
+      var uri = String(e.blockedURI || "");
+      if (/^(connect-src|script-src|worker-src)/.test(d) && /^(https?|wss?):\/\//i.test(uri)) {
+        report("blocked", uri);
+      }
     }, true);
   }
   function absolute(url) {

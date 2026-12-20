@@ -895,6 +895,7 @@ function checks() {
     now.getTime() === Date.now(),
     Date.now() === 946684800000 + t * 1000,
     performance.now() === t * 1000,
+    performance.timeOrigin + performance.now() === Date.now(),
     now instanceof Date,
     new Date(2020, 0, 1).getFullYear() === 2020 && new Date(2020, 0, 1).getMonth() === 0,
     new Date(0).getTime() === 0,
@@ -925,7 +926,7 @@ window.__ff.seek = s => { t = s; return drawChecks(); };
     page.wait_ready().unwrap();
     for time in [2.5, 0.0, 1.25] {
         let img = Image::decode(&page.capture(time).unwrap());
-        assert_eq!(checks_passed(&img), 15, "t={time}");
+        assert_eq!(checks_passed(&img), 16, "t={time}");
     }
 }
 
@@ -1203,7 +1204,8 @@ window.__r = {};
 try { new SharedWorker(mk(imp("blob-import.js"))); window.__r.blob = "made"; } catch (e) { window.__r.blob = e.name; }
 try { new SharedWorker("shared.js?p=" + P); window.__r.file = "made"; } catch (e) { window.__r.file = e.name; }
 if (window.__ff.vars.iframe) {
-  // A fresh realm without the shim: the content security policy still holds.
+  // A fresh about:blank realm: the shim runs there too, and with the network
+  // off the content security policy holds as well (both layers at once).
   const fr = document.createElement("iframe");
   document.body.appendChild(fr);
   try { new fr.contentWindow.SharedWorker(mk(imp("iframe-import.js"))); } catch (e) {}
@@ -1236,9 +1238,10 @@ fn check_shared_refused(chrome: &Path, allow: bool) {
     let browser = launch_with(chrome, Timeouts::scaled(1.0), allow);
     let server = ProjectServer::start(t.path()).unwrap();
     let mut s = spec("shared.html", [50, 50]);
-    // With the network allowed nothing but the shim stands in the way, and
-    // it does not run in a fresh about:blank realm.
-    s.vars = serde_json::json!({"port": local.port, "iframe": !allow});
+    // This exercises both layers together: the shim refuses the workers, and
+    // with the network off the content security policy would refuse what
+    // they load. With the network allowed only the shim stands in the way.
+    s.vars = serde_json::json!({"port": local.port, "iframe": true});
     s.network.allow = allow;
     let mut page = browser.open(&s, &server).unwrap();
     page.wait_ready().unwrap();
@@ -1373,6 +1376,46 @@ window.__ff.ready = new Promise(r => setTimeout(r, 300));
     s.vars = serde_json::json!({"port": local.port});
     s.network.allow = true;
     let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    page.capture(0.0).unwrap();
+    let events = page.take_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PageEvent::NetworkBlocked(_))),
+        "{events:?}"
+    );
+}
+
+/// With the network off, a page's own policy refusing `eval` or inline
+/// script is no network refusal: only refused URLs are reported.
+#[test]
+fn own_page_policy_refusals_of_eval_and_inline_are_not_network() {
+    let Some(chrome) =
+        common::chrome_or_skip("own_page_policy_refusals_of_eval_and_inline_are_not_network")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-own-eval");
+    common::write(
+        &t.path().join("own.html"),
+        br#"<!doctype html><html><head>
+<meta http-equiv="Content-Security-Policy" content="script-src 'self'"></head><body>
+<script>window.inlineRan = true;</script>
+<script src="own.js"></script></body></html>"#,
+    );
+    common::write(
+        &t.path().join("own.js"),
+        b"try { eval('1'); } catch (e) {}\n\
+          try { new Function('return 1')(); } catch (e) {}\n\
+          const b = document.createElement('button');\n\
+          b.setAttribute('onclick', 'window.clicked = true');\n\
+          document.body.appendChild(b); b.click();\n\
+          window.__ff.ready = new Promise(r => setTimeout(r, 300));\n",
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser.open(&spec("own.html", [50, 50]), &server).unwrap();
     page.wait_ready().unwrap();
     page.capture(0.0).unwrap();
     let events = page.take_events();

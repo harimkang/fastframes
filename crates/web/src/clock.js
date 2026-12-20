@@ -5,7 +5,8 @@
 //
 // The global sees the seek time: `Date.now()`, `new Date()`, `Date()`, the
 // argument-less `Intl.DateTimeFormat` methods and `Temporal.Now` give
-// 2000-01-01T00:00:00Z plus t, `performance.now()` gives t in milliseconds.
+// 2000-01-01T00:00:00Z plus t, `performance.now()` gives t in milliseconds
+// and `performance.timeOrigin` is 2000-01-01T00:00:00Z.
 // Frames are independent captures, so the clock moves backwards when a render
 // seeks backwards.
 (function (g) {
@@ -19,6 +20,8 @@
     Object.defineProperty(g.performance, "now", {
       value: function now() { return state.seconds * 1000; }, configurable: true, writable: true
     });
+    // So that timeOrigin + now() is the virtual Date.now().
+    Object.defineProperty(g.performance, "timeOrigin", { value: EPOCH_MS, configurable: true });
   } catch (e) {}
 
   var OrigDate = g.Date;

@@ -22,13 +22,16 @@
 //!
 //! # Time in pages and workers
 //!
-//! A page's clock (`Date`, `performance.now`, the argument-less
+//! A page's clock (`Date`, `performance.now` and `performance.timeOrigin`
+//! (the fixed epoch 2000-01-01T00:00:00Z), the argument-less
 //! `Intl.DateTimeFormat` methods, `Temporal.Now`, animation frame times) is
 //! the seek time of the frame being captured, and `Math.random` is reseeded
 //! from it on every seek. Dedicated workers are paused when they start until
 //! they are instrumented: their clock is the page's seek time at the moment
 //! the worker started, and it does not advance on later seeks (a worker that
-//! needs the frame time should receive it from the page).
+//! needs the frame time should receive it from the page). In particular a
+//! busy-wait on `Date.now()` or `performance.now()` inside a worker never
+//! ends, because the worker's time does not move.
 //!
 //! # Unsupported APIs
 //!
@@ -44,9 +47,6 @@
 //!   loopback address outside the project can make Chrome open a TCP
 //!   connection to it ahead of the refused request (a preconnect). No request
 //!   bytes are sent on it, and the navigation is refused and reported.
-//! - The shim does not run in a fresh `about:blank` frame a page creates and
-//!   scripts synchronously; with the network off the content security policy
-//!   still applies there.
 #![forbid(unsafe_code)]
 
 pub mod b64;
