@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ko" data-resolution="portrait">
+<head><meta charset="UTF-8" /><meta name="viewport" content="width=1080, height=1920" />
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+<style>
+@font-face{font-family:"P";font-weight:700;src:url("assets/Pretendard-Bold.otf");}
+@font-face{font-family:"P";font-weight:400;src:url("assets/Pretendard-Regular.otf");}
+*{margin:0;padding:0;box-sizing:border-box;}
+html,body{margin:0;width:1080px;height:1920px;overflow:hidden;background:#0b0b0f;}
+#root{position:relative;width:1080px;height:1920px;font-family:"P";}
+.clip{position:absolute;}
+.ch{display:inline-block;white-space:pre;}
+#bg{left:0;top:0;width:1080px;height:1920px;object-fit:cover;}
+#plate{left:60px;top:1280px;width:960px;height:360px;border-radius:32px;background:linear-gradient(135deg,#7c3aede0,#ec4899e0);}
+#title{left:0;top:228px;width:1080px;text-align:center;font-size:120px;font-weight:700;color:#fff;line-height:1.2;}
+#body{left:100px;top:1320px;width:880px;font-size:56px;font-weight:400;color:#fff;line-height:1.36;word-break:keep-all;}
+</style></head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="6" data-width="1080" data-height="1920">
+<video id="bg" class="clip" src="assets/clip.mp4" muted playsinline data-start="0" data-duration="6" data-track-index="0"></video>
+<div id="plate" class="clip" data-start="0" data-duration="6" data-track-index="1"></div>
+<div id="title" class="clip" data-start="0" data-duration="6" data-track-index="2">신제품 출시</div>
+<div id="body" class="clip" data-start="0" data-duration="6" data-track-index="3">브라우저 없이 그리는 영상 엔진은 한글 줄바꿈을 단어 단위로 자연스럽게 처리해야 합니다.</div>
+</div>
+<script>
+const tl = gsap.timeline({ paused: true });
+function split(sel){const e=document.querySelector(sel);const t=e.textContent;e.textContent='';return [...t].map(c=>{const s=document.createElement('span');s.className='ch';s.textContent=c;e.appendChild(s);return s;});}
+const t=split("#title");
+tl.fromTo(t,{opacity:0},{opacity:1,duration:0.3,ease:"none",stagger:0.06},0);
+tl.fromTo(t,{y:60},{y:0,duration:0.5,ease:"power3.out",stagger:0.06},0);
+window.__timelines["main"] = tl;
+tl.seek(0);
+</script>
+</body></html>

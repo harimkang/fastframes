@@ -115,7 +115,31 @@ The workspace has five crates:
 `fastframes-doc`, `fastframes-text` and `fastframes-render` do no file,
 process or thread work and build for `wasm32-unknown-unknown`.
 
-For measured performance numbers, see [bench/README.md](bench/README.md).
+
+## Performance
+
+Three short scenes rendered with fastframes and with
+[HyperFrames](https://github.com/heygen-com/hyperframes) 0.10.56, which
+renders HTML compositions in headless Chrome. Same canvas, frame rate,
+duration, fonts, video clip and animation timings; both with default
+settings, H.264 at CRF 20; medians of five interleaved runs on an Apple M5
+(10 CPUs), 2026-12-20. Memory is the peak of the whole process tree,
+FFmpeg included.
+
+| Scene | fastframes | HyperFrames |
+| --- | ---: | ---: |
+| Animated shape, 1080x1920, 5 s | 0.78 s, 934 MB | 4.88 s, 2528 MB |
+| Kinetic typography, 1920x1080, 4 s | 0.67 s, 1018 MB | 4.84 s, 2526 MB |
+| Video layer with Korean text, 1080x1920, 6 s | 2.02 s, 1191 MB | 7.33 s, 3723 MB |
+
+The two tools do different jobs: HyperFrames can render anything a browser
+draws, fastframes only what its document format describes. The clips are
+short, so the fixed cost of starting a browser weighs heavily, and the
+machine was under other load during the runs. The method, the caveats and
+the scripts to repeat the measurement are in
+[bench/README.md](bench/README.md).
+
+The release binary is 4.9 MB and needs only FFmpeg at run time.
 
 ## License
 

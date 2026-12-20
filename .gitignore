@@ -3,3 +3,5 @@ docs/superpowers
 /out
 /examples/short-9x16/assets/
 /bench/assets/
+/bench/hyperframes/*/assets/
+/bench/hyperframes/*/.hyperframes/
