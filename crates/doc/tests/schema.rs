@@ -856,28 +856,41 @@ fn repeat_counts_carry_their_bounds_in_the_schema() {
         (&json!(0), &json!(10000)),
         "{times:#}"
     );
-    // Out of range values are reported where they are, with a way out.
-    for (clip, ptr) in [
+    // Out of range values are reported once, where they are, naming the
+    // field and the value, with a way out.
+    for (clip, ptr, message, next) in [
         (
             json!({"type": "repeat", "id": "r", "dur": 1, "count": 0, "children": []}),
             "/tracks/0/clips/0/count",
+            "`count` must be at least 1, got 0",
+            "Use a count from 1 to 1000.",
         ),
         (
             json!({"type": "repeat", "id": "r", "dur": 1, "count": 1001, "children": []}),
             "/tracks/0/clips/0/count",
+            "`count` must be at most 1000, got 1001",
+            "Use a count from 1 to 1000.",
+        ),
+        (
+            json!({"type": "repeat", "id": "r", "dur": 1, "count": 99_999_999_999u64, "children": []}),
+            "/tracks/0/clips/0/count",
+            "`count` must be at most 1000, got 99999999999",
+            "Use a count from 1 to 1000.",
         ),
         (
             json!({"type": "rect", "id": "a", "dur": 1, "animate": [
                 {"prop": "opacity", "to": 1, "dur": 1, "repeat": 10001}]}),
             "/tracks/0/clips/0/animate/0/repeat",
+            "`repeat` must be at most 10000, got 10001",
+            "Use a repeat from 0 to 10000.",
         ),
     ] {
         let diags = validate_structure(SchemaKind::Document, &doc_with_clip(clip));
-        let d = diags
-            .iter()
-            .find(|d| d.path == ptr)
-            .unwrap_or_else(|| panic!("expected a problem at {ptr}: {diags:#?}"));
+        let at: Vec<_> = diags.iter().filter(|d| d.path == ptr).collect();
+        assert_eq!(at.len(), 1, "one problem at {ptr}: {diags:#?}");
+        let d = at[0];
         assert_eq!(d.code, "invalid_value", "{d:#?}");
-        assert!(!d.next.is_empty(), "{d:#?}");
+        assert_eq!(d.message, message);
+        assert_eq!(d.next, [next]);
     }
 }

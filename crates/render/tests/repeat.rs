@@ -8,10 +8,8 @@ use common::{
     assert_golden, assert_px_near, doc, doc_tracks, layout_json, px, render_json, renderer, scene,
     text_doc, text_renderer, MemLoader,
 };
-use fastframes_doc::{
-    build_scene, AnimValue, BindInputs, Diagnostic, Easing, Prop, SKind, SNode, Ticks,
-};
-use fastframes_render::{ease, lint, LintOptions};
+use fastframes_doc::{build_scene, AnimValue, BindInputs, Diagnostic, Prop, SKind, SNode, Ticks};
+use fastframes_render::{lint, LintOptions};
 use serde_json::Value;
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -526,60 +524,45 @@ fn keyframe_animations_repeat_over_their_key_span() {
     near(x_at(&node, 3.5), 50.0);
 }
 
-/// The wiggle of `box.x` from 0 to 200 over 1 s, 2.5 times a second, played
-/// three times, and its value at the end of a play (`p` = 1) and at the
-/// start of one (`p` = 0).
-fn wiggle(yoyo: bool) -> (SNode, f32, f32) {
-    let node = rect_with(
-        &format!(
-            r#"{{"prop": "box.x", "from": 0, "to": 200, "dur": 1, "repeat": 2, "yoyo": {yoyo},
-                "ease": {{"type": "wiggle", "freq": 2.5, "seed": 7}}}}"#
-        ),
-        5.0,
-    );
-    let e = node.common.anims[0].keys[1].ease;
-    assert!(matches!(e, Easing::Wiggle { .. }));
-    let (end, start) = (200.0 * ease(&e, 1.0), 200.0 * ease(&e, 0.0));
-    (node, end, start)
-}
-
 fn x_at_frame(node: &SNode, frame: u32) -> f32 {
     x_at(node, f64::from(frame) / 30.0)
 }
 
 #[test]
-fn wiggles_stay_continuous_through_yoyo_turns() {
-    let (node, end, start) = wiggle(true);
-    // The turn at 1 s: the backward play starts where the forward play ended,
-    // not at the `to` value the last key holds.
-    near(x_at_frame(&node, 30), end);
-    assert!((x_at_frame(&node, 29) - end).abs() < 20.0);
-    near(x_at_frame(&node, 31), x_at_frame(&node, 29));
-    // The turn at 2 s, back to forward.
-    near(x_at_frame(&node, 60), start);
-    near(x_at_frame(&node, 61), x_at_frame(&node, 1));
-    near(x_at_frame(&node, 59), x_at_frame(&node, 1));
+fn a_restart_frame_shows_the_start_of_the_new_play() {
+    let node = rect_with(
+        r#"{"prop": "box.x", "from": 0, "to": 100, "dur": 1, "repeat": 2}"#,
+        5.0,
+    );
+    for (frame, want) in [
+        (29, 96.666_67),
+        (30, 0.0),
+        (31, 3.333_33),
+        (59, 96.666_67),
+        (60, 0.0),
+    ] {
+        near(x_at_frame(&node, frame), want);
+    }
+    // After the final play the last key holds.
+    near(x_at_frame(&node, 90), 100.0);
+    near(x_at_frame(&node, 120), 100.0);
 }
 
 #[test]
-fn wiggles_restart_through_the_ease() {
-    let (node, end, _) = wiggle(false);
-    // A restart shows the end of the play it finishes, then starts over.
-    near(x_at_frame(&node, 30), end);
-    near(x_at_frame(&node, 31), x_at_frame(&node, 1));
-    near(x_at_frame(&node, 60), end);
-    near(x_at_frame(&node, 61), x_at_frame(&node, 1));
-}
-
-#[test]
-fn wiggles_hold_the_last_key_after_the_final_play() {
-    for yoyo in [false, true] {
-        let (node, _, _) = wiggle(yoyo);
-        // The third play runs forward either way and ends at 3 s; from then
-        // on the last key holds, as without a repeat.
-        near(x_at_frame(&node, 89), x_at_frame(&node, 29));
-        near(x_at_frame(&node, 90), 200.0);
-        near(x_at_frame(&node, 120), 200.0);
+fn yoyo_turns_sample_the_key_they_turn_on() {
+    for ease in ["linear", "out-back"] {
+        let node = rect_with(
+            &format!(
+                r#"{{"prop": "box.x", "from": 0, "to": 100, "dur": 1, "repeat": 2, "yoyo": true,
+                    "ease": "{ease}"}}"#
+            ),
+            5.0,
+        );
+        near(x_at_frame(&node, 30), 100.0);
+        near(x_at_frame(&node, 31), x_at_frame(&node, 29));
+        near(x_at_frame(&node, 60), 0.0);
+        near(x_at_frame(&node, 61), x_at_frame(&node, 1));
+        near(x_at_frame(&node, 90), 100.0);
     }
 }
 

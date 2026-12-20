@@ -33,10 +33,8 @@ pub fn value_at(anims: &[SAnim], prop: Prop, local: Ticks, static_value: AnimVal
 
 /// Samples an animation that has started, playing it again as its `repeat`
 /// says. Each play spans the first to the last key; with `yoyo` every
-/// odd-numbered play runs backwards. Where one play hands over to the next
-/// (a yoyo turn or a restart) the value is where the finished play ended,
-/// through its easing, so a wiggle does not flash to a key's value. After the
-/// last play the value holds at the key that play ended on.
+/// odd-numbered play runs backwards. After the last play the value holds
+/// where that play ended.
 fn sample_repeating(a: &SAnim, local: Ticks) -> AnimValue {
     let Some(repeat) = a.repeat else {
         return sample(a, local);
@@ -61,9 +59,6 @@ fn sample_repeating(a: &SAnim, local: Ticks) -> AnimValue {
             a.keys[a.keys.len() - 1].value
         };
     }
-    if within == 0 && play > 0 {
-        return play_end(a, backward(play - 1));
-    }
     let t = if backward(play) {
         last.0 - within
     } else {
@@ -73,30 +68,6 @@ fn sample_repeating(a: &SAnim, local: Ticks) -> AnimValue {
 }
 
 /// Samples one animation that has started; past its last key it holds.
-/// The value a play reaches as it ends, through the easing of the segment it
-/// ends in: progress 1 of the last segment going forward, progress 0 of the
-/// first going backward. For eases that start at 0 and end at 1 these are
-/// the keys' own values.
-fn play_end(a: &SAnim, backward: bool) -> AnimValue {
-    let keys = &a.keys;
-    let n = keys.len();
-    let (k0, k1, p) = if backward {
-        (&keys[0], &keys[1], 0.0)
-    } else {
-        (&keys[n - 2], &keys[n - 1], 1.0)
-    };
-    // Keys are returned as they are where the ease meets them, so ordinary
-    // eases turn on exactly the key value.
-    let e = ease(&k1.ease, p);
-    if e == 0.0 {
-        k0.value
-    } else if e == 1.0 {
-        k1.value
-    } else {
-        lerp(k0.value, k1.value, e)
-    }
-}
-
 fn sample(a: &SAnim, local: Ticks) -> AnimValue {
     let keys = &a.keys;
     // The first key after `local`; the segment ends there.

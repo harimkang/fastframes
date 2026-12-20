@@ -397,32 +397,33 @@ impl<'a> Walker<'a> {
         let Some(n) = inst.as_f64().filter(|_| inst.is_number()) else {
             return;
         };
-        if let Some(min) = obj.get("minimum").and_then(Value::as_f64) {
-            if n < min {
-                out.push(range_error(
-                    path,
-                    format!("value must be at least {min}"),
-                    format!("Use a value of at least {min}."),
-                ));
-            }
+        let min = obj.get("minimum").and_then(Value::as_f64);
+        let mut max = obj.get("maximum").and_then(Value::as_f64);
+        if obj.get("format").and_then(Value::as_str) == Some("uint32") {
+            let cap = f64::from(u32::MAX);
+            max = Some(max.map_or(cap, |m| m.min(cap)));
         }
-        if let Some(max) = obj.get("maximum").and_then(Value::as_f64) {
-            if n > max {
-                out.push(range_error(
-                    path,
-                    format!("value must be at most {max}"),
-                    format!("Use a value of at most {max}."),
-                ));
-            }
-        }
-        if obj.get("format").and_then(Value::as_str) == Some("uint32")
-            && inst.as_u64().is_some_and(|v| v > u64::from(u32::MAX))
-        {
-            let max = u32::MAX;
+        // One out-of-range value is one problem, whichever bound it breaks.
+        let broken = match (min, max) {
+            (Some(lo), _) if n < lo => Some(format!("at least {lo}")),
+            (_, Some(hi)) if n > hi => Some(format!("at most {hi}")),
+            _ => None,
+        };
+        if let Some(bound) = broken {
+            let (name, what) = match field_name(path) {
+                Some(f) => (format!("`{f}`"), f),
+                None => ("the value".to_string(), "value".to_string()),
+            };
+            let next = match (min, max) {
+                (Some(lo), Some(hi)) => format!("Use a {what} from {lo} to {hi}."),
+                (Some(lo), None) => format!("Use a {what} of at least {lo}."),
+                (None, Some(hi)) => format!("Use a {what} of at most {hi}."),
+                (None, None) => unreachable!("a bound was broken"),
+            };
             out.push(range_error(
                 path,
-                format!("value must be at most {max}"),
-                format!("Use a value of at most {max}."),
+                format!("{name} must be {bound}, got {inst}"),
+                next,
             ));
         }
     }
@@ -768,6 +769,15 @@ fn wrong_type(path: &str, expected: &[String], found: &Value) -> Diagnostic {
         format!("expected {list}, found {}", json_type(found)),
         vec![format!("Provide a value of type {list}.")],
     )
+}
+
+/// The field a JSON pointer ends at, unless it ends at an array item.
+fn field_name(path: &str) -> Option<String> {
+    let last = path.rsplit('/').next()?;
+    if last.is_empty() || last.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(last.replace("~1", "/").replace("~0", "~"))
 }
 
 fn range_error(path: &str, what: String, next: String) -> Diagnostic {
