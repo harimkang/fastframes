@@ -175,11 +175,13 @@ impl Cx<'_> {
         let Some(&idx) = cut else {
             return;
         };
-        let reach = view.boxes[idx].effects_reach;
+        let b = &view.boxes[idx];
+        let reach = b.effects_reach;
+        // Named by its box, so a copy of a repeat is named with its number.
         let msg = format!(
             "The effects of {} \"{}\" reach {:.0} px, but content more than {m:.0} px outside the canvas is left out of them, so the blur may end in a hard edge at {:.2}s.",
             kind_label(node).to_lowercase(),
-            node.id,
+            b.id,
             reach,
             self.seconds(frame)
         );

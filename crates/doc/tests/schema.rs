@@ -824,3 +824,60 @@ fn repeats_and_loops_validate_structurally() {
         );
     }
 }
+
+#[test]
+fn repeat_counts_carry_their_bounds_in_the_schema() {
+    let schema = json_schema(SchemaKind::Document);
+    let defs = &schema["$defs"];
+    // The integer schema itself, or its branch of a union.
+    let integer = |v: &Value| {
+        if v["type"] == "integer" {
+            return v.clone();
+        }
+        v["anyOf"]
+            .as_array()
+            .and_then(|a| a.iter().find(|b| b["type"] == "integer"))
+            .cloned()
+            .unwrap_or_else(|| panic!("{v:#}"))
+    };
+    let repeat = defs["Node"]["oneOf"]
+        .as_array()
+        .and_then(|a| a.iter().find(|n| n["properties"]["count"].is_object()))
+        .expect("the repeat node");
+    let count = integer(&repeat["properties"]["count"]);
+    assert_eq!(
+        (&count["minimum"], &count["maximum"]),
+        (&json!(1), &json!(1000)),
+        "{count:#}"
+    );
+    let times = integer(&defs["AnimRepeat"]);
+    assert_eq!(
+        (&times["minimum"], &times["maximum"]),
+        (&json!(0), &json!(10000)),
+        "{times:#}"
+    );
+    // Out of range values are reported where they are, with a way out.
+    for (clip, ptr) in [
+        (
+            json!({"type": "repeat", "id": "r", "dur": 1, "count": 0, "children": []}),
+            "/tracks/0/clips/0/count",
+        ),
+        (
+            json!({"type": "repeat", "id": "r", "dur": 1, "count": 1001, "children": []}),
+            "/tracks/0/clips/0/count",
+        ),
+        (
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
+                {"prop": "opacity", "to": 1, "dur": 1, "repeat": 10001}]}),
+            "/tracks/0/clips/0/animate/0/repeat",
+        ),
+    ] {
+        let diags = validate_structure(SchemaKind::Document, &doc_with_clip(clip));
+        let d = diags
+            .iter()
+            .find(|d| d.path == ptr)
+            .unwrap_or_else(|| panic!("expected a problem at {ptr}: {diags:#?}"));
+        assert_eq!(d.code, "invalid_value", "{d:#?}");
+        assert!(!d.next.is_empty(), "{d:#?}");
+    }
+}

@@ -8,8 +8,10 @@ use common::{
     assert_golden, assert_px_near, doc, doc_tracks, layout_json, px, render_json, renderer, scene,
     text_doc, text_renderer, MemLoader,
 };
-use fastframes_doc::{build_scene, AnimValue, BindInputs, Diagnostic, Prop, SKind, SNode, Ticks};
-use fastframes_render::{lint, LintOptions};
+use fastframes_doc::{
+    build_scene, AnimValue, BindInputs, Diagnostic, Easing, Prop, SKind, SNode, Ticks,
+};
+use fastframes_render::{ease, lint, LintOptions};
 use serde_json::Value;
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -350,6 +352,37 @@ fn overlapping_text_copies_are_not_text_overlap() {
 }
 
 #[test]
+fn text_copies_do_not_hide_each_others_contrast() {
+    // Echoes of one title, each 5 px below the last: the copies are one
+    // text, not other text in the way, so every copy is still judged.
+    let echo = |fill: &str| {
+        let child = title("a", 100).replace(
+            r#""size": 40"#,
+            &format!(r##""size": 40, "fill": "{fill}""##),
+        );
+        format!(
+            r#"{{"type": "repeat", "id": "echo", "dur": 2, "count": 3, "offset": {{"y": 5}},
+                "children": [{child}]}}"#
+        )
+    };
+    let (r, _) = text_renderer(&text_doc(30, "#000000", &[&echo("#ffffff")]));
+    let report = lint(&r, &LintOptions::default());
+    assert!(
+        !report.diagnostics.iter().any(|d| d.code == "low_contrast"),
+        "{:#?}",
+        report.diagnostics
+    );
+    assert!(report.skipped.is_empty(), "{:#?}", report.skipped);
+    let (r, _) = text_renderer(&text_doc(30, "#000000", &[&echo("#333333")]));
+    let report = lint(&r, &LintOptions::default());
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == "low_contrast"),
+        "{:#?}",
+        report.diagnostics
+    );
+}
+
+#[test]
 fn off_canvas_copies_are_reported_without_a_fix() {
     let report = {
         let r = renderer(&row(r#""count": 3, "offset": {"x": 400}"#));
@@ -363,6 +396,26 @@ fn off_canvas_copies_are_reported_without_a_fix() {
     assert_eq!(d.target.as_ref().map(|t| t.id.as_str()), Some("dot"));
     assert!(d.message.contains("dot#1"), "{}", d.message);
     assert!(d.fix.is_none());
+}
+
+#[test]
+fn cut_off_effects_name_the_copy() {
+    // Copy 1 sits 1000 px left of the canvas with a blur reaching about
+    // 1200 px, further than effect layers hold.
+    let json = doc(
+        r##"{"type": "repeat", "id": "row", "dur": 2, "count": 2, "offset": {"x": -1000},
+            "children": [{"type": "rect", "id": "dot", "dur": 2, "fill": "#ffffff",
+                "box": {"x": 0, "y": 0, "w": 100, "h": 100}, "transform": {"scale": 2},
+                "effects": [{"type": "blur", "radius": 200}]}]}"##,
+    );
+    let report = lint(&renderer(&json), &LintOptions::default());
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "effects_cut_off")
+        .expect("copy 1 is cut off");
+    assert_eq!(d.target.as_ref().map(|t| t.id.as_str()), Some("dot"));
+    assert!(d.message.contains("\"dot#1\""), "{}", d.message);
 }
 
 #[test]
@@ -471,6 +524,63 @@ fn keyframe_animations_repeat_over_their_key_span() {
     near(x_at(&node, 2.5), 100.0);
     near(x_at(&node, 2.75), 75.0);
     near(x_at(&node, 3.5), 50.0);
+}
+
+/// The wiggle of `box.x` from 0 to 200 over 1 s, 2.5 times a second, played
+/// three times, and its value at the end of a play (`p` = 1) and at the
+/// start of one (`p` = 0).
+fn wiggle(yoyo: bool) -> (SNode, f32, f32) {
+    let node = rect_with(
+        &format!(
+            r#"{{"prop": "box.x", "from": 0, "to": 200, "dur": 1, "repeat": 2, "yoyo": {yoyo},
+                "ease": {{"type": "wiggle", "freq": 2.5, "seed": 7}}}}"#
+        ),
+        5.0,
+    );
+    let e = node.common.anims[0].keys[1].ease;
+    assert!(matches!(e, Easing::Wiggle { .. }));
+    let (end, start) = (200.0 * ease(&e, 1.0), 200.0 * ease(&e, 0.0));
+    (node, end, start)
+}
+
+fn x_at_frame(node: &SNode, frame: u32) -> f32 {
+    x_at(node, f64::from(frame) / 30.0)
+}
+
+#[test]
+fn wiggles_stay_continuous_through_yoyo_turns() {
+    let (node, end, start) = wiggle(true);
+    // The turn at 1 s: the backward play starts where the forward play ended,
+    // not at the `to` value the last key holds.
+    near(x_at_frame(&node, 30), end);
+    assert!((x_at_frame(&node, 29) - end).abs() < 20.0);
+    near(x_at_frame(&node, 31), x_at_frame(&node, 29));
+    // The turn at 2 s, back to forward.
+    near(x_at_frame(&node, 60), start);
+    near(x_at_frame(&node, 61), x_at_frame(&node, 1));
+    near(x_at_frame(&node, 59), x_at_frame(&node, 1));
+}
+
+#[test]
+fn wiggles_restart_through_the_ease() {
+    let (node, end, _) = wiggle(false);
+    // A restart shows the end of the play it finishes, then starts over.
+    near(x_at_frame(&node, 30), end);
+    near(x_at_frame(&node, 31), x_at_frame(&node, 1));
+    near(x_at_frame(&node, 60), end);
+    near(x_at_frame(&node, 61), x_at_frame(&node, 1));
+}
+
+#[test]
+fn wiggles_hold_the_last_key_after_the_final_play() {
+    for yoyo in [false, true] {
+        let (node, _, _) = wiggle(yoyo);
+        // The third play runs forward either way and ends at 3 s; from then
+        // on the last key holds, as without a repeat.
+        near(x_at_frame(&node, 89), x_at_frame(&node, 29));
+        near(x_at_frame(&node, 90), 200.0);
+        near(x_at_frame(&node, 120), 200.0);
+    }
 }
 
 #[test]

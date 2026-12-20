@@ -399,18 +399,31 @@ impl<'a> Walker<'a> {
         };
         if let Some(min) = obj.get("minimum").and_then(Value::as_f64) {
             if n < min {
-                out.push(range_error(path, format!("must be at least {min}")));
+                out.push(range_error(
+                    path,
+                    format!("value must be at least {min}"),
+                    format!("Use a value of at least {min}."),
+                ));
             }
         }
         if let Some(max) = obj.get("maximum").and_then(Value::as_f64) {
             if n > max {
-                out.push(range_error(path, format!("must be at most {max}")));
+                out.push(range_error(
+                    path,
+                    format!("value must be at most {max}"),
+                    format!("Use a value of at most {max}."),
+                ));
             }
         }
         if obj.get("format").and_then(Value::as_str) == Some("uint32")
             && inst.as_u64().is_some_and(|v| v > u64::from(u32::MAX))
         {
-            out.push(range_error(path, format!("must be at most {}", u32::MAX)));
+            let max = u32::MAX;
+            out.push(range_error(
+                path,
+                format!("value must be at most {max}"),
+                format!("Use a value of at most {max}."),
+            ));
         }
     }
 
@@ -436,7 +449,11 @@ impl<'a> Walker<'a> {
             if (items.len() as u64) < min {
                 out.push(range_error(
                     path,
-                    format!("must have at least {min} items, found {}", items.len()),
+                    format!(
+                        "value must have at least {min} items, found {}",
+                        items.len()
+                    ),
+                    format!("Give at least {min} items."),
                 ));
             }
         }
@@ -444,7 +461,8 @@ impl<'a> Walker<'a> {
             if (items.len() as u64) > max {
                 out.push(range_error(
                     path,
-                    format!("must have at most {max} items, found {}", items.len()),
+                    format!("value must have at most {max} items, found {}", items.len()),
+                    format!("Give at most {max} items."),
                 ));
             }
         }
@@ -752,8 +770,8 @@ fn wrong_type(path: &str, expected: &[String], found: &Value) -> Diagnostic {
     )
 }
 
-fn range_error(path: &str, what: String) -> Diagnostic {
-    error("invalid_value", path, format!("value {what}"), vec![])
+fn range_error(path: &str, what: String, next: String) -> Diagnostic {
+    error("invalid_value", path, what, vec![next])
 }
 
 fn unknown_field(path: &str, key: &str, allowed: &BTreeSet<String>) -> Diagnostic {

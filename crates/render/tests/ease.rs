@@ -210,15 +210,15 @@ fn in_out_back_uses_the_standard_overshoot() {
 fn wiggle_noise_is_zero_at_whole_numbers() {
     for seed in [0, 1, 7, 0xdead_beef, u32::MAX] {
         for k in -20..=20 {
-            assert_eq!(wiggle_noise(seed, k as f32), 0.0, "seed {seed}, x {k}");
+            assert_eq!(wiggle_noise(seed, f64::from(k)), 0.0, "seed {seed}, x {k}");
         }
         for i in 0..1000 {
-            let n = wiggle_noise(seed, i as f32 * 0.037 - 5.0);
+            let n = wiggle_noise(seed, f64::from(i) * 0.037 - 5.0);
             assert!((-1.0..=1.0).contains(&n), "{n}");
         }
     }
-    assert_eq!(wiggle_noise(3, f32::NAN), 0.0);
-    assert_eq!(wiggle_noise(3, f32::INFINITY), 0.0);
+    assert_eq!(wiggle_noise(3, f64::NAN), 0.0);
+    assert_eq!(wiggle_noise(3, f64::INFINITY), 0.0);
 }
 
 #[test]
@@ -273,11 +273,23 @@ fn wiggle_noise_matches_its_definition() {
         let (g0, g1) = (g(seed, i as u32), g(seed, i as u32 + 1));
         let (a, b) = (g0 * u, g1 * (u - 1.0));
         let want = (2.0 * (a + (b - a) * fade)).clamp(-1.0, 1.0);
-        let got = wiggle_noise(seed, x as f32) as f64;
+        let got = f64::from(wiggle_noise(seed, x));
         assert!(
             (got - want).abs() < 1e-5,
             "seed {seed} x {x}: {got} vs {want}"
         );
+    }
+}
+
+#[test]
+fn wiggle_phase_keeps_its_precision_over_many_cycles() {
+    // 60 wiggles a second over 10 000 s: in f32 the phase would be off by
+    // up to a tenth of a cycle.
+    let (cycles, seed) = (600_000.0f32, 9);
+    let e = Easing::Wiggle { cycles, seed };
+    for t in [0.123_456_79f32, 0.5, 0.999_999, 1.0 / 3.0] {
+        let want = 0.5 + 0.5 * wiggle_noise(seed, f64::from(t) * f64::from(cycles));
+        assert_eq!(ease(&e, t), want, "t {t}");
     }
 }
 

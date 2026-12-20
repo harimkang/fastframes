@@ -6,7 +6,7 @@ use tiny_skia::Transform;
 
 use crate::effects::effects_spread;
 use crate::eval::{node_state, NodeState};
-use crate::repeat::{copy_time, copy_transform};
+use crate::repeat::{copy_shows, copy_time, copy_transform};
 use crate::text_draw::text_state;
 use crate::text_prep::TextEngine;
 
@@ -246,7 +246,7 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
                     matrix: m,
                     size: [s.w, s.h],
                     opacity: opacity * copy_opacity,
-                    visible: visible && copy_opacity > 0.0 && is_finite(&m),
+                    visible: visible && copy_shows(copy_opacity) && is_finite(&m),
                     suffix: format!("{}#{i}", ctx.suffix),
                 };
                 let ct = copy_time(t, r.delay, i);

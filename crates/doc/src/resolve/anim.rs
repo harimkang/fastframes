@@ -3,8 +3,8 @@
 use serde_json::Value;
 
 use crate::diag::Diagnostic;
-use crate::model::AnimRepeat;
 use crate::model::{Anim, AnimAt, KeyframeAnim, Prop, Tween};
+use crate::model::{AnimRepeat, MAX_ANIM_REPEAT};
 use crate::scene::{
     AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, SStroke, STextProps, EFFECT_LIMIT,
     REPEAT_FOREVER,
@@ -380,9 +380,6 @@ fn anim_value(prop: Prop, v: &Value, range: Option<(f32, f32)>) -> Result<AnimVa
     }
     Ok(AnimValue::Number(n as f32))
 }
-
-/// The largest finite `repeat` of an animation.
-const MAX_ANIM_REPEAT: u32 = 10_000;
 
 /// Turns the frequency a wiggle easing was parsed with into its number of
 /// cycles over the segment it shapes (the one ending at its key).

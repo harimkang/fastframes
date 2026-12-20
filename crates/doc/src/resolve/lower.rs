@@ -21,9 +21,7 @@ use crate::time::{Fps, Ticks};
 use super::anim::{Lowering, Target};
 use super::flatten::Entry;
 use super::times::{media_spec, Times};
-
-/// The most copies a repeat may draw.
-pub(crate) const MAX_REPEAT_COUNT: u32 = 1000;
+pub(crate) use crate::model::MAX_REPEAT_COUNT;
 
 pub(crate) struct Lower<'a> {
     pub entries: &'a [Entry],

@@ -54,6 +54,11 @@ reason "not visible at any sampled frame".
 Because the settled frame is the one that counts, an element that slides in
 from outside the canvas is fine as long as it has arrived by then.
 
+Inside a repeat, the frames are taken from the child's own start and end, and
+every copy is checked at those frames. A copy with a `delay` runs behind
+them, so with a large delay a late copy may still be on its way in at the
+settled frame, or not have started yet, in which case it is not checked.
+
 ## Codes
 
 ### `off_canvas` (layout)
@@ -88,6 +93,8 @@ carry onto the canvas is left out and the blur may end in a hard edge.
   shorter overshoot leaves out a tail too faint to show), and the node's bounds at the
   settled frame extend more than 750 px past a canvas edge while still lying
   within that reach of the canvas.
+- Inside a repeat every copy is checked; the first copy that is cut off is
+  named with its copy suffix (`dot#3`) in the message.
 - How to fix: reduce the blur or the node's scale, or keep what it draws
   within 750 px of the canvas.
 
@@ -123,7 +130,8 @@ The text color is too close to what is behind it.
   - the backdrop is an image, a video, an external layer, an ellipse, a path or
     a gradient;
   - the text overlaps other text that is painted earlier (`overlaps other
-    text`);
+    text`); earlier copies of the same text in a repeat are not other text, and
+    only their plates count as a backdrop;
   - it is a solid shape that only partly covers the text, is clipped or rotated,
     or is translucent (opacity or color alpha below 0.95);
   - the text itself is translucent (effective opacity below 0.95);

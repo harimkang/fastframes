@@ -573,12 +573,18 @@ pub struct KeyframeAnim {
     pub yoyo: Option<bool>,
 }
 
+/// The most copies a repeat draws.
+pub(crate) const MAX_REPEAT_COUNT: u32 = 1000;
+
+/// The most extra plays a counted animation `repeat` asks for.
+pub(crate) const MAX_ANIM_REPEAT: u32 = 10_000;
+
 /// How often an animation plays again after its first play.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum AnimRepeat {
     /// That many extra plays: `2` plays three times.
-    Times(u32),
+    Times(#[schemars(range(max = MAX_ANIM_REPEAT))] u32),
     /// Plays until the node ends.
     Forever(ForeverTag),
 }
@@ -970,6 +976,7 @@ pub struct RepeatNode {
     #[serde(flatten)]
     pub common: Common,
     /// Number of copies, 1..=1000.
+    #[schemars(range(min = 1, max = MAX_REPEAT_COUNT))]
     pub count: u32,
     /// The step from one copy to the next.
     #[serde(default, skip_serializing_if = "Option::is_none")]

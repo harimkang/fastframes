@@ -18,7 +18,7 @@ use crate::layer::draw_layered;
 use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
 use crate::media_draw::{draw_media, video_request};
 use crate::raster::{clip_path, ellipse_path, rect_path, svg_path};
-use crate::repeat::{copy_time, copy_transform};
+use crate::repeat::{copy_shows, copy_time, copy_transform};
 use crate::stroke::styled_stroke;
 use crate::text_draw::{text_state, TextFrame};
 use crate::text_prep::TextEngine;
@@ -429,12 +429,8 @@ impl Painter<'_> {
             SKind::Repeat(r) => {
                 let mut acc: Option<[f32; 4]> = None;
                 for copy in self.copies(p, r) {
-                    for child in &r.children {
-                        if let Some(cp) = copy.painter.place(child, &copy.m, [p.s.w, p.s.h]) {
-                            if let Some(cb) = copy.painter.bounds(&cp) {
-                                acc = Some(acc.map_or(cb, |a| union(a, cb)));
-                            }
-                        }
+                    if let Some(cb) = copy.bounds(&r.children, [p.s.w, p.s.h]) {
+                        acc = Some(acc.map_or(cb, |a| union(a, cb)));
                     }
                 }
                 acc?
@@ -509,15 +505,23 @@ impl Painter<'_> {
         rect: &IRect,
         target: &mut Target,
     ) -> Result<(), RenderError> {
-        let Some(Plan {
+        match self.plan(node, parent, psize, rect) {
+            Some(plan) => self.draw_plan(plan, target, 1.0),
+            None => Ok(()),
+        }
+    }
+
+    /// Draws a planned node into `target`, its opacity scaled by `fade`;
+    /// a `fade` below 1 is only for plans that [`Plan::fades`] allows.
+    fn draw_plan(&self, plan: Plan<'_>, target: &mut Target, fade: f32) -> Result<(), RenderError> {
+        debug_assert!(fade >= 1.0 || plan.fades());
+        let Plan {
             p,
             area,
             layer,
             layered,
-        }) = self.plan(node, parent, psize, rect)
-        else {
-            return Ok(());
-        };
+        } = plan;
+        let opacity = p.s.opacity * fade;
         // The clip in effect for this node: the target's, narrowed by its own.
         let mut mask = match &p.clip {
             Some(c) => {
@@ -556,11 +560,11 @@ impl Painter<'_> {
             r
         } else if mask.is_some() {
             let saved = std::mem::replace(&mut target.mask, mask);
-            let r = self.draw_content(&p, &area, target, p.s.opacity);
+            let r = self.draw_content(&p, &area, target, opacity);
             target.mask = saved;
             r
         } else {
-            self.draw_content(&p, &area, target, p.s.opacity)
+            self.draw_content(&p, &area, target, opacity)
         }
     }
 
@@ -681,7 +685,7 @@ impl<'a> Painter<'a> {
             .filter_map(|i| {
                 let (ct, opacity) = copy_transform(r, p.s.offset, origin, i);
                 let m = p.m.pre_concat(ct);
-                (opacity > 0.0 && is_finite(&m)).then(|| RepeatCopy {
+                (copy_shows(opacity) && is_finite(&m)).then(|| RepeatCopy {
                     painter: self.at(copy_time(self.t, r.delay, i)),
                     m,
                     opacity,
@@ -689,6 +693,21 @@ impl<'a> Painter<'a> {
             })
             .collect()
     }
+}
+
+/// What the layers of translucent repeat copies cost on this thread.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CopyLayers {
+    pub layers: usize,
+    pub max_pixels: usize,
+    pub total_pixels: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COPY_LAYERS: std::cell::Cell<CopyLayers> =
+        const { std::cell::Cell::new(CopyLayers { layers: 0, max_pixels: 0, total_pixels: 0 }) };
 }
 
 /// One copy of a repeat's children: its own clock, transform and opacity.
@@ -699,9 +718,23 @@ struct RepeatCopy<'a> {
 }
 
 impl RepeatCopy<'_> {
+    /// Canvas-space bounds of everything the copy draws.
+    fn bounds(&self, children: &[SNode], size: [f32; 2]) -> Option<[f32; 4]> {
+        let mut acc: Option<[f32; 4]> = None;
+        for child in children {
+            if let Some(cp) = self.painter.place(child, &self.m, size) {
+                if let Some(cb) = self.painter.bounds(&cp) {
+                    acc = Some(acc.map_or(cb, |a| union(a, cb)));
+                }
+            }
+        }
+        acc
+    }
+
     /// Draws the children of the copy. A translucent copy is drawn through
-    /// a layer of its own, so overlapping children do not show through each
-    /// other.
+    /// a layer of its own, just big enough for it, so overlapping children
+    /// do not show through each other; a lone child that cannot overlap
+    /// itself is drawn straight into `target` with the copy's opacity.
     fn draw(
         &self,
         children: &[SNode],
@@ -715,12 +748,37 @@ impl RepeatCopy<'_> {
             }
             return Ok(());
         }
+        if let [child] = children {
+            let Some(plan) = self.painter.plan(child, &self.m, size, area) else {
+                return Ok(());
+            };
+            if plan.fades() {
+                return self.painter.draw_plan(plan, target, self.opacity);
+            }
+        }
+        let Some(area) = self
+            .bounds(children, size)
+            .and_then(IRect::round_out)
+            .and_then(|b| b.intersect(area))
+        else {
+            return Ok(());
+        };
+        let area = &area;
         let Some(mut layer) = Target::new(*area) else {
             return Err(RenderError::Canvas {
                 width: area.w as u32,
                 height: area.h as u32,
             });
         };
+        #[cfg(test)]
+        COPY_LAYERS.with(|c| {
+            let mut s = c.get();
+            let pixels = (area.w * area.h) as usize;
+            s.layers += 1;
+            s.max_pixels = s.max_pixels.max(pixels);
+            s.total_pixels += pixels;
+            c.set(s);
+        });
         for child in children {
             self.painter.draw(child, &self.m, size, area, &mut layer)?;
         }
@@ -750,6 +808,22 @@ struct Plan<'n> {
     /// see past `rect`.
     layer: IRect,
     layered: bool,
+}
+
+impl Plan<'_> {
+    /// Whether the node can be drawn with its opacity scaled and look as if
+    /// it were faded through a layer: it paints once, with no layer or
+    /// backdrop of its own, so it never covers itself.
+    fn fades(&self) -> bool {
+        let single = match &self.p.node.kind {
+            SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. } => {
+                self.p.shape.as_ref().is_some_and(|s| s.draw_ops() <= 1)
+            }
+            SKind::Image { .. } | SKind::Video(_) => true,
+            _ => false,
+        };
+        single && !self.layered && self.p.s.backdrop.is_none()
+    }
 }
 
 /// The first `external` node active at `t`, depth first in paint order.

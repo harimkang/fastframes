@@ -430,7 +430,10 @@ One play lasts from the animation's first key to its last: `at` to
 animation. Plays follow each other without a gap. Before the first key the
 first value holds, as without `repeat`. After the last play the value stays
 where that play ended: on the last value, or on the first value when the
-last play ran backwards. Easings run backwards with their play. The keys
+last play ran backwards. Easings run backwards with their play, and where
+one play hands over to the next (a turn or a restart) the value is where the
+finished play ended through its easing, so a wiggle turns around without
+jumping to a key's value. The keys
 themselves must still lie inside the node; only the repetitions run past
 them. A `repeat` above 10,000 is `invalid_value`; repeating an animation
 whose keys all sit at one time (a single keyframe, for example) is
@@ -475,7 +478,7 @@ wiggles since the segment started it passes exactly through the middle value,
 and between those points it swings smoothly to a random height. A segment of
 `d` seconds therefore makes `freq * d` wiggles; it starts at the middle
 value, and when the segment ends the next key's value takes over, as with
-any easing. Give two animated properties different seeds so they do not
+any easing (inside a repeating animation only once the last play is over). Give two animated properties different seeds so they do not
 wobble in step. The wiggle is computed with fixed integer hashing and the
 same arithmetic everywhere, so it is identical on every machine and frame.
 
