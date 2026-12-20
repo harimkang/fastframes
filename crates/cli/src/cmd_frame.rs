@@ -31,13 +31,14 @@ pub fn run(args: &FrameArgs) -> Result<Outcome, Failure> {
 
     let html = HtmlOptions::from_args(&args.html, 1, true)?;
     let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, false, html)?;
+    let cancel = pipeline.html_cancel();
     let run = pipeline.run(
         &[frame],
-        None,
+        cancel,
         |_, image| write_png(&args.output, image),
         |_| {},
     );
-    pipeline.print_html_warnings(args.json);
+    let warnings = pipeline.html_warnings(args.json);
     run?;
 
     let time = round3(frame_time(renderer.scene().canvas.fps, frame).seconds());
@@ -54,6 +55,7 @@ pub fn run(args: &FrameArgs) -> Result<Outcome, Failure> {
             "time": time,
             "visible": visible,
             "output": args.output.display().to_string(),
+            "warnings": warnings,
         }),
         human,
     ))

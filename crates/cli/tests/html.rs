@@ -875,3 +875,410 @@ fn sigint_mid_render_leaves_no_chrome() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+// --- review fixes ---------------------------------------------------------------------
+
+/// A document of `n` html nodes, each on its own track, all `secs` long and
+/// 64x64, showing `src` with a different `vars.color`.
+fn many_nodes_doc(src: &str, n: usize, secs: f64) -> Value {
+    let tracks: Vec<Value> = (0..n)
+        .map(|i| {
+            json!({"id": format!("t{i}"), "clips": [{
+                "type": "html", "id": format!("n{i}"), "src": src, "dur": secs,
+                "box": {"x": (i % 4) * 16, "y": (i / 4) * 16, "w": 64, "h": 64},
+                "vars": {"color": format!("rgb({}, 0, 0)", 20 * i)}
+            }]})
+        })
+        .collect();
+    json!({
+        "format": "fastframes", "version": 1,
+        "canvas": {"width": 128, "height": 128, "fps": 30, "background": "#000000"},
+        "tracks": tracks
+    })
+}
+
+/// A loopback HTTP server answering every request with `body` as
+/// JavaScript, until dropped.
+struct ScriptServer {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScriptServer {
+    fn start(body: &'static str) -> ScriptServer {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf);
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        ScriptServer {
+            port,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for ScriptServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn network_page_is_never_cached() {
+    let Some(chrome) = chrome_or_skip("network_page_is_never_cached") else {
+        return;
+    };
+    let p = Project::new();
+    let wrapper = logging_wrapper(&p.dir, &chrome.0);
+    let w = wrapper.to_str().unwrap();
+    let server = ScriptServer::start("window.__green = true;");
+    // The script is loaded while the page loads, not while it seeks.
+    p.write(
+        "net.html",
+        &format!(
+            "<!doctype html><html><body style=\"margin:0\"><script src=\"http://127.0.0.1:{}/n.js\"></script>\
+             <script>document.body.style.background = window.__green ? 'rgb(0, 255, 0)' : 'rgb(255, 0, 0)';\
+             document.body.style.height = '100vh'; window.__ff.seek = () => {{}};</script></body></html>\n",
+            server.port
+        ),
+    );
+    p.doc("doc.ff.json", &html_doc("net.html", 0.1, json!({})));
+    let args = ["hash", "doc.ff.json", "--allow-network", "--chrome-path", w];
+    let first = hashes(&p, &args);
+    assert_eq!(launches(&p.dir), 1);
+    let pngs = |dir: &Path| -> usize {
+        let Ok(rd) = std::fs::read_dir(dir.join(".fastframes/cache/html")) else {
+            return 0;
+        };
+        rd.flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+            .filter(|f| f.file_name().to_string_lossy().ends_with(".png"))
+            .count()
+    };
+    assert_eq!(pngs(&p.dir), 0, "frames of a network page were cached");
+    // Every run captures again: with the server gone the page changes.
+    drop(server);
+    let second = hashes(&p, &args);
+    assert_eq!(
+        launches(&p.dir),
+        2,
+        "a network page was served from the cache"
+    );
+    assert_ne!(first, second);
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_runs_share_the_cache() {
+    let Some(chrome) = chrome_or_skip("concurrent_runs_share_the_cache") else {
+        return;
+    };
+    let p = Project::new();
+    p.doc("doc.ff.json", &html_doc("counter.html", 1.0, json!({})));
+    let reference = hashes(
+        &p,
+        &[
+            "hash",
+            "doc.ff.json",
+            "--no-cache",
+            "--chrome-path",
+            chrome.arg(),
+        ],
+    );
+    // Later runs start while the first is starting Chrome or storing its
+    // first frames (when its cache directory has no manifest yet).
+    for round in 0..2u64 {
+        let _ = std::fs::remove_dir_all(p.path(".fastframes"));
+        let children: Vec<_> = (0..8u64)
+            .map(|k| {
+                if k > 0 {
+                    std::thread::sleep(Duration::from_millis(90 + 40 * round));
+                }
+                p.command(&["hash", "doc.ff.json", "--chrome-path", chrome.arg()])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for c in children {
+            let o = c.wait_with_output().unwrap();
+            assert_eq!(code(&o), 0, "round {round}: {}", stderr(&o));
+            let lines: Vec<String> = stdout(&o).lines().map(str::to_string).collect();
+            assert_eq!(lines, reference, "round {round}");
+        }
+        // And the cache they left behind is complete and correct.
+        let o = p.run(&[
+            "hash",
+            "doc.ff.json",
+            "--chrome-path",
+            "/nonexistent/chrome",
+        ]);
+        if code(&o) == 0 {
+            let lines: Vec<String> = stdout(&o).lines().map(str::to_string).collect();
+            assert_eq!(lines, reference);
+        }
+    }
+}
+
+#[test]
+fn many_nodes_load_each_page_once() {
+    let Some(chrome) = chrome_or_skip("many_nodes_load_each_page_once") else {
+        return;
+    };
+    if !have_ffmpeg("many_nodes_load_each_page_once") {
+        return;
+    }
+    let p = Project::new();
+    // 10 nodes, 20 frames each: while a node's page is open, the frames
+    // ahead (up to 64) are captured too, so whatever the number of tabs
+    // every page is loaded exactly once: at most ceil(20 / (64 + workers))
+    // = 1 time per node.
+    p.doc(
+        "doc.ff.json",
+        &many_nodes_doc("counter.html", 10, 20.0 / 30.0),
+    );
+    let mut outputs = Vec::new();
+    for pages in ["1", "4", "16"] {
+        let stats = p.path(&format!("stats-{pages}.json"));
+        let out = format!("out-{pages}.mp4");
+        let o = p.run(&[
+            "render",
+            "doc.ff.json",
+            "-o",
+            &out,
+            "--workers",
+            "2",
+            "--html-pages",
+            pages,
+            "--no-cache",
+            "--crf",
+            "0",
+            "--stats-json",
+            stats.to_str().unwrap(),
+            "--chrome-path",
+            chrome.arg(),
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let s: Value = serde_json::from_slice(&std::fs::read(&stats).unwrap()).unwrap();
+        assert_eq!(s["html_page_loads"], 10, "--html-pages {pages}: {s:#}");
+        assert_eq!(s["html_browsers"], 1);
+        outputs.push(std::fs::read(p.path(&out)).unwrap());
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(outputs[0], outputs[2]);
+}
+
+#[test]
+fn check_blames_only_the_page_that_escaped() {
+    let Some(chrome) = chrome_or_skip("check_blames_only_the_page_that_escaped") else {
+        return;
+    };
+    let p = Project::new();
+    // An encoded `..` passes the browser and is refused by the server.
+    p.write(
+        "bad.html",
+        "<!doctype html><html><body><img src=\"%2E%2E%2Foutside.png\">\
+         <script>window.__ff.seek = () => {};</script></body></html>\n",
+    );
+    let mut doc = many_nodes_doc("counter.html", 3, 0.5);
+    doc["tracks"][0]["clips"][0]["src"] = json!("bad.html");
+    p.doc("doc.ff.json", &doc);
+    let o = p.run(&[
+        "check",
+        "doc.ff.json",
+        "--json",
+        "--chrome-path",
+        chrome.arg(),
+    ]);
+    assert_eq!(code(&o), 2, "{}{}", stdout(&o), stderr(&o));
+    let v = json_of(&o);
+    let d = diags(&v, "html_path_outside_project");
+    assert!(!d.is_empty(), "{v:#}");
+    for x in &d {
+        assert_eq!(x["target"]["id"], "n0", "{v:#}");
+    }
+}
+
+#[test]
+fn file_fetch_is_outside_the_project() {
+    let Some(chrome) = chrome_or_skip("file_fetch_is_outside_the_project") else {
+        return;
+    };
+    let p = Project::new();
+    p.write(
+        "fetch-file.html",
+        "<!doctype html><html><body><script>\
+         window.__ff.ready = fetch('file:///etc/hosts').catch(() => {});\
+         window.__ff.seek = () => {};</script></body></html>\n",
+    );
+    p.doc("doc.ff.json", &html_doc("fetch-file.html", 0.5, json!({})));
+    for extra in [None, Some("--allow-network")] {
+        let mut args = vec![
+            "check",
+            "doc.ff.json",
+            "--json",
+            "--chrome-path",
+            chrome.arg(),
+        ];
+        args.extend(extra);
+        let o = p.run(&args);
+        assert_eq!(code(&o), 2, "{extra:?}: {}{}", stdout(&o), stderr(&o));
+        let v = json_of(&o);
+        let d = diags(&v, "html_path_outside_project");
+        assert!(
+            d.iter()
+                .any(|d| d["message"].as_str().unwrap().contains("file:///etc/hosts")),
+            "{extra:?}: {v:#}"
+        );
+        assert!(diags(&v, "html_network_blocked").is_empty(), "{v:#}");
+    }
+}
+
+#[test]
+fn html_stage_is_skipped_after_errors() {
+    let p = Project::new();
+    let mut doc = html_doc("counter.html", 1.0, json!({}));
+    doc["tracks"][0]["clips"][0]["fill"] = json!("not-a-color");
+    p.doc("doc.ff.json", &doc);
+    let o = p.run(&[
+        "check",
+        "doc.ff.json",
+        "--json",
+        "--chrome-path",
+        "/nonexistent/chrome",
+    ]);
+    assert_eq!(code(&o), 2);
+    let v = json_of(&o);
+    assert!(
+        v["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["check"] == "html" && s["reason"] == "document has errors"),
+        "{v:#}"
+    );
+    // A document without html nodes has no html stage to skip.
+    let mut plain = doc.clone();
+    plain["tracks"].as_array_mut().unwrap().pop();
+    p.doc("plain.ff.json", &plain);
+    let v = json_of(&p.run(&["check", "plain.ff.json", "--json"]));
+    assert!(
+        v["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["check"] != "html"),
+        "{v:#}"
+    );
+}
+
+#[test]
+fn hash_json_lists_page_warnings() {
+    let Some(chrome) = chrome_or_skip("hash_json_lists_page_warnings") else {
+        return;
+    };
+    let p = Project::new();
+    p.write(
+        "fetch.html",
+        "<!doctype html><html><body><script>\
+         window.__ff.ready = fetch('https://example.invalid/data.json').catch(() => {});\
+         window.__ff.seek = () => {};</script></body></html>\n",
+    );
+    p.doc("doc.ff.json", &html_doc("fetch.html", 0.1, json!({})));
+    for cmd in [
+        vec!["hash", "doc.ff.json", "--no-cache"],
+        vec!["frame", "doc.ff.json", "--frame", "0", "-o", "f.png"],
+        vec!["sheet", "doc.ff.json", "-o", "s.png"],
+    ] {
+        let mut args = cmd.clone();
+        args.extend(["--json", "--chrome-path", chrome.arg()]);
+        let o = p.run(&args);
+        assert_eq!(code(&o), 0, "{cmd:?}: {}", stderr(&o));
+        let v = json_of(&o);
+        let w = v["warnings"].as_array().unwrap();
+        assert!(
+            w.iter().any(|d| d["code"] == "html_network_blocked"),
+            "{cmd:?}: {v:#}"
+        );
+    }
+}
+
+/// The temporary Chrome profiles of process `pid` that exist now.
+fn profiles_of(pid: u32) -> Vec<PathBuf> {
+    let prefix = format!("fastframes-chrome-{pid}-");
+    std::fs::read_dir(std::env::temp_dir())
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_while_a_page_loads_stops_at_once() {
+    let Some(chrome) = chrome_or_skip("sigint_while_a_page_loads_stops_at_once") else {
+        return;
+    };
+    let p = Project::new();
+    p.doc("doc.ff.json", &html_doc("never-ready.html", 1.0, json!({})));
+    for cmd in ["hash", "check"] {
+        let mut child = p
+            .command(&[cmd, "doc.ff.json", "--json", "--chrome-path", chrome.arg()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // Wait for Chrome (its profile), then for the page to be loading.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while profiles_of(pid).is_empty() {
+            assert!(Instant::now() < deadline, "{cmd}: Chrome never started");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        let sent = Instant::now();
+        assert!(Command::new("kill")
+            .args(["-INT", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(130), "{cmd}");
+        assert!(
+            sent.elapsed() < Duration::from_secs(5),
+            "{cmd}: took {:?} to stop",
+            sent.elapsed()
+        );
+        assert!(profiles_of(pid).is_empty(), "{cmd}: {:?}", profiles_of(pid));
+    }
+}

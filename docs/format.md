@@ -1328,6 +1328,13 @@ start), fastframes then:
    has seeked;
 5. waits for two animation frames and captures the viewport.
 
+**`seek(t)` must depend on `t` only.** Frames are captured in no particular
+order, on several tabs at once, and a tab that captured one frame goes on to
+another frame later (or earlier). A page whose picture depends on the seeks
+before it (a simulation stepped once per call, a counter, state left over
+from the previous frame) draws differently for different `--workers`,
+`--html-pages` and cache states. Compute everything from `t`.
+
 A page that animates only from `requestAnimationFrame` or timers does not
 follow the frame time; `check` warns about it (`html_no_seek_target`).
 Shared workers and service workers are refused. A dedicated worker's clock is
@@ -1338,8 +1345,9 @@ time from the page if a worker needs it.
 
 The page is served over a loopback address from the document's directory and
 may load any file below it. A request for anything outside it (`..`, an
-absolute path, a symbolic link that leads out, a `file://` URL) is refused
-and is an error (`html_path_outside_project`).
+absolute path, a symbolic link that leads out, a `file:` URL from any API,
+with or without `--allow-network`) is refused and is an error
+(`html_path_outside_project`).
 
 There is no network access by default. A request to any other host is
 refused and reported as a warning (`html_network_blocked`). Two command-line
@@ -1354,13 +1362,30 @@ options open it up (see [cli.md](cli.md)):
 Captured frames are kept in `.fastframes/cache/html/` next to the document,
 one directory per page and set of inputs: the entry page, `vars`, viewport,
 `transparent`, `seek`, the Chrome program and its extra flags, the network
-options and the mapped files. Each directory also lists every file the page
-loaded with its hash; when one of them changes (a stylesheet, a script, an
-image), the directory is discarded and the frames are captured again. Frames
-are stored by local time, so changing the frame rate or rendering another
-range reuses what matches. A page that used the network (`--allow-network`)
-is never cached. A render whose frames are all cached does not start Chrome
-at all. `--no-cache` turns the cache off.
+options, the mapped files, and the version of the scripts fastframes puts
+into pages (so frames made by an older fastframes are not reused). Each
+directory also lists every file the node's page loaded with its hash; when
+one of them changes (a stylesheet, a script, an image), the directory is
+discarded and the frames are captured again. Frames are stored by local time,
+so changing the frame rate or rendering another range reuses what matches. A
+render whose frames are all cached does not start Chrome at all. `--no-cache`
+turns the cache off.
+
+A page that used the network (with `--allow-network`), at any point while
+loading or seeking, is never cached: what it had stored is deleted and its
+directory is marked so that no later run reads from it, since the network may
+answer differently next time.
+
+Several runs may use the same cache at once (two renders of one document,
+`hash` next to `render`); each writes complete files only and none removes
+what another is filling. A cache file that cannot be written while
+rendering turns the cache off for that node, with the warning
+`html_cache_disabled`, and the render goes on; a cache directory that cannot
+be created at all is exit code 3 (pass `--no-cache`).
+
+The cache has no size limit and old directories are not removed
+automatically. It is safe to delete `.fastframes/` (or any directory in it)
+whenever no render is running; it is rebuilt as needed.
 
 ### Requirements and determinism
 
@@ -1374,7 +1399,8 @@ without `html` nodes never look for Chrome.
 The pixels of an html layer depend on the Chrome build and the platform:
 another Chrome version may draw text or anti-aliasing slightly differently.
 With one Chrome on one machine they are the same for any `--workers` and
-`--html-pages`, and with the cache on or off.
+`--html-pages`, and with the cache on or off, as long as the page's `seek(t)`
+depends on `t` only (see above).
 
 ### Diagnostics
 
@@ -1388,12 +1414,15 @@ With one Chrome on one machine they are the same for any `--workers` and
 | `html_script_error` | warning | An uncaught exception in the page, or a refused shared or service worker. |
 | `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move; the message counts its animation frame and timer calls. |
 | `html_unregistered_tweens` | warning | (`check`) GSAP tweens run outside `window.__timelines`. |
+| `html_cache_disabled` | warning | The node's frame cache failed while rendering (for example, its files could not be written); the rest of its frames are captured without it. |
 
 `check` opens each page once, waits until it is ready and captures it at
 60 % of its duration to find these; `render`, `hash`, `frame` and `sheet`
-stop with exit code 2 on the errors and print the warnings. The time limits
-are multiplied by the environment variable `FASTFRAMES_HTML_TIMEOUT_SCALE`
-(default 1).
+stop with exit code 2 on the errors and print the warnings. When an earlier
+stage of `check` found errors, the html stage does not run and is listed
+under `skipped` like the others. The load and frame limits are multiplied by
+the environment variable `FASTFRAMES_HTML_TIMEOUT_SCALE` (default 1; see
+[cli.md](cli.md#environment)).
 
 ## Inputs, tokens, styles and overrides
 
@@ -1624,7 +1653,8 @@ Codes by stage:
 - **HTML layers** (see [HTML layers](#html-layers)): `html_load_timeout`,
   `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
   `html_network_blocked` (warning), `html_script_error` (warning),
-  `html_no_seek_target` (warning), `html_unregistered_tweens` (warning).
+  `html_no_seek_target` (warning), `html_unregistered_tweens` (warning),
+  `html_cache_disabled` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `dash_too_dense`, `text_overlap`, `low_contrast`, `small_text`,
   `reading_speed`, `outside_safe_zone`.

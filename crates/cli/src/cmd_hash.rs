@@ -32,16 +32,17 @@ pub fn run(args: &HashArgs) -> Result<Outcome, Failure> {
     let html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
     let mut pipeline = Pipeline::new(renderer, &loaded.loader, workers, !args.no_cache, html)?;
     let mut hashes: Vec<(u64, String)> = Vec::with_capacity(frames.len());
+    let cancel = pipeline.html_cancel();
     let run = pipeline.run(
         &frames,
-        None,
+        cancel,
         |frame, image| {
             hashes.push((frame, sha256_hex(&image.rgba)));
             Ok(())
         },
         |_| {},
     );
-    pipeline.print_html_warnings(args.json);
+    let warnings = pipeline.html_warnings(args.json);
     run?;
 
     let human: String = hashes.iter().map(|(f, h)| format!("{f} {h}\n")).collect();
@@ -49,7 +50,10 @@ pub fn run(args: &HashArgs) -> Result<Outcome, Failure> {
         .iter()
         .map(|(f, h)| json!({"frame": f, "sha256": h}))
         .collect();
-    Ok(Outcome::ok(json!({"ok": true, "frames": list}), human))
+    Ok(Outcome::ok(
+        json!({"ok": true, "frames": list, "warnings": warnings}),
+        human,
+    ))
 }
 
 /// `a..b`, `a..`, `..b` or `..` as a half-open range inside `0..total`;

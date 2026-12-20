@@ -1,15 +1,10 @@
 //! `html` layers: captured pages for the render pipeline and the `check`
 //! stage that probes them.
 //!
-//! [`HtmlPool`] hands the pipeline the captures a batch of frames draws. A
-//! capture is read from the on-disk frame cache when it can be; otherwise
-//! Chrome is started (once, on the first miss), the document directory is
-//! served by one loopback server, and each html node gets up to
-//! [`HtmlOptions::pages`] tabs. Tabs are kept between batches and the least
-//! recently used one is closed when another is needed. The misses of one
-//! node in one batch are split round-robin over its tabs and captured in
-//! parallel. Captures depend only on the page and the local time, so the
-//! result never depends on the number of workers or tabs.
+//! [`HtmlPool`] hands the pipeline the captures a batch of frames draws, from
+//! memory, the on-disk frame cache or Chrome (see its documentation for how
+//! tabs are shared between nodes). Captures depend only on the page and the
+//! local time, so the result never depends on the number of workers or tabs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -256,6 +251,9 @@ fn environment(node: Option<&HtmlNodeInfo>, e: &WebError) -> Failure {
 
 /// `e` as the failure of a run: document problems exit 2, the rest 3.
 fn failure(node: &HtmlNodeInfo, e: &WebError, timeouts: &Timeouts) -> Failure {
+    if let WebError::Cancelled = e {
+        return Failure::Interrupted;
+    }
     match web_diag(node, e, timeouts) {
         Some(d) => Failure::Document(Report {
             diagnostics: vec![d],
@@ -326,24 +324,61 @@ fn start(
     Ok((browser, server))
 }
 
+/// Frames after the current batch whose captures are taken while a node's
+/// page is open anyway, so that with more html nodes than tabs a page is
+/// not reloaded for every batch. See [`HtmlPool::load`].
+pub const LOOKAHEAD_FRAMES: usize = 64;
+
+/// A capture: local time, PNG, and the decoded picture (for frames of the
+/// current batch; frames ahead stay PNG).
+type Shot = (Ticks, Vec<u8>, Option<Arc<Image>>);
+
+/// A lookup of one capture and what it found.
+type Lookup = ((String, Ticks), Option<Arc<Image>>);
+
+/// Captures taken ahead and kept in memory (as PNG) at most, in bytes.
+const AHEAD_BUDGET: usize = 256 << 20;
+
 /// One html node of the run.
 struct Node {
     info: HtmlNodeInfo,
     key: CacheKey,
-    /// `None` with `--no-cache`, and once the page used the network.
+    /// `None` with `--no-cache`, once the page used the network and once
+    /// the cache failed.
     cache: Option<HtmlCache>,
+    /// The node's own scope of the project server: what its pages were
+    /// served and which of their requests were refused.
+    scope: Option<ProjectServer>,
+    /// Violations of `scope` already reported.
+    violations_seen: usize,
 }
 
-/// An open tab: the node it shows and its slot among that node's tabs.
+/// An open tab and the node it shows.
 struct Tab {
     id: String,
-    slot: usize,
     page: Page,
-    /// Batch counter at last use, for closing the least recently used tab.
+    /// Load counter at last use, for closing the least recently used tab.
     used: u64,
 }
 
-/// The html captures of one run. See the module documentation.
+/// The html captures of one run.
+///
+/// Captures come from memory (taken ahead, see below), the on-disk cache, or
+/// Chrome. Chrome is started on the first capture that is in neither, and
+/// the document directory is served by one loopback server, with one scope
+/// per node so that served files and refused requests are told apart.
+///
+/// At most [`HtmlOptions::pages`] tabs are open. The nodes with missing
+/// captures in a batch share them: each gets `max(1, pages / nodes)` tabs
+/// (open tabs of the node are reused first), as many nodes as fit are
+/// captured at the same time, and the rest wait for the next round. To make
+/// room, the tabs of nodes that need nothing more in this batch are closed
+/// first, least recently used first. While a node's page is open its
+/// captures for the next [`LOOKAHEAD_FRAMES`] frames are taken too and kept
+/// (in the cache, and in memory up to 256 MiB), so a page shared by turns is
+/// loaded about once per `LOOKAHEAD_FRAMES + batch` frames. A node's frames
+/// are split round-robin over its tabs. Captures depend only on the page and
+/// the local time, so none of this changes the pixels.
 pub struct HtmlPool<'a> {
     loader: &'a FsLoader,
     opts: HtmlOptions,
@@ -351,6 +386,9 @@ pub struct HtmlPool<'a> {
     network: NetworkPolicy,
     nodes: BTreeMap<String, Node>,
     chrome: Option<Chrome>,
+    /// Captures taken ahead: node -> local time -> PNG.
+    ahead: BTreeMap<String, BTreeMap<Ticks, Vec<u8>>>,
+    ahead_bytes: usize,
     /// Field order matters on drop: tabs close before the browser, the
     /// browser before the server.
     tabs: Vec<Tab>,
@@ -358,6 +396,7 @@ pub struct HtmlPool<'a> {
     server: Option<ProjectServer>,
     clock: u64,
     launches: u32,
+    page_loads: u64,
     warnings: Vec<Diagnostic>,
 }
 
@@ -365,8 +404,8 @@ impl<'a> HtmlPool<'a> {
     /// Prepares the html nodes of `renderer`. When there are any, Chrome
     /// must be found (exit 3 otherwise) and every `--map-url` file hashed;
     /// with the cache on, each node's cache directory is opened (and reset
-    /// when anything it depends on changed). Chrome itself is not started
-    /// here.
+    /// when anything it depends on changed); a cache directory that cannot
+    /// be created is exit 3. Chrome itself is not started here.
     pub fn new(
         renderer: &'a Renderer,
         loader: &'a FsLoader,
@@ -382,11 +421,14 @@ impl<'a> HtmlPool<'a> {
             timeouts: Timeouts::from_env(),
             nodes: BTreeMap::new(),
             chrome: None,
+            ahead: BTreeMap::new(),
+            ahead_bytes: 0,
             tabs: Vec::new(),
             browser: None,
             server: None,
             clock: 0,
             launches: 0,
+            page_loads: 0,
             warnings: Vec::new(),
         };
         pool.opts.pages = pool.opts.pages.clamp(1, MAX_PAGES);
@@ -430,8 +472,16 @@ impl<'a> HtmlPool<'a> {
             } else {
                 None
             };
-            pool.nodes
-                .insert(info.id.clone(), Node { info, key, cache });
+            pool.nodes.insert(
+                info.id.clone(),
+                Node {
+                    info,
+                    key,
+                    cache,
+                    scope: None,
+                    violations_seen: 0,
+                },
+            );
         }
         pool.chrome = Some(chrome);
         Ok(pool)
@@ -442,140 +492,298 @@ impl<'a> HtmlPool<'a> {
         self.launches
     }
 
+    /// Pages (tabs) loaded so far.
+    pub fn page_loads(&self) -> u64 {
+        self.page_loads
+    }
+
     /// Warnings collected from the pages so far (network refusals, script
-    /// errors), each once.
+    /// errors, cache problems), each once.
     pub fn take_warnings(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.warnings)
     }
 
-    /// The captures for `needed` (`(node id, local time)` pairs): from the
-    /// cache when possible, otherwise captured. `cancel` is checked between
-    /// captures; when it is set the result is [`Failure::Interrupted`].
+    fn warn(&mut self, d: Diagnostic) {
+        if !self.warnings.contains(&d) {
+            self.warnings.push(d);
+        }
+    }
+
+    /// The captures for `needed` (`(node id, local time)` pairs): taken
+    /// ahead earlier, from the cache, or captured now. `ahead` lists what
+    /// the next frames will need; it is captured too while a page is open
+    /// (see the type's documentation). `cancel` is checked between captures
+    /// and while waiting for a page; when it is set the result is
+    /// [`Failure::Interrupted`].
     pub fn load(
         &mut self,
         needed: &[(String, Ticks)],
-        cancel: Option<&AtomicBool>,
+        ahead: &[(String, Ticks)],
+        cancel: Option<&'static AtomicBool>,
     ) -> Result<HtmlFrames, Failure> {
+        use rayon::prelude::*;
         let stopped = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
-        self.clock += 1;
+        // Every wanted capture once, in order.
+        let mut wanted: BTreeSet<(String, Ticks)> = BTreeSet::new();
+        for (id, t) in needed {
+            if self.nodes.contains_key(id) {
+                wanted.insert((id.clone(), *t));
+            }
+        }
+        // Taken ahead: decoded below with the cache hits.
+        let mut found: Vec<(String, Ticks, Vec<u8>)> = Vec::new();
+        for (id, t) in &wanted {
+            if let Some(png) = self.ahead.get_mut(id).and_then(|m| m.remove(t)) {
+                self.ahead_bytes -= png.len();
+                found.push((id.clone(), *t, png));
+            }
+        }
+        let from_memory: BTreeSet<(String, Ticks)> =
+            found.iter().map(|(id, t, _)| (id.clone(), *t)).collect();
+        // Decoding is the costly part of a hit: in parallel, each file once.
+        let nodes = &self.nodes;
+        let decoded: Vec<Lookup> = wanted
+            .par_iter()
+            .filter(|w| !from_memory.contains(*w))
+            .map(|(id, t)| {
+                let img = nodes[id]
+                    .cache
+                    .as_ref()
+                    .and_then(|c| c.get_decoded(t.0))
+                    .map(|(width, height, rgba)| {
+                        Arc::new(Image {
+                            width,
+                            height,
+                            rgba,
+                        })
+                    });
+                ((id.clone(), *t), img)
+            })
+            .collect();
+        let remembered: Vec<Lookup> = found
+            .into_par_iter()
+            .map(|(id, t, png)| ((id, t), decode(&png).ok()))
+            .collect();
         let mut frames = HtmlFrames::new();
         let mut misses: BTreeMap<String, BTreeSet<Ticks>> = BTreeMap::new();
-        for (id, local) in needed {
-            let Some(node) = self.nodes.get(id) else {
-                continue;
-            };
-            if frames.get(id).is_some_and(|f| f.contains_key(local)) {
-                continue;
-            }
-            let cached = node
-                .cache
-                .as_ref()
-                .and_then(|c| c.get(local.0))
-                .and_then(|png| decode(&png).ok());
-            match cached {
+        for ((id, t), img) in decoded.into_iter().chain(remembered) {
+            match img {
                 Some(img) => {
-                    frames.entry(id.clone()).or_default().insert(*local, img);
+                    frames.entry(id).or_default().insert(t, img);
                 }
                 None => {
-                    misses.entry(id.clone()).or_default().insert(*local);
+                    misses.entry(id).or_default().insert(t);
                 }
             }
         }
-        for (id, locals) in misses {
+        if misses.is_empty() {
+            return Ok(frames);
+        }
+        if stopped() {
+            return Err(Failure::Interrupted);
+        }
+        // What the next frames need of the same nodes, unless it is at hand.
+        let mut extra: BTreeMap<String, BTreeSet<Ticks>> = BTreeMap::new();
+        for (id, t) in ahead {
+            let Some(batch) = misses.get(id) else {
+                continue;
+            };
+            if batch.contains(t)
+                || self.ahead.get(id).is_some_and(|m| m.contains_key(t))
+                || self.nodes[id]
+                    .cache
+                    .as_ref()
+                    .is_some_and(|c| c.contains(t.0))
+            {
+                continue;
+            }
+            extra.entry(id.clone()).or_default().insert(*t);
+        }
+        // Rounds of nodes that fit in the tabs, nodes with open tabs first.
+        let mut pending: Vec<String> = misses.keys().cloned().collect();
+        // One share for the whole batch, so a node's tab count (and page
+        // loads) does not depend on the round it lands in.
+        let quota = (self.opts.pages / pending.len()).max(1);
+        while !pending.is_empty() {
             if stopped() {
                 return Err(Failure::Interrupted);
             }
-            let captured = self.capture(&id, &locals.into_iter().collect::<Vec<_>>(), cancel)?;
-            frames.entry(id).or_default().extend(captured);
+            pending.sort_by_key(|id| (!self.tabs.iter().any(|t| &t.id == id), id.clone()));
+            let mut round: Vec<(String, usize)> = Vec::new();
+            let mut used = 0;
+            for id in &pending {
+                let want = (misses[id].len() + extra.get(id).map_or(0, BTreeSet::len))
+                    .min(quota)
+                    .max(1);
+                if used + want > self.opts.pages && !round.is_empty() {
+                    break;
+                }
+                used += want;
+                round.push((id.clone(), want));
+            }
+            pending.retain(|id| !round.iter().any(|(r, _)| r == id));
+            let captured = self.capture_round(&round, &misses, &extra, &pending, cancel)?;
+            for (id, shots) in captured {
+                for (t, png, img) in shots {
+                    match img {
+                        Some(img) => {
+                            frames.entry(id.clone()).or_default().insert(t, img);
+                        }
+                        None => {
+                            if self.ahead_bytes + png.len() <= AHEAD_BUDGET {
+                                self.ahead_bytes += png.len();
+                                self.ahead.entry(id.clone()).or_default().insert(t, png);
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(frames)
     }
 
-    /// Captures `locals` of node `id` on its tabs, in parallel, and stores
-    /// them in its cache.
-    fn capture(
+    /// Captures one round: for each `(node, tabs)` its batch misses and its
+    /// frames ahead, on its tabs, all nodes at the same time. Returns per
+    /// node `(time, PNG, decoded picture)`; frames ahead are not decoded.
+    /// `later` are the nodes of later rounds (their tabs are closed last).
+    fn capture_round(
         &mut self,
-        id: &str,
-        locals: &[Ticks],
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<(Ticks, Arc<Image>)>, Failure> {
-        let n = locals.len().min(self.opts.pages).max(1);
-        self.open_tabs(id, n)?;
-        let timeouts = self.timeouts;
-        let info = self.nodes[id].info.clone();
+        round: &[(String, usize)],
+        misses: &BTreeMap<String, BTreeSet<Ticks>>,
+        extra: &BTreeMap<String, BTreeSet<Ticks>>,
+        later: &[String],
+        cancel: Option<&'static AtomicBool>,
+    ) -> Result<Vec<(String, Vec<Shot>)>, Failure> {
+        for (id, n) in round {
+            self.open_tabs(id, *n, round, later, cancel)?;
+        }
+        self.clock += 1;
         let clock = self.clock;
-        let mut tabs: Vec<&mut Tab> = self
-            .tabs
-            .iter_mut()
-            .filter(|t| t.id == id && t.slot < n)
+        let timeouts = self.timeouts;
+        // Work per tab: the node's frames split round-robin over its tabs.
+        struct Job<'t> {
+            id: String,
+            info: HtmlNodeInfo,
+            tab: &'t mut Tab,
+            frames: Vec<(Ticks, bool)>,
+        }
+        let mut jobs: Vec<Job<'_>> = Vec::new();
+        let infos: BTreeMap<String, HtmlNodeInfo> = round
+            .iter()
+            .map(|(id, _)| (id.clone(), self.nodes[id].info.clone()))
             .collect();
-        tabs.sort_by_key(|t| t.slot);
-        type Shot = (Ticks, Vec<u8>, Arc<Image>);
-        let results: Vec<Result<Vec<Shot>, Failure>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = tabs
+        let mut by_node: BTreeMap<&str, Vec<&mut Tab>> = BTreeMap::new();
+        for tab in self.tabs.iter_mut() {
+            if let Some((id, n)) = round.iter().find(|(id, _)| *id == tab.id) {
+                let list = by_node.entry(id.as_str()).or_default();
+                if list.len() < *n {
+                    list.push(tab);
+                }
+            }
+        }
+        for (id, tabs) in by_node {
+            let all: Vec<(Ticks, bool)> = misses[id]
+                .iter()
+                .map(|t| (*t, true))
+                .chain(extra.get(id).into_iter().flatten().map(|t| (*t, false)))
+                .collect();
+            let k = tabs.len().max(1);
+            for (i, tab) in tabs.into_iter().enumerate() {
+                tab.used = clock;
+                jobs.push(Job {
+                    id: id.to_string(),
+                    info: infos[id].clone(),
+                    frames: all.iter().skip(i).step_by(k).copied().collect(),
+                    tab,
+                });
+            }
+        }
+        let results: Vec<(String, Result<Vec<Shot>, Failure>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
                 .into_iter()
-                .enumerate()
-                .map(|(k, tab)| {
-                    tab.used = clock;
-                    let mine: Vec<Ticks> = locals.iter().skip(k).step_by(n).copied().collect();
-                    let info = &info;
-                    scope.spawn(move || -> Result<Vec<Shot>, Failure> {
-                        let mut out = Vec::with_capacity(mine.len());
-                        for t in mine {
+                .map(|job| {
+                    let id = job.id.clone();
+                    let handle = scope.spawn(move || -> Result<Vec<Shot>, Failure> {
+                        let Job {
+                            info, tab, frames, ..
+                        } = job;
+                        let mut out = Vec::with_capacity(frames.len());
+                        for (t, now) in frames {
                             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                                 return Err(Failure::Interrupted);
                             }
                             let png = tab
                                 .page
                                 .capture(t.seconds())
-                                .map_err(|e| failure(info, &e, &timeouts))?;
-                            let img = decode(&png).map_err(|e| environment(Some(info), &e))?;
+                                .map_err(|e| failure(&info, &e, &timeouts))?;
+                            let img = if now {
+                                Some(decode(&png).map_err(|e| environment(Some(&info), &e))?)
+                            } else {
+                                None
+                            };
                             out.push((t, png, img));
                         }
                         Ok(out)
-                    })
+                    });
+                    (id, handle)
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
+                .map(|(id, h)| {
+                    let r = h.join().unwrap_or_else(|_| {
                         Err(Failure::Internal("an html capture thread panicked".into()))
-                    })
+                    });
+                    (id, r)
                 })
                 .collect()
         });
         // Page problems come first: a refused file explains a failed seek.
-        self.collect_events(id)?;
-        let mut shots = Vec::new();
-        for r in results {
-            shots.extend(r?);
+        for (id, _) in round {
+            let events = self.take_events(id);
+            self.handle_events(id, events)?;
         }
-        self.store(id, &shots)?;
-        Ok(shots.into_iter().map(|(t, _, img)| (t, img)).collect())
+        let mut out: BTreeMap<String, Vec<Shot>> = BTreeMap::new();
+        for (id, r) in results {
+            out.entry(id).or_default().extend(r?);
+        }
+        for (id, shots) in &out {
+            self.store(id, shots);
+        }
+        Ok(out.into_iter().collect())
     }
 
-    /// Takes the events of the tabs of `id`: an error stops the run, and
-    /// warnings are kept once.
-    fn collect_events(&mut self, id: &str) -> Result<(), Failure> {
-        let info = self.nodes[id].info.clone();
+    /// The events of the tabs of `id` and its scope's new violations.
+    fn take_events(&mut self, id: &str) -> Vec<PageEvent> {
         let mut events = Vec::new();
         for tab in self.tabs.iter_mut().filter(|t| t.id == id) {
             events.extend(tab.page.take_events());
         }
-        if let Some(server) = &self.server {
-            for v in server.violations() {
-                events.push(PageEvent::OutsideProject(v));
+        if let Some(node) = self.nodes.get_mut(id) {
+            if let Some(scope) = &node.scope {
+                let all = scope.violations();
+                for v in all.iter().skip(node.violations_seen) {
+                    events.push(PageEvent::OutsideProject(v.clone()));
+                }
+                node.violations_seen = all.len();
             }
         }
+        events
+    }
+
+    /// What the pages of `id` did, while loading or capturing: a page that
+    /// used the network is never cached (and what it had cached is
+    /// dropped), warnings are kept once, and errors stop the run.
+    fn handle_events(&mut self, id: &str, events: Vec<PageEvent>) -> Result<(), Failure> {
+        let info = self.nodes[id].info.clone();
         let mut errors = Vec::new();
         for e in &events {
             if let PageEvent::NetworkUsed(_) = e {
-                // A page that used the network may show something else next
-                // time: nothing of it is cached.
                 if let Some(node) = self.nodes.get_mut(id) {
                     if let Some(cache) = node.cache.take() {
-                        let _ = std::fs::remove_dir_all(cache.dir());
+                        if cache.mark_network_used().is_err() {
+                            let _ = std::fs::remove_dir_all(cache.dir());
+                        }
                     }
                 }
             }
@@ -586,8 +794,8 @@ impl<'a> HtmlPool<'a> {
                 if !errors.contains(&d) {
                     errors.push(d);
                 }
-            } else if !self.warnings.contains(&d) {
-                self.warnings.push(d);
+            } else {
+                self.warn(d);
             }
         }
         if errors.is_empty() {
@@ -601,62 +809,78 @@ impl<'a> HtmlPool<'a> {
     }
 
     /// Writes `shots` to the cache of `id`, after recording every file the
-    /// server has served in its manifest (so the frames are never trusted
-    /// without the files they depend on).
-    fn store(&mut self, id: &str, shots: &[(Ticks, Vec<u8>, Arc<Image>)]) -> Result<(), Failure> {
-        let (Some(cache), Some(server)) = (
-            self.nodes.get(id).and_then(|n| n.cache.as_ref()),
-            &self.server,
-        ) else {
-            return Ok(());
+    /// node's pages were served in its manifest (so the frames are never
+    /// trusted without the files they depend on). A cache that fails is
+    /// turned off for the node, with a warning; the run goes on.
+    fn store(&mut self, id: &str, shots: &[Shot]) {
+        let Some(node) = self.nodes.get(id) else {
+            return;
         };
-        let loader = self.loader;
-        cache
-            .record_files(&server.served())
-            .map_err(|e| cache_failure(loader, &e))?;
-        for (t, png, _) in shots {
-            cache.put(t.0, png).map_err(|e| cache_failure(loader, &e))?;
+        let (Some(cache), Some(scope)) = (&node.cache, &node.scope) else {
+            return;
+        };
+        let result = cache.record_files(&scope.served()).and_then(|()| {
+            for (t, png, _) in shots {
+                cache.put(t.0, png)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            self.cache_trouble(id, &e);
         }
-        Ok(())
     }
 
-    /// Makes sure tabs `0..n` of node `id` are open and ready, closing the
-    /// least recently used other tabs to stay within the limit.
-    fn open_tabs(&mut self, id: &str, n: usize) -> Result<(), Failure> {
+    /// Turns the cache of `id` off after `e`, with a warning.
+    fn cache_trouble(&mut self, id: &str, e: &std::io::Error) {
+        let Some(node) = self.nodes.get_mut(id) else {
+            return;
+        };
+        let Some(cache) = node.cache.take() else {
+            return;
+        };
+        let d = diag(
+            &node.info,
+            "html_cache_disabled",
+            Severity::Warning,
+            format!(
+                "the html frame cache of node \"{}\" ({}) failed: {e}; its frames are captured without it for the rest of the run",
+                node.info.id,
+                cache.dir().display()
+            ),
+            &["Check that the document's directory is writable, or pass --no-cache."],
+        );
+        self.warn(d);
+    }
+
+    /// Makes sure `n` tabs of node `id` are open and ready. To stay within
+    /// the limit, tabs of other nodes are closed: first those of nodes in
+    /// neither `round` nor `later`, then those in `later`, least recently
+    /// used first; tabs of `round` are kept.
+    fn open_tabs(
+        &mut self,
+        id: &str,
+        n: usize,
+        round: &[(String, usize)],
+        later: &[String],
+        cancel: Option<&'static AtomicBool>,
+    ) -> Result<(), Failure> {
         if self.browser.is_none() {
-            let chrome = self
-                .chrome
-                .as_ref()
-                .ok_or_else(|| Failure::Internal("html pool without Chrome".into()))?;
-            let (browser, server) = start(chrome, self.loader, &self.opts, self.timeouts)?;
-            self.launches += 1;
-            let product = browser.product().to_string();
-            self.browser = Some(browser);
-            self.server = Some(server);
-            // Now that the product is known it is recorded, and a cache
-            // made by another Chrome build is reset.
-            let loader = self.loader;
-            for node in self.nodes.values_mut() {
-                if node.cache.is_some() {
-                    node.cache = Some(
-                        HtmlCache::open(loader.root(), &node.key, Some(&product))
-                            .map_err(|e| cache_failure(loader, &e))?,
-                    );
-                }
-            }
+            self.launch()?;
         }
-        for slot in 0..n {
-            if self.tabs.iter().any(|t| t.id == id && t.slot == slot) {
-                continue;
-            }
+        while self.tabs.iter().filter(|t| t.id == id).count() < n {
             while self.tabs.len() >= self.opts.pages {
-                // The least recently used tab that is not one of ours.
+                // Tabs a round node has beyond its share may go too.
+                let count = |tid: &str| self.tabs.iter().filter(|t| t.id == tid).count();
+                let spare = |tid: &str| match round.iter().find(|(r, _)| r == tid) {
+                    Some((_, share)) => tid != id && count(tid) > *share,
+                    None => true,
+                };
                 let victim = self
                     .tabs
                     .iter()
                     .enumerate()
-                    .filter(|(_, t)| !(t.id == id && t.slot < n))
-                    .min_by_key(|(_, t)| (t.used, t.id.clone(), t.slot))
+                    .filter(|(_, t)| spare(&t.id))
+                    .min_by_key(|(_, t)| (later.contains(&t.id), t.used, t.id.clone()))
                     .map(|(i, _)| i);
                 match victim {
                     Some(i) => {
@@ -665,11 +889,9 @@ impl<'a> HtmlPool<'a> {
                     None => break,
                 }
             }
-            let info = self.nodes[id].info.clone();
-            let page = self.open_page(&info)?;
+            let page = self.open_page(id, cancel)?;
             self.tabs.push(Tab {
                 id: id.to_string(),
-                slot,
                 page,
                 used: self.clock,
             });
@@ -677,40 +899,69 @@ impl<'a> HtmlPool<'a> {
         Ok(())
     }
 
-    /// Opens a ready tab for `info`; problems while loading stop the run.
-    fn open_page(&mut self, info: &HtmlNodeInfo) -> Result<Page, Failure> {
+    /// Starts Chrome and the server, and reopens the caches with the
+    /// browser's product.
+    fn launch(&mut self) -> Result<(), Failure> {
+        let chrome = self
+            .chrome
+            .as_ref()
+            .ok_or_else(|| Failure::Internal("html pool without Chrome".into()))?;
+        let (browser, server) = start(chrome, self.loader, &self.opts, self.timeouts)?;
+        self.launches += 1;
+        let product = browser.product().to_string();
+        self.browser = Some(browser);
+        self.server = Some(server);
+        // Now that the product is known it is recorded, and a cache made by
+        // another Chrome build is reset.
+        let root = self.loader.root().to_path_buf();
+        let ids: Vec<String> = self.nodes.keys().cloned().collect();
+        for id in ids {
+            let node = self.nodes.get_mut(&id).expect("listed node");
+            if node.cache.is_none() {
+                continue;
+            }
+            match HtmlCache::open(&root, &node.key, Some(&product)) {
+                Ok(c) => node.cache = Some(c),
+                Err(e) => self.cache_trouble(&id, &e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens a ready tab for node `id`; problems while loading stop the run.
+    fn open_page(
+        &mut self,
+        id: &str,
+        cancel: Option<&'static AtomicBool>,
+    ) -> Result<Page, Failure> {
         let (Some(browser), Some(server)) = (&self.browser, &self.server) else {
             return Err(Failure::Internal("html pool without a browser".into()));
         };
-        let spec = page_spec(info, &self.network);
+        let node = self.nodes.get_mut(id).expect("known node");
+        let scope = node.scope.get_or_insert_with(|| server.scope());
+        let info = node.info.clone();
+        let spec = page_spec(&info, &self.network);
         let mut page = browser
-            .open(&spec, server)
-            .map_err(|e| failure(info, &e, &self.timeouts))?;
+            .open(&spec, scope)
+            .map_err(|e| failure(&info, &e, &self.timeouts))?;
+        self.page_loads += 1;
+        if let Some(c) = cancel {
+            page.set_stop(c);
+        }
         let ready = page.wait_ready();
-        let events = page.take_events();
-        let mut errors = Vec::new();
-        for e in &events {
-            if let Some(d) = event_diag(info, e) {
-                if d.severity == Severity::Error {
-                    errors.push(d);
-                } else if !self.warnings.contains(&d) {
-                    self.warnings.push(d);
-                }
-            }
-        }
-        if !errors.is_empty() {
-            return Err(Failure::Document(Report {
-                diagnostics: errors,
-                skipped: Vec::new(),
-            }));
-        }
-        ready.map_err(|e| failure(info, &e, &self.timeouts))?;
+        let mut events = page.take_events();
+        events.extend(self.take_events(id));
+        self.handle_events(id, events)?;
+        ready.map_err(|e| failure(&info, &e, &self.timeouts))?;
         Ok(page)
     }
 
     /// Closes every tab, the browser and the server. Also run on drop.
     pub fn shutdown(&mut self) {
         self.tabs.clear();
+        for node in self.nodes.values_mut() {
+            node.scope = None;
+        }
         if let Some(browser) = self.browser.take() {
             let _ = browser.close();
         }
@@ -764,10 +1015,15 @@ pub fn skip_html(renderer: &Renderer, reason: &str) -> Report {
 /// `html_path_outside_project`, `html_network_blocked`, `html_script_error`,
 /// `html_no_seek_target`, `html_unregistered_tweens`). Without a usable
 /// Chrome every node gets a `skipped` entry instead.
-pub fn check_html(renderer: &Renderer, loaded: &Loaded, opts: &HtmlOptions) -> Report {
+pub fn check_html(
+    renderer: &Renderer,
+    loaded: &Loaded,
+    opts: &HtmlOptions,
+    cancel: Option<&'static AtomicBool>,
+) -> Result<Report, Failure> {
     let infos = renderer.html_nodes();
     if infos.is_empty() {
-        return Report::default();
+        return Ok(Report::default());
     }
     let chrome = match locate_chrome(opts.chrome_path.as_deref()) {
         Ok(c) => c,
@@ -779,13 +1035,19 @@ pub fn check_html(renderer: &Renderer, loaded: &Loaded, opts: &HtmlOptions) -> R
                 ),
                 other => other.to_string(),
             };
-            return skip_html(renderer, &reason);
+            return Ok(skip_html(renderer, &reason));
         }
     };
+    // From here a signal is left to this stage, which closes Chrome (and
+    // removes its profile) before the process exits with 130.
+    if cancel.is_some() {
+        crate::interrupt::install();
+        crate::interrupt::graceful(true);
+    }
     let timeouts = Timeouts::from_env();
     let (browser, server) = match start(&chrome, &loaded.loader, opts, timeouts) {
         Ok(b) => b,
-        Err(f) => return skip_html(renderer, &failure_text(&f)),
+        Err(f) => return Ok(skip_html(renderer, &failure_text(&f))),
     };
     let network = NetworkPolicy {
         allow: opts.allow_network,
@@ -793,9 +1055,16 @@ pub fn check_html(renderer: &Renderer, loaded: &Loaded, opts: &HtmlOptions) -> R
     };
     let mut report = Report::default();
     for info in &infos {
-        match probe_node(&browser, &server, info, &network, &timeouts) {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(Failure::Interrupted);
+        }
+        // Each node in its own scope, so a refused request is blamed on the
+        // page that made it.
+        let scope = server.scope();
+        match probe_node(&browser, &scope, info, &network, &timeouts, cancel) {
             Ok(diags) => report.diagnostics.extend(diags),
-            Err(reason) => report.skipped.push(Skipped {
+            Err(None) => return Err(Failure::Interrupted),
+            Err(Some(reason)) => report.skipped.push(Skipped {
                 check: "html".to_string(),
                 target: node_target(&info.id),
                 reason,
@@ -808,7 +1077,7 @@ pub fn check_html(renderer: &Renderer, loaded: &Loaded, opts: &HtmlOptions) -> R
     report
         .diagnostics
         .retain(|d| seen.insert((d.code.clone(), d.path.clone(), d.message.clone())));
-    report
+    Ok(report)
 }
 
 fn failure_text(f: &Failure) -> String {
@@ -823,25 +1092,30 @@ fn failure_text(f: &Failure) -> String {
     }
 }
 
-/// Opens, awaits and captures the page of one node. `Err` is a reason to
-/// skip the node (the browser failed, not the page).
+/// Opens, awaits and captures the page of one node. `Err(Some(reason))` is
+/// a reason to skip the node (the browser failed, not the page);
+/// `Err(None)` means interrupted.
 fn probe_node(
     browser: &Browser,
     server: &ProjectServer,
     info: &HtmlNodeInfo,
     network: &NetworkPolicy,
     timeouts: &Timeouts,
-) -> Result<Vec<Diagnostic>, String> {
+    cancel: Option<&'static AtomicBool>,
+) -> Result<Vec<Diagnostic>, Option<String>> {
     let mut out = Vec::new();
     let mut page = match browser.open(&page_spec(info, network), server) {
         Ok(p) => p,
         Err(e) => {
             return match web_diag(info, &e, timeouts) {
                 Some(d) => Ok(vec![d]),
-                None => Err(e.to_string()),
+                None => Err(Some(e.to_string())),
             }
         }
     };
+    if let Some(c) = cancel {
+        page.set_stop(c);
+    }
     let ready = page.wait_ready();
     let mut outcome: Result<(), WebError> = Ok(());
     match ready {
@@ -861,9 +1135,12 @@ fn probe_node(
     }
     out.extend(events.iter().filter_map(|e| event_diag(info, e)));
     if let Err(e) = outcome {
+        if let WebError::Cancelled = e {
+            return Err(None);
+        }
         match web_diag(info, &e, timeouts) {
             Some(d) => out.push(d),
-            None => return Err(e.to_string()),
+            None => return Err(Some(e.to_string())),
         }
     }
     Ok(out)

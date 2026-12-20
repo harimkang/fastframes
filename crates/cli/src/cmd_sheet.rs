@@ -70,9 +70,10 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
     let html = HtmlOptions::from_args(&args.html, 1, true)?;
     let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, true, html)?;
     let mut cell = 0u32;
+    let cancel = pipeline.html_cancel();
     let run = pipeline.run(
         &frames,
-        None,
+        cancel,
         |_, shot| {
             let (col, row) = (cell % columns, cell / columns);
             let x0 = GUTTER + col * (cell_w + GUTTER);
@@ -97,7 +98,7 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
         },
         |_| {},
     );
-    pipeline.print_html_warnings(args.json);
+    let warnings = pipeline.html_warnings(args.json);
     run?;
     save_png(&args.output, &sheet)?;
 
@@ -126,6 +127,7 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
             "height": height,
             "columns": columns,
             "cells": cells,
+            "warnings": warnings,
         }),
         human,
     ))

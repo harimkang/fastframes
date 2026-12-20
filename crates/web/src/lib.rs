@@ -61,7 +61,7 @@ use std::fmt;
 use std::io;
 use std::time::Duration;
 
-pub use cache::{CacheKey, ChromeIdentity, HtmlCache};
+pub use cache::{CacheKey, ChromeIdentity, HtmlCache, STALE_AFTER};
 pub use discover::find_chrome;
 pub use launch::{extra_args_from_env, Browser, ChromeConfig};
 pub use page::{NetworkPolicy, Page, PageEvent, PageProbe, PageSpec, SeekMode};
@@ -97,6 +97,8 @@ pub enum WebError {
     Io(io::Error),
     /// The platform cannot run html layers.
     Unsupported(String),
+    /// The caller asked to stop (Ctrl-C).
+    Cancelled,
 }
 
 impl fmt::Display for WebError {
@@ -127,6 +129,7 @@ impl fmt::Display for WebError {
             WebError::Protocol(m) => write!(f, "DevTools protocol error: {m}"),
             WebError::Io(e) => write!(f, "{e}"),
             WebError::Unsupported(m) => write!(f, "{m}"),
+            WebError::Cancelled => write!(f, "interrupted"),
         }
     }
 }
@@ -170,13 +173,22 @@ impl Timeouts {
         }
     }
 
-    /// Limits scaled by a `FASTFRAMES_HTML_TIMEOUT_SCALE`-style string.
+    /// Limits scaled by a `FASTFRAMES_HTML_TIMEOUT_SCALE`-style string. The
+    /// scale is meant for the page's limits (load and frame): it lengthens
+    /// the browser's own limits (start and close) but never shortens them,
+    /// so a short page limit cannot turn a slow Chrome start into a failure.
     pub fn from_scale_str(value: Option<&std::ffi::OsStr>) -> Timeouts {
         let scale = value
             .and_then(|v| v.to_str())
             .and_then(|v| v.trim().parse::<f64>().ok())
             .unwrap_or(1.0);
-        Timeouts::scaled(scale)
+        let page = Timeouts::scaled(scale);
+        let browser = Timeouts::scaled(scale.max(1.0));
+        Timeouts {
+            start: browser.start,
+            close: browser.close,
+            ..page
+        }
     }
 
     /// Limits scaled by env `FASTFRAMES_HTML_TIMEOUT_SCALE` (default 1).

@@ -572,20 +572,27 @@ fn html_cache_round_trips_and_resets_on_changed_files() {
     let meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(cache.dir().join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["format"], "fastframes-html-cache");
-    assert_eq!(meta["version"], 1);
+    assert_eq!(meta["version"], 2);
     assert_eq!(meta["chrome_product"], "HeadlessChrome/1");
     drop(cache);
 
     // Unchanged files: frames survive a reopen, with or without a product.
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
     assert_eq!(cache.get(0).unwrap(), frame(0));
-    // record_files merges with what is there.
+    // Each handle keeps its own manifest; together they list every file.
     let mut more = BTreeMap::new();
     more.insert("page.html".to_string(), sha_hex(b"<html>"));
     cache.record_files(&more).unwrap();
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(cache.dir().join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest["files"].as_object().unwrap().len(), 2);
+    let mut listed = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir(cache.dir()).unwrap() {
+        let p = e.unwrap().path();
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("manifest") && name.ends_with(".json") {
+            let m: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            listed.extend(m["files"].as_object().unwrap().keys().cloned());
+        }
+    }
+    assert_eq!(listed.len(), 2, "{listed:?}");
     drop(cache);
 
     // Edit a referenced file: the directory is deleted and rebuilt.
@@ -634,6 +641,150 @@ fn html_cache_without_manifest_is_reset() {
     assert!(cache.get(2).is_none());
 }
 
+#[test]
+fn server_scopes_record_their_own_requests() {
+    let t = TempDir::new("srv-scope");
+    let root = t.path().join("doc");
+    write(&root.join("ok.txt"), b"ok");
+    write(&root.join("b.txt"), b"b");
+    write(&t.path().join("outside.txt"), b"secret");
+    let server = ProjectServer::start(&root).unwrap();
+    let a = server.scope();
+    let b = server.scope();
+    assert_ne!(a.base_url(), b.base_url());
+    assert_ne!(a.base_url(), server.base_url());
+    let (pa, pb) = (token_prefix(&a), token_prefix(&b));
+
+    assert_eq!(http(&a, &format!("{pa}ok.txt"), "").0, 200);
+    assert_eq!(http(&b, &format!("{pb}b.txt"), "").0, 200);
+    // A refusal inside B's prefix is B's.
+    assert_eq!(http(&b, &format!("{pb}%2e%2e/outside.txt"), "").0, 404);
+    // One that left every prefix belongs to the page that asked (Referer).
+    let referer = format!("Referer: {}page.html\r\n", a.base_url());
+    assert_eq!(http(&a, "/outside.txt", &referer).0, 404);
+    // Neither: only the server's totals.
+    assert_eq!(http(&a, "/nobody.txt", "").0, 404);
+
+    assert_eq!(a.served().keys().collect::<Vec<_>>(), vec!["ok.txt"]);
+    assert_eq!(b.served().keys().collect::<Vec<_>>(), vec!["b.txt"]);
+    assert_eq!(a.violations(), vec!["/outside.txt".to_string()]);
+    assert_eq!(b.violations(), vec![format!("{pb}%2e%2e/outside.txt")]);
+    assert_eq!(server.violations().len(), 3, "{:?}", server.violations());
+    assert_eq!(server.served().len(), 2);
+
+    // A dropped scope is no longer served; the server is.
+    drop(a);
+    assert_eq!(http(&b, &format!("{pa}ok.txt"), "").0, 404);
+    assert_eq!(http(&b, &format!("{pb}ok.txt"), "").0, 200);
+}
+
+#[test]
+fn html_cache_is_shared_by_concurrent_runs() {
+    let t = TempDir::new("cache-concurrent");
+    let doc = t.path().join("doc");
+    write(&doc.join("style.css"), b"body{}");
+    let key = base_key(t.path());
+    let mut files = BTreeMap::new();
+    files.insert("style.css".to_string(), sha_hex(b"body{}"));
+    // Many runs open, record and fill the same directory at once, in every
+    // interleaving; none fails and none loses another's frames.
+    for round in 0..20u8 {
+        let _ = std::fs::remove_dir_all(doc.join(".fastframes"));
+        std::thread::scope(|scope| {
+            for k in 0..6u8 {
+                let (doc, key, files) = (&doc, &key, &files);
+                scope.spawn(move || {
+                    let cache = HtmlCache::open(doc, key, None).unwrap();
+                    if (k + round) % 2 == 0 {
+                        std::thread::yield_now();
+                    }
+                    cache.record_files(files).unwrap();
+                    cache.put(i64::from(k), &frame(k)).unwrap();
+                    assert_eq!(cache.get(i64::from(k)).unwrap(), frame(k));
+                });
+            }
+        });
+        let cache = HtmlCache::open(&doc, &key, None).unwrap();
+        for k in 0..6u8 {
+            assert_eq!(cache.get(i64::from(k)), Some(frame(k)), "round {round}");
+        }
+        assert_eq!(cache.get_decoded(1).unwrap(), (1, 1, vec![1, 0, 0, 255]));
+    }
+}
+
+#[test]
+fn html_cache_being_filled_is_left_alone() {
+    let t = TempDir::new("cache-filling");
+    let doc = t.path().join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    let key = base_key(t.path());
+    // Run A has opened the directory but stored nothing yet.
+    let a = HtmlCache::open(&doc, &key, None).unwrap();
+    // Run B opens it too: A's directory survives, and A can still store.
+    let b = HtmlCache::open(&doc, &key, None).unwrap();
+    a.record_files(&BTreeMap::new()).unwrap();
+    a.put(1, &frame(1)).unwrap();
+    assert_eq!(b.get(1), Some(frame(1)));
+    // An abandoned one (nothing changed for longer than the grace period)
+    // is deleted.
+    drop((a, b));
+    let t2 = TempDir::new("cache-abandoned");
+    let doc = t2.path().join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    let a = HtmlCache::open(&doc, &key, None).unwrap();
+    a.put(2, &frame(2)).unwrap();
+    let old = std::time::SystemTime::now() - fastframes_web::STALE_AFTER * 2;
+    for e in std::fs::read_dir(a.dir()).unwrap() {
+        std::fs::File::options()
+            .write(true)
+            .open(e.unwrap().path())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    std::fs::File::open(a.dir())
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let dir = a.dir().to_path_buf();
+    drop(a);
+    let b = HtmlCache::open(&doc, &key, None).unwrap();
+    assert!(!dir.join("t2.png").exists(), "abandoned directory survived");
+    drop(b);
+}
+
+#[test]
+fn html_cache_of_a_page_that_used_the_network_never_answers() {
+    let t = TempDir::new("cache-network");
+    let doc = t.path().join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    let key = base_key(t.path());
+    let cache = HtmlCache::open(&doc, &key, None).unwrap();
+    cache.record_files(&BTreeMap::new()).unwrap();
+    cache.put(0, &frame(0)).unwrap();
+    assert!(cache.get(0).is_some());
+    let other = HtmlCache::open(&doc, &key, None).unwrap();
+    cache.mark_network_used().unwrap();
+    assert!(cache.get(0).is_none());
+    assert!(other.get(0).is_none(), "another handle still answered");
+    other.put(1, &frame(1)).unwrap();
+    assert!(other.get(1).is_none());
+    assert!(!other.dir().join("t1.png").exists());
+    drop((cache, other));
+    let reopened = HtmlCache::open(&doc, &key, None).unwrap();
+    assert!(reopened.network_used());
+    assert!(reopened.get(0).is_none());
+}
+
+#[test]
+fn html_cache_key_covers_the_injected_scripts() {
+    let t = TempDir::new("cache-scripts");
+    let key = base_key(t.path());
+    let v: serde_json::Value = serde_json::from_str(&key.canonical_json()).unwrap();
+    assert_eq!(v["v"], 2);
+    assert_eq!(v["scripts"].as_str().unwrap().len(), 64);
+}
+
 // ---------------------------------------------------------------- timeouts
 
 #[test]
@@ -642,10 +793,14 @@ fn timeouts_scale_from_env() {
     std::env::set_var("FASTFRAMES_HTML_TIMEOUT_SCALE", "0.05");
     let t = Timeouts::from_env();
     std::env::remove_var("FASTFRAMES_HTML_TIMEOUT_SCALE");
-    assert_eq!(t.start, Duration::from_secs(1));
+    // Page limits shrink; the browser's own never go below the default.
+    assert_eq!(t.start, Duration::from_secs(20));
     assert_eq!(t.load, Duration::from_millis(1500));
     assert_eq!(t.frame, Duration::from_millis(500));
-    assert_eq!(t.close, Duration::from_millis(100));
+    assert_eq!(t.close, Duration::from_secs(2));
+    let long = Timeouts::from_scale_str(Some("3".as_ref()));
+    assert_eq!(long.start, Duration::from_secs(60));
+    assert_eq!(long.close, Duration::from_secs(6));
 
     let d = Timeouts::scaled(1.0);
     assert_eq!(d.start, Duration::from_secs(20));
@@ -724,6 +879,7 @@ fn html_cache_treats_undecodable_frames_as_misses() {
     std::fs::create_dir_all(&doc).unwrap();
     let key = base_key(t.path());
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
+    cache.record_files(&BTreeMap::new()).unwrap();
     let good = frame(9);
     cache.put(0, &good[..good.len() - 10]).unwrap();
     cache.put(1, b"\x89PNG\r\n\x1a\n not really").unwrap();

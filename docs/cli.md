@@ -55,7 +55,7 @@ without them ignore the flags and never look for Chrome.
 | --- | --- |
 | `--chrome-path <file>` | The Chrome, Chromium or chrome-headless-shell program to capture pages with. |
 | `--allow-network` | Let pages load from the network. Without it, every request that leaves the document's directory is refused (`html_network_blocked`). |
-| `--map-url <URL>=<FILE>` | Answer requests for exactly `URL` (`http://` or `https://`) with the local `FILE`, which must exist (exit 3 otherwise). Repeatable. The split is at the last `=`, so URLs with a query work. |
+| `--map-url <URL>=<FILE>` | Answer requests for exactly `URL` (`http://` or `https://`) with the local `FILE`, which must exist (exit 3 otherwise). Repeatable. The split is at the last `=`, so URLs with a query work, but a file path that contains `=` cannot be given (rename or link the file). |
 
 Without `--chrome-path`, the program is searched for in this order: the
 environment variable `FASTFRAMES_CHROME`; on macOS `Google Chrome.app` and
@@ -130,7 +130,9 @@ what went wrong (`html_load_timeout`, `html_frame_timeout`,
 [format.md](format.md#html-layers)). Without a usable Chrome, or with
 `--skip-html`, each html node is listed under `skipped` instead, as
 `{"check": "html", "target": {"kind": "node", "id": ...}, "reason": ...}`,
-and the exit code is not affected.
+and the exit code is not affected. When an earlier stage has errors and the
+document has html nodes, the html stage is listed under `skipped` with the
+reason `document has errors`.
 
 `--fix` collects the `fix` edit commands of all diagnostics, applies them with
 the edit engine, writes the document back (two-space indentation, key order
@@ -191,7 +193,7 @@ replaced (unlike `render`, which needs `--force`).
 
 ```
 $ fastframes frame doc.ff.json --at 1.5 -o f.png --json
-{"ok": true, "frame": 45, "time": 1.5, "visible": ["back", "title", "pill"], "output": "f.png"}
+{"ok": true, "frame": 45, "time": 1.5, "visible": ["back", "title", "pill"], "output": "f.png", "warnings": []}
 ```
 
 ## sheet
@@ -361,7 +363,9 @@ $ fastframes hash doc.ff.json --frames 0..2
 1 792e3fd62265755667e2b0c3b0b2d9a540630ae84ffba6172c54d8b913b5100f
 ```
 
-With `--json`: `{"ok": true, "frames": [{"frame": 0, "sha256": "..."}, ...]}`.
+With `--json`: `{"ok": true, "frames": [{"frame": 0, "sha256": "..."}, ...], "warnings": [...]}`,
+where `warnings` holds the html pages' warning diagnostics (empty without
+html nodes); `frame --json` and `sheet --json` have the same field.
 
 ## render
 
@@ -382,7 +386,7 @@ and, when the scene has sound, an AAC stereo track at 48 kHz.
 | `--crf <n>` | x264 constant rate factor, `0` (lossless) to `51`. Default `20`. |
 | `--preset <name>` | x264 preset, `ultrafast` ... `placebo`. Default `fast`. |
 | `--no-cache` | Render without the frame cache and the html frame cache (slower; the pixels are the same). Nothing is written to `.fastframes/`. |
-| `--html-pages <n>` | Chrome tabs open at once for html layers, 1 to 16, over all html nodes. Default: `--workers`, at most 4. The output does not depend on it. |
+| `--html-pages <n>` | Chrome tabs open at once for html layers, 1 to 16, shared by all html nodes. Default: `--workers`, at most 4. The output does not depend on it. |
 | `--stats-json <file>` | Also write the summary and timings to this file. |
 | `--ffmpeg-path`, `--ffprobe-path` | Use these programs instead of the ones on `PATH`. |
 | `--force` | Replace an existing output file. It is replaced only when the render succeeded. |
@@ -481,8 +485,9 @@ three stages overlap, so they can add up to more than `elapsed_seconds`),
 `peak_batch_frames` (the most rendered frames held at once, at most
 `2 * workers`), `peak_decoded_frames` (the most decoded video pictures and
 html captures held for rendering at once) and `decoder_opens`
-(video decoders started, including seeks) and `html_browsers` (Chrome
-processes started: 0 when every html frame came from the cache). The stats file is written after
+(video decoders started, including seeks), `html_browsers` (Chrome
+processes started: 0 when every html frame came from the cache) and
+`html_page_loads` (html pages opened in tabs). The stats file is written after
 the video; if it cannot be written, a warning goes to stderr and the exit code
 stays 0.
 
@@ -502,15 +507,24 @@ stage, next to video frames. Captures come from the html frame cache
 [format.md](format.md#html-layers)) when they can; otherwise Chrome is started
 on the first missing capture, the document's directory is served on a
 loopback address, and up to `--html-pages` tabs capture the missing frames in
-parallel. Tabs stay open between batches; the least recently used one is
-closed when another is needed. A page error (`html_load_timeout`,
+parallel. The nodes with missing frames in a batch share the tabs, each
+getting `--html-pages` divided by their number (at least one); nodes that do
+not fit wait for a tab. Tabs stay open between batches, and when one must be
+closed it is first one of a node that needs nothing more in this batch, least
+recently used first. While a node's page is open, its frames for the next 64
+frames are captured as well (kept in the cache, and in memory up to 256 MiB),
+so with more html nodes than tabs each page is still loaded only about once
+per 64 frames. A page error (`html_load_timeout`,
 `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`) stops
 `render`, `hash`, `frame` and `sheet` with exit 2; page warnings are printed on
-stderr (and listed under `warnings` by `render --json`). On every exit,
-including Ctrl-C, Chrome and its temporary profile are removed.
+stderr, and with `--json` listed under `warnings` (`render`, `hash`, `frame`
+and `sheet`). On every exit, including Ctrl-C, SIGTERM and SIGHUP (exit 130,
+also for `check`, `hash`, `frame` and `sheet` of a document with html nodes),
+Chrome and its temporary profile are removed; a page that is still loading or
+seeking is abandoned at once.
 
 | Variable | Meaning |
 | --- | --- |
 | `FASTFRAMES_CHROME` | The Chrome program, when `--chrome-path` is not given. |
 | `FASTFRAMES_CHROME_ARGS` | Extra Chrome flags, separated by spaces (for example `--no-sandbox` in a container). They are part of the html cache key. |
-| `FASTFRAMES_HTML_TIMEOUT_SCALE` | Multiplies the Chrome time limits (start 20 s, page load 30 s, one frame 10 s, shutdown 2 s); default 1. |
+| `FASTFRAMES_HTML_TIMEOUT_SCALE` | Multiplies the page limits (page load 30 s, one frame 10 s); default 1. A scale above 1 also lengthens the browser's limits (start 20 s, shutdown 2 s), but a scale below 1 leaves them as they are, so shortening the page limits never makes a slow Chrome start fail. |

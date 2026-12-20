@@ -8,7 +8,7 @@
 //! file and leaves the output path untouched.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use fastframes_doc::{media_runs_out, Report, SKind, SNode, Scene, Severity, Target};
@@ -24,8 +24,7 @@ use crate::load::{self, FsLoader};
 use crate::output::{error_diag, format_report, panicked, round3, write_stderr, Failure, Outcome};
 use crate::pipeline::Pipeline;
 
-/// Set by the Ctrl-C handler; checked between batches.
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+use crate::interrupt::INTERRUPTED;
 
 /// Progress lines are at least this far apart.
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
@@ -110,10 +109,10 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     cfg.audio = audio;
     let audio_clips = cfg.audio.len();
 
-    // Without a handler Ctrl-C simply ends the process; with one the
-    // encoder is stopped and the partial file removed first. The `ctrlc`
-    // `termination` feature routes SIGTERM and SIGHUP here too.
-    let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst));
+    // Until here Ctrl-C simply ends the process; from now on the encoder
+    // is stopped, Chrome closed and the partial file removed first.
+    crate::interrupt::install();
+    crate::interrupt::graceful(true);
     let started = Instant::now();
     let mut encoder = Encoder::start(&tools, &cfg).map_err(|e| encode_failure(&e))?;
 
@@ -209,6 +208,7 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
             obj.insert("peak_decoded_frames".into(), json!(stats.peak_decoded));
             obj.insert("decoder_opens".into(), json!(stats.decoder_opens));
             obj.insert("html_browsers".into(), json!(pipeline.html_launches()));
+            obj.insert("html_page_loads".into(), json!(pipeline.html_page_loads()));
         }
         // The video is done; a stats file that cannot be written is only
         // worth a warning.

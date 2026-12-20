@@ -886,8 +886,12 @@ pub fn skipped(check: &str, reason: &str) -> Skipped {
 /// What the `html` stage of [`check_all`] does.
 #[derive(Clone, Copy, Debug)]
 pub enum HtmlCheck<'a> {
-    /// Open every html node's page in Chrome (see `html::check_html`).
-    Run(&'a HtmlOptions),
+    /// Open every html node's page in Chrome (see `html::check_html`),
+    /// stopping when the flag is set.
+    Run(
+        &'a HtmlOptions,
+        Option<&'static std::sync::atomic::AtomicBool>,
+    ),
     /// List every html node as skipped, for this reason.
     Skip(&'a str),
     /// No html stage (`render` captures the pages itself).
@@ -904,9 +908,18 @@ pub fn check_all(
     html: HtmlCheck<'_>,
 ) -> Result<(Report, Option<Renderer>), Failure> {
     let blocked = "document has errors";
+    // The html stage is listed with the others when it would have run.
+    let html_stage = !matches!(html, HtmlCheck::Off) && has_html_nodes(&loaded.raw);
+    let later = |checks: &[&'static str]| -> Vec<&'static str> {
+        let mut v = checks.to_vec();
+        if html_stage {
+            v.push("html");
+        }
+        v
+    };
     let (scene, mut report) = build(loaded);
     let Some(scene) = scene else {
-        for check in ["assets", "layout", "lint"] {
+        for check in later(&["assets", "layout", "lint"]) {
             report.skipped.push(skipped(check, blocked));
         }
         return Ok((report, None));
@@ -922,7 +935,7 @@ pub fn check_all(
         report.diagnostics.push(d);
     }
     if !report.ok() {
-        for check in ["layout", "lint"] {
+        for check in later(&["layout", "lint"]) {
             report.skipped.push(skipped(check, blocked));
         }
         return Ok((report, None));
@@ -934,7 +947,9 @@ pub fn check_all(
         Some(renderer) if report.ok() => {
             report.merge(lint(&renderer, &LintOptions { safe_zone: zone }));
             match html {
-                HtmlCheck::Run(opts) => report.merge(check_html(&renderer, loaded, opts)),
+                HtmlCheck::Run(opts, cancel) => {
+                    report.merge(check_html(&renderer, loaded, opts, cancel)?)
+                }
                 HtmlCheck::Skip(reason) => report.merge(skip_html(&renderer, reason)),
                 HtmlCheck::Off => {}
             }
@@ -942,9 +957,22 @@ pub fn check_all(
             Ok((report, renderer))
         }
         _ => {
-            report.skipped.push(skipped("lint", blocked));
+            for check in later(&["lint"]) {
+                report.skipped.push(skipped(check, blocked));
+            }
             Ok((report, None))
         }
+    }
+}
+
+/// True when the raw document (components included) has an `html` node.
+fn has_html_nodes(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => {
+            m.get("type").and_then(Value::as_str) == Some("html") || m.values().any(has_html_nodes)
+        }
+        Value::Array(a) => a.iter().any(has_html_nodes),
+        _ => false,
     }
 }
 

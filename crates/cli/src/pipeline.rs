@@ -140,24 +140,41 @@ impl<'a> Pipeline<'a> {
         self.html.launches()
     }
 
+    /// Html pages (tabs) loaded so far.
+    pub fn html_page_loads(&self) -> u64 {
+        self.html.page_loads()
+    }
+
     /// Warnings the html pages produced so far (each once).
     pub fn take_html_warnings(&mut self) -> Vec<fastframes_doc::Diagnostic> {
         self.html.take_warnings()
     }
 
-    /// Prints the html pages' warnings to stderr (not under `--json`, whose
-    /// stdout carries one document and whose stderr stays quiet).
-    pub fn print_html_warnings(&mut self, json: bool) {
-        let diagnostics = self.take_html_warnings();
-        if !json && !diagnostics.is_empty() {
-            crate::output::write_stderr(&crate::output::format_report(
-                &fastframes_doc::Report {
-                    diagnostics,
-                    skipped: Vec::new(),
-                },
-                false,
-            ));
+    /// Takes the html pages' warnings: printed to stderr without `--json`
+    /// (whose stdout carries one document and whose stderr stays quiet),
+    /// and returned as a JSON array for the `warnings` field.
+    pub fn html_warnings(&mut self, json: bool) -> serde_json::Value {
+        let report = fastframes_doc::Report {
+            diagnostics: self.take_html_warnings(),
+            skipped: Vec::new(),
+        };
+        if !json && !report.diagnostics.is_empty() {
+            crate::output::write_stderr(&crate::output::format_report(&report, false));
         }
+        report.to_json()["diagnostics"].clone()
+    }
+
+    /// The flag `frame`, `sheet` and `hash` pass to [`Pipeline::run`]: for
+    /// a scene with html nodes, Ctrl-C (SIGTERM, SIGHUP) then stops the run
+    /// so Chrome is closed and its profile removed (exit 130); otherwise
+    /// signals end the process as usual.
+    pub fn html_cancel(&self) -> Option<&'static AtomicBool> {
+        if self.renderer.html_nodes().is_empty() {
+            return None;
+        }
+        crate::interrupt::install();
+        crate::interrupt::graceful(true);
+        Some(&crate::interrupt::INTERRUPTED)
     }
 
     /// Renders `frames` and hands each to `on_frame` in the order given.
@@ -175,7 +192,7 @@ impl<'a> Pipeline<'a> {
     pub fn run(
         &mut self,
         frames: &[u64],
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&'static AtomicBool>,
         mut on_frame: impl FnMut(u64, &Image) -> Result<(), Failure>,
         mut on_batch: impl FnMut(usize),
     ) -> Result<(), Failure> {
@@ -183,6 +200,17 @@ impl<'a> Pipeline<'a> {
         let renderer = self.renderer;
         let has_video = scene_has_video(renderer.scene());
         let has_html = !renderer.html_nodes().is_empty();
+        // What each frame needs of the html pages, for the batch itself and
+        // for the frames after it (captured ahead while a page is open).
+        let html_needs: Vec<Vec<(String, Ticks)>> = if has_html {
+            frames
+                .iter()
+                .map(|&f| renderer.required_html_frames(f))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let html_needs = &html_needs;
         let stopped = || cancel.is_some_and(|c| c.load(Ordering::SeqCst)) || panicked();
         let Pipeline {
             assets,
@@ -211,7 +239,7 @@ impl<'a> Pipeline<'a> {
                 mpsc::sync_channel::<Result<(VideoFrames, HtmlFrames), Failure>>(0);
             let decode_time = &mut decode_time;
             scope.spawn(move || {
-                for batch in frames.chunks(size) {
+                for (index, batch) in frames.chunks(size).enumerate() {
                     if stopped() {
                         return;
                     }
@@ -234,11 +262,14 @@ impl<'a> Pipeline<'a> {
                         if !has_html {
                             return Ok((video, HtmlFrames::new()));
                         }
-                        let mut needed: Vec<(String, Ticks)> = Vec::new();
-                        for &f in batch {
-                            needed.extend(renderer.required_html_frames(f));
-                        }
-                        Ok((video, html.load(&needed, cancel)?))
+                        let from = index * size;
+                        let to = (from + batch.len()).min(html_needs.len());
+                        let end = (to + crate::html::LOOKAHEAD_FRAMES).min(html_needs.len());
+                        let needed: Vec<(String, Ticks)> =
+                            html_needs[from..to].iter().flatten().cloned().collect();
+                        let ahead: Vec<(String, Ticks)> =
+                            html_needs[to..end].iter().flatten().cloned().collect();
+                        Ok((video, html.load(&needed, &ahead, cancel)?))
                     });
                     *decode_time += started.elapsed();
                     if let Ok((video, captures)) = &both {
