@@ -527,10 +527,10 @@ impl Painter<'_> {
         if let (Some(b), Some(shape)) = (&p.s.backdrop, &p.shape) {
             if mask.is_some() {
                 let saved = std::mem::replace(&mut target.mask, mask.take());
-                draw_backdrop(target, &shape.path, p.m, b, p.s.opacity);
+                draw_backdrop(target, &shape.path, p.m, b, p.s.opacity, &self.canvas);
                 mask = std::mem::replace(&mut target.mask, saved);
             } else {
-                draw_backdrop(target, &shape.path, p.m, b, p.s.opacity);
+                draw_backdrop(target, &shape.path, p.m, b, p.s.opacity, &self.canvas);
             }
         }
         if layered {

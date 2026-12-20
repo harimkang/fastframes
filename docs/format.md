@@ -865,13 +865,12 @@ to the outline, the node's `clip` and scaled by its opacity. The shape's own
 fill then goes on top, so a translucent `fill` gives frosted glass. Only
 `rect`, `ellipse` and `path` take a backdrop (`backdrop_needs_shape`). Inside
 a group that is drawn as one layer (because of its opacity, effects or blend),
-the backdrop sees only what that group has drawn so far. Past the edge of the
-canvas (or of that layer) the blur repeats the edge pixels, as browsers do for
-`backdrop-filter`, so a backdrop on an opaque canvas stays opaque up to the
-edge. The blurred copy replaces what is under the outline: translucent content
-keeps its alpha where it is flat, and its edges spread with the blur, so a
-backdrop near the edge of translucent content can make pixels there more or
-less transparent.
+the backdrop sees only what that group has drawn so far. The blur uses only
+the pixels inside the shape's bounding box on the canvas and repeats the edge
+pixels of that box past it, as browsers bound `backdrop-filter`: nothing
+outside the glass is blurred in, so an opaque backdrop stays opaque up to the
+glass's edges, while transparent parts inside the box stay transparent and
+blur with the rest.
 
 **Order.** A node is drawn as: its content (with its own `shadow`), then the
 `effects` in order, then its [`mask`](#masks), then its `clip`, then it is

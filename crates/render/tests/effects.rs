@@ -529,3 +529,88 @@ fn backdrop_over_translucent_content_keeps_its_value() {
         assert_px_near(&glass, x, y, want, 2);
     }
 }
+
+// --- backdrop sampling: only inside the glass ----------------------------------
+
+#[test]
+fn backdrop_at_a_layer_edge_keeps_the_layer_opaque() {
+    // The group is a layer narrower than the canvas (opacity 0.5) that its
+    // white rect fills; the glass sits on the layer's top edge. The backdrop
+    // samples only inside the glass, so nothing outside the layer darkens it.
+    let json = doc(
+        r##"{"type": "group", "id": "g", "dur": 1, "opacity": 0.5, "box": {"x": 35, "y": 140, "w": 200, "h": 200},
+            "children": [
+                {"type": "rect", "id": "w", "dur": 1, "fill": "#ffffff"},
+                {"type": "rect", "id": "glass", "dur": 1, "box": {"x": 0, "y": 0, "w": 200, "h": 40},
+                 "backdrop": {"blur": 15}}
+            ]}"##,
+    );
+    let img = render_json(&json, 0);
+    assert_px_near(&img, 135, 240, [128, 128, 128, 255], 1);
+    for (x, y) in [
+        (35, 140),
+        (234, 140),
+        (135, 140),
+        (35, 160),
+        (35, 141),
+        (35, 142),
+        (36, 140),
+    ] {
+        assert_px_near(&img, x, y, [128, 128, 128, 255], 2);
+    }
+}
+
+#[test]
+fn backdrop_in_an_effect_group_at_the_canvas_edge_changes_nothing_flat() {
+    // A blurred group whose white content ends at the canvas edges; its
+    // layer reaches past the canvas. A glass inside it at the top edge
+    // leaves the flat parts as they are without the glass.
+    let group = |glass: &str| {
+        doc(&format!(
+            r##"{{"type": "group", "id": "g", "dur": 1, "effects": [{{"type": "blur", "radius": 2}}],
+                "children": [{{"type": "rect", "id": "w", "dur": 1, "fill": "#ffffff",
+                               "box": {{"x": 0, "y": 0, "w": 270, "h": 480}}}}{glass}]}}"##
+        ))
+    };
+    let plain = render_json(&group(""), 0);
+    let glass = render_json(
+        &group(
+            r##", {"type": "rect", "id": "glass", "dur": 1, "box": {"x": 0, "y": 0, "w": 270, "h": 60},
+                 "backdrop": {"blur": 15}}"##,
+        ),
+        0,
+    );
+    for (x, y) in [(135, 30), (20, 20), (250, 40), (135, 10), (135, 240)] {
+        assert_px_near(&glass, x, y, px(&plain, x, y), 2);
+    }
+}
+
+#[test]
+fn transparency_inside_the_glass_is_kept() {
+    // In a translucent group, the glass lies half over a white rect and half
+    // over nothing: the empty half stays empty and the boundary blurs.
+    let json = doc(r##"{"type": "group", "id": "g", "dur": 1, "opacity": 0.5,
+            "children": [
+                {"type": "rect", "id": "w", "dur": 1, "fill": "#ffffff", "box": {"x": 35, "y": 140, "w": 100, "h": 200}},
+                {"type": "rect", "id": "glass", "dur": 1, "box": {"x": 35, "y": 200, "w": 200, "h": 60},
+                 "backdrop": {"blur": 6}}
+            ]}"##);
+    let img = render_json(&json, 0);
+    assert_px_near(&img, 60, 230, [128, 128, 128, 255], 2);
+    assert_px_near(&img, 200, 230, [0, 0, 0, 255], 1);
+    let edge = px(&img, 132, 230)[0];
+    assert!(edge > 10 && edge < 118, "boundary not blurred: {edge}");
+}
+
+#[test]
+fn rotated_glass_samples_its_bounding_box() {
+    // A rotated glass over the corner of a white canvas: its device bounding
+    // box reaches past the canvas, where the edge pixels repeat.
+    let json = white_doc(&[r##"{"type": "rect", "id": "glass", "dur": 1,
+        "box": {"x": -40, "y": -40, "w": 120, "h": 120}, "transform": {"rotate": 30},
+        "backdrop": {"blur": 12}}"##]);
+    let img = render_json(&json, 0);
+    for (x, y) in [(0, 0), (20, 0), (0, 20), (30, 30), (60, 5)] {
+        assert_px_near(&img, x, y, [255, 255, 255, 255], 2);
+    }
+}

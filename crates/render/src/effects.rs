@@ -546,25 +546,26 @@ pub(crate) fn apply_effects(layer: &mut Pixmap, effects: &[SEffect], m: &Transfo
 /// puts it back through the anti-aliased outline, the target's clip and
 /// `opacity`.
 ///
-/// The blur repeats the target's edge pixels past its edge, so a backdrop
-/// at the edge of the canvas (or of a layer) does not fade toward
-/// transparent: where the target is opaque, the result is opaque. The
-/// blurred copy replaces what is under the outline (mixed by coverage), so
-/// translucent content keeps its alpha where it is flat and spreads with the
-/// blur at its edges.
+/// The backdrop samples only the pixels inside the outline's device
+/// bounding box that are also on the canvas (`canvas`, in canvas pixels)
+/// and in the target, and repeats the edge pixels of that region, as
+/// browsers bound `backdrop-filter`: nothing outside the glass is blurred
+/// in, so an opaque backdrop stays opaque up to the glass's edges, while
+/// transparency inside the glass is kept and blurs with the rest. The
+/// blurred copy replaces what is under the outline (mixed by coverage).
 pub(crate) fn draw_backdrop(
     target: &mut Target,
     outline: &Path,
     m: Transform,
     b: &SBackdrop,
     opacity: f32,
+    canvas: &IRect,
 ) {
     if opacity <= 0.0 {
         return;
     }
     let ts = target.local(m);
     let sigma = device_sigma(b.blur, &m);
-    let reach = blur_reach(sigma);
     let (tw, th) = (target.pixmap.width() as i32, target.pixmap.height() as i32);
     let whole = IRect {
         x: 0,
@@ -573,21 +574,26 @@ pub(crate) fn draw_backdrop(
         h: th,
     };
     let ob = outline.bounds();
-    let Some(inner) = IRect::round_out(rect_bounds(
+    let Some(bbox) = IRect::round_out(rect_bounds(
         &ts,
         ob.left(),
         ob.top(),
         ob.width(),
         ob.height(),
-    ))
-    .map(|r| r.grow(1.0))
-    .and_then(|r| r.intersect(&whole)) else {
+    )) else {
         return;
     };
-    // Everything the blur can carry into the outline. Where this stops
-    // inside the target, the pixels past it are out of reach, so repeating
-    // the edge there changes nothing either.
-    let Some(src) = inner.grow(reach).intersect(&whole) else {
+    // Coverage may reach one pixel further for anti-aliasing.
+    let Some(inner) = bbox.grow(1.0).intersect(&whole) else {
+        return;
+    };
+    // What the blur sees: the glass's own box on the canvas, in the target.
+    let on_canvas = IRect {
+        x: canvas.x - target.x,
+        y: canvas.y - target.y,
+        ..*canvas
+    };
+    let Some(src) = bbox.intersect(&whole).and_then(|r| r.intersect(&on_canvas)) else {
         return;
     };
     let Some(mut sample) = Pixmap::new(src.w as u32, src.h as u32) else {
@@ -625,7 +631,10 @@ pub(crate) fn draw_backdrop(
                 continue;
             }
             let f = c as f32 * k;
-            let si = ((cy - src.y as usize) * src.w as usize + (cx - src.x as usize)) * 4;
+            // Past the sampled region, its edge pixels repeat.
+            let sx = (cx as i32).clamp(src.x, src.x + src.w - 1) - src.x;
+            let sy = (cy as i32).clamp(src.y, src.y + src.h - 1) - src.y;
+            let si = (sy as usize * src.w as usize + sx as usize) * 4;
             let s = &sample.data()[si..si + 4];
             let d = &mut data[ti * 4..ti * 4 + 4];
             // The blurred copy replaces the pixel, mixed in by coverage.
