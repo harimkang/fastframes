@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use fastframes_doc::Ticks;
 
+use crate::svg::SvgImage;
+
 /// A decoded raster image: premultiplied RGBA8, row-major,
 /// `width * height * 4` bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +21,11 @@ pub trait Assets: Sync {
     fn image(&self, src: &str) -> Option<Arc<Image>>;
     /// The frame shown at `source_time`: the nearest frame at or before it.
     fn video_frame(&self, src: &str, source_time: Ticks) -> Option<Arc<Image>>;
+    /// The parsed SVG for an `image` whose `src` ends in `.svg`. Without
+    /// one, such a source is looked up with [`Assets::image`] instead.
+    fn svg(&self, _src: &str) -> Option<Arc<SvgImage>> {
+        None
+    }
 }
 
 /// Assets with nothing in them, for callers that only draw shapes.

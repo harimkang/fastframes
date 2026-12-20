@@ -4,7 +4,9 @@
 use fastframes_doc::{Fps, SFill, SKind, SNode, Scene, Ticks, TICKS_PER_SECOND};
 use tiny_skia::Transform;
 
+use crate::effects::effects_spread;
 use crate::eval::{node_state, NodeState};
+use crate::repeat::{copy_time, copy_transform};
 use crate::text_draw::text_state;
 use crate::text_prep::TextEngine;
 
@@ -34,6 +36,9 @@ pub struct NodeBox {
     /// Text layout facts of text and captions; `None` for other nodes and
     /// for captions without an active cue.
     pub text: Option<TextBox>,
+    /// How far, in canvas pixels, the node's `effects` carry what it draws
+    /// past its bounds (blurs and drop shadows together); 0 without effects.
+    pub effects_reach: f32,
 }
 
 /// Laid-out text facts of a text or captions node at one frame.
@@ -69,6 +74,7 @@ pub fn kind_name(kind: &SKind) -> &'static str {
         SKind::Video(_) => "video",
         SKind::Audio(_) => "audio",
         SKind::Group { .. } => "group",
+        SKind::Repeat(_) => "repeat",
         SKind::External { .. } => "external",
     }
 }
@@ -89,7 +95,7 @@ pub fn is_active(node: &SNode, t: Ticks) -> bool {
 }
 
 /// `(cos, sin)` of `degrees`, exact at multiples of 90.
-fn cos_sin(degrees: f32) -> (f32, f32) {
+pub(crate) fn cos_sin(degrees: f32) -> (f32, f32) {
     let d = (degrees as f64) % 360.0;
     let d = if d < 0.0 { d + 360.0 } else { d };
     if d == 0.0 {
@@ -163,6 +169,7 @@ pub(crate) fn layout(scene: &Scene, text: &TextEngine, t: Ticks) -> Vec<NodeBox>
             size: canvas,
             opacity: 1.0,
             visible: true,
+            suffix: String::new(),
         };
         for node in &tr.nodes {
             walk(node, text, t, &ctx, &mut out);
@@ -177,6 +184,9 @@ struct Ctx {
     size: [f32; 2],
     opacity: f32,
     visible: bool,
+    /// Appended to every id: `#<copy>` for each repeat the node is inside,
+    /// outermost first.
+    suffix: String,
 }
 
 fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<NodeBox>) {
@@ -202,7 +212,7 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
         }
     }
     out.push(NodeBox {
-        id: node.id.clone(),
+        id: format!("{}{}", node.id, ctx.suffix),
         kind: kind_name(&node.kind),
         track: ctx.track,
         visible,
@@ -210,17 +220,41 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
         bounds,
         fill: s.fill.clone(),
         text: frame.map(|f| f.text_box(&matrix)),
+        effects_reach: effects_spread(&s.effects, &matrix),
     });
-    if let SKind::Group { children, .. } = &node.kind {
-        let inner = Ctx {
-            track: ctx.track,
-            matrix,
-            size: [s.w, s.h],
-            opacity,
-            visible,
-        };
-        for child in children {
-            walk(child, text, t, &inner, out);
+    match &node.kind {
+        SKind::Group { children, .. } => {
+            let inner = Ctx {
+                track: ctx.track,
+                matrix,
+                size: [s.w, s.h],
+                opacity,
+                visible,
+                suffix: ctx.suffix.clone(),
+            };
+            for child in children {
+                walk(child, text, t, &inner, out);
+            }
         }
+        SKind::Repeat(r) => {
+            let origin = [s.origin[0] * s.w, s.origin[1] * s.h];
+            for i in 0..r.count {
+                let (ct, copy_opacity) = copy_transform(r, s.offset, origin, i);
+                let m = matrix.pre_concat(ct);
+                let inner = Ctx {
+                    track: ctx.track,
+                    matrix: m,
+                    size: [s.w, s.h],
+                    opacity: opacity * copy_opacity,
+                    visible: visible && copy_opacity > 0.0 && is_finite(&m),
+                    suffix: format!("{}#{i}", ctx.suffix),
+                };
+                let ct = copy_time(t, r.delay, i);
+                for child in &r.children {
+                    walk(child, text, ct, &inner, out);
+                }
+            }
+        }
+        _ => {}
     }
 }

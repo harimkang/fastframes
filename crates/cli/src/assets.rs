@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fastframes_doc::{SKind, SNode, Scene, Ticks};
-use fastframes_render::{Assets, Image};
+use fastframes_render::{is_svg_src, Assets, Image, SvgImage};
 
 use crate::load::FsLoader;
 use crate::output::Failure;
@@ -19,6 +19,7 @@ pub type VideoFrames = BTreeMap<String, BTreeMap<Ticks, Arc<Image>>>;
 #[derive(Default)]
 pub struct DiskAssets {
     images: BTreeMap<String, Arc<Image>>,
+    svgs: BTreeMap<String, Arc<SvgImage>>,
     video: VideoFrames,
 }
 
@@ -28,25 +29,31 @@ impl DiskAssets {
     }
 
     /// Decodes (PNG, JPEG or WebP, premultiplied) every image the scene
-    /// draws and keeps it by `src`. A file that cannot be decoded is an
-    /// environment failure naming the file.
+    /// draws and keeps it by `src`; a `.svg` source is parsed into a tree
+    /// that is rasterized per frame instead. A file that cannot be decoded
+    /// is an environment failure naming the file.
     pub fn load_images(&mut self, scene: &Scene, loader: &FsLoader) -> Result<(), Failure> {
         let mut srcs = BTreeSet::new();
         let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
         while let Some(n) = stack.pop() {
-            match &n.kind {
-                SKind::Image { src, .. } => {
-                    srcs.insert(src.clone());
-                }
-                SKind::Group { children, .. } => stack.extend(children),
-                _ => {}
+            if let SKind::Image { src, .. } = &n.kind {
+                srcs.insert(src.clone());
             }
+            stack.extend(n.sub_nodes());
         }
         for src in srcs {
-            if self.images.contains_key(&src) {
+            if self.images.contains_key(&src) || self.svgs.contains_key(&src) {
                 continue;
             }
             let path = loader.resolve(&src).map_err(Failure::Environment)?;
+            if is_svg_src(&src) {
+                let svg = std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| SvgImage::parse(&b))
+                    .map_err(|e| Failure::Environment(format!("cannot read SVG \"{src}\": {e}")))?;
+                self.svgs.insert(src, Arc::new(svg));
+                continue;
+            }
             let image = decode_image(&path)
                 .map_err(|e| Failure::Environment(format!("cannot decode image \"{src}\": {e}")))?;
             self.images.insert(src, Arc::new(image));
@@ -63,6 +70,10 @@ impl DiskAssets {
 impl Assets for DiskAssets {
     fn image(&self, src: &str) -> Option<Arc<Image>> {
         self.images.get(src).cloned()
+    }
+
+    fn svg(&self, src: &str) -> Option<Arc<SvgImage>> {
+        self.svgs.get(src).cloned()
     }
 
     fn video_frame(&self, src: &str, source_time: Ticks) -> Option<Arc<Image>> {

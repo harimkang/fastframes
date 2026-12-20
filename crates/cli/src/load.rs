@@ -10,7 +10,10 @@ use fastframes_doc::{
     Override, Report, SKind, SNode, Scene, SchemaKind, Severity, Skipped, Target,
 };
 use fastframes_media::{probe, MediaError, MediaInfo, Tools};
-use fastframes_render::{lint, LintOptions, Renderer, SafeZone};
+use fastframes_render::svg::is_gzip;
+use fastframes_render::{
+    inspect_svg, is_svg_src, lint, LintOptions, Renderer, SafeZone, SvgFindings, SvgImage,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -481,8 +484,8 @@ fn scan_nodes(nodes: &[Value], base: &str, out: &mut Vec<Diagnostic>) {
             }
             _ => {}
         }
-        if let Some(children) = node.get("children").and_then(Value::as_array) {
-            scan_nodes(children, &format!("{ptr}/children"), out);
+        for (key, list) in fastframes_doc::tree::child_lists(node) {
+            scan_nodes(list, &format!("{ptr}/{key}"), out);
         }
     }
 }
@@ -542,12 +545,10 @@ pub fn check_assets(scene: &Scene, loader: &FsLoader) -> Report {
             SKind::Image { src, .. } => Some(src),
             SKind::Video(v) => Some(&v.src),
             SKind::Audio(a) => Some(&a.src),
-            SKind::Group { children, .. } => {
-                stack.extend(children.iter().rev());
-                None
-            }
             _ => None,
         };
+        let subs: Vec<&SNode> = n.sub_nodes().collect();
+        stack.extend(subs.into_iter().rev());
         if let Some(src) = src {
             // Nodes of an expanded component carry the instance's pointer.
             let ptr = if n.id.contains('/') {
@@ -589,33 +590,161 @@ pub fn check_assets(scene: &Scene, loader: &FsLoader) -> Report {
     }
 }
 
+/// One finding about an image file, kept per `src` so a file used by many
+/// nodes is read once: `(code, is error, message, next)`.
+type ImageFinding = (&'static str, bool, String, &'static str);
+
 /// Decodes an `image` node's file once per `src` (as `render` will), so a
 /// file that is not a readable PNG, JPEG or WebP is `invalid_media` here
-/// rather than a failure halfway through a render.
+/// rather than a failure halfway through a render. An SVG is parsed instead
+/// (`svg_invalid` when it cannot be) and scanned for content that is not
+/// drawn, each kind a warning.
 fn check_image(
     src: &str,
     ptr: &str,
     id: &str,
     loader: &FsLoader,
-    decoded: &mut BTreeMap<String, Result<(), String>>,
+    decoded: &mut BTreeMap<String, Vec<ImageFinding>>,
     out: &mut Vec<Diagnostic>,
 ) {
-    let result = decoded.entry(src.to_string()).or_insert_with(|| {
-        let path = loader.resolve(src)?;
-        crate::assets::decode_image(&path).map(|_| ())
-    });
-    if let Err(e) = result {
-        out.push(error_diag(
-            "invalid_media",
+    let findings = decoded
+        .entry(src.to_string())
+        .or_insert_with(|| image_findings(src, loader));
+    for (code, error, message, next) in findings.iter() {
+        let mut d = error_diag(
+            code,
             ptr,
-            format!("\"{src}\" cannot be decoded as an image: {e}"),
-            &["Use a PNG, JPEG or WebP file."],
+            message.clone(),
+            &[next],
             Some(Target {
                 kind: "node".to_string(),
                 id: id.to_string(),
             }),
+        );
+        if !error {
+            d.severity = Severity::Warning;
+        }
+        out.push(d);
+    }
+}
+
+fn image_findings(src: &str, loader: &FsLoader) -> Vec<ImageFinding> {
+    let path = match loader.resolve(src) {
+        Ok(p) => p,
+        Err(e) => return vec![invalid_image(src, e)],
+    };
+    if !is_svg_src(src) {
+        return match crate::assets::decode_image(&path) {
+            Ok(_) => Vec::new(),
+            Err(e) => vec![invalid_image(src, e)],
+        };
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return vec![invalid_image(src, e.to_string())],
+    };
+    if is_gzip(&bytes) {
+        return vec![(
+            "svg_invalid",
+            true,
+            format!(
+                "\"{src}\" cannot be read as an SVG: gzip-compressed SVG (.svgz) is not supported"
+            ),
+            "Export the artwork as plain SVG (uncompressed XML) and point `src` at that file.",
+        )];
+    }
+    if let Err(e) = SvgImage::parse(&bytes) {
+        return vec![(
+            "svg_invalid",
+            true,
+            format!("\"{src}\" cannot be read as an SVG: {e}"),
+            "Fix the SVG so it is well-formed XML with an `<svg>` root and a positive `width` and `height` (or a `viewBox`), or export the artwork as PNG.",
+        )];
+    }
+    svg_scan_findings(src, inspect_svg(&bytes))
+}
+
+/// The findings of an SVG content scan. A file that parses but cannot be
+/// scanned is refused rather than reported clean, since what it contains
+/// that would not be drawn is unknown.
+fn svg_scan_findings(src: &str, scan: Result<SvgFindings, String>) -> Vec<ImageFinding> {
+    let f = match scan {
+        Ok(f) => f,
+        Err(e) => {
+            return vec![(
+            "svg_invalid",
+            true,
+            format!("\"{src}\" could not be scanned for content that is not drawn: {e}"),
+            "Re-export the SVG as plain UTF-8 XML from your editor, or export the artwork as PNG.",
+        )]
+        }
+    };
+    let mut out = Vec::new();
+    if f.scripts > 0 {
+        out.push((
+            "svg_script_ignored",
+            false,
+            format!(
+                "\"{src}\" has {} script(s) or event handler attribute(s); SVG scripts never run",
+                f.scripts
+            ),
+            "Remove the `<script>` elements and `on*` attributes, or animate the image node with `animate` instead.",
         ));
     }
+    if f.animations > 0 {
+        out.push((
+            "svg_animation_ignored",
+            false,
+            format!(
+                "\"{src}\" has {} SVG animation element(s) (`<animate>`, `<set>`, ...); the SVG is drawn as its static state",
+                f.animations
+            ),
+            "Animate the image node with `animate` instead, or split the artwork into separate nodes.",
+        ));
+    }
+    if !f.external_refs.is_empty() {
+        out.push((
+            "svg_external_reference_ignored",
+            false,
+            format!(
+                "\"{src}\" refers to content outside the file, which is not loaded: {}",
+                f.external_refs.join(", ")
+            ),
+            "Inline the referenced content into the SVG, or place it as its own `image` node.",
+        ));
+    }
+    if f.images > 0 {
+        out.push((
+            "svg_image_ignored",
+            false,
+            format!(
+                "\"{src}\" has {} `<image>` element(s); raster images inside SVGs are not drawn",
+                f.images
+            ),
+            "Place the raster picture as its own `image` node.",
+        ));
+    }
+    if f.text > 0 {
+        out.push((
+            "svg_text_unsupported",
+            false,
+            format!(
+                "\"{src}\" has {} `<text>` element(s); text inside SVGs is not drawn",
+                f.text
+            ),
+            "Convert the text to outlines (paths) in your editor, or use a `text` node.",
+        ));
+    }
+    out
+}
+
+fn invalid_image(src: &str, e: String) -> ImageFinding {
+    (
+        "invalid_media",
+        true,
+        format!("\"{src}\" cannot be decoded as an image: {e}"),
+        "Use a PNG, JPEG or WebP file.",
+    )
 }
 
 /// Probes the media file of a `video` or `audio` node: a file ffprobe cannot
@@ -847,5 +976,21 @@ pub fn structure(loaded: &Loaded) -> Result<Scene, Failure> {
         Ok(scene)
     } else {
         Err(Failure::Document(report))
+    }
+}
+
+#[cfg(test)]
+mod svg_tests {
+    use super::*;
+
+    #[test]
+    fn an_svg_that_cannot_be_scanned_is_not_silently_clean() {
+        let f = svg_scan_findings("a.svg", Err("too many nodes".to_string()));
+        assert_eq!(f.len(), 1);
+        let (code, error, message, next) = &f[0];
+        assert_eq!(*code, "svg_invalid");
+        assert!(*error);
+        assert!(message.contains("too many nodes"), "{message}");
+        assert!(!next.is_empty());
     }
 }

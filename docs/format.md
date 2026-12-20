@@ -38,9 +38,16 @@ and are checked by the test suite. They expect the two Pretendard fonts in a
 - [Animation](#animation)
 - [Transitions](#transitions)
 - [Text](#text)
+- [Rich text](#rich-text)
+- [Emoji and color fonts](#emoji-and-color-fonts)
 - [Captions](#captions)
 - [Images, video and audio](#images-video-and-audio)
 - [Groups and components](#groups-and-components)
+- [Effects, blend and backdrop](#effects-blend-and-backdrop)
+- [Masks](#masks)
+- [Stroke styling](#stroke-styling)
+- [Motion paths](#motion-paths)
+- [Repeaters](#repeaters)
 - [Inputs, tokens, styles and overrides](#inputs-tokens-styles-and-overrides)
 - [Jobs](#jobs)
 - [Edit commands](#edit-commands)
@@ -184,6 +191,11 @@ Every node has an `id` and a `type`. These fields are common to all types:
 | `style` | string | none | Name of a [style](#styles). |
 | `animate` | array | none | [Animations](#animation). |
 | `transition` | object | none | How the clip enters over the previous one. See [Transitions](#transitions). |
+| `effects` | array | none | Up to 8 filter effects, applied in order. See [Effects](#effects-blend-and-backdrop). |
+| `blend` | string | `"normal"` | How the node combines with what is below it. |
+| `backdrop` | object | none | Blurs what is behind a shape. `rect`, `ellipse` and `path` only. |
+| `mask` | object | none | Nodes whose alpha or luminance decides where the node shows. See [Masks](#masks). |
+| `motion` | object | none | Places the node along a path. See [Motion paths](#motion-paths). |
 
 **Box.** `x` and `y` default to 0 and are relative to the parent's box (the
 canvas for clips on a track). `w` and `h` default to the parent's size, except
@@ -209,7 +221,8 @@ node's transform (a node scaled to 2x casts a shadow with twice the offset and
 blur). A shadow is cast by what the node actually paints, so a fully
 transparent fill casts no shadow.
 
-**Stroke.** `{"color": <color>, "width": <px>}`.
+**Stroke.** `{"color": <color>, "width": <px>}`, plus optional `cap`, `join`,
+`dash`, `dash_offset` and `trim`; see [Stroke styling](#stroke-styling).
 
 ### Node types
 
@@ -224,11 +237,15 @@ transparent fill casts no shadow.
 | `video` | `src`, `fit?`, `trim?`, `speed?`, `volume?`, `muted?` |
 | `audio` | `src`, `trim?`, `speed?`, `volume?`, `fade_in?`, `fade_out?` |
 | `group` | `children` (nodes) |
+| `repeat` | `count`, `offset?`, `delay?`, `children`: draws its children several times; see [Repeaters](#repeaters) |
 | `component` | `use` (an alias from `components`), `vars?` (object) |
 | `external` | `provider`, `params?`: reserved; rejected in version 1 (`unsupported_node`) |
 
 A shape without `fill` and `stroke` draws nothing. Path data that does not
-parse is `invalid_path_data`.
+parse, or that has more than 10,000 segments, is `invalid_path_data`. Every
+command letter counts as one segment, the first `M` and each `Z` included,
+and so does every extra set of numbers repeating a command (`L 1 1 2 2` is
+two). The same limit applies to path clips and motion paths.
 
 ## Time
 
@@ -380,6 +397,17 @@ backwards (`invalid_keyframes`).
 | `clip.x`, `clip.y`, `clip.w`, `clip.h` | nodes with a `rect` or `ellipse` clip |
 | `clip.radius` | nodes with a `rect` clip |
 | `shadow.dx`, `shadow.dy`, `shadow.blur`, `shadow.color` | nodes with a `shadow` |
+| `backdrop.blur`, `backdrop.brightness`, `backdrop.saturate` | nodes with a `backdrop` |
+| `effects.<i>.<field>` | nodes whose effect `i` (0 to 7) has that field: `radius`, `amount`, `deg`, `dx`, `dy`, `blur` or `color` |
+| `stroke.width`, `stroke.color` | nodes with a `stroke` (shapes, text, captions) |
+| `stroke.dash_offset`, `stroke.trim.start`, `stroke.trim.end`, `stroke.trim.offset` | `rect`, `ellipse` and `path` with a `stroke` |
+| `motion.progress` | nodes with a `motion` |
+| `offset.x`, `offset.y`, `offset.rotate`, `offset.scale`, `offset.opacity` | `repeat` |
+
+Effect, backdrop, trim, motion and repeat offset values must stay in the
+field's range in `from`, `to` and keyframes (`invalid_value`); a spring or
+`back` easing that overshoots the range is clamped to it while rendering. An animated stroke
+width below zero draws as zero.
 
 Animating a property the node does not have is `invalid_anim_prop`. Colors
 interpolate per channel in sRGB.
@@ -388,6 +416,30 @@ interpolate per channel in sRGB.
 animation in the list that has started; before any has started, it is the
 first animation's first value. An animated property replaces the static value.
 After its last key an animation holds its final value.
+
+### Looping animations
+
+A tween or a keyframe animation can play more than once:
+
+```json
+{ "prop": "transform.scale", "from": 1, "to": 1.15, "dur": 0.4, "repeat": "forever", "yoyo": true }
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `repeat` | none | How many times to play **again** after the first play: `2` plays three times. An integer from 0 to 10,000, or `"forever"` to keep playing until the node ends. |
+| `yoyo` | `false` | Play every second time backwards, so the value swings back and forth instead of jumping back to the start. |
+
+One play lasts from the animation's first key to its last: `at` to
+`at + dur` for a tween, the first to the last keyframe for a keyframe
+animation. Plays follow each other without a gap. Before the first key the
+first value holds, as without `repeat`. After the last play the value stays
+where that play ended: on the last value, or on the first value when the
+last play ran backwards. Easings run backwards with their play. The keys
+themselves must still lie inside the node; only the repetitions run past
+them. A `repeat` above 10,000 is `invalid_value`; repeating an animation
+whose keys all sit at one time (a single keyframe, for example) is
+`invalid_repeat`. `yoyo` without `repeat` changes nothing.
 
 ### Easing
 
@@ -400,7 +452,9 @@ After its last key an animation holds its final value.
 - `cubic-bezier(x1, y1, x2, y2)`, as in CSS, with `x1` and `x2` within 0..1;
 - `steps(n)`, `n` from 1 to 10,000: jumps at the end of each of `n` equal steps;
 - `spring`, or `{"type": "spring", "stiffness": 170, "damping": 26, "mass": 1}`
-  (those are the defaults; all three must be above zero).
+  (those are the defaults; all three must be above zero);
+- `{"type": "wiggle", "freq": 4, "seed": 1}`: a smooth random wobble (see
+  below).
 
 **The spring** describes a weight on a spring, released at the start value and
 pulled toward the end value. Depending on the parameters it either glides in
@@ -410,6 +464,25 @@ within 0.1 % of the end value for good, and stretches exactly that span over
 the animation's `dur`. So a spring animation always lasts `dur` and ends
 exactly on its `to` value; the parameters change the shape of the motion, not
 its length.
+
+**The wiggle** does not travel from the start value to the end value: it
+wobbles around the value halfway between them, reaching at most the start
+value on one side and the end value on the other. Animate from `-a` to `a`
+to shake by up to `a` around 0, or from `x - a` to `x + a` around `x`.
+
+| Field | Meaning |
+| --- | --- |
+| `freq` | Wiggles per second, above 0 and at most 60 (`invalid_value` otherwise). |
+| `seed` | An integer from 0 to 4,294,967,295 that picks the shape of the wobble. The same seed always gives the same motion; two seeds give unrelated ones. |
+
+The wobble is one-dimensional gradient noise: at every whole number of
+wiggles since the segment started it passes exactly through the middle value,
+and between those points it swings smoothly to a random height. A segment of
+`d` seconds therefore makes `freq * d` wiggles; it starts at the middle
+value, and when the segment ends the next key's value takes over, as with
+any easing. Give two animated properties different seeds so they do not
+wobble in step. The wiggle is computed with fixed integer hashing and the
+same arithmetic everywhere, so it is identical on every machine and frame.
 
 ## Transitions
 
@@ -452,19 +525,26 @@ A clip on a track may enter over the clip before it:
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `text` | string | | The text; `\n` starts a new line. |
-| `font` | string | | A name from `assets.fonts` (`unknown_font` otherwise). |
-| `fallback` | array of names | `[]` | More declared fonts, tried in order for characters the first font lacks. |
+| `text` | string | | The text; `\n` starts a new line. Give `text` or `spans`, not both. |
+| `spans` | array of spans | | Styled pieces of text; see [Rich text](#rich-text). |
+| `font` | name or array of names | | A name from `assets.fonts` (`unknown_font` otherwise), or a list of names: the first is the main font, the rest are its fallbacks. |
+| `fallback` | array of names | `[]` | More declared fonts, tried in order for characters the first font lacks. Not allowed together with a `font` list (`font_fallback_conflict`). |
 | `size` | px | | Font size, above zero. |
 | `fill` | color | `#ffffff` | Text color (solid colors only). |
 | `align` | `left`, `center`, `right` | `left` | Horizontal alignment of each line in the box. |
 | `valign` | `top`, `middle`, `bottom` | `top` | Vertical placement in the box when `box.h` is given. |
 | `line_height` | multiplier | `1.2` | Line spacing as a multiple of `size`. |
-| `letter_spacing` | px | `0` | Extra space after each character. |
+| `letter_spacing` | px | `0` | Extra space after each character. Turns off the `liga` and `clig` ligatures. |
+| `ligatures` | bool | `true` | `false` turns off the font's `liga`, `clig`, `dlig` and `calt` features, so characters are never joined into one glyph. |
 | `break` | `word`, `char` | `word` | Where lines may break. |
+| `underline` | bool | `false` | Underline the text. |
+| `strike` | bool | `false` | Strike the text through. |
+| `highlight` | color | none | A rectangle of this color behind each line of the text. |
+| `text_transform` | `none`, `uppercase`, `lowercase`, `capitalize` | `none` | Changes letter case before layout. |
+| `direction` | `auto`, `ltr`, `rtl` | `auto` | The paragraph direction. Accepted and stored; text is still laid out left to right (see [Limitations](#limitations)). |
 | `overflow` | `error`, `shrink`, `visible` | `error` | What happens when the text does not fit. |
 | `min_size` | px | `size / 2` | The smallest size `shrink` may use. |
-| `stroke` | stroke | none | An outline. |
+| `stroke` | stroke | none | An outline; takes `cap` and `join`, not dashes or trims ([Stroke styling](#stroke-styling)). |
 | `shadow` | shadow | none | A drop shadow. |
 | `background` | object | none | A plate behind the text: `fill` (a fill), `padding` (px, default 0), `radius` (px, default 0), `mode` (`block` or `line`, default `block`). |
 | `stagger` | object | none | Per-character, word or line entrance animation (text only). |
@@ -514,9 +594,11 @@ with `unsupported_script` rather than drawn wrong.
 lines; `mode: "line"` draws one per line, each as wide as its line. `padding`
 grows the plates on every side.
 
-**Paint order.** A text node paints its shadow, then its plates, then the
-stroke, then the fill. The stroke is centred on the glyph outline and drawn
-under the fill, so only its outer half shows.
+**Paint order.** A text node paints its shadow, then its plates, then
+highlights, underlines, the stroke, the fill and finally strikethrough lines.
+The stroke is centred on the glyph outline and drawn under the fill, so only
+its outer half shows. Underlines and strikethrough lines are part of the
+shadow but are not stroked.
 
 **Stagger.** `stagger` animates units of the text one after another:
 
@@ -538,10 +620,117 @@ starts, around its own center. Only `opacity` and `transform.*` may be
 animated here; an omitted `from` is the neutral value (opacity 1, scale 1,
 translate and rotate 0). Plates do not stagger.
 
+## Rich text
+
+`spans` replaces `text` when parts of the text need their own look. The spans
+are laid out as one paragraph: lines wrap across span boundaries, and a
+character cluster never straddles two spans, so splitting an emoji sequence
+(a ZWJ family, a flag, a skin tone) or a letter and its combining mark between
+two spans breaks it into separate pieces.
+
+Shaping (kerning, ligatures, contextual forms) runs across span boundaries as
+long as the font, the size and which ligatures are allowed (`ligatures`, and
+whether there is `letter_spacing`) stay the same; color and decorations never
+interrupt it. A glyph formed from characters of two spans (a ligature across
+the boundary) takes the color, decorations and letter spacing of the span of
+its first character. When that hides a different look of the later span, the
+warning `span_splits_ligature` says so; set `ligatures: false` on the spans or
+move the boundary.
+
+```json
+{
+  "id": "promo", "type": "text", "dur": 3, "box": { "x": 64, "y": 300, "w": 900 },
+  "font": "regular", "size": 64, "fill": "#ffffff",
+  "spans": [
+    { "text": "Big ", "font": "bold", "size": "1.5x", "fill": "#ffcc00" },
+    { "text": "sale", "underline": true },
+    { "text": " today only", "highlight": "#2060ff" }
+  ]
+}
+```
+
+| Span field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `text` | string | | The text of the span. |
+| `fill` | color | the node's `fill` | Text color of the span. |
+| `font` | name or array of names | the node's fonts | A name keeps the node's `fallback` list behind it; a list is used exactly. |
+| `size` | px or `"<k>x"` | the node's `size` | A size in pixels, or a multiple of the node size such as `"1.5x"` (`invalid_value` otherwise). |
+| `underline`, `strike` | bool | the node's | Decorations of the span. |
+| `highlight` | color | the node's | A rectangle behind the span. |
+| `letter_spacing` | px | the node's | Extra space after each character of the span. |
+| `ligatures` | bool | the node's | Whether the span's characters may be joined into ligatures. |
+
+The node fields `underline`, `strike`, `highlight` and `letter_spacing` are
+defaults that each span may override. A span without its own `fill` follows
+the node fill, including an animated one. `stroke`, `shadow`, `background`,
+alignment, line height and overflow belong to the whole node. A node with
+neither `text` nor `spans` is `missing_field`; a node with both is
+`text_and_spans`.
+
+**Mixed sizes.** A line is as tall as `line_height` times its largest span
+size, and all spans on a line share one baseline placed for the tallest
+ascent. With `overflow: "shrink"` every span is scaled by the same factor, so
+their proportions stay. `small_text` is judged on the smallest span.
+
+**Decorations.** Underline position and thickness come from the font's `post`
+table, strikethrough from its `OS/2` table; a font without them gets an
+underline 0.1 em below the baseline and a strikethrough 0.3 em above it, each
+1/18 em thick. Both use the span's color and its main font. A highlight covers,
+on each line, the span's glyphs from the first to the end of the last, and
+reaches from the ascender to the descender of the span's main font.
+Decorations follow staggered units and the active caption word.
+
+**Letter case.** `text_transform` is applied to each span before layout
+(`capitalize` upper-cases the first letter of each word, also across spans).
+For captions it is applied to each cue and its words, so word timing still
+matches.
+
+## Emoji and color fonts
+
+Emoji are drawn from declared fonts like any other character: list a color
+font as a fallback, for example `"font": ["regular", "emoji"]`. Fallback works
+per grapheme cluster, so a whole emoji sequence (a ZWJ family, a skin tone
+modifier, a keycap or a flag) comes from one font and is one unit for
+`stagger`. Variation selectors and joiners never force a font change on their
+own.
+
+Supported color formats, in order of preference when a font has several:
+
+1. `COLR` version 1 (gradients, layers, clips and blend modes);
+2. `COLR` version 0 (solid color layers);
+3. `sbix` and `CBDT` bitmaps in PNG format.
+
+Color fonts use their first palette. The special foreground color of `COLR`
+is the text color of the span. Sweep gradients are approximated with 64
+solid wedges. A bitmap glyph uses the smallest strike at least as large as the
+glyph's size on screen, or the largest one, and is scaled with bilinear
+filtering. Color glyphs are not stroked; their shadow follows their alpha.
+A glyph that a font maps but cannot draw is `missing_glyph`, or comes from the
+next font that can draw it. That covers a glyph with no outline, color layers
+or bitmap, and color data that is refused:
+
+- a `COLR` paint graph that expands to 1,000 paint operations or more (paints
+  shared by several layers count at every use; a composite counts 10 because
+  it paints through two offscreen layers, and so does a sweep gradient, which
+  is drawn into a layer of its own), nests deeper than 64 levels, loops, or
+  cannot be read. Real emoji glyphs use tens of operations;
+- a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
+  pixels on a side.
+
+The `missing_glyph` hints say which of these applies to each character: too
+complex, too large, or damaged.
+
+While a `COLR` glyph is drawn, at most 16 offscreen layers and 16 clips are
+open at once; each layer is only as large as what it paints (within its
+clips). A deeper layer paints directly into the one below it (its blend
+mode is lost), and a deeper clip is ignored (its paint is bounded by the outer
+clips only). A bitmap glyph is drawn from the strike chosen for the laid-out
+size, also when the node is scaled.
+
 ## Captions
 
 A `captions` node shows timed cues with the text fields of `text` (all of
-them except `text` and `stagger`), plus `cues` and `active`. Cue and word
+them except `text`, `spans` and `stagger`), plus `cues` and `active`. Cue and word
 times are seconds **from the captions node's start**. A cue is visible while
 `start <= t < end`; cues are in order and must not overlap (`invalid_cues`).
 A cue that ends after the node gets the warning `cue_outside_node`.
@@ -625,7 +814,8 @@ are different words.
 
 ## Images, video and audio
 
-**Images** (`image`): PNG, JPEG or WebP. `fit` places the image in the box:
+**Images** (`image`): PNG, JPEG, WebP or SVG (see [SVG images](#svg-images)).
+`fit` places the image in the box:
 `cover` (default; fills the box, cropping), `contain` (fits inside,
 letterboxed) or `fill` (stretched). `radius` rounds the corners.
 
@@ -664,6 +854,40 @@ decoder seeks through the container's index to a keyframe before the wanted
 frame and decodes forward; a container without an index (MPEG-TS, for
 example) is decoded from its start. Either way the frames are exactly those
 of a sequential decode. Images and video frames are scaled with a bilinear filter.
+
+### SVG images
+
+An `image` whose `src` ends in `.svg` (in any letter case) is read as an SVG
+document instead of being decoded into pixels. Its intrinsic size is the
+root `width` and `height`, or the `viewBox` size when those are missing, and
+`fit` uses that aspect ratio exactly as for raster images. `radius` rounds
+the corners of the area that shows the picture, and anything the SVG draws
+outside that area is cut off.
+
+The SVG is rasterized again for every frame at the node's final on-screen
+transform, so scaling it up (with `transform.scale`, an animation or a big
+box) keeps edges sharp instead of magnifying pixels. Frames where nothing
+about the node changes reuse the previous rasterization, so a still SVG costs
+about as much as a raster image.
+
+Only the file itself is used. These parts of an SVG are not drawn, and
+`check` warns about each kind it finds:
+
+| Content | Warning |
+| --- | --- |
+| `<script>` elements and `on…` event attributes (never run) | `svg_script_ignored` |
+| `<animate>`, `<animateMotion>`, `<animateTransform>`, `<animateColor>`, `<set>` (the static state is drawn) | `svg_animation_ignored` |
+| References to other files or web addresses: `href` / `xlink:href` values that are not `#id` or `data:` URLs, `url(...)` in attributes, `style` and `<style>` that is not `url(#id)`, and CSS `@import` | `svg_external_reference_ignored` |
+| `<image>` elements (embedded or linked raster pictures) | `svg_image_ignored` |
+| `<text>` elements (convert text to outlines in your editor, or use a `text` node) | `svg_text_unsupported` |
+
+A file that cannot be read as an SVG (not well-formed XML, not an `<svg>`
+root, or a zero or negative `width`/`height`) is the error `svg_invalid`, as
+is a gzip-compressed file named `.svg`. Compressed `.svgz` files are not
+supported: such a source is treated as a raster image and refused as
+`invalid_media`. The rest of static SVG is drawn: paths and basic shapes,
+fills and strokes, linear and radial gradients, patterns, `<use>` within the
+file, clip paths, masks, opacity, CSS `<style>` rules and filters.
 
 ## Groups and components
 
@@ -737,6 +961,310 @@ plate with an accent bar, a title and a subtitle, sliding in.
 | `accent` | color | `#ffcc00` |
 | `font` | text (a font name from `assets.fonts`) | required |
 
+## Effects, blend and backdrop
+
+Every visual node (not `audio`, where these fields are
+`field_not_applicable`) can be filtered, blended and, for shapes, placed over
+a blurred copy of what is behind it:
+
+```json
+{
+  "id": "card", "type": "rect", "dur": 3,
+  "box": { "x": 140, "y": 600, "w": 800, "h": 500 }, "radius": 48,
+  "fill": "#ffffff24",
+  "backdrop": { "blur": 24, "saturate": 1.4 },
+  "effects": [
+    { "type": "drop_shadow", "dx": 0, "dy": 24, "blur": 60, "color": "#00000080" }
+  ],
+  "blend": "normal"
+}
+```
+
+**Effects.** `effects` is a list of at most 8 objects, each with a `type`.
+They apply in order to everything the node draws (for a group, to all of its
+children together), so `[blur, grayscale]` and `[grayscale, blur]` are both
+possible. Lengths are in the node's own pixels and scale with its transform,
+like `shadow`.
+
+| `type` | Fields | Range | Neutral value |
+| --- | --- | --- | --- |
+| `blur` | `radius` | 0 to 250 | 0 |
+| `brightness` | `amount` | 0 to 10 | 1 |
+| `contrast` | `amount` | 0 to 10 | 1 |
+| `saturate` | `amount` | 0 to 10 | 1 |
+| `grayscale` | `amount` | 0 to 1 | 0 |
+| `invert` | `amount` | 0 to 1 | 0 |
+| `sepia` | `amount` | 0 to 1 | 0 |
+| `hue_rotate` | `deg` | -1000000 to 1000000 | 0 |
+| `drop_shadow` | `dx`, `dy`, `blur`, `color` | `dx`, `dy` -1000000 to 1000000; `blur` 0 to 250 | |
+
+Every field is required; a value outside its range is `invalid_value`, for
+static values and animated ones alike.
+
+- `blur` is a Gaussian whose standard deviation is `radius` pixels (as CSS
+  `blur()`), approximated by three box blurs; it spreads the node's pixels
+  about three times that far (a `radius` of 250 on an unscaled node reaches
+  about 750 px). Blurs above 32 device pixels run at a reduced resolution,
+  which keeps their cost bounded and their falloff smooth.
+- `drop_shadow` draws a copy of the node's alpha in `color`, moved by
+  `dx`, `dy` and blurred with a standard deviation of half of `blur` (the
+  same rule as `shadow`), under the node. Unlike `shadow`, it follows the
+  result of the effects before it.
+- The color effects are the matrices of the CSS Filter Effects
+  specification, applied to sRGB values (not linear light): `brightness`
+  multiplies each channel; `contrast` scales the distance from mid-grey;
+  `saturate`, `grayscale`, `sepia` and `hue_rotate` mix the channels with
+  the usual luminance weights; `invert` moves each channel toward
+  `1 - value`. Each result is clamped to the 0 to 1 range before the next
+  effect. Effects never change alpha, so transparent pixels stay
+  transparent.
+
+**Blend.** `blend` is one of `normal`, `multiply`, `screen`, `overlay`,
+`darken`, `lighten`, `color-dodge`, `color-burn`, `hard-light`,
+`soft-light`, `difference`, `exclusion`, `hue`, `saturation`, `color`,
+`luminosity` or `plus` (written with hyphens, as in CSS). The node is
+combined with what is already drawn below it in its group or on the canvas,
+using premultiplied sRGB colors.
+
+**Backdrop.** `backdrop` is `{"blur": <px>, "brightness"?: 1, "saturate"?: 1}`
+with `blur` from 0 to 250 and the other two from 0 to 10. Before the shape is
+drawn, what is already drawn under its outline (rounded corners included) is
+blurred, adjusted (brightness first, then saturation) and put back, clipped
+to the outline, the node's `clip` and scaled by its opacity. The shape's own
+fill then goes on top, so a translucent `fill` gives frosted glass. Only
+`rect`, `ellipse` and `path` take a backdrop (`backdrop_needs_shape`). Inside
+a group that is drawn as one layer (because of its opacity, effects or blend),
+the backdrop sees only what that group has drawn so far. The blur uses only
+the pixels inside the shape's bounding box on the canvas and repeats the edge
+pixels of that box past it, as browsers bound `backdrop-filter`: nothing
+outside the glass is blurred in, so an opaque backdrop stays opaque up to the
+glass's edges, while transparent parts inside the box stay transparent and
+blur with the rest.
+
+**Order.** A node is drawn as: its content (with its own `shadow`), then the
+`effects` in order, then its [`mask`](#masks), then its `clip`, then it is
+combined with `opacity` and `blend` into what is below. The `backdrop` is
+drawn before all of that. A node with effects, a mask or a blend mode other
+than `normal` is drawn into a layer of its own first, as is a group with an
+opacity below 1, which is also what isolates the children of a group: a group
+with `blend: "normal"`, no effects, no mask and opacity 1 is not a layer, and
+its children blend with what is below the group.
+
+Effects make a node draw outside its box; the extra area is not part of its
+`box` for layout or lint. A layer holds what the node draws up to 750 px past
+the canvas on each side, however deeply groups with effects nest; content
+further out does not reach the canvas through a blur. When a blur reaches
+more than 10% further than that and the node has content out there, `check`
+warns with `effects_cut_off`. The bound applies to each layer, so in a blurred
+group inside another blurred group the inner blur already ends 750 px past
+the canvas, and the outer one then fades that toward the canvas edges: light
+near the edges is lower than one combined blur would give.
+
+## Masks
+
+A `mask` decides, pixel by pixel, how much of a node shows. It holds nodes of
+its own, drawn the way children are drawn, whose result becomes the node's
+coverage instead of reaching the canvas:
+
+```json
+{
+  "id": "photo", "type": "image", "src": "photo.jpg", "dur": 4,
+  "box": { "x": 140, "y": 400, "w": 800, "h": 800 },
+  "mask": {
+    "type": "alpha",
+    "nodes": [
+      { "id": "hole", "type": "ellipse", "dur": 4, "fill": "#ffffff",
+        "animate": [{ "prop": "transform.scale", "from": 0, "to": 1, "dur": 0.6, "ease": "out-cubic" }] }
+    ]
+  }
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `type` | | `alpha`: the coverage is the alpha of what the mask nodes draw. `luminance`: it is their brightness (0.2126 R + 0.7152 G + 0.0722 B of the sRGB color) times their alpha. |
+| `invert` | `false` | Use 1 minus the coverage, so the mask cuts a hole instead. |
+| `nodes` | | The mask's nodes; may be empty. |
+
+- Mask nodes are laid out in the masked node's **box space**: `box.x` and
+  `box.y` of 0 are its top-left corner, sizes default to its box, and the
+  masked node's transform (and its parents') applies to them, so the mask
+  moves, scales and turns with the node.
+- Their times work like a group's children: `at` is relative to the masked
+  node's start (an anchor such as `"title.end"` still names that absolute
+  time), they must lie within the masked node (`child_outside_parent`), they
+  need `dur` or `end`, and they may be animated.
+- Their ids are unique across the whole document like every other id;
+  overrides, styles and edit commands reach them by id. Like `children`,
+  `mask` itself holds nodes, so a style may not supply it and an override
+  may not set it (`override_forbidden_path`); change the fields of the nodes
+  inside it by their ids instead.
+- Where no mask node draws, the coverage is 0: the node is hidden there (shown,
+  with `invert`). A mask with no nodes hides the node entirely.
+- Any visual node type may be in a mask, including groups, text, images and
+  video (a video in a mask is decoded for its pictures; its sound is not
+  played). `audio` is not allowed (`invalid_mask_node`). Mask nodes may have
+  masks of their own, up to 4 levels deep (`mask_depth`).
+- The mask is applied after `effects` and before `clip`, `opacity` and
+  `blend` (see [Order](#effects-blend-and-backdrop)), so a drop shadow
+  outside the mask is masked away too. A masked node is drawn through a
+  layer of its own.
+- Mask nodes do not appear in `inspect --layout` boxes or the design lint:
+  they draw nothing themselves.
+
+## Stroke styling
+
+Strokes on `rect`, `ellipse` and `path` take these optional fields besides
+`color` and `width`:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `cap` | `"butt"` | Ends of open lines and dashes: `butt`, `round` or `square`. |
+| `join` | `"miter"` | Corners: `miter` (with a miter limit of 4), `round` or `bevel`. |
+| `dash` | none | Dash and gap lengths in pixels, alternating: 1 to 16 numbers, none negative, adding up to more than 0 (`invalid_dash`). An odd list is repeated once, as in SVG, so `[10]` means 10 on, 10 off. |
+| `dash_offset` | `0` | Starts the dash pattern this many pixels into it. |
+| `trim` | none | `{"start"?: 0, "end"?: 1, "offset"?: 0}`: only the part of the stroke from `start` to `end` is drawn, as fractions (0 to 1) of its length. |
+
+```json
+{
+  "id": "underline", "type": "path", "dur": 2, "d": "M0 0 L600 0",
+  "box": { "x": 240, "y": 980 },
+  "stroke": { "color": "#ffffff", "width": 8, "cap": "round", "trim": { "end": 0 } },
+  "animate": [{ "prop": "stroke.trim.end", "to": 1, "dur": 0.5, "ease": "out-cubic" }]
+}
+```
+
+**Trim.** The length of a path is the sum of all its subpaths, in the order
+they are written. A `start` larger than `end` is swapped; `start` equal to
+`end` draws no stroke, and a span from 0 to 1 draws the whole stroke
+whatever the offset. `offset` moves both ends forward and wraps around at the
+end of the path. On a path whose only outline is closed, a part that wraps
+runs on through the starting point as one line, so the corner there keeps its
+join; on other paths it comes in two pieces. Animating `stroke.trim.end`
+from 0 to 1 draws a line on; animating `stroke.trim.offset` runs a fixed
+piece around a closed outline. A trim only shortens the stroke; the fill is
+always whole. A rectangle's outline starts at its top-left corner (after the
+corner radius) and runs clockwise; an ellipse's starts at its rightmost point
+and runs clockwise.
+
+**Dashes** run along what the trim leaves, from its start and across
+subpaths, shifted by `dash_offset` (animate it to make the dashes march).
+On a whole closed outline, a dash that runs into the end and one that starts
+at the start are drawn as one dash through the starting point, so the corner
+there keeps its join.
+
+Curves are measured by cutting them into straight pieces no more than 0.1 px
+(in the node's own units) from the curve, so lengths are the same on every
+platform and at any scale. One curve is cut into at most 256 pieces, so a
+very long, strongly bent single curve is measured a little less closely
+than that; split it into several curves if its exact length matters. What a
+trim or dash draws is cut from the original lines and curves at those
+lengths, so a trimmed or dashed curve stays smooth however far it is scaled
+up. A dash pattern that would cut the stroke into more than 100,000 pieces
+is drawn as a solid line, and the lint warns with `dash_too_dense`.
+
+Text and captions keep their round outline strokes; they accept `cap` and
+`join` but not `dash`, `dash_offset` or `trim` (`unsupported_text_stroke`).
+
+## Motion paths
+
+`motion` moves a node along a path:
+
+```json
+{
+  "id": "plane", "type": "image", "src": "plane.png", "dur": 3,
+  "box": { "w": 120, "h": 80 },
+  "motion": { "path": "M80 1400 C300 900 800 1100 1000 300", "rotate": true },
+  "animate": [{ "prop": "motion.progress", "from": 0, "to": 1, "dur": 3, "ease": "in-out-sine" }]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `path` | | SVG path data in the parent's coordinates (where `box.x` and `box.y` are measured). |
+| `rotate` | `false` | Turn the node to follow the path's direction. |
+| `progress` | `0` | How far along the path, as a fraction (0 to 1) of its length. |
+
+The point of the node given by `transform.origin` (its center unless set) is
+placed on the path at `progress` of its length; `box.x` and `box.y` are
+ignored for placement, while `box.w`, `box.h`, `transform.translate`,
+`transform.scale` and `transform.rotate` still apply (translate as an extra
+offset from the path). With `rotate`, the path's direction at that point (in
+degrees, 0 pointing right, clockwise), taken from the curve itself so that it
+turns smoothly, is added to `transform.rotate`. A path
+with no length keeps the node at its first point. Lengths are measured as for
+[trims](#stroke-styling). Bad path data is `invalid_path_data`; a `progress`
+outside 0 to 1 is `invalid_value`. `inspect --layout` and the lint see the
+node where the path puts it. The path is measured once per render, not once
+per frame.
+
+## Repeaters
+
+A `repeat` draws its `children` several times, each copy a step further
+along than the one before:
+
+```json
+{
+  "id": "spinner", "type": "repeat", "dur": 3, "count": 12, "delay": 0.1,
+  "box": { "x": 440, "y": 860, "w": 200, "h": 200 },
+  "offset": { "rotate": 30 },
+  "children": [
+    {
+      "id": "dot", "type": "ellipse", "dur": 3, "fill": "#4fd1c5",
+      "box": { "x": 88, "y": 4, "w": 24, "h": 24 },
+      "animate": [{ "prop": "opacity", "repeat": "forever", "keyframes": [
+        { "t": 0, "value": 0.2 }, { "t": 0.3, "value": 1 }, { "t": 1.2, "value": 0.2 }
+      ] }]
+    }
+  ]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `count` | | Number of copies, 1 to 1,000 (`invalid_value` otherwise). |
+| `offset.x`, `offset.y` | `0` | Pixels each copy moves from the one before. |
+| `offset.rotate` | `0` | Degrees each copy turns from the one before. |
+| `offset.scale` | `1` | Factor each copy is scaled by from the one before (0 or more). |
+| `offset.opacity` | `1` | Factor each copy's opacity is multiplied by (0 to 1). |
+| `delay` | `0` | Seconds each copy's children run behind the copy before (0 or more). |
+
+A repeat is a group in every other respect: it has a box (the parent's size by
+default), its children are positioned in that box and timed from its start,
+and its transform, opacity, clip, effects and mask apply to all copies
+together.
+
+- **Placement.** The step translates by `offset.x`/`offset.y`, rotates by
+  `offset.rotate` and scales by `offset.scale`, all about the repeat's
+  transform origin (the center of its box unless `transform.origin` is
+  set). Copy 0 is the children as written; copy `i` applies the step `i`
+  times, so rotations add up, scales multiply and moves follow the turned,
+  scaled steps (a constant `x` with a `rotate` walks around a circle).
+- **Opacity.** Copy `i` is drawn with `offset.opacity` to the power `i`,
+  composited as one layer like a translucent group, so the children of one
+  copy do not show through each other.
+- **Time.** Copy `i` sees the time `i * delay` earlier than the repeat:
+  its children start `i * delay` later and their animations run that much
+  behind. Copies are only drawn while the repeat itself is on screen, so
+  delayed copies are cut off when it ends; a copy whose children have not
+  started yet draws nothing.
+- **Order.** Copies are painted in order, copy 0 at the bottom.
+- **Animation.** The five `offset.*` values can be animated (see
+  [Animation](#animation)); the spacing then changes from frame to frame.
+- Children may be any node, including groups, masks and other repeats.
+  Every copy of a node carries its effects, masks, motion path and the rest;
+  a mask follows its node's time, so it is delayed with its copy. Video
+  inside a repeat is fetched once per copy at that copy's time. Sound plays
+  once: audio inside a repeat, and the sound of its videos, are mixed as if
+  the repeat had one copy.
+- Ids stay unique in the document. `inspect --layout` and the lint report
+  the boxes of copy `i` with `#<i>` appended to the child's id (`dot#0`,
+  `dot#1`, ...); nested repeats append one suffix per level, outermost
+  first (`dot#2#0`).
+- A repeat counts as a group level for `nesting_too_deep`, and the number of
+  nodes a document expands to counts every copy: nested repeats of 1,000
+  copies each quickly pass the 100,000-node limit (`scene_too_large`).
+
 ## Inputs, tokens, styles and overrides
 
 These are applied to the document before anything else, in this order:
@@ -803,7 +1331,7 @@ several templates that each use only some of its tokens.
 `styles` holds named objects of node fields. A node with `"style": "<name>"`
 gets every field of the style it does not set itself; the merge is shallow, so
 a node's own `box` replaces the style's `box` as a whole. A style may not set
-`id`, `type`, `style` or `children`. An unknown name is `unknown_style`.
+`id`, `type`, `style`, `children` or `mask`. An unknown name is `unknown_style`.
 
 ### Overrides
 
@@ -825,8 +1353,8 @@ it would change is unknown. A whole-field override (`"box": {...}`) replaces
 the value, like a node's own field does.
 
 Missing objects along the path are created; an array index is a number
-segment (`"animate.0.dur"`). An override may not set `id`, `type`, `children`
-or `style` (`override_forbidden_path`), and cannot reach inside component
+segment (`"animate.0.dur"`). An override may not set `id`, `type`, `children`,
+`mask` or `style` (`override_forbidden_path`), and cannot reach inside component
 instances (`override_component_internal`): set the instance's `vars` instead,
 for example `{"id": "cta", "set": {"vars.label": "Follow"}}`. A path the node
 type does not have is `override_invalid_path`, an unknown id
@@ -862,7 +1390,7 @@ id:
 | `op` | Fields | Effect |
 | --- | --- | --- |
 | `set` | `id`, `path`, `value` | Sets a field by dotted path; `null` removes it. `id`, `type` and `children` cannot be set. |
-| `add_node` | `track` or `parent`, `index?`, `node` | Inserts a node into a track or a group, at `index` or at the end. |
+| `add_node` | `track` or `parent`, `index?`, `node` | Inserts a node into a track, a group or a repeat, at `index` or at the end. |
 | `remove_node` | `id` | Removes a node and everything in it. |
 | `move_node` | `id`, `track?` or `parent?`, `index?` | Moves a node to another container, or to another index in its own. |
 | `set_timing` | `id`, `at?`, `dur?`, `end?` | Sets timing; giving `dur` removes `end` and the other way round. |
@@ -949,18 +1477,23 @@ Codes by stage:
   `transition_overlap_mismatch`, `overlapping_transitions`, `transition_not_top_level`, `fps_not_supported`,
   `empty_scene` (warning).
 - **Values:** `invalid_color`, `invalid_path_data`, `invalid_anim_prop`,
-  `invalid_keyframes`, `unknown_font`, `invalid_cues`, `cues_not_found`,
-  `caption_words_mismatch`, `cue_outside_node` (warning).
+  `invalid_keyframes`, `invalid_repeat`, `field_not_applicable`, `backdrop_needs_shape`,
+  `invalid_mask_node`, `mask_depth`, `invalid_dash`, `unsupported_text_stroke`,
+  `unknown_font`, `text_and_spans`, `font_fallback_conflict`, `invalid_cues`, `cues_not_found`, `caption_words_mismatch`,
+  `cue_outside_node` (warning).
 - **Files and media:** `path_outside_project`, `asset_not_found`,
   `invalid_media`, `no_video_stream`, `unsupported_media_format`,
+  `svg_invalid`, `svg_script_ignored` (warning), `svg_animation_ignored`
+  (warning), `svg_external_reference_ignored` (warning), `svg_image_ignored`
+  (warning), `svg_text_unsupported` (warning),
   `trim_out_of_range`, `video_too_short`, `audio_shorter_than_clip` (warning),
   `unsupported_node`.
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,
   `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
-  `text_shrunk` (warning).
+  `text_shrunk` (warning), `span_splits_ligature` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
-  `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
-  `outside_safe_zone`.
+  `effects_cut_off`, `dash_too_dense`, `text_overlap`, `low_contrast`, `small_text`,
+  `reading_speed`, `outside_safe_zone`.
 
 ## Determinism
 
@@ -989,9 +1522,11 @@ Version 1 deliberately leaves these out:
   version 1. Strings like `"$5off"` (a digit after `$`), `"$5 off"` or
   `"Price: $name"` are not bindings and stay literal.
 - **Scripts.** Only horizontal left-to-right text without complex shaping;
-  see [Text](#text). No vertical text, no bidirectional text.
+  see [Text](#text). No vertical text, no bidirectional text; `direction` is
+  stored but does not reorder text yet.
 - **Emoji** need a declared font that contains them; there is no color emoji
-  font built in.
+  font built in. `SVG` color glyphs and bitmap formats other than PNG are not
+  drawn.
 - **Overrides** cannot change ids, types, children or styles, and cannot reach
   inside component instances.
 - **Images and video** are scaled bilinearly without mipmaps, so a large
@@ -999,6 +1534,7 @@ Version 1 deliberately leaves these out:
 - **`external` nodes** are reserved for later versions and rejected.
 - **No expressions.** There is no scripting and no arithmetic beyond
   `anchor + n` / `anchor - n` in times.
-- **Text color** is solid; gradients apply to shapes and text plates only.
+- **Text color** is solid (per span); gradients apply to shapes and text
+  plates only, and inside `COLR` glyphs.
 - **Audio** is mixed at 48 kHz stereo; there are no audio effects besides
   volume and fades.

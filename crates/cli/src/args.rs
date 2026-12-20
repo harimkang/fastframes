@@ -178,6 +178,9 @@ pub struct MeasureArgs {
     /// Extra space after each character, in pixels
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     pub letter_spacing: f32,
+    /// Keep characters as separate glyphs, like `ligatures: false` (--text only)
+    #[arg(long, requires = "text")]
+    pub no_ligatures: bool,
     #[arg(long)]
     pub json: bool,
 }

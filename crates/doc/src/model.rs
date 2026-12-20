@@ -161,6 +161,7 @@ pub enum Node {
     Video(VideoNode),
     Audio(AudioNode),
     Group(GroupNode),
+    Repeat(RepeatNode),
     Component(ComponentNode),
     External(ExternalNode),
 }
@@ -177,6 +178,7 @@ impl Node {
             Node::Video(n) => &n.common,
             Node::Audio(n) => &n.common,
             Node::Group(n) => &n.common,
+            Node::Repeat(n) => &n.common,
             Node::Component(n) => &n.common,
             Node::External(n) => &n.common,
         }
@@ -215,6 +217,127 @@ pub struct Common {
     pub animate: Option<Vec<Anim>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
+    /// Filter effects applied in order to everything the node draws.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 8))]
+    pub effects: Option<Vec<Effect>>,
+    /// How the node is composited onto what is below it; default `normal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<Blend>,
+    /// Blurs what is already drawn under the node's outline; shapes only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop: Option<Backdrop>,
+    /// Nodes whose coverage masks what the node draws.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<MaskSpec>,
+    /// Places the node along a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<Motion>,
+}
+
+/// How mask nodes turn into coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskKind {
+    /// The mask content's alpha.
+    Alpha,
+    /// The mask content's luminance times its alpha.
+    Luminance,
+}
+
+/// A mask: nodes drawn in the masked node's box space whose alpha or
+/// luminance is the node's coverage. Times of the nodes are relative to the
+/// masked node's start.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MaskSpec {
+    #[serde(rename = "type")]
+    pub kind: MaskKind,
+    /// Default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invert: Option<bool>,
+    pub nodes: Vec<Node>,
+}
+
+/// Places the node's transform origin on a path in parent space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Motion {
+    /// SVG path data in parent space.
+    pub path: String,
+    /// Turn the node with the path's direction; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<bool>,
+    /// Fraction of the path's length, 0..=1; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+}
+
+/// A filter effect. Lengths are node-local pixels.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Effect {
+    /// Gaussian blur with a standard deviation of `radius` (0..=250).
+    Blur { radius: f64 },
+    /// 1 is unchanged; 0..=10.
+    Brightness { amount: f64 },
+    /// 1 is unchanged; 0..=10.
+    Contrast { amount: f64 },
+    /// 1 is unchanged; 0..=10.
+    Saturate { amount: f64 },
+    /// 0 is unchanged, 1 is full; 0..=1.
+    Grayscale { amount: f64 },
+    /// 0 is unchanged, 1 is full; 0..=1.
+    Invert { amount: f64 },
+    /// 0 is unchanged, 1 is full; 0..=1.
+    Sepia { amount: f64 },
+    /// Degrees.
+    HueRotate { deg: f64 },
+    /// A shadow of what the node draws; `blur` is 0..=250 (sigma is half of it).
+    DropShadow {
+        dx: f64,
+        dy: f64,
+        blur: f64,
+        color: Color,
+    },
+}
+
+/// Blend mode of a node over what is below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    Plus,
+}
+
+/// A blur of the backdrop under a shape.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Backdrop {
+    /// Standard deviation in pixels, 0..=250.
+    pub blur: f64,
+    /// 1 is unchanged; 0..=10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<f64>,
+    /// 1 is unchanged; 0..=10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturate: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -346,6 +469,52 @@ pub struct GradientStop {
 pub struct Stroke {
     pub color: Color,
     pub width: f64,
+    /// Default `butt` on shapes, `round` on text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<StrokeCap>,
+    /// Default `miter` on shapes, `round` on text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<StrokeJoin>,
+    /// Dash and gap lengths in pixels; shapes only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<Vec<f64>>,
+    /// Shifts the dash pattern along the stroke; shapes only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash_offset: Option<f64>,
+    /// Draws only part of the stroke; shapes only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<Trim01>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeCap {
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// The part of a stroke to draw, as fractions of its length.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Trim01 {
+    /// Default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+    /// Default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<f64>,
+    /// Shifts start and end, wrapping around; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -359,56 +528,7 @@ pub struct Shadow {
 
 // --- Animation --------------------------------------------------------------
 
-/// The closed list of animatable properties.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub enum Prop {
-    #[serde(rename = "opacity")]
-    Opacity,
-    #[serde(rename = "box.x")]
-    BoxX,
-    #[serde(rename = "box.y")]
-    BoxY,
-    #[serde(rename = "box.w")]
-    BoxW,
-    #[serde(rename = "box.h")]
-    BoxH,
-    #[serde(rename = "transform.translate.x")]
-    TransformTranslateX,
-    #[serde(rename = "transform.translate.y")]
-    TransformTranslateY,
-    #[serde(rename = "transform.scale")]
-    TransformScale,
-    #[serde(rename = "transform.scale.x")]
-    TransformScaleX,
-    #[serde(rename = "transform.scale.y")]
-    TransformScaleY,
-    #[serde(rename = "transform.rotate")]
-    TransformRotate,
-    #[serde(rename = "fill")]
-    Fill,
-    #[serde(rename = "size")]
-    Size,
-    #[serde(rename = "radius")]
-    Radius,
-    #[serde(rename = "clip.x")]
-    ClipX,
-    #[serde(rename = "clip.y")]
-    ClipY,
-    #[serde(rename = "clip.w")]
-    ClipW,
-    #[serde(rename = "clip.h")]
-    ClipH,
-    #[serde(rename = "clip.radius")]
-    ClipRadius,
-    #[serde(rename = "shadow.dx")]
-    ShadowDx,
-    #[serde(rename = "shadow.dy")]
-    ShadowDy,
-    #[serde(rename = "shadow.blur")]
-    ShadowBlur,
-    #[serde(rename = "shadow.color")]
-    ShadowColor,
-}
+pub use crate::prop::{EffectField, Prop};
 
 /// An animation: either a from/to tween or a keyframe list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -432,6 +552,12 @@ pub struct Tween {
     pub dur: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ease: Option<Ease>,
+    /// Extra plays after the first (0..=10000), or `"forever"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<AnimRepeat>,
+    /// Every other play runs backwards; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yoyo: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -439,6 +565,28 @@ pub struct Tween {
 pub struct KeyframeAnim {
     pub prop: Prop,
     pub keyframes: Vec<Keyframe>,
+    /// Extra plays after the first (0..=10000), or `"forever"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<AnimRepeat>,
+    /// Every other play runs backwards; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yoyo: Option<bool>,
+}
+
+/// How often an animation plays again after its first play.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum AnimRepeat {
+    /// That many extra plays: `2` plays three times.
+    Times(u32),
+    /// Plays until the node ends.
+    Forever(ForeverTag),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForeverTag {
+    Forever,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -467,6 +615,25 @@ pub enum AnimAt {
 pub enum Ease {
     Name(String),
     Spring(Spring),
+    Wiggle(Wiggle),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WiggleTag {
+    Wiggle,
+}
+
+/// A smooth random wobble around the middle of the segment's values.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Wiggle {
+    #[serde(rename = "type")]
+    pub kind: WiggleTag,
+    /// Wiggles per second, above 0 and at most 60.
+    pub freq: f64,
+    /// Picks the random shape; the same seed always wiggles the same way.
+    pub seed: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -607,11 +774,77 @@ pub struct Stagger {
     pub animate: Vec<Anim>,
 }
 
+/// A font name declared in `assets.fonts`, or a list of names: the font followed by
+/// its fallbacks in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FontSpec {
+    One(String),
+    List(Vec<String>),
+}
+
+/// The size of a span: pixels, or a multiple of the node's size written `"<k>x"`
+/// (for example `"1.5x"`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SpanSize {
+    Px(f64),
+    Scale(String),
+}
+
+/// A piece of text with its own style. Unset fields inherit from the node.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Span {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<FontSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<SpanSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<bool>,
+    /// A rectangle behind the span's glyphs on each line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<Color>,
+    /// Pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<f64>,
+    /// Whether the font's standard and contextual ligatures may form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ligatures: Option<bool>,
+}
+
+/// Case mapping applied to the text before layout (locale-independent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextTransform {
+    None,
+    Uppercase,
+    Lowercase,
+    /// Uppercases the first character of the text and every character after whitespace.
+    Capitalize,
+}
+
+/// Paragraph direction of bidirectional text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextDirection {
+    /// From the first strong character; left-to-right when there is none.
+    Auto,
+    Ltr,
+    Rtl,
+}
+
 /// Text styling shared by `text` and `captions`. Flattened into both.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TextProps {
-    /// Name of a font declared in `assets.fonts`.
-    pub font: String,
+    /// Name of a font declared in `assets.fonts`, or a list of names: the font and
+    /// its fallbacks (then `fallback` may not be given).
+    pub font: FontSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Vec<String>>,
     pub size: f64,
@@ -628,6 +861,9 @@ pub struct TextProps {
     /// Pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub letter_spacing: Option<f64>,
+    /// Whether the font's standard and contextual ligatures may form. Default true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ligatures: Option<bool>,
     /// Default `word`.
     #[serde(rename = "break", default, skip_serializing_if = "Option::is_none")]
     pub break_: Option<BreakMode>,
@@ -642,6 +878,21 @@ pub struct TextProps {
     pub shadow: Option<Shadow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
+    /// Default `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    /// Default `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<bool>,
+    /// A rectangle behind the glyphs of each line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<Color>,
+    /// Default `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_transform: Option<TextTransform>,
+    /// Default `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<TextDirection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -649,7 +900,11 @@ pub struct TextProps {
 pub struct TextNode {
     #[serde(flatten)]
     pub common: Common,
-    pub text: String,
+    /// Exactly one of `text` and `spans` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spans: Option<Vec<Span>>,
     #[serde(flatten)]
     pub props: TextProps,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -793,6 +1048,46 @@ pub struct GroupNode {
     #[serde(flatten)]
     pub common: Common,
     pub children: Vec<Node>,
+}
+
+/// Draws its children `count` times, each copy moved by `offset` from the
+/// one before and started `delay` seconds later.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatNode {
+    #[serde(flatten)]
+    pub common: Common,
+    /// Number of copies, 1..=1000.
+    pub count: u32,
+    /// The step from one copy to the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<RepeatOffset>,
+    /// Seconds each copy starts after the one before; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay: Option<f64>,
+    pub children: Vec<Node>,
+}
+
+/// The step between consecutive copies of a repeat, applied about the
+/// repeat's transform origin.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatOffset {
+    /// Pixels; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    /// Pixels; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    /// Degrees; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<f64>,
+    /// Default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    /// Multiplies the opacity once per copy; 0..=1, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

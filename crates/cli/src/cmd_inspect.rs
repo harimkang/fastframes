@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fastframes_doc::{Fps, SFill, SKind, SNode, Scene};
+use fastframes_doc::{Easing, Fps, SAnim, SFill, SKind, SNode, Scene};
 use fastframes_render::{frame_time, kind_name, NodeBox};
 use serde_json::{json, Value};
 
@@ -22,6 +22,9 @@ pub fn run(args: &InspectArgs) -> Result<Outcome, Failure> {
         let renderer = load::prepare(&loaded)?;
         let scene = renderer.scene();
         let (mut value, mut human) = describe(scene);
+        if renderer.uses_color_glyphs() {
+            add_feature(&mut value, &mut human, "color_glyphs");
+        }
         let frame = frame_at(&renderer, args.at.unwrap_or(0.0))?;
         check_frame(&renderer, frame)?;
         let at = round3(frame_time(scene.canvas.fps, frame).seconds());
@@ -48,7 +51,22 @@ pub fn run(args: &InspectArgs) -> Result<Outcome, Failure> {
         );
         (value, human)
     } else {
-        describe(&load::structure(&loaded)?)
+        let scene = load::structure(&loaded)?;
+        let (mut value, mut human) = describe(&scene);
+        // Color glyphs show only once text is laid out; when the fonts cannot
+        // be read or the text cannot be laid out, the feature is left out.
+        let has_text = value["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|v| v == "text" || v == "captions"));
+        if has_text {
+            let laid = load::make_renderer(scene, &loaded.loader)
+                .ok()
+                .and_then(|(r, _)| r);
+            if laid.is_some_and(|r| r.uses_color_glyphs()) {
+                add_feature(&mut value, &mut human, "color_glyphs");
+            }
+        }
+        (value, human)
     };
     value
         .as_object_mut()
@@ -57,6 +75,24 @@ pub fn run(args: &InspectArgs) -> Result<Outcome, Failure> {
     human.truncate(human.trim_end().len());
     human.push('\n');
     Ok(Outcome::ok(value, human))
+}
+
+/// Adds `name` to the sorted feature list of `value` and the human summary.
+fn add_feature(value: &mut Value, human: &mut String, name: &str) {
+    let Some(list) = value["features"].as_array_mut() else {
+        return;
+    };
+    list.push(json!(name));
+    list.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    list.dedup();
+    let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+    let line = format!("features: {}\n", names.join(", "));
+    if let Some(start) = human.find("features: ") {
+        let end = human[start..]
+            .find('\n')
+            .map_or(human.len(), |e| start + e + 1);
+        human.replace_range(start..end, &line);
+    }
 }
 
 fn fps_json(fps: Fps) -> Value {
@@ -198,23 +234,76 @@ impl Walk {
         if !n.common.anims.is_empty() {
             self.features.insert("animation");
         }
+        self.anim_features(&n.common.anims);
+        if let SKind::Text(t) = &n.kind {
+            if let Some(st) = &t.stagger {
+                self.anim_features(&st.anims);
+            }
+        }
         if n.transition.is_some() {
             self.features.insert("transition");
         }
         if n.common.clip.is_some() {
             self.features.insert("clip");
         }
+        if !n.common.effects.is_empty() {
+            self.features.insert("effects");
+        }
+        if n.common.blend != fastframes_doc::Blend::Normal {
+            self.features.insert("blend");
+        }
+        if n.common.backdrop.is_some() {
+            self.features.insert("backdrop");
+        }
+        if n.common.motion.is_some() {
+            self.features.insert("motion");
+        }
         match &n.kind {
             SKind::Rect {
                 fill,
                 shadow,
-                stroke: _,
+                stroke,
                 radius: _,
-            } => self.paint(fill.as_ref(), shadow.is_some()),
-            SKind::Ellipse { fill, shadow, .. } | SKind::Path { fill, shadow, .. } => {
-                self.paint(fill.as_ref(), shadow.is_some())
+            }
+            | SKind::Ellipse {
+                fill,
+                shadow,
+                stroke,
+            }
+            | SKind::Path {
+                fill,
+                shadow,
+                stroke,
+                ..
+            } => {
+                self.paint(fill.as_ref(), shadow.is_some());
+                if let Some(st) = stroke {
+                    if !st.dash.is_empty() {
+                        self.features.insert("stroke_dash");
+                    }
+                    let trim_anim = n.common.anims.iter().any(|a| {
+                        matches!(
+                            a.prop,
+                            fastframes_doc::Prop::StrokeTrimStart
+                                | fastframes_doc::Prop::StrokeTrimEnd
+                                | fastframes_doc::Prop::StrokeTrimOffset
+                        )
+                    });
+                    if st.trim != [0.0, 1.0, 0.0] || trim_anim {
+                        self.features.insert("stroke_trim");
+                    }
+                }
             }
             SKind::Text(t) => {
+                if t.spans.len() > 1 {
+                    self.features.insert("spans");
+                }
+                if t.spans
+                    .iter()
+                    .any(|s| s.underline || s.strike || s.highlight.is_some())
+                {
+                    self.features.insert("text_decoration");
+                }
                 if t.stagger.is_some() {
                     self.features.insert("stagger");
                 }
@@ -223,11 +312,19 @@ impl Walk {
                 }
             }
             SKind::Captions(c) => {
+                if c.props.underline || c.props.strike || c.props.highlight.is_some() {
+                    self.features.insert("text_decoration");
+                }
                 if c.props.shadow.is_some() {
                     self.features.insert("shadow");
                 }
             }
-            SKind::Image { src, .. } => self.source(src, "image", &n.id),
+            SKind::Image { src, .. } => {
+                if fastframes_render::is_svg_src(src) {
+                    self.features.insert("svg");
+                }
+                self.source(src, "image", &n.id)
+            }
             SKind::Video(v) => self.source(&v.src, "video", &n.id),
             SKind::Audio(a) => self.source(&a.src, "audio", &n.id),
             SKind::Group {
@@ -241,7 +338,34 @@ impl Walk {
                     self.node(child, track, Some(&n.id), depth + 1);
                 }
             }
+            SKind::Repeat(r) => {
+                for child in &r.children {
+                    self.node(child, track, Some(&n.id), depth + 1);
+                }
+            }
             SKind::External { .. } => {}
+        }
+        if let Some(mask) = &n.common.mask {
+            self.features.insert("mask");
+            for m in &mask.nodes {
+                self.node(m, track, Some(&n.id), depth + 1);
+            }
+        }
+    }
+
+    /// `anim_repeat` and `wiggle` for animations that repeat or wiggle.
+    fn anim_features(&mut self, anims: &[SAnim]) {
+        for a in anims {
+            if a.repeat.is_some() {
+                self.features.insert("anim_repeat");
+            }
+            if a.keys
+                .iter()
+                .skip(1)
+                .any(|k| matches!(k.ease, Easing::Wiggle { .. }))
+            {
+                self.features.insert("wiggle");
+            }
         }
     }
 

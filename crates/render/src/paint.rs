@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use fastframes_doc::{Rgba, SFill, SKind, SNode, SShadow, SStroke, Ticks};
+use fastframes_doc::{Blend, Rgba, SFill, SKind, SNode, SRepeat, SShadow, SStroke, Ticks};
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Path, Pixmap, PixmapPaint, Point,
     RadialGradient, Shader, SpreadMode, Stroke, Transform,
@@ -12,10 +12,14 @@ use tiny_skia::{
 use crate::assets::Assets;
 use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
+use crate::effects::{draw_backdrop, effects_spread, MAX_EFFECT_SPREAD};
 use crate::eval::{node_state, NodeState};
+use crate::layer::draw_layered;
 use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
 use crate::media_draw::{draw_media, video_request};
 use crate::raster::{clip_path, ellipse_path, rect_path, svg_path};
+use crate::repeat::{copy_time, copy_transform};
+use crate::stroke::styled_stroke;
 use crate::text_draw::{text_state, TextFrame};
 use crate::text_prep::TextEngine;
 use crate::RenderError;
@@ -163,6 +167,9 @@ pub(crate) struct Shape {
     pub path: Path,
     pub fill: Option<SFill>,
     pub stroke: Option<SStroke>,
+    /// What the stroke draws along, after trim and dash, with its style;
+    /// `None` when the stroke draws nothing.
+    stroke_path: Option<(Path, Stroke)>,
     pub shadow: Option<SShadow>,
     pub w: f32,
     pub h: f32,
@@ -170,16 +177,34 @@ pub(crate) struct Shape {
 
 impl Shape {
     fn of(node: &SNode, s: &NodeState) -> Option<Shape> {
-        let (path, stroke) = match &node.kind {
-            SKind::Rect { stroke, .. } => (rect_path(0.0, 0.0, s.w, s.h, s.radius), stroke),
-            SKind::Ellipse { stroke, .. } => (ellipse_path(0.0, 0.0, s.w, s.h), stroke),
-            SKind::Path { d, stroke, .. } => (svg_path(d), stroke),
+        let path = match &node.kind {
+            SKind::Rect { .. } => rect_path(0.0, 0.0, s.w, s.h, s.radius),
+            SKind::Ellipse { .. } => ellipse_path(0.0, 0.0, s.w, s.h),
+            SKind::Path { d, .. } => svg_path(d),
             _ => return None,
-        };
+        }?;
+        let stroke = s
+            .stroke
+            .clone()
+            .filter(|st| st.width > 0.0 && st.color[3] > 0);
+        let stroke_path = stroke.as_ref().and_then(|st| {
+            // A `path` node's outline never changes: measure it once.
+            let cache = match &node.kind {
+                SKind::Path { d, .. } => Some((&st.measured, d.as_str())),
+                _ => None,
+            };
+            match styled_stroke(&path, st, cache) {
+                (Some(p), style) => Some((p, style)),
+                (None, _) => None,
+            }
+        });
+        // A stroke trimmed or dashed away draws nothing.
+        let stroke = stroke.filter(|_| stroke_path.is_some());
         Some(Shape {
-            path: path?,
+            path,
             fill: s.fill.clone(),
-            stroke: stroke.filter(|st| st.width > 0.0 && st.color[3] > 0),
+            stroke,
+            stroke_path,
             shadow: s.shadow.filter(|sh| sh.color[3] > 0),
             w: s.w,
             h: s.h,
@@ -195,7 +220,7 @@ impl Shape {
     /// The outline bounds in box space, grown to cover a mitered stroke.
     fn local_bounds(&self) -> [f32; 4] {
         let b = self.path.bounds();
-        let e = self.stroke.map_or(0.0, |st| st.width * 2.0);
+        let e = self.stroke.as_ref().map_or(0.0, |st| st.width * 2.0);
         [b.left() - e, b.top() - e, b.right() + e, b.bottom() + e]
     }
 
@@ -228,17 +253,13 @@ impl Shape {
                 pixmap.fill_path(&self.path, &paint, FillRule::Winding, ts, mask);
             }
         }
-        if let Some(st) = &self.stroke {
+        if let (Some(st), Some((path, stroke))) = (&self.stroke, &self.stroke_path) {
             let mut paint = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
             paint.set_color(color(st.color, opacity));
-            let stroke = Stroke {
-                width: st.width,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&self.path, &paint, &stroke, ts, mask);
+            pixmap.stroke_path(path, &paint, stroke, ts, mask);
         }
     }
 
@@ -330,13 +351,16 @@ pub(crate) struct Painter<'a> {
     pub assets: &'a dyn Assets,
     pub text: &'a TextEngine,
     pub cache: &'a RefCell<FrameCache>,
+    /// The whole canvas. Effect layers never reach further past it than
+    /// [`MAX_EFFECT_SPREAD`], however deeply they nest.
+    pub canvas: IRect,
 }
 
 /// A node evaluated and placed, ready to draw.
-struct Placed<'n> {
-    node: &'n SNode,
-    s: NodeState,
-    m: Transform,
+pub(crate) struct Placed<'n> {
+    pub node: &'n SNode,
+    pub s: NodeState,
+    pub m: Transform,
     clip: Option<Path>,
     shape: Option<Shape>,
     text: Option<TextFrame>,
@@ -407,12 +431,31 @@ impl Painter<'_> {
                 }
                 acc?
             }
+            SKind::Repeat(r) => {
+                let mut acc: Option<[f32; 4]> = None;
+                for copy in self.copies(p, r) {
+                    for child in &r.children {
+                        if let Some(cp) = copy.painter.place(child, &copy.m, [p.s.w, p.s.h]) {
+                            if let Some(cb) = copy.painter.bounds(&cp) {
+                                acc = Some(acc.map_or(cb, |a| union(a, cb)));
+                            }
+                        }
+                    }
+                }
+                acc?
+            }
             _ => match (&p.shape, &p.text) {
                 (Some(shape), _) => shape.bounds(&p.m),
                 (None, Some(text)) => text.bounds(&p.m)?,
                 // Images and video: their box.
                 (None, None) => grow(rect_bounds(&p.m, 0.0, 0.0, p.s.w, p.s.h), 1.0),
             },
+        };
+        // Effects reach past what the node draws; its clip still cuts them.
+        let b = if p.s.effects.is_empty() {
+            b
+        } else {
+            grow(b, effects_spread(&p.s.effects, &p.m))
         };
         Some(match &p.clip {
             Some(c) => intersect(b, path_bounds(c, &p.m)),
@@ -431,14 +474,34 @@ impl Painter<'_> {
         rect: &IRect,
     ) -> Option<Plan<'n>> {
         let p = self.place(node, parent, psize)?;
-        let area = self
-            .bounds(&p)
-            .and_then(IRect::round_out)
-            .and_then(|b| b.intersect(rect))?;
-        let is_group = matches!(p.node.kind, SKind::Group { .. });
+        let bounds = self.bounds(&p).and_then(IRect::round_out)?;
+        let area = bounds.intersect(rect)?;
+        let is_group = matches!(p.node.kind, SKind::Group { .. } | SKind::Repeat(_));
         let ops = p.shape.as_ref().map_or(1, Shape::draw_ops);
-        let layered = p.s.opacity < 1.0 && (is_group || ops > 1);
-        Some(Plan { p, area, layered })
+        let effects = !p.s.effects.is_empty();
+        let layered = (p.s.opacity < 1.0 && (is_group || ops > 1))
+            || effects
+            || p.node.common.blend != Blend::Normal
+            || p.node.common.mask.is_some();
+        // A layer with effects also holds what lies within their reach
+        // outside `rect`, so a blur near an edge sees past it. Every layer
+        // stays within the canvas grown by MAX_EFFECT_SPREAD (not the
+        // parent's grown layer), so nesting does not grow layers.
+        let layer = if effects {
+            let reach = rect.grow(effects_spread(&p.s.effects, &p.m));
+            bounds
+                .intersect(&reach)
+                .and_then(|r| r.intersect(&self.canvas.grow(MAX_EFFECT_SPREAD)))
+                .unwrap_or(area)
+        } else {
+            area
+        };
+        Some(Plan {
+            p,
+            area,
+            layer,
+            layered,
+        })
     }
 
     /// Draws `node` (and its children) into `target`; `rect` is the part of
@@ -451,11 +514,17 @@ impl Painter<'_> {
         rect: &IRect,
         target: &mut Target,
     ) -> Result<(), RenderError> {
-        let Some(Plan { p, area, layered }) = self.plan(node, parent, psize, rect) else {
+        let Some(Plan {
+            p,
+            area,
+            layer,
+            layered,
+        }) = self.plan(node, parent, psize, rect)
+        else {
             return Ok(());
         };
         // The clip in effect for this node: the target's, narrowed by its own.
-        let mask = match &p.clip {
+        let mut mask = match &p.clip {
             Some(c) => {
                 let ts = target.local(p.m);
                 let mut mask = match &target.mask {
@@ -473,29 +542,23 @@ impl Painter<'_> {
             }
             None => None,
         };
+        // The backdrop goes into the target first, under the node.
+        if let (Some(b), Some(shape)) = (&p.s.backdrop, &p.shape) {
+            if mask.is_some() {
+                let saved = std::mem::replace(&mut target.mask, mask.take());
+                draw_backdrop(target, &shape.path, p.m, b, p.s.opacity, &self.canvas);
+                mask = std::mem::replace(&mut target.mask, saved);
+            } else {
+                draw_backdrop(target, &shape.path, p.m, b, p.s.opacity, &self.canvas);
+            }
+        }
         if layered {
-            let Some(mut layer) = Target::new(area) else {
-                return Err(RenderError::Canvas {
-                    width: area.w as u32,
-                    height: area.h as u32,
-                });
-            };
-            self.draw_content(&p, &area, &mut layer, 1.0)?;
-            let paint = PixmapPaint {
-                opacity: p.s.opacity,
-                ..PixmapPaint::default()
-            };
-            let mask = mask.as_ref().or(target.mask.as_ref());
-            let (dx, dy) = (layer.x - target.x, layer.y - target.y);
-            target.pixmap.draw_pixmap(
-                dx,
-                dy,
-                layer.pixmap.as_ref(),
-                &paint,
-                Transform::identity(),
-                mask,
-            );
-            Ok(())
+            // The layer is drawn on its own; the target's clip is only
+            // needed for the final composite.
+            let parent = target.mask.take();
+            let r = draw_layered(self, &p, &layer, mask.as_ref().or(parent.as_ref()), target);
+            target.mask = parent;
+            r
         } else if mask.is_some() {
             let saved = std::mem::replace(&mut target.mask, mask);
             let r = self.draw_content(&p, &area, target, p.s.opacity);
@@ -509,7 +572,7 @@ impl Painter<'_> {
     /// Draws the node's own content with `opacity` (1 for groups, which only
     /// get here with full opacity or inside a layer). Children are culled
     /// against `area`, the part of the node that can show.
-    fn draw_content(
+    pub(crate) fn draw_content(
         &self,
         p: &Placed<'_>,
         area: &IRect,
@@ -520,6 +583,11 @@ impl Painter<'_> {
             SKind::Group { children, .. } => {
                 for child in children {
                     self.draw(child, &p.m, [p.s.w, p.s.h], area, target)?;
+                }
+            }
+            SKind::Repeat(r) => {
+                for copy in self.copies(p, r) {
+                    copy.draw(&r.children, [p.s.w, p.s.h], area, target)?;
                 }
             }
             SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. } => {
@@ -533,7 +601,16 @@ impl Painter<'_> {
                 }
             }
             SKind::Image { .. } | SKind::Video(_) => {
-                draw_media(p.node, &p.s, self.t, p.m, opacity, target, self.assets)?;
+                draw_media(
+                    p.node,
+                    &p.s,
+                    self.t,
+                    p.m,
+                    opacity,
+                    target,
+                    self.assets,
+                    self.cache,
+                )?;
             }
             SKind::Audio(_) | SKind::External { .. } => {}
         }
@@ -551,18 +628,121 @@ impl Painter<'_> {
         rect: &IRect,
         out: &mut Vec<(String, Ticks)>,
     ) {
-        let Some(Plan { p, area, .. }) = self.plan(node, parent, psize, rect) else {
+        let Some(Plan {
+            p,
+            area,
+            layer,
+            layered,
+        }) = self.plan(node, parent, psize, rect)
+        else {
             return;
         };
+        // Children are culled as `draw` culls them: against the layer when
+        // there is one.
+        let area = if layered { layer } else { area };
         match &p.node.kind {
             SKind::Group { children, .. } => {
                 for child in children {
                     self.needs(child, &p.m, [p.s.w, p.s.h], &area, out);
                 }
             }
+            SKind::Repeat(r) => {
+                for copy in self.copies(&p, r) {
+                    for child in &r.children {
+                        copy.painter
+                            .needs(child, &copy.m, [p.s.w, p.s.h], &area, out);
+                    }
+                }
+            }
             SKind::Video(_) => out.extend(video_request(p.node, self.t)),
             _ => {}
         }
+        // Mask nodes are drawn over the layer, as `draw_layered` does.
+        if let Some(mask) = &p.node.common.mask {
+            for node in &mask.nodes {
+                self.needs(node, &p.m, [p.s.w, p.s.h], &layer, out);
+            }
+        }
+    }
+}
+
+impl<'a> Painter<'a> {
+    /// The same painter at another scene time.
+    fn at(&self, t: Ticks) -> Painter<'a> {
+        Painter {
+            t,
+            assets: self.assets,
+            text: self.text,
+            cache: self.cache,
+            canvas: self.canvas,
+        }
+    }
+
+    /// The copies of repeat `p` that can show: those with some opacity and a
+    /// finite transform, in paint order.
+    fn copies(&self, p: &Placed<'_>, r: &SRepeat) -> Vec<RepeatCopy<'a>> {
+        let origin = [p.s.origin[0] * p.s.w, p.s.origin[1] * p.s.h];
+        (0..r.count)
+            .filter_map(|i| {
+                let (ct, opacity) = copy_transform(r, p.s.offset, origin, i);
+                let m = p.m.pre_concat(ct);
+                (opacity > 0.0 && is_finite(&m)).then(|| RepeatCopy {
+                    painter: self.at(copy_time(self.t, r.delay, i)),
+                    m,
+                    opacity,
+                })
+            })
+            .collect()
+    }
+}
+
+/// One copy of a repeat's children: its own clock, transform and opacity.
+struct RepeatCopy<'a> {
+    painter: Painter<'a>,
+    m: Transform,
+    opacity: f32,
+}
+
+impl RepeatCopy<'_> {
+    /// Draws the children of the copy. A translucent copy is drawn through
+    /// a layer of its own, so overlapping children do not show through each
+    /// other.
+    fn draw(
+        &self,
+        children: &[SNode],
+        size: [f32; 2],
+        area: &IRect,
+        target: &mut Target,
+    ) -> Result<(), RenderError> {
+        if self.opacity >= 1.0 {
+            for child in children {
+                self.painter.draw(child, &self.m, size, area, target)?;
+            }
+            return Ok(());
+        }
+        let Some(mut layer) = Target::new(*area) else {
+            return Err(RenderError::Canvas {
+                width: area.w as u32,
+                height: area.h as u32,
+            });
+        };
+        for child in children {
+            self.painter.draw(child, &self.m, size, area, &mut layer)?;
+        }
+        let paint = PixmapPaint {
+            opacity: self.opacity,
+            quality: tiny_skia::FilterQuality::Nearest,
+            ..PixmapPaint::default()
+        };
+        target.pixmap.draw_pixmap(
+            layer.x - target.x,
+            layer.y - target.y,
+            layer.pixmap.as_ref(),
+            &paint,
+            Transform::identity(),
+            target.mask.as_ref(),
+        );
+        Ok(())
     }
 }
 
@@ -571,6 +751,9 @@ impl Painter<'_> {
 struct Plan<'n> {
     p: Placed<'n>,
     area: IRect,
+    /// Where an offscreen layer goes: `area`, or more when effects need to
+    /// see past `rect`.
+    layer: IRect,
     layered: bool,
 }
 
@@ -592,7 +775,19 @@ pub(crate) fn find_external(nodes: &[SNode], t: Ticks) -> Option<RenderError> {
                     return Some(e);
                 }
             }
+            SKind::Repeat(r) => {
+                for i in 0..r.count {
+                    if let Some(e) = find_external(&r.children, copy_time(t, r.delay, i)) {
+                        return Some(e);
+                    }
+                }
+            }
             _ => {}
+        }
+        if let Some(m) = &node.common.mask {
+            if let Some(e) = find_external(&m.nodes, t) {
+                return Some(e);
+            }
         }
     }
     None

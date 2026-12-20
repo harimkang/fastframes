@@ -5,14 +5,18 @@
 //! into groups, defaults are filled in, and animations are lowered to keyframe
 //! lists. Nothing in a [`Scene`] needs the original document.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
 
 use crate::model::{
-    Align, BackgroundMode, BreakMode, Direction, Fit, InputDecl, Overflow, Prop, StaggerUnit,
-    TransitionKind, VAlign,
+    Align, BackgroundMode, Blend, BreakMode, Direction, Fit, InputDecl, MaskKind, Overflow, Prop,
+    StaggerUnit, StrokeCap, StrokeJoin, TextDirection, TextTransform, TransitionKind, VAlign,
 };
+use crate::prop::EffectField;
 use crate::time::{Fps, Ticks};
 
 /// Non-premultiplied RGBA.
@@ -74,6 +78,159 @@ pub struct SCommon {
     pub clip: Option<SClip>,
     /// In document order; see [`SAnim`].
     pub anims: Vec<SAnim>,
+    /// Applied in order; empty when the node has none.
+    pub effects: Vec<SEffect>,
+    pub blend: Blend,
+    /// Only on shapes.
+    pub backdrop: Option<SBackdrop>,
+    pub mask: Option<SMask>,
+    pub motion: Option<SMotion>,
+}
+
+/// A resolved mask. The nodes are drawn in the masked node's box space and
+/// carry absolute times like any other node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SMask {
+    pub kind: MaskKind,
+    pub invert: bool,
+    pub nodes: Vec<SNode>,
+}
+
+/// Motion along a path in parent space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SMotion {
+    /// SVG path data, syntax-checked.
+    pub path: String,
+    pub rotate: bool,
+    /// Fraction of the path length, `0..=1`.
+    pub progress: f32,
+    /// Where the renderer keeps the measured path.
+    pub measured: Derived,
+}
+
+impl SNode {
+    /// The nodes this node holds: a group's children, then its mask's nodes.
+    pub fn sub_nodes(&self) -> impl Iterator<Item = &SNode> {
+        let children: &[SNode] = match &self.kind {
+            SKind::Group { children, .. } => children,
+            SKind::Repeat(r) => &r.children,
+            _ => &[],
+        };
+        let mask: &[SNode] = self.common.mask.as_ref().map_or(&[], |m| &m.nodes);
+        children.iter().chain(mask)
+    }
+}
+
+/// The largest size of an effect offset (`dx`, `dy`) or angle (`deg`).
+pub const EFFECT_LIMIT: f32 = 1.0e6;
+
+/// A filter effect with its static values. Lengths are node-local pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SEffect {
+    /// Standard deviation in node-local pixels.
+    Blur(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Saturate(f32),
+    Grayscale(f32),
+    Invert(f32),
+    Sepia(f32),
+    /// Degrees.
+    HueRotate(f32),
+    /// `blur` follows the `shadow` rule: the standard deviation is half of it.
+    DropShadow(SShadow),
+}
+
+impl SEffect {
+    /// The document name of the effect's `type`.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            SEffect::Blur(_) => "blur",
+            SEffect::Brightness(_) => "brightness",
+            SEffect::Contrast(_) => "contrast",
+            SEffect::Saturate(_) => "saturate",
+            SEffect::Grayscale(_) => "grayscale",
+            SEffect::Invert(_) => "invert",
+            SEffect::Sepia(_) => "sepia",
+            SEffect::HueRotate(_) => "hue_rotate",
+            SEffect::DropShadow(_) => "drop_shadow",
+        }
+    }
+
+    /// The fields this effect has, in document order.
+    pub fn fields(&self) -> &'static [EffectField] {
+        match self {
+            SEffect::Blur(_) => &[EffectField::Radius],
+            SEffect::Brightness(_)
+            | SEffect::Contrast(_)
+            | SEffect::Saturate(_)
+            | SEffect::Grayscale(_)
+            | SEffect::Invert(_)
+            | SEffect::Sepia(_) => &[EffectField::Amount],
+            SEffect::HueRotate(_) => &[EffectField::Deg],
+            SEffect::DropShadow(_) => &[
+                EffectField::Dx,
+                EffectField::Dy,
+                EffectField::Blur,
+                EffectField::Color,
+            ],
+        }
+    }
+
+    /// The allowed range of a numeric field; `None` when the effect has no
+    /// such numeric field. Offsets and angles may be any number up to
+    /// [`EFFECT_LIMIT`] in size.
+    pub fn range(&self, field: EffectField) -> Option<(f32, f32)> {
+        match (self, field) {
+            (SEffect::HueRotate(_), EffectField::Deg)
+            | (SEffect::DropShadow(_), EffectField::Dx | EffectField::Dy) => {
+                Some((-EFFECT_LIMIT, EFFECT_LIMIT))
+            }
+            (SEffect::Blur(_), EffectField::Radius) => Some((0.0, 250.0)),
+            (SEffect::DropShadow(_), EffectField::Blur) => Some((0.0, 250.0)),
+            (
+                SEffect::Brightness(_) | SEffect::Contrast(_) | SEffect::Saturate(_),
+                EffectField::Amount,
+            ) => Some((0.0, 10.0)),
+            (
+                SEffect::Grayscale(_) | SEffect::Invert(_) | SEffect::Sepia(_),
+                EffectField::Amount,
+            ) => Some((0.0, 1.0)),
+            _ => None,
+        }
+    }
+
+    /// The static value of a field the effect has.
+    pub fn value(&self, field: EffectField) -> Option<AnimValue> {
+        let n = |v: f32| Some(AnimValue::Number(v));
+        match (self, field) {
+            (SEffect::Blur(r), EffectField::Radius) => n(*r),
+            (
+                SEffect::Brightness(a)
+                | SEffect::Contrast(a)
+                | SEffect::Saturate(a)
+                | SEffect::Grayscale(a)
+                | SEffect::Invert(a)
+                | SEffect::Sepia(a),
+                EffectField::Amount,
+            ) => n(*a),
+            (SEffect::HueRotate(d), EffectField::Deg) => n(*d),
+            (SEffect::DropShadow(s), EffectField::Dx) => n(s.dx),
+            (SEffect::DropShadow(s), EffectField::Dy) => n(s.dy),
+            (SEffect::DropShadow(s), EffectField::Blur) => n(s.blur),
+            (SEffect::DropShadow(s), EffectField::Color) => Some(AnimValue::Color(s.color)),
+            _ => None,
+        }
+    }
+}
+
+/// A backdrop blur with defaults filled in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SBackdrop {
+    /// Standard deviation in node-local pixels.
+    pub blur: f32,
+    pub brightness: f32,
+    pub saturate: f32,
 }
 
 /// `w` and `h` are `None` when the node takes the parent's size (or, for
@@ -150,10 +307,67 @@ pub struct SStop {
     pub color: Rgba,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A stroke with defaults filled in. `dash` is empty for a solid stroke;
+/// `trim` is `[start, end, offset]`, `[0, 1, 0]` when the stroke is whole.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SStroke {
     pub color: Rgba,
     pub width: f32,
+    pub cap: StrokeCap,
+    pub join: StrokeJoin,
+    pub dash: Vec<f32>,
+    pub dash_offset: f32,
+    pub trim: [f32; 3],
+    /// Where the renderer keeps the measured outline of a `path` node.
+    pub measured: Derived,
+}
+
+/// A slot for something a renderer derives from a scene value, such as a
+/// measured path: computed on first use and shared by every clone, so all
+/// frames and workers reuse it. The slot remembers the source it was derived
+/// from and derives again when asked with another one, so a clone whose
+/// source was changed never reads a stale value. It is not part of the
+/// value: it compares equal to every other slot and prints the same.
+#[derive(Clone, Default)]
+pub struct Derived(Arc<RwLock<Option<Entry>>>);
+
+type Entry = (String, Arc<dyn Any + Send + Sync>);
+
+impl Derived {
+    /// The value derived from `source`, computing it with `init` unless the
+    /// slot already holds a value of type `T` derived from the same source.
+    pub fn get_or_init<T: Any + Send + Sync>(
+        &self,
+        source: &str,
+        init: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        {
+            let held = self.0.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some((key, value)) = held.as_ref() {
+                if key == source {
+                    if let Ok(v) = Arc::clone(value).downcast::<T>() {
+                        return v;
+                    }
+                }
+            }
+        }
+        let value = Arc::new(init());
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) =
+            Some((source.to_string(), value.clone()));
+        value
+    }
+}
+
+impl fmt::Debug for Derived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Derived")
+    }
+}
+
+impl PartialEq for Derived {
+    fn eq(&self, _: &Derived) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -211,6 +425,12 @@ pub enum Easing {
         damping: f32,
         mass: f32,
     },
+    /// Gradient noise around 0.5: `cycles` is the wiggle frequency times
+    /// the segment's length in seconds.
+    Wiggle {
+        cycles: f32,
+        seed: u32,
+    },
 }
 
 /// One key of an animation.
@@ -234,7 +454,15 @@ pub struct SKey {
 pub struct SAnim {
     pub prop: Prop,
     pub keys: Vec<SKey>,
+    /// Extra plays after the first; [`REPEAT_FOREVER`] for `"forever"`,
+    /// `None` without `repeat`. Each play spans the first to the last key.
+    pub repeat: Option<u32>,
+    /// Odd-numbered plays run backwards.
+    pub yoyo: bool,
 }
+
+/// [`SAnim::repeat`] of an animation that repeats until its node ends.
+pub const REPEAT_FOREVER: u32 = u32::MAX;
 
 // --- Node kinds --------------------------------------------------------------
 
@@ -272,6 +500,7 @@ pub enum SKind {
         /// `<name>@<revision>` when the group is an expanded component instance.
         component: Option<String>,
     },
+    Repeat(SRepeat),
     External {
         provider: String,
         /// `null` when the document gives none.
@@ -279,10 +508,24 @@ pub enum SKind {
     },
 }
 
+/// A repeater: its children drawn `count` times.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SRepeat {
+    /// `1..=1000`.
+    pub count: u32,
+    /// The static step between copies: `[x, y, rotate, scale, opacity]`.
+    pub offset: [f32; 5],
+    /// How much later each copy's children run than the copy before.
+    pub delay: Ticks,
+    pub children: Vec<SNode>,
+}
+
 /// Text styling shared by `text` and `captions`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct STextProps {
+    /// The primary font; with an array `font`, its first entry.
     pub font: String,
+    /// `fallback`, or the rest of an array `font`.
     pub fallback: Vec<String>,
     pub size: f32,
     pub fill: Rgba,
@@ -292,12 +535,38 @@ pub struct STextProps {
     pub line_height: f32,
     /// Pixels.
     pub letter_spacing: f32,
+    pub ligatures: bool,
     pub break_mode: BreakMode,
     pub overflow: Overflow,
     pub min_size: Option<f32>,
     pub stroke: Option<SStroke>,
     pub shadow: Option<SShadow>,
     pub background: Option<SBackground>,
+    pub underline: bool,
+    pub strike: bool,
+    pub highlight: Option<Rgba>,
+    /// Already applied to the text of the scene.
+    pub text_transform: TextTransform,
+    pub direction: TextDirection,
+}
+
+/// A styled piece of a text node, every field resolved against the node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SSpan {
+    /// After `text_transform`.
+    pub text: String,
+    pub fill: Rgba,
+    /// The span gives no `fill` of its own, so it follows the node's (animated) fill.
+    pub inherits_fill: bool,
+    /// Primary font first, then fallbacks.
+    pub fonts: Vec<String>,
+    /// Pixels, before any shrinking.
+    pub size: f32,
+    pub underline: bool,
+    pub strike: bool,
+    pub highlight: Option<Rgba>,
+    pub letter_spacing: f32,
+    pub ligatures: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -310,8 +579,11 @@ pub struct SBackground {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SText {
-    /// May be empty, which renders nothing.
+    /// The text of all spans, after `text_transform`. May be empty, which renders
+    /// nothing.
     pub text: String,
+    /// One span when the node gives `text`; their texts concatenate to `text`.
+    pub spans: Vec<SSpan>,
     pub props: STextProps,
     pub stagger: Option<SStagger>,
 }
@@ -379,4 +651,31 @@ pub struct SAudio {
     pub fade_in: Ticks,
     pub fade_out: Ticks,
     pub source_duration: Option<Ticks>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_values_follow_their_source() {
+        let slot = Derived::default();
+        let copy = slot.clone();
+        let mut calls = 0;
+        let mut get = |d: &Derived, source: &str| {
+            *d.get_or_init(source, || {
+                calls += 1;
+                source.len()
+            })
+        };
+        assert_eq!(get(&slot, "abc"), 3);
+        // Shared by clones, and kept for the same source.
+        assert_eq!(get(&copy, "abc"), 3);
+        // Another source derives again instead of reading the old value.
+        assert_eq!(get(&copy, "abcdef"), 6);
+        assert_eq!(get(&slot, "abcdef"), 6);
+        assert_eq!(calls, 2);
+        // A request for another type derives again too.
+        assert_eq!(*slot.get_or_init("abcdef", || "text"), "text");
+    }
 }

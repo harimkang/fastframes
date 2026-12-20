@@ -71,9 +71,35 @@ other node lies entirely outside the canvas.
   canvas on that axis. A fix is only offered when applying it makes the node
   fully inside on both axes; a node that is larger than the canvas gets none, and
   `next` says so. No fix is offered for nodes inside component instances
-  (ids containing `/`) or inside groups that move, scale or rotate their
-  children.
+  (ids containing `/`), inside repeats (one `box` places every copy), or
+  inside groups that move, scale or rotate their children.
+- Inside a repeat every copy is checked; the first copy that is outside is
+  reported, named with its copy suffix (`dot#3`) in the message.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
+
+### `effects_cut_off` (layout)
+
+A node's `effects` reach further than effect layers hold content past the
+canvas, and the node has content out there, so part of what its blur would
+carry onto the canvas is left out and the blur may end in a hard edge.
+
+- Threshold: the reach of the node's blurs and drop shadows (in canvas pixels,
+  after its transform) is more than 825 px (10% past the 750 px bound; a
+  shorter overshoot leaves out a tail too faint to show), and the node's bounds at the
+  settled frame extend more than 750 px past a canvas edge while still lying
+  within that reach of the canvas.
+- How to fix: reduce the blur or the node's scale, or keep what it draws
+  within 750 px of the canvas.
+
+### `dash_too_dense` (layout)
+
+A `rect`, `ellipse` or `path` has a stroke `dash` pattern so fine that it is
+drawn as a solid line.
+
+- Threshold: at the settled frame, the dashes and gaps would cut what the
+  trim leaves of the stroke into more than 100,000 pieces.
+- How to fix: lengthen the dashes and gaps in `stroke.dash`, or remove
+  `stroke.dash` for a solid stroke.
 
 ### `text_overlap` (layout)
 
@@ -87,6 +113,9 @@ Two text or captions nodes show text in the same place at the same time.
 - Frames inside a transition window are ignored for the clips on both sides
   of it, and for the text inside those clips when they are groups, so a
   crossfade between two titles or two scenes is not an overlap.
+- Copies of a repeat are placed on purpose, so two boxes from different
+  copies of the same repeat never count as an overlap; two text nodes inside
+  the same copy still do.
 - How to fix: move one of them, or end one before the other starts.
 
 ### `low_contrast` (legibility)
@@ -94,7 +123,10 @@ Two text or captions nodes show text in the same place at the same time.
 The text color is too close to what is behind it.
 
 - Threshold: WCAG 2.x contrast ratio below 3.0 at the settled frame. For
-  captions each cue is checked, including the active-word color.
+  captions each cue is checked, including the active-word color. For text with
+  `spans` every span color is checked and the worst ratio counts; a span with
+  an opaque `highlight` is checked against the highlight color (a translucent
+  highlight skips the check).
 - The backdrop is, in order: the text's own `background` plate if it is opaque;
   otherwise the topmost opaque solid-color `rect` that fully covers the text, or
   the canvas background if nothing is in the way. Animated fills are evaluated
@@ -107,7 +139,11 @@ The text color is too close to what is behind it.
     text`);
   - it is a solid shape that only partly covers the text, is clipped or rotated,
     or is translucent (opacity or color alpha below 0.95);
-  - the text itself is translucent (effective opacity below 0.95).
+  - the text itself is translucent (effective opacity below 0.95);
+  - the text, or a group it is in, has `effects` or a `blend` mode
+    (`text has effects`);
+  - something painted earlier under the text has `effects`, a `blend` mode or
+    a `backdrop` (`backdrop has effects`).
 - The plate of another text node counts as a backdrop only when it is opaque,
   solid, a `block` plate and covers the whole text; otherwise the check is
   skipped.
@@ -124,7 +160,8 @@ The text is drawn smaller than it can be read comfortably on a phone.
 - Threshold: rendered size below `32 * shorter side / 1080` px, where the
   shorter side is the smaller of the canvas width and height (32 px on 1080 x
   1920 and on 1920 x 1080, 16 px on 540 x 960). The size is the one used after any
-  `overflow: "shrink"` and after the node's and its groups' scale.
+  `overflow: "shrink"` and after the node's and its groups' scale; for text
+  with `spans` it is the smallest span.
 - How to fix: raise `size`, or shorten the text so that it fits at a larger
   size.
 
@@ -164,6 +201,20 @@ Only checked when a safe zone is selected.
   table lives in one place in the code (`safe_zone_margins`) so tools print the
   same numbers.
 - How to fix: move the text toward the center of the frame.
+
+### `span_splits_ligature` (layout)
+
+A ligature joins the last character of one span and the first character of the
+next, so the joined glyph is drawn in the style of the earlier span and the
+later span's fill, highlight or decorations do not show on it.
+
+- Reported once when the text is laid out (not per sampled frame), only when the
+  two spans look different (fill, highlight, underline or strikethrough). Fills
+  are compared as resolved colors: a span that inherits the node's fill and one
+  that sets the same color look alike, unless the node's fill is animated.
+- How to fix: set `ligatures: false` on the spans (or the node) so the
+  characters stay separate glyphs, or move the span boundary so the joined
+  characters are in one span.
 
 ## Transforms
 

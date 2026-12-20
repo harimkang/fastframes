@@ -1,6 +1,6 @@
 //! Contrast math and the search for the color behind a piece of text.
 
-use fastframes_doc::{BackgroundMode, Prop, SFill, SKind, STextProps};
+use fastframes_doc::{BackgroundMode, Blend, Prop, Rgba, SFill, SKind, SNode, STextProps};
 
 use super::{is_text, text_props, Cx, FrameView, Info, OPAQUE};
 
@@ -62,6 +62,17 @@ pub(super) fn axis_aligned(info: &Info) -> bool {
         })
 }
 
+/// Whether the node or an enclosing group changes its pixels after drawing
+/// (effects, blend) or draws a backdrop, so its color is not its fill.
+fn has_effects(info: &Info) -> bool {
+    let fx = |n: &SNode| {
+        !n.common.effects.is_empty()
+            || n.common.blend != Blend::Normal
+            || n.common.backdrop.is_some()
+    };
+    fx(info.node) || info.ancestors.iter().any(|n| fx(n))
+}
+
 impl Cx<'_> {
     /// The contrast of the text node at `view.boxes[idx]` against its
     /// backdrop, or why it cannot be judged.
@@ -77,30 +88,58 @@ impl Cx<'_> {
         let Some(tb) = &nb.text else {
             return Outcome::Skip("text is not shown".to_string());
         };
-        // Text colors: the fill at this frame and the active-word color.
+        if has_effects(&self.infos[i]) {
+            return Outcome::Skip("text has effects".to_string());
+        }
+        // Text colors (the fill at this frame, each span's own fill, the
+        // active-word color), each with the highlight behind it.
         let fill = match &nb.fill {
             Some(SFill::Solid(c)) => *c,
             _ => props.fill,
         };
-        let mut colors = vec![fill];
+        let mut colors: Vec<(Rgba, Option<Rgba>)> = match &node.kind {
+            SKind::Text(t) => t
+                .spans
+                .iter()
+                .filter(|s| !s.text.trim().is_empty())
+                .map(|s| (if s.inherits_fill { fill } else { s.fill }, s.highlight))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if colors.is_empty() {
+            colors.push((fill, props.highlight));
+        }
         if let SKind::Captions(c) = &node.kind {
             if let Some(a) = c.active.and_then(|a| a.fill) {
-                colors.push(a);
+                colors.push((a, props.highlight));
             }
         }
         if colors
             .iter()
-            .any(|c| nb.opacity * (c[3] as f32 / 255.0) < OPAQUE)
+            .any(|(c, _)| nb.opacity * (c[3] as f32 / 255.0) < OPAQUE)
         {
             return Outcome::Skip("text is translucent".to_string());
         }
-        let back = match self.backdrop(view, idx, props, tb.content) {
-            Ok(c) => c,
-            Err(reason) => return Outcome::Skip(reason),
+        if colors.iter().any(|(_, h)| h.is_some_and(|h| h[3] < 255)) {
+            return Outcome::Skip("highlight is translucent".to_string());
+        }
+        // The backdrop is needed only for text without an opaque highlight.
+        let back = if colors.iter().any(|(_, h)| h.is_none()) {
+            match self.backdrop(view, idx, props, tb.content) {
+                Ok(c) => Some(c),
+                Err(reason) => return Outcome::Skip(reason),
+            }
+        } else {
+            None
         };
         let ratio = colors
             .iter()
-            .map(|c| {
+            .map(|(c, h)| {
+                let back = match (h, back) {
+                    (Some(h), _) => [h[0], h[1], h[2]],
+                    (None, Some(b)) => b,
+                    (None, None) => [0, 0, 0],
+                };
                 let a = c[3] as f64 / 255.0;
                 let mixed = [0, 1, 2].map(|k| {
                     (c[k] as f64 * a + back[k] as f64 * (1.0 - a))
@@ -134,13 +173,16 @@ impl Cx<'_> {
             if !b.visible || !intersects(b.bounds, content) {
                 continue;
             }
-            let Some(&j) = self.by_id.get(b.id.as_str()) else {
+            let Some(&j) = self.by_id.get(super::base_id(&b.id)) else {
                 continue;
             };
             let info = &self.infos[j];
+            if has_effects(info) {
+                return Err("backdrop has effects".to_string());
+            }
             match &info.node.kind {
                 // Containers draw nothing themselves.
-                SKind::Group { .. } | SKind::Audio(_) => {}
+                SKind::Group { .. } | SKind::Repeat(_) | SKind::Audio(_) => {}
                 SKind::Text(_) | SKind::Captions(_) => {
                     if let Some(color) = self.text_layer(b, info, content)? {
                         return Ok(color);

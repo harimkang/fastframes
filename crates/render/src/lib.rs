@@ -7,13 +7,21 @@
 pub mod assets;
 mod blur;
 mod cache;
+mod color_glyph;
 pub mod ease;
+mod effects;
 pub mod eval;
+mod layer;
 pub mod layout;
 pub mod lint;
+mod mask;
 mod media_draw;
+mod motion;
 mod paint;
 mod raster;
+mod repeat;
+mod stroke;
+pub mod svg;
 mod text_draw;
 mod text_prep;
 mod transition;
@@ -27,11 +35,12 @@ use tiny_skia::Pixmap;
 
 pub use assets::{Assets, Image, NoAssets};
 pub use cache::{FrameCache, DEFAULT_CACHE_BYTES};
-pub use ease::ease;
+pub use ease::{ease, wiggle_noise};
 pub use eval::value_at;
 pub use layout::{frame_time, kind_name, NodeBox, TextBox};
 pub use lint::{contrast_ratio, lint, safe_zone_margins, LintOptions, Margins, SafeZone};
 pub use media_draw::video_source_time;
+pub use svg::{inspect_svg, is_svg_src, SvgFindings, SvgImage};
 
 use paint::{color, find_external, IRect, Painter, Target};
 use text_prep::TextEngine;
@@ -147,6 +156,12 @@ impl Renderer {
             assets,
             text: &self.text,
             cache: &cell,
+            canvas: IRect {
+                x: 0,
+                y: 0,
+                w: canvas.width as i32,
+                h: canvas.height as i32,
+            },
         };
         // Tracks draw bottom to top; a track with a running transition is
         // combined first and then composited over the ones below.
@@ -181,6 +196,12 @@ impl Renderer {
             assets: &NoAssets,
             text: &self.text,
             cache: &cell,
+            canvas: IRect {
+                x: 0,
+                y: 0,
+                w: canvas.width as i32,
+                h: canvas.height as i32,
+            },
         };
         let rect = IRect {
             x: 0,
@@ -195,6 +216,11 @@ impl Renderer {
         let mut seen = std::collections::BTreeSet::new();
         out.retain(|r| seen.insert(r.clone()));
         out
+    }
+
+    /// Whether some text is drawn with color glyphs (COLR or bitmap emoji).
+    pub fn uses_color_glyphs(&self) -> bool {
+        self.text.uses_color_glyphs()
     }
 
     /// Boxes of the nodes active at `frame`, in paint order.
