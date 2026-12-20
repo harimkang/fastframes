@@ -11,6 +11,7 @@ mod color_glyph;
 pub mod ease;
 mod effects;
 pub mod eval;
+mod html_draw;
 mod layer;
 pub mod layout;
 pub mod lint;
@@ -32,7 +33,8 @@ use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 
-use fastframes_doc::{Report, Scene, Severity, Ticks};
+use fastframes_doc::{HtmlSeek, Report, SKind, SNode, Scene, Severity, Ticks};
+use serde_json::Value;
 use tiny_skia::Pixmap;
 
 pub use assets::{Assets, Image, NoAssets};
@@ -44,7 +46,7 @@ pub use lint::{contrast_ratio, lint, safe_zone_margins, LintOptions, Margins, Sa
 pub use media_draw::video_source_time;
 pub use svg::{inspect_svg, is_svg_src, SvgFindings, SvgImage};
 
-use paint::{color, find_external, IRect, Painter, Target};
+use paint::{color, find_external, IRect, Need, Painter, Target};
 use text_prep::TextEngine;
 
 /// Why a frame could not be rendered.
@@ -79,6 +81,26 @@ impl fmt::Display for RenderError {
 }
 
 impl std::error::Error for RenderError {}
+
+/// An `html` node as the page driver needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HtmlNodeInfo {
+    pub id: String,
+    /// JSON pointer of the node in the document, for diagnostics.
+    pub pointer: String,
+    /// The entry file relative to the document (`dir/` already resolved to
+    /// `dir/index.html`).
+    pub src: String,
+    pub vars: Value,
+    /// The page size in CSS pixels: the node's `viewport`, else its box size
+    /// at its start, rounded and clamped to `1..=4096`.
+    pub viewport: [u32; 2],
+    pub transparent: bool,
+    pub seek: HtmlSeek,
+    /// Absolute scene times of the node.
+    pub start: Ticks,
+    pub end: Ticks,
+}
 
 /// The width text node `id` of `scene` is laid out in when it first
 /// appears: its `box.w`, the width a stack stretches it to (worked out from
@@ -208,6 +230,57 @@ impl Renderer {
     /// clipped away, or not yet or no longer visible inside a transition) is
     /// not listed and is not requested.
     pub fn required_video_frames(&self, frame: u64) -> Vec<(String, Ticks)> {
+        self.needs(frame)
+            .into_iter()
+            .filter_map(|n| match n {
+                Need::Video(src, t) => Some((src, t)),
+                Need::Html(..) => None,
+            })
+            .collect()
+    }
+
+    /// The html captures `render_frame(frame, ..)` will ask the assets for,
+    /// as `(node id, local time)` in draw order, each pair once. Like
+    /// [`Renderer::required_video_frames`], only html nodes that are drawn at
+    /// this frame are listed; each copy of a `repeat` asks at its own
+    /// (delayed) local time.
+    pub fn required_html_frames(&self, frame: u64) -> Vec<(String, Ticks)> {
+        self.needs(frame)
+            .into_iter()
+            .filter_map(|n| match n {
+                Need::Html(id, t) => Some((id, t)),
+                Need::Video(..) => None,
+            })
+            .collect()
+    }
+
+    /// Every `html` node of the scene, in document order, each once (copies
+    /// of a `repeat` share their node).
+    pub fn html_nodes(&self) -> Vec<HtmlNodeInfo> {
+        let canvas = [
+            self.scene.canvas.width as f32,
+            self.scene.canvas.height as f32,
+        ];
+        // The laid-out box size of a node at `t` (stack children get theirs
+        // from the stack).
+        let laid_out = |id: &str, t: Ticks| -> Option<[f32; 2]> {
+            let mut facts = Some(Vec::new());
+            let boxes = layout::layout_with(&self.scene, &self.text, t, &mut facts);
+            let i = boxes.iter().position(|b| b.id == id)?;
+            facts?.get(i).map(|f| f.size)
+        };
+        let mut out = Vec::new();
+        let mut chain = Vec::new();
+        for track in &self.scene.tracks {
+            for node in &track.nodes {
+                collect_html(node, canvas, &mut chain, &mut out, &laid_out);
+            }
+        }
+        out
+    }
+
+    /// Everything `render_frame(frame, ..)` will ask the assets for.
+    fn needs(&self, frame: u64) -> Vec<Need> {
         let canvas = &self.scene.canvas;
         let cell = RefCell::new(FrameCache::new(false));
         let painter = Painter {
@@ -228,7 +301,7 @@ impl Renderer {
             w: canvas.width as i32,
             h: canvas.height as i32,
         };
-        let mut out = Vec::new();
+        let mut out: Vec<Need> = Vec::new();
         for track in &self.scene.tracks {
             painter.needs_track(&track.nodes, &rect, &mut out);
         }
@@ -280,4 +353,50 @@ impl Renderer {
         let boxes = layout::layout_with(&self.scene, &self.text, t, &mut facts);
         (boxes, facts.unwrap_or_default())
     }
+}
+
+/// Appends the html nodes under `node` to `out`. `chain` holds the ancestors
+/// whose sizes the node's box may depend on (groups, repeats and masked
+/// nodes), outermost first.
+fn collect_html<'n>(
+    node: &'n SNode,
+    canvas: [f32; 2],
+    chain: &mut Vec<&'n SNode>,
+    out: &mut Vec<HtmlNodeInfo>,
+    laid_out: &dyn Fn(&str, Ticks) -> Option<[f32; 2]>,
+) {
+    if let SKind::Html(h) = &node.kind {
+        let viewport = h.viewport.unwrap_or_else(|| {
+            // The box at the node's start: as laid out then, else (a node
+            // the layout does not list, such as a repeat's) inside its
+            // parents' boxes.
+            let t = node.start;
+            let [w, h] = laid_out(&node.id, t).unwrap_or_else(|| {
+                let mut size = canvas;
+                for a in chain.iter() {
+                    let s = eval::node_state(a, t, size, None, None);
+                    size = [s.w, s.h];
+                }
+                let s = eval::node_state(node, t, size, None, None);
+                [s.w, s.h]
+            });
+            html_draw::default_viewport(w, h)
+        });
+        out.push(HtmlNodeInfo {
+            id: node.id.clone(),
+            pointer: node.pointer.clone(),
+            src: h.src.clone(),
+            vars: h.vars.clone(),
+            viewport,
+            transparent: h.transparent,
+            seek: h.seek,
+            start: node.start,
+            end: node.end,
+        });
+    }
+    chain.push(node);
+    for sub in node.sub_nodes() {
+        collect_html(sub, canvas, chain, out, laid_out);
+    }
+    chain.pop();
 }

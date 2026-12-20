@@ -444,3 +444,39 @@ fn prop_names_parse_and_round_trip() {
     }
     assert!(serde_json::from_value::<Prop>(json!("effects.8.radius")).is_err());
 }
+
+// --- html layers -------------------------------------------------------------------
+
+#[test]
+fn html_node_round_trips() {
+    use fastframes_doc::{Fit, HtmlNode, HtmlSeek, Viewport};
+    let mut v = minimal();
+    v["tracks"][0]["clips"][0] = json!({
+        "id": "page", "type": "html", "dur": 2, "src": "pages/intro.html",
+        "vars": {"title": "Hi", "n": 3}, "viewport": {"w": 540, "h": 960},
+        "transparent": false, "seek": "timelines", "fit": "contain"
+    });
+    let doc: Document = serde_json::from_value(v.clone()).unwrap();
+    let Node::Html(h) = &doc.tracks[0].clips[0] else {
+        panic!("html")
+    };
+    assert_eq!(
+        h,
+        &HtmlNode {
+            common: h.common.clone(),
+            src: "pages/intro.html".into(),
+            vars: Some(json!({"title": "Hi", "n": 3})),
+            viewport: Some(Viewport { w: 540, h: 960 }),
+            transparent: Some(false),
+            seek: Some(HtmlSeek::Timelines),
+            fit: Some(Fit::Contain),
+        }
+    );
+    let back = serde_json::to_value(&doc).unwrap();
+    assert_eq!(back["tracks"][0]["clips"][0]["seek"], json!("timelines"));
+    let again: Document = serde_json::from_value(back).unwrap();
+    assert_eq!(again, doc);
+    // Unknown fields are refused, like on every node.
+    v["tracks"][0]["clips"][0]["zoom"] = json!(2);
+    assert!(serde_json::from_value::<Document>(v).is_err());
+}

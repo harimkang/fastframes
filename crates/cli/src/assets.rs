@@ -1,5 +1,6 @@
 //! Decoded media for the renderer: images from disk, and the video frames
-//! the render pipeline (see `pipeline::VideoPool`) loads for each batch.
+//! and html captures the render pipeline (see `pipeline::VideoPool` and
+//! `html::HtmlPool`) loads for each batch.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 use fastframes_doc::{SKind, SNode, Scene, Ticks};
 use fastframes_render::{is_svg_src, Assets, Image, SvgImage};
 
+use crate::html::HtmlFrames;
 use crate::load::FsLoader;
 use crate::output::Failure;
 
@@ -21,6 +23,7 @@ pub struct DiskAssets {
     images: BTreeMap<String, Arc<Image>>,
     svgs: BTreeMap<String, Arc<SvgImage>>,
     video: VideoFrames,
+    html: HtmlFrames,
 }
 
 impl DiskAssets {
@@ -65,6 +68,11 @@ impl DiskAssets {
     pub fn set_video_frames(&mut self, frames: VideoFrames) {
         self.video = frames;
     }
+
+    /// Replaces the html captures available to the renderer.
+    pub fn set_html_frames(&mut self, frames: HtmlFrames) {
+        self.html = frames;
+    }
 }
 
 impl Assets for DiskAssets {
@@ -74,6 +82,12 @@ impl Assets for DiskAssets {
 
     fn svg(&self, src: &str) -> Option<Arc<SvgImage>> {
         self.svgs.get(src).cloned()
+    }
+
+    /// Captures are looked up by exact local time: the pipeline loads
+    /// exactly the times the renderer lists.
+    fn html_frame(&self, id: &str, local: Ticks) -> Option<Arc<Image>> {
+        self.html.get(id)?.get(&local).cloned()
     }
 
     fn video_frame(&self, src: &str, source_time: Ticks) -> Option<Arc<Image>> {

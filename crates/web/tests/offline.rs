@@ -395,7 +395,12 @@ fn server_refuses_escapes() {
     }
     let violations = server.violations();
     assert_eq!(violations.len(), attempts.len(), "{violations:?}");
+    // Reported without the token, the same in every run.
+    let prefix_path = format!("/{}", server.base_url().split('/').nth(3).unwrap());
     for target in &attempts {
+        let target = target
+            .strip_prefix(&format!("{prefix_path}/"))
+            .unwrap_or(target);
         assert!(
             violations.iter().any(|v| v == target),
             "{target} not in {violations:?}"
@@ -550,6 +555,66 @@ fn cache_key_map_order_is_irrelevant() {
 }
 
 #[test]
+fn server_scopes_record_their_own_requests() {
+    let t = TempDir::new("srv-scope");
+    let root = t.path().join("doc");
+    write(&root.join("ok.txt"), b"ok");
+    write(&root.join("b.txt"), b"b");
+    write(&t.path().join("outside.txt"), b"secret");
+    let server = ProjectServer::start(&root).unwrap();
+    let a = server.scope();
+    let b = server.scope();
+    assert_ne!(a.base_url(), b.base_url());
+    assert_ne!(a.base_url(), server.base_url());
+    let (pa, pb) = (token_prefix(&a), token_prefix(&b));
+
+    assert_eq!(http(&a, &format!("{pa}ok.txt"), "").0, 200);
+    assert_eq!(http(&b, &format!("{pb}b.txt"), "").0, 200);
+    // A refusal inside B's prefix is B's.
+    assert_eq!(http(&b, &format!("{pb}%2e%2e/outside.txt"), "").0, 404);
+    // One that left every prefix belongs to the page that asked (Referer).
+    let referer = format!("Referer: {}page.html\r\n", a.base_url());
+    assert_eq!(http(&a, "/outside.txt", &referer).0, 404);
+    // Neither: only the server's totals.
+    assert_eq!(http(&a, "/nobody.txt", "").0, 404);
+
+    assert_eq!(a.served().keys().collect::<Vec<_>>(), vec!["ok.txt"]);
+    assert_eq!(b.served().keys().collect::<Vec<_>>(), vec!["b.txt"]);
+    assert_eq!(a.violations(), vec!["/outside.txt".to_string()]);
+    // Reported without the token.
+    assert_eq!(b.violations(), vec!["%2e%2e/outside.txt".to_string()]);
+    assert_eq!(server.violations().len(), 3, "{:?}", server.violations());
+    assert_eq!(server.served().len(), 2);
+
+    // A dropped scope is no longer served; the server is.
+    drop(a);
+    assert_eq!(http(&b, &format!("{pa}ok.txt"), "").0, 404);
+    assert_eq!(http(&b, &format!("{pb}ok.txt"), "").0, 200);
+}
+
+#[test]
+fn html_cache_key_covers_the_injected_scripts() {
+    let t = TempDir::new("cache-scripts");
+    let key = base_key(t.path());
+    let v: serde_json::Value = serde_json::from_str(&key.canonical_json()).unwrap();
+    assert_eq!(v["v"], 3);
+    assert_eq!(v["scripts"].as_str().unwrap().len(), 64);
+}
+
+fn files_of(doc: &Path, names: &[&str]) -> BTreeMap<String, String> {
+    names
+        .iter()
+        .map(|n| {
+            let h = match std::fs::read(doc.join(n)) {
+                Ok(b) => sha_hex(&b),
+                Err(_) => fastframes_web::ABSENT.to_string(),
+            };
+            (n.to_string(), h)
+        })
+        .collect()
+}
+
+#[test]
 fn html_cache_round_trips_and_resets_on_changed_files() {
     let t = TempDir::new("cache-dir");
     let doc = t.path().join("doc");
@@ -561,34 +626,27 @@ fn html_cache_round_trips_and_resets_on_changed_files() {
     assert!(cache.dir().starts_with(doc.join(".fastframes/cache/html")));
     assert!(cache.dir().ends_with(key.hex()));
     assert!(cache.get(0).is_none());
-    cache.put(0, &frame(0)).unwrap();
-    cache.put(-3, &frame(3)).unwrap();
-    let mut files = BTreeMap::new();
-    files.insert("style.css".to_string(), sha_hex(b"body{}"));
-    cache.record_files(&files).unwrap();
+    let gen = cache
+        .generation(&files_of(&doc, &["page.html", "style.css"]))
+        .unwrap();
+    gen.put(0, &frame(0)).unwrap();
+    gen.put(-3, &frame(3)).unwrap();
     assert_eq!(cache.get(0).unwrap(), frame(0));
     assert_eq!(cache.get(-3).unwrap(), frame(3));
     assert!(cache.get(1).is_none());
     let meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(cache.dir().join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["format"], "fastframes-html-cache");
-    assert_eq!(meta["version"], 1);
+    assert_eq!(meta["version"], 3);
     assert_eq!(meta["chrome_product"], "HeadlessChrome/1");
-    drop(cache);
+    drop((gen, cache));
 
     // Unchanged files: frames survive a reopen, with or without a product.
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
     assert_eq!(cache.get(0).unwrap(), frame(0));
-    // record_files merges with what is there.
-    let mut more = BTreeMap::new();
-    more.insert("page.html".to_string(), sha_hex(b"<html>"));
-    cache.record_files(&more).unwrap();
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(cache.dir().join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest["files"].as_object().unwrap().len(), 2);
     drop(cache);
 
-    // Edit a referenced file: the directory is deleted and rebuilt.
+    // Edit a referenced file: the generation is deleted.
     write(&doc.join("style.css"), b"body{color:red}");
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
     assert!(
@@ -596,15 +654,22 @@ fn html_cache_round_trips_and_resets_on_changed_files() {
         "stale frame survived a changed css file"
     );
     assert!(cache.get(-3).is_none());
+    let gens = std::fs::read_dir(cache.dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("g-"))
+        .count();
+    assert_eq!(gens, 0);
     drop(cache);
 
-    // A deleted referenced file also resets.
-    let cache = HtmlCache::open(&doc, &key, None).unwrap();
-    cache.put(5, &frame(5)).unwrap();
-    let mut files = BTreeMap::new();
-    files.insert("gone.js".to_string(), sha_hex(b"x"));
+    // A deleted referenced file also invalidates.
     write(&doc.join("gone.js"), b"x");
-    cache.record_files(&files).unwrap();
+    let cache = HtmlCache::open(&doc, &key, None).unwrap();
+    cache
+        .generation(&files_of(&doc, &["gone.js"]))
+        .unwrap()
+        .put(5, &frame(5))
+        .unwrap();
     drop(cache);
     std::fs::remove_file(doc.join("gone.js")).unwrap();
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
@@ -613,25 +678,199 @@ fn html_cache_round_trips_and_resets_on_changed_files() {
 
     // A different Chrome product resets as well.
     let cache = HtmlCache::open(&doc, &key, Some("HeadlessChrome/1")).unwrap();
-    cache.put(1, &frame(1)).unwrap();
-    cache.record_files(&BTreeMap::new()).unwrap();
+    cache
+        .generation(&BTreeMap::new())
+        .unwrap()
+        .put(1, &frame(1))
+        .unwrap();
     drop(cache);
     let cache = HtmlCache::open(&doc, &key, Some("HeadlessChrome/2")).unwrap();
     assert!(cache.get(1).is_none());
 }
 
 #[test]
-fn html_cache_without_manifest_is_reset() {
-    let t = TempDir::new("cache-nomanifest");
+fn html_cache_treats_undecodable_frames_as_misses() {
+    let t = TempDir::new("cache-corrupt");
     let doc = t.path().join("doc");
     std::fs::create_dir_all(&doc).unwrap();
     let key = base_key(t.path());
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
-    cache.put(2, &frame(2)).unwrap();
-    drop(cache);
-    // Frames written but no manifest recorded (interrupted batch): not trusted.
+    let gen = cache.generation(&BTreeMap::new()).unwrap();
+    let good = frame(9);
+    gen.put(0, &good[..good.len() - 10]).unwrap();
+    gen.put(1, b"\x89PNG\r\n\x1a\n not really").unwrap();
+    gen.put(2, &good).unwrap();
+    assert!(cache.get(0).is_none(), "truncated frame must be a miss");
+    assert!(cache.get(1).is_none(), "garbage frame must be a miss");
+    assert_eq!(cache.get(2).unwrap(), good);
+}
+
+/// The reviewer's race, made deterministic: run A captures from the red
+/// stylesheet, the file turns blue, run B opens and captures from blue,
+/// then A goes on. Neither ever returns a frame of the other's colour.
+#[test]
+fn html_cache_never_serves_frames_from_before_an_edit() {
+    let t = TempDir::new("cache-edit-race");
+    let doc = t.path().join("doc");
+    write(&doc.join("p.html"), b"<html>");
+    write(&doc.join("s.css"), b"red");
+    let key = base_key(t.path());
+    let red = |n: u8| frame(n);
+    let blue = |n: u8| frame(100 + n);
+
+    let a = HtmlCache::open(&doc, &key, None).unwrap();
+    let a_gen = a.generation(&files_of(&doc, &["p.html", "s.css"])).unwrap();
+    a_gen.put(0, &red(0)).unwrap();
+    a_gen.put(1, &red(1)).unwrap();
+
+    write(&doc.join("s.css"), b"blue");
+    let b = HtmlCache::open(&doc, &key, None).unwrap();
+    for k in 0..4 {
+        assert!(b.get(k).is_none(), "B served a red frame {k}");
+    }
+    let b_gen = b.generation(&files_of(&doc, &["p.html", "s.css"])).unwrap();
+    b_gen.put(1, &blue(1)).unwrap();
+    b_gen.put(2, &blue(2)).unwrap();
+
+    // A carries on with its own (red) captures; B deleted A's generation as
+    // out of date, so A's writes fail and A captures the rest itself.
+    let r = a_gen.put(3, &red(3));
+    assert!(r.is_err() || a.get(3) == Some(red(3)));
+    for k in 0..4 {
+        if let Some(png) = a.get(k) {
+            assert!(png == red(k as u8), "A served a blue frame {k}");
+        }
+        if let Some(png) = b.get(k) {
+            assert!(png == blue(k as u8), "B served a red frame {k}");
+        }
+    }
+    assert!(a.get(2).is_none(), "A served B's frame captured from blue");
+    assert_eq!(b.get(2), Some(blue(2)));
+
+    // A later run sees the blue frames only.
+    let c = HtmlCache::open(&doc, &key, None).unwrap();
+    assert_eq!(c.get(1), Some(blue(1)));
+    assert!(c.get(0).is_none() && c.get(3).is_none());
+
+    // The reverse order: B (blue) writes first, the file turns red again
+    // while A, opened before that, still holds only its own generation.
+    write(&doc.join("s.css"), b"red");
+    let d = HtmlCache::open(&doc, &key, None).unwrap();
+    assert!(
+        d.get(1).is_none() && d.get(2).is_none(),
+        "blue frames survived"
+    );
+    let _ = b_gen.put(5, &blue(5));
+    assert!(d.get(5).is_none());
+}
+
+#[test]
+fn html_cache_is_shared_by_concurrent_runs() {
+    let t = TempDir::new("cache-concurrent");
+    let doc = t.path().join("doc");
+    write(&doc.join("style.css"), b"body{}");
+    let key = base_key(t.path());
+    let files = files_of(&doc, &["style.css"]);
+    // Many runs open, create the generation and fill it at once, in every
+    // interleaving; none fails and none loses another's frames.
+    for round in 0..20u8 {
+        let _ = std::fs::remove_dir_all(doc.join(".fastframes"));
+        std::thread::scope(|scope| {
+            for k in 0..6u8 {
+                let (doc, key, files) = (&doc, &key, &files);
+                scope.spawn(move || {
+                    let cache = HtmlCache::open(doc, key, None).unwrap();
+                    if (k + round) % 2 == 0 {
+                        std::thread::yield_now();
+                    }
+                    let gen = cache.generation(files).unwrap();
+                    gen.put(i64::from(k), &frame(k)).unwrap();
+                    gen.add_notes(&[serde_json::json!({"k": k})]).unwrap();
+                    assert_eq!(cache.get(i64::from(k)).unwrap(), frame(k));
+                });
+            }
+        });
+        let cache = HtmlCache::open(&doc, &key, None).unwrap();
+        for k in 0..6u8 {
+            assert_eq!(cache.get(i64::from(k)), Some(frame(k)), "round {round}");
+        }
+        assert_eq!(cache.get_decoded(1).unwrap(), (1, 1, vec![1, 0, 0, 255]));
+        assert_eq!(cache.notes().len(), 6);
+    }
+}
+
+#[test]
+fn html_cache_sweeps_leftovers_and_works_read_only() {
+    let t = TempDir::new("cache-leftovers");
+    let doc = t.path().join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    let key = base_key(t.path());
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
-    assert!(cache.get(2).is_none());
+    cache
+        .generation(&BTreeMap::new())
+        .unwrap()
+        .put(2, &frame(2))
+        .unwrap();
+    // Leftovers of a killed run: a discarded directory goes at once, an old
+    // temporary one too, a fresh temporary one (being made now) stays.
+    let discarded = cache.dir().join(".discarded-1-1");
+    let old_tmp = cache.dir().join(".tmp-1-2");
+    let new_tmp = cache.dir().join(".tmp-1-3");
+    for d in [&discarded, &old_tmp, &new_tmp] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let old = std::time::SystemTime::now() - fastframes_web::STALE_AFTER * 2;
+    std::fs::File::open(&old_tmp)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    drop(cache);
+    let cache = HtmlCache::open(&doc, &key, None).unwrap();
+    assert!(!discarded.exists() && !old_tmp.exists() && new_tmp.exists());
+    assert_eq!(cache.get(2), Some(frame(2)));
+    // A populated, read-only cache can still be read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = cache.dir().to_path_buf();
+        drop(cache);
+        std::fs::remove_dir_all(&new_tmp).unwrap();
+        let set = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set(&dir, 0o555);
+        let ro = HtmlCache::open(&doc, &key, Some("HeadlessChrome/9"));
+        set(&dir, 0o755);
+        let ro = ro.unwrap();
+        assert_eq!(ro.get(2), Some(frame(2)));
+    }
+}
+
+#[test]
+fn html_cache_of_a_page_that_used_the_network_never_answers() {
+    let t = TempDir::new("cache-network");
+    let doc = t.path().join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    let key = base_key(t.path());
+    let cache = HtmlCache::open(&doc, &key, None).unwrap();
+    let gen = cache.generation(&BTreeMap::new()).unwrap();
+    gen.put(0, &frame(0)).unwrap();
+    assert!(cache.get(0).is_some());
+    let other = HtmlCache::open(&doc, &key, None).unwrap();
+    cache.mark_network_used().unwrap();
+    assert!(cache.get(0).is_none());
+    assert!(other.get(0).is_none(), "another handle still answered");
+    gen.put(1, &frame(1)).unwrap();
+    assert!(other.get(1).is_none());
+    drop((cache, other, gen));
+    let reopened = HtmlCache::open(&doc, &key, None).unwrap();
+    assert!(reopened.network_used());
+    assert!(reopened.get(0).is_none());
+    // A run that captured everything without the network clears the mark.
+    reopened.clear_network_used().unwrap();
+    let gen = reopened.generation(&BTreeMap::new()).unwrap();
+    gen.put(4, &frame(4)).unwrap();
+    assert_eq!(reopened.get(4), Some(frame(4)));
 }
 
 // ---------------------------------------------------------------- timeouts
@@ -642,10 +881,14 @@ fn timeouts_scale_from_env() {
     std::env::set_var("FASTFRAMES_HTML_TIMEOUT_SCALE", "0.05");
     let t = Timeouts::from_env();
     std::env::remove_var("FASTFRAMES_HTML_TIMEOUT_SCALE");
-    assert_eq!(t.start, Duration::from_secs(1));
+    // Page limits shrink; the browser's own never go below the default.
+    assert_eq!(t.start, Duration::from_secs(20));
     assert_eq!(t.load, Duration::from_millis(1500));
     assert_eq!(t.frame, Duration::from_millis(500));
-    assert_eq!(t.close, Duration::from_millis(100));
+    assert_eq!(t.close, Duration::from_secs(2));
+    let long = Timeouts::from_scale_str(Some("3".as_ref()));
+    assert_eq!(long.start, Duration::from_secs(60));
+    assert_eq!(long.close, Duration::from_secs(6));
 
     let d = Timeouts::scaled(1.0);
     assert_eq!(d.start, Duration::from_secs(20));
@@ -718,22 +961,6 @@ fn browser_is_send_sync_and_page_is_send() {
 }
 
 #[test]
-fn html_cache_treats_undecodable_frames_as_misses() {
-    let t = TempDir::new("cache-corrupt");
-    let doc = t.path().join("doc");
-    std::fs::create_dir_all(&doc).unwrap();
-    let key = base_key(t.path());
-    let cache = HtmlCache::open(&doc, &key, None).unwrap();
-    let good = frame(9);
-    cache.put(0, &good[..good.len() - 10]).unwrap();
-    cache.put(1, b"\x89PNG\r\n\x1a\n not really").unwrap();
-    cache.put(2, &good).unwrap();
-    assert!(cache.get(0).is_none(), "truncated frame must be a miss");
-    assert!(cache.get(1).is_none(), "garbage frame must be a miss");
-    assert_eq!(cache.get(2).unwrap(), good);
-}
-
-#[test]
 fn html_cache_resets_when_a_missing_file_appears() {
     let t = TempDir::new("cache-absent");
     let doc = t.path().join("doc");
@@ -749,8 +976,11 @@ fn html_cache_resets_when_a_missing_file_appears() {
     assert_eq!(served.get("font.woff2").unwrap(), fastframes_web::ABSENT);
     assert_eq!(served.get("sub/x.js").unwrap(), fastframes_web::ABSENT);
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
-    cache.put(0, &frame(1)).unwrap();
-    cache.record_files(&served).unwrap();
+    cache
+        .generation(&served)
+        .unwrap()
+        .put(0, &frame(1))
+        .unwrap();
     drop(cache);
 
     // Still missing: frames are reused.
@@ -765,4 +995,63 @@ fn html_cache_resets_when_a_missing_file_appears() {
         cache.get(0).is_none(),
         "stale frame survived a file that appeared"
     );
+}
+
+/// A file that is there but cannot be read is recorded as such, and every
+/// request is hashed afresh (an edit that keeps the length and time is
+/// still seen).
+#[cfg(unix)]
+#[test]
+fn server_records_unreadable_files_and_hashes_every_send() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TempDir::new("srv-unreadable");
+    let root = t.path().join("doc");
+    write(&root.join("locked.css"), b"x");
+    write(&root.join("same.css"), b"aaaa");
+    std::fs::set_permissions(
+        root.join("locked.css"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let server = ProjectServer::start(&root).unwrap();
+    let prefix = token_prefix(&server);
+    // Running as root can read anything: then there is nothing to check.
+    let readable_anyway = std::fs::read(root.join("locked.css")).is_ok();
+    let (st, _, _) = http(&server, &format!("{prefix}locked.css"), "");
+    if !readable_anyway {
+        assert_eq!(st, 404);
+        assert_eq!(
+            server.served().get("locked.css").map(String::as_str),
+            Some(fastframes_web::UNREADABLE)
+        );
+        assert_eq!(
+            fastframes_web::file_state(&root.join("locked.css")),
+            fastframes_web::UNREADABLE
+        );
+    }
+    std::fs::set_permissions(
+        root.join("locked.css"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert_ne!(
+        fastframes_web::file_state(&root.join("locked.css")),
+        fastframes_web::UNREADABLE
+    );
+
+    let path = root.join("same.css");
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(http(&server, &format!("{prefix}same.css"), "").0, 200);
+    let first = server.served()["same.css"].clone();
+    write(&path, b"bbbb");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let (_, _, body) = http(&server, &format!("{prefix}same.css"), "");
+    assert_eq!(body, b"bbbb");
+    assert_ne!(server.served()["same.css"], first);
+    assert_eq!(server.changed_file().as_deref(), Some("same.css"));
 }

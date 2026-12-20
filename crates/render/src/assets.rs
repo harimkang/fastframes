@@ -26,6 +26,11 @@ pub trait Assets: Sync {
     fn svg(&self, _src: &str) -> Option<Arc<SvgImage>> {
         None
     }
+    /// The captured page of `html` node `id` at `local` time since the
+    /// node's start (exact; see `Renderer::required_html_frames`).
+    fn html_frame(&self, _id: &str, _local: Ticks) -> Option<Arc<Image>> {
+        None
+    }
 }
 
 /// Assets with nothing in them, for callers that only draw shapes.

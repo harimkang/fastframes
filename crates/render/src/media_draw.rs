@@ -206,7 +206,7 @@ fn draw_svg(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_image(
+pub(crate) fn draw_image(
     image: &Image,
     src: &str,
     node: &SNode,

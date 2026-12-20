@@ -5,3 +5,4 @@ docs/superpowers
 /bench/assets/
 /bench/hyperframes/*/assets/
 /bench/hyperframes/*/.hyperframes/
+.fastframes/

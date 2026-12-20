@@ -137,6 +137,7 @@ pub fn lint(renderer: &Renderer, options: &LintOptions) -> Report {
     }
     cx.aggs = (0..cx.infos.len()).map(|_| Agg::default()).collect();
     cx.run();
+    cx.check_html_sizes();
     cx.finish()
 }
 
@@ -439,6 +440,7 @@ fn kind_label(node: &SNode) -> &'static str {
         SKind::Image { .. } => "Image",
         SKind::Video(_) => "Video",
         SKind::Audio(_) => "Audio",
+        SKind::Html(_) => "HTML layer",
         SKind::Group { .. } => "Group",
         SKind::Repeat(_) => "Repeat",
         SKind::Stack(_) => "Stack",

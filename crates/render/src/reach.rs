@@ -948,6 +948,32 @@ mod tests {
         assert!(accepted == 0 || accepted == 32, "{accepted}");
     }
 
+    /// An `html` node is a leaf with a box, like an image: text next to it
+    /// in a stack is checked at its own size, and laid out beside it.
+    #[test]
+    fn text_beside_an_html_node_is_checked() {
+        let stack = |size: u32| {
+            format!(
+                r#"{{"type": "stack", "id": "s", "dur": 0.5, "direction": "row", "gap": 10,
+                    "box": {{"x": 0, "y": 0}}, "children": [
+                    {{"type": "html", "id": "page", "src": "page.html", "dur": 0.5,
+                      "box": {{"w": 300, "h": 200}}}},
+                    {{"type": "text", "id": "x", "dur": 0.5, "font": "emoji", "size": {size},
+                      "text": "{}"}}]}}"#,
+                '\u{1F900}'
+            )
+        };
+        let Some(Ok(r)) = build(&stack(500)) else {
+            panic!("refused");
+        };
+        assert!(r.text.reach("x").shows.len() == 1);
+        assert!(r.text.prepared("x").is_some());
+        let Some(Err(d)) = build(&stack(2000)) else {
+            panic!("accepted");
+        };
+        assert!(d.iter().any(|d| d.code == "missing_glyph"), "{d:#?}");
+    }
+
     /// A small deterministic generator (xorshift).
     struct Rng(u64);
 

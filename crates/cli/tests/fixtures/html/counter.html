@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>html, body { margin: 0; background: transparent; } canvas { display: block; }</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+  // A bar whose width is floor(t * 30) * 4 px (one step per 30 fps frame),
+  // in the colour given by vars.color (default red).
+  const c = document.getElementById("c");
+  c.width = window.innerWidth;
+  c.height = window.innerHeight;
+  const ctx = c.getContext("2d");
+  window.__ff.seek = t => {
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.fillStyle = (window.__ff.vars && window.__ff.vars.color) || "rgb(255, 0, 0)";
+    ctx.fillRect(0, 0, Math.floor(t * 30 + 1e-6) * 4, c.height);
+  };
+</script>
+</body>
+</html>

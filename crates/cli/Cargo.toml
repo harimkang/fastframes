@@ -15,6 +15,7 @@ fastframes-doc = { path = "../doc" }
 fastframes-text = { path = "../text" }
 fastframes-render = { path = "../render" }
 fastframes-media = { path = "../media" }
+fastframes-web = { path = "../web" }
 clap.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

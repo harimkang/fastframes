@@ -247,8 +247,8 @@ impl Painter<'_> {
         Ok(())
     }
 
-    /// Appends the video frames of one track, mirroring [`draw_track`].
-    pub fn needs_track(&self, nodes: &[SNode], rect: &IRect, out: &mut Vec<(String, Ticks)>) {
+    /// Appends the pictures one track needs, mirroring [`draw_track`].
+    pub fn needs_track(&self, nodes: &[SNode], rect: &IRect, out: &mut Vec<crate::paint::Need>) {
         let canvas = [rect.w as f32, rect.h as f32];
         let identity = Transform::identity();
         for item in track_items(nodes, self.t, canvas) {

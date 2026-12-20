@@ -194,6 +194,7 @@ impl Cx<'_> {
                 }
                 SKind::Image { .. } => return Err("backdrop is an image".to_string()),
                 SKind::Video(_) => return Err("backdrop is a video".to_string()),
+                SKind::Html(_) => return Err("backdrop is an html layer".to_string()),
                 SKind::External { .. } => return Err("backdrop is an external layer".to_string()),
                 SKind::Rect { radius, .. }
                 | SKind::Stack(fastframes_doc::SStack { radius, .. }) => match &b.fill {

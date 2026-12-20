@@ -17,6 +17,7 @@ use fastframes_render::{
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::html::{check_html, skip_html, HtmlOptions};
 use crate::output::{error_diag, Failure};
 
 /// Reads files below one directory and nothing else.
@@ -446,7 +447,8 @@ pub fn build(loaded: &Loaded) -> (Option<Scene>, Report) {
 }
 
 /// `path_outside_project` for every `src` of the bound document (fonts,
-/// images, video, audio, cue files) that is absolute or escapes the project.
+/// images, video, audio, html pages, cue files) that is absolute or escapes
+/// the project.
 pub fn scan_sources(bound: &Value) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     if let Some(fonts) = bound.pointer("/assets/fonts").and_then(Value::as_object) {
@@ -472,7 +474,7 @@ fn scan_nodes(nodes: &[Value], base: &str, out: &mut Vec<Diagnostic>) {
         let ptr = format!("{base}/{i}");
         let id = node.get("id").and_then(Value::as_str).unwrap_or("");
         match node.get("type").and_then(Value::as_str) {
-            Some("image" | "video" | "audio") => {
+            Some("image" | "video" | "audio" | "html") => {
                 if let Some(src) = node.get("src").and_then(Value::as_str) {
                     check_src(src, &format!("{ptr}/src"), "node", id, out);
                 }
@@ -545,6 +547,8 @@ pub fn check_assets(scene: &Scene, loader: &FsLoader) -> Report {
             SKind::Image { src, .. } => Some(src),
             SKind::Video(v) => Some(&v.src),
             SKind::Audio(a) => Some(&a.src),
+            // The entry page; what it loads is checked when it is opened.
+            SKind::Html(h) => Some(&h.src),
             _ => None,
         };
         let subs: Vec<&SNode> = n.sub_nodes().collect();
@@ -879,18 +883,43 @@ pub fn skipped(check: &str, reason: &str) -> Skipped {
     }
 }
 
+/// What the `html` stage of [`check_all`] does.
+#[derive(Clone, Copy, Debug)]
+pub enum HtmlCheck<'a> {
+    /// Open every html node's page in Chrome (see `html::check_html`),
+    /// stopping when the flag is set.
+    Run(
+        &'a HtmlOptions,
+        Option<&'static Arc<std::sync::atomic::AtomicBool>>,
+    ),
+    /// List every html node as skipped, for this reason.
+    Skip(&'a str),
+    /// No html stage (`render` captures the pages itself).
+    Off,
+}
+
 /// The full check, as `fastframes check` runs it: structure, assets, text
-/// layout and the design lint, in order; a stage with errors skips the ones
-/// after it (and says so in `skipped`). The renderer comes back when the
-/// document has no errors.
+/// layout, the design lint and the html pages, in order; a stage with
+/// errors skips the ones after it (and says so in `skipped`). The renderer
+/// comes back when the document has no errors.
 pub fn check_all(
     loaded: &Loaded,
     zone: Option<SafeZone>,
+    html: HtmlCheck<'_>,
 ) -> Result<(Report, Option<Renderer>), Failure> {
     let blocked = "document has errors";
+    // The html stage is listed with the others when it would have run.
+    let html_stage = !matches!(html, HtmlCheck::Off) && has_html_nodes(&loaded.raw);
+    let later = |checks: &[&'static str]| -> Vec<&'static str> {
+        let mut v = checks.to_vec();
+        if html_stage {
+            v.push("html");
+        }
+        v
+    };
     let (scene, mut report) = build(loaded);
     let Some(scene) = scene else {
-        for check in ["assets", "layout", "lint"] {
+        for check in later(&["assets", "layout", "lint"]) {
             report.skipped.push(skipped(check, blocked));
         }
         return Ok((report, None));
@@ -906,7 +935,7 @@ pub fn check_all(
         report.diagnostics.push(d);
     }
     if !report.ok() {
-        for check in ["layout", "lint"] {
+        for check in later(&["layout", "lint"]) {
             report.skipped.push(skipped(check, blocked));
         }
         return Ok((report, None));
@@ -917,13 +946,33 @@ pub fn check_all(
     match renderer {
         Some(renderer) if report.ok() => {
             report.merge(lint(&renderer, &LintOptions { safe_zone: zone }));
+            match html {
+                HtmlCheck::Run(opts, cancel) => {
+                    report.merge(check_html(&renderer, loaded, opts, cancel)?)
+                }
+                HtmlCheck::Skip(reason) => report.merge(skip_html(&renderer, reason)),
+                HtmlCheck::Off => {}
+            }
             let renderer = report.ok().then_some(renderer);
             Ok((report, renderer))
         }
         _ => {
-            report.skipped.push(skipped("lint", blocked));
+            for check in later(&["lint"]) {
+                report.skipped.push(skipped(check, blocked));
+            }
             Ok((report, None))
         }
+    }
+}
+
+/// True when the raw document (components included) has an `html` node.
+fn has_html_nodes(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => {
+            m.get("type").and_then(Value::as_str) == Some("html") || m.values().any(has_html_nodes)
+        }
+        Value::Array(a) => a.iter().any(has_html_nodes),
+        _ => false,
     }
 }
 

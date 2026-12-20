@@ -160,6 +160,7 @@ pub enum Node {
     Image(ImageNode),
     Video(VideoNode),
     Audio(AudioNode),
+    Html(HtmlNode),
     Group(GroupNode),
     Repeat(RepeatNode),
     Stack(StackNode),
@@ -178,6 +179,7 @@ impl Node {
             Node::Image(n) => &n.common,
             Node::Video(n) => &n.common,
             Node::Audio(n) => &n.common,
+            Node::Html(n) => &n.common,
             Node::Group(n) => &n.common,
             Node::Repeat(n) => &n.common,
             Node::Stack(n) => &n.common,
@@ -1065,6 +1067,60 @@ pub struct AudioNode {
     /// Seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>,
+}
+
+/// A web page rendered by headless Chrome and drawn like a video: every frame
+/// is captured after seeking the page to the node's local time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HtmlNode {
+    #[serde(flatten)]
+    pub common: Common,
+    /// The entry page, ending in `.html` or `.htm`, or a directory ending in
+    /// `/` (its `index.html`), relative to the document.
+    pub src: String,
+    /// Values handed to the page as `window.__ff.vars`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Map<String, Value>>")]
+    pub vars: Option<Value>,
+    /// The page's size in CSS pixels; default the node's box size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Viewport>,
+    /// Keep the page background transparent; default `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
+    /// What is moved to the frame time; default `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seek: Option<HtmlSeek>,
+    /// How the captured page fills the box; default `fill`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<Fit>,
+}
+
+/// A page size in CSS pixels, each side 1..=4096.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Viewport {
+    #[schemars(range(min = 1, max = 4096))]
+    pub w: u32,
+    #[schemars(range(min = 1, max = 4096))]
+    pub h: u32,
+}
+
+/// Which of the page's animation sources follow the frame time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HtmlSeek {
+    /// The page's `window.__ff.seek`, `window.__timelines` and its CSS and
+    /// Web Animations.
+    #[default]
+    Auto,
+    /// Only the timelines registered in `window.__timelines`.
+    Timelines,
+    /// Only `document.getAnimations()`.
+    Animations,
+    /// Only `window.__ff.seek`.
+    Function,
 }
 
 /// Child time and coordinates are relative to the group.

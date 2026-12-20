@@ -6,6 +6,13 @@
 //! would resolve outside the directory (`..`, encoded `%2e%2e` or slashes,
 //! absolute paths, symlinks leading out, other prefixes) is answered 404 and
 //! recorded in [`ProjectServer::violations`].
+//!
+//! [`ProjectServer::scope`] gives another handle on the same server with its
+//! own token: pages opened through it are served under that token, and the
+//! files served and the violations of their requests are recorded for that
+//! scope (and the server's totals). A refused request names its scope by the
+//! token in its path or, when the path left every token (`/../x`), in its
+//! `Referer`; a request with neither counts only in the totals.
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -22,6 +29,19 @@ use std::time::{Duration, SystemTime};
 /// exist (inside the directory).
 pub const ABSENT: &str = "absent";
 
+/// The value [`ProjectServer::served`] gives a requested file that exists
+/// but could not be read.
+pub const UNREADABLE: &str = "unreadable";
+
+/// What a file is now, as [`ProjectServer::served`] records it: the SHA-256
+/// hex of its contents, [`ABSENT`] or [`UNREADABLE`].
+pub fn file_state(path: &Path) -> String {
+    if std::fs::symlink_metadata(path).is_err() {
+        return ABSENT.to_string();
+    }
+    sha256_file(path).unwrap_or_else(|_| UNREADABLE.to_string())
+}
+
 /// Most connections handled at once.
 const MAX_CONNECTIONS: usize = 32;
 /// Longest time a client may take to send its request head.
@@ -31,25 +51,51 @@ const MAX_HEAD: usize = 16 * 1024;
 
 static TOKEN_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// The loopback file server for one document directory.
+/// The loopback file server for one document directory, or a scope of it
+/// (see [`ProjectServer::scope`]). Dropping the server itself stops it;
+/// dropping a scope does not.
 pub struct ProjectServer {
     base_url: String,
     addr: SocketAddr,
     shared: Arc<Shared>,
+    /// What this handle records; for the server itself, everything.
+    record: Arc<Record>,
+    token: String,
     thread: Option<JoinHandle<()>>,
 }
 
-/// A file hash valid for one (length, modification time).
-type HashEntry = (u64, Option<SystemTime>, String);
+/// Files served and refused requests, of one scope or of the whole server.
+#[derive(Default)]
+struct Record {
+    served: Mutex<BTreeMap<String, String>>,
+    violations: Mutex<Vec<String>>,
+    /// A file that was served with different contents at different times
+    /// (it changed while the pages were open), the first one found.
+    changed: Mutex<Option<String>>,
+}
+
+impl Record {
+    fn mark_changed(&self, rel: &str) {
+        lock(&self.changed).get_or_insert_with(|| rel.to_string());
+    }
+
+    fn serve(&self, rel: &str, hash: &str) {
+        let mut served = lock(&self.served);
+        if let Some(old) = served.insert(rel.to_string(), hash.to_string()) {
+            if old != hash {
+                self.mark_changed(rel);
+            }
+        }
+    }
+}
 
 struct Shared {
     root: PathBuf,
-    prefix: String,
     stop: AtomicBool,
-    served: Mutex<BTreeMap<String, String>>,
-    violations: Mutex<Vec<String>>,
-    /// Hash cache keyed by canonical path, valid for one (len, mtime).
-    hashes: Mutex<HashMap<PathBuf, HashEntry>>,
+    /// The whole server's record.
+    all: Arc<Record>,
+    /// Token -> the record of its scope (the server's own token included).
+    scopes: Mutex<HashMap<String, Arc<Record>>>,
     active: Mutex<usize>,
     slot_free: Condvar,
     /// `Content-Security-Policy` sent with every file, if any.
@@ -75,13 +121,14 @@ impl ProjectServer {
         let addr = listener.local_addr()?;
         let token = random_token();
         let prefix = format!("/{token}/");
+        let all = Arc::new(Record::default());
+        let mut scopes = HashMap::new();
+        scopes.insert(token.clone(), Arc::clone(&all));
         let shared = Arc::new(Shared {
             root,
-            prefix: prefix.clone(),
             stop: AtomicBool::new(false),
-            served: Mutex::new(BTreeMap::new()),
-            violations: Mutex::new(Vec::new()),
-            hashes: Mutex::new(HashMap::new()),
+            all: Arc::clone(&all),
+            scopes: Mutex::new(scopes),
             active: Mutex::new(0),
             slot_free: Condvar::new(),
             csp: Mutex::new(None),
@@ -94,8 +141,27 @@ impl ProjectServer {
             base_url: format!("http://{addr}{prefix}"),
             addr,
             shared,
+            record: all,
+            token,
             thread: Some(thread),
         })
+    }
+
+    /// A new scope of this server: the same directory under its own token,
+    /// with its own record of served files and violations. The scope stops
+    /// being served when it is dropped; the server keeps running.
+    pub fn scope(&self) -> ProjectServer {
+        let token = random_token();
+        let record = Arc::new(Record::default());
+        lock(&self.shared.scopes).insert(token.clone(), Arc::clone(&record));
+        ProjectServer {
+            base_url: format!("http://{}/{token}/", self.addr),
+            addr: self.addr,
+            shared: Arc::clone(&self.shared),
+            record,
+            token,
+            thread: None,
+        }
     }
 
     /// `http://127.0.0.1:<port>/<token>/`, ending with a slash.
@@ -110,8 +176,24 @@ impl ProjectServer {
 
     /// Every file served so far: path relative to the root (with `/`
     /// separators) to SHA-256 hex of its content.
+    /// For a scope, only what its pages were served.
     pub fn served(&self) -> BTreeMap<String, String> {
-        lock(&self.shared.served).clone()
+        lock(&self.record.served).clone()
+    }
+
+    /// Like [`ProjectServer::served`], but `None` when some file was served
+    /// with different contents at different times (or changed while it was
+    /// being sent): what the pages saw is then no single version of the
+    /// files.
+    pub fn served_consistently(&self) -> Option<BTreeMap<String, String>> {
+        let served = self.served();
+        self.changed_file().is_none().then_some(served)
+    }
+
+    /// A file that was served with different contents at different times,
+    /// or that changed while it was being sent, if any (the first found).
+    pub fn changed_file(&self) -> Option<String> {
+        lock(&self.record.changed).clone()
     }
 
     /// Send `csp` as the `Content-Security-Policy` of every file from now on
@@ -122,14 +204,26 @@ impl ProjectServer {
         *lock(&self.shared.csp) = csp;
     }
 
-    /// Request targets refused because they lead outside the directory.
+    /// Request targets refused because they lead outside the directory (for
+    /// a scope, those of its pages).
+    /// This server's (or scope's) own token is left out (`/<token>/../x` is
+    /// reported as `../x`), so reports do not change from run to run.
     pub fn violations(&self) -> Vec<String> {
-        lock(&self.shared.violations).clone()
+        let prefix = format!("/{}/", self.token);
+        lock(&self.record.violations)
+            .iter()
+            .map(|v| v.strip_prefix(&prefix).unwrap_or(v).to_string())
+            .collect()
     }
 }
 
 impl Drop for ProjectServer {
     fn drop(&mut self) {
+        if self.thread.is_none() {
+            // A scope: forget its token.
+            lock(&self.shared.scopes).remove(&self.token);
+            return;
+        }
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.slot_free.notify_all();
         // Wake the blocking accept.
@@ -202,6 +296,7 @@ struct Request {
     method: String,
     target: String,
     range: Option<String>,
+    referer: Option<String>,
 }
 
 fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
@@ -246,10 +341,13 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         return Ok(None);
     }
     let mut range = None;
+    let mut referer = None;
     for l in lines {
         if let Some((name, value)) = l.split_once(':') {
             if name.trim().eq_ignore_ascii_case("range") {
                 range = Some(value.trim().to_string());
+            } else if name.trim().eq_ignore_ascii_case("referer") {
+                referer = Some(value.trim().to_string());
             }
         }
     }
@@ -257,6 +355,7 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         method: method.to_string(),
         target: target.to_string(),
         range,
+        referer,
     }))
 }
 
@@ -306,27 +405,53 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
         .next()
         .unwrap_or("")
         .to_string();
+    let scope = scope_of(sh, &path_part, req.referer.as_deref());
+    let records = || {
+        let mut r = vec![Arc::clone(&sh.all)];
+        if let Some(s) = &scope {
+            if !Arc::ptr_eq(s, &sh.all) {
+                r.push(Arc::clone(s));
+            }
+        }
+        r
+    };
     let (file_path, rel) = match resolve(sh, &path_part) {
         Ok(v) => v,
         Err(Refusal::Outside) => {
-            lock(&sh.violations).push(req.target.clone());
+            for r in records() {
+                lock(&r.violations).push(req.target.clone());
+            }
             return respond_status(&mut stream, "404 Not Found", "");
         }
         Err(Refusal::Missing(rel)) => {
-            lock(&sh.served)
-                .entry(rel)
-                .or_insert_with(|| ABSENT.to_string());
+            for r in records() {
+                r.serve(&rel, ABSENT);
+            }
             return respond_status(&mut stream, "404 Not Found", "");
         }
         Err(Refusal::NotFound) => return respond_status(&mut stream, "404 Not Found", ""),
     };
+    // There but not readable: recorded as such, so a cache made without it
+    // is invalidated when it becomes readable.
+    let unreadable = |stream: &mut TcpStream| {
+        for r in records() {
+            r.serve(&rel, UNREADABLE);
+        }
+        respond_status(stream, "404 Not Found", "")
+    };
     let Ok(mut file) = File::open(&file_path) else {
-        return respond_status(&mut stream, "404 Not Found", "");
+        return unreadable(&mut stream);
     };
     let meta = file.metadata()?;
     let len = meta.len();
-    let hash = file_hash(sh, &file_path, len, meta.modified().ok())?;
-    lock(&sh.served).insert(rel, hash);
+    // The hash of what is sent, read from the same open file (every time:
+    // a length and modification time do not prove the contents unchanged).
+    let Ok(hash) = sha256_reader(&mut file) else {
+        return unreadable(&mut stream);
+    };
+    for r in records() {
+        r.serve(&rel, &hash);
+    }
 
     let mime = mime_for(&file_path);
     let csp = lock(&sh.csp)
@@ -359,13 +484,41 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
         use std::io::Seek;
         file.seek(io::SeekFrom::Start(start))?;
         io::copy(&mut (&mut file).take(count), &mut stream)?;
+        // Changed while being hashed or sent: the page got something else.
+        let after = file.metadata()?;
+        if after.len() != len || after.modified().ok() != meta.modified().ok() {
+            for r in records() {
+                r.mark_changed(&rel);
+            }
+        }
     }
     stream.flush()
 }
 
+/// The token a request path starts with (`/<token>/...`), if it is one of
+/// the server's.
+fn token_of<'p>(sh: &Shared, path: &'p str) -> Option<(Arc<Record>, &'p str)> {
+    let rest = path.strip_prefix('/')?;
+    let (token, after) = rest.split_once('/')?;
+    let record = lock(&sh.scopes).get(token).cloned()?;
+    Some((record, after))
+}
+
+/// The scope a request belongs to: by the token of its path, else by the
+/// token of the page that made it (its `Referer`).
+fn scope_of(sh: &Shared, path: &str, referer: Option<&str>) -> Option<Arc<Record>> {
+    if let Some((r, _)) = token_of(sh, path) {
+        return Some(r);
+    }
+    let referer = referer?;
+    let after_scheme = referer.find("://").map(|i| i + 3)?;
+    let slash = referer[after_scheme..].find('/')? + after_scheme;
+    token_of(sh, &referer[slash..]).map(|(r, _)| r)
+}
+
 /// Map a request path to a file inside the root, and its served name.
 fn resolve(sh: &Shared, path: &str) -> Result<(PathBuf, String), Refusal> {
-    let Some(rest) = path.strip_prefix(sh.prefix.as_str()) else {
+    let Some((_, rest)) = token_of(sh, path) else {
         return Err(Refusal::Outside);
     };
     // `/token//etc/hosts`: an absolute path after the prefix.
@@ -536,7 +689,10 @@ fn parse_range(value: &str, len: u64) -> RangeSpec {
 
 /// SHA-256 hex of a file.
 pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut f = File::open(path)?;
+    sha256_reader(File::open(path)?)
+}
+
+fn sha256_reader(mut f: impl Read) -> io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -551,17 +707,6 @@ pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn file_hash(sh: &Shared, path: &Path, len: u64, mtime: Option<SystemTime>) -> io::Result<String> {
-    if let Some((l, m, h)) = lock(&sh.hashes).get(path) {
-        if *l == len && *m == mtime && mtime.is_some() {
-            return Ok(h.clone());
-        }
-    }
-    let h = sha256_file(path)?;
-    lock(&sh.hashes).insert(path.to_path_buf(), (len, mtime, h.clone()));
-    Ok(h)
 }
 
 /// MIME type by file extension.

@@ -69,6 +69,21 @@ pub struct BindArgs {
     pub tokens: Option<PathBuf>,
 }
 
+/// How `html` layers are rendered.
+#[derive(Args, Debug, Clone, Default)]
+pub struct HtmlArgs {
+    /// The Chrome, Chromium or chrome-headless-shell to render html layers
+    /// with (default: FASTFRAMES_CHROME, then the usual install locations)
+    #[arg(long, value_name = "FILE")]
+    pub chrome_path: Option<PathBuf>,
+    /// Let html layers load from the network
+    #[arg(long)]
+    pub allow_network: bool,
+    /// Answer requests for URL with the local FILE (repeatable)
+    #[arg(long, value_name = "URL=FILE")]
+    pub map_url: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum SafeZoneArg {
     Shorts,
@@ -88,6 +103,11 @@ pub struct CheckArgs {
     /// Apply the fixes diagnostics offer, write the document and check again
     #[arg(long)]
     pub fix: bool,
+    #[command(flatten)]
+    pub html: HtmlArgs,
+    /// Do not open html layers in Chrome (they are listed as skipped)
+    #[arg(long)]
+    pub skip_html: bool,
     /// Print one JSON document instead of text
     #[arg(long)]
     pub json: bool,
@@ -112,6 +132,8 @@ pub struct FrameArgs {
     /// Output PNG
     #[arg(short, long, value_name = "FILE")]
     pub output: PathBuf,
+    #[command(flatten)]
+    pub html: HtmlArgs,
     #[arg(long)]
     pub json: bool,
 }
@@ -138,6 +160,8 @@ pub struct SheetArgs {
     /// Cells per row
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub columns: u32,
+    #[command(flatten)]
+    pub html: HtmlArgs,
     #[arg(long)]
     pub json: bool,
 }
@@ -248,9 +272,17 @@ pub struct HashArgs {
     /// Half-open frame range `a..b` (either end may be omitted); default all
     #[arg(long, value_name = "A..B")]
     pub frames: Option<String>,
-    /// Render without the frame cache
+    /// Render without the frame cache (and the html frame cache)
     #[arg(long)]
     pub no_cache: bool,
+    /// Frames rendered in parallel (default 1); the hashes do not depend on it
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1024))]
+    pub workers: Option<u32>,
+    /// Chrome tabs for html layers, 1 to 16 (default: workers, at most 4)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
+    pub html_pages: Option<u32>,
+    #[command(flatten)]
+    pub html: HtmlArgs,
     #[arg(long)]
     pub json: bool,
 }
@@ -290,9 +322,14 @@ pub struct RenderArgs {
     /// x264 preset: slower presets give smaller files at the same quality
     #[arg(long, default_value = "fast", value_parser = PRESETS)]
     pub preset: String,
-    /// Render without the frame cache
+    /// Render without the frame cache (and the html frame cache)
     #[arg(long)]
     pub no_cache: bool,
+    /// Chrome tabs for html layers, 1 to 16 (default: workers, at most 4)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
+    pub html_pages: Option<u32>,
+    #[command(flatten)]
+    pub html: HtmlArgs,
     /// Also write the summary and timing statistics to this JSON file
     #[arg(long, value_name = "FILE")]
     pub stats_json: Option<PathBuf>,

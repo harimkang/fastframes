@@ -1309,3 +1309,89 @@ fn moving_wiggles(
         .map(|(a, z)| (secs(a), secs(z)))
         .reduce(|(a0, z0), (a1, z1)| (a0.min(a1), z0.max(z1)))
 }
+
+/// Frames sampled over an html node's life for `html_size_changes`.
+const HTML_SIZE_SAMPLES: u64 = 16;
+
+impl Cx<'_> {
+    /// `html_size_changes`: an html node without a `viewport` is captured at
+    /// its box size at its start; when the laid-out box (animated, or given
+    /// by a stack) has another size later, the capture is stretched. Nodes
+    /// inside a repeat are left out (their copies run at times of their own).
+    pub(super) fn check_html_sizes(&mut self) {
+        let mut plan: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for i in 0..self.infos.len() {
+            let info = &self.infos[i];
+            let SKind::Html(h) = &info.node.kind else {
+                continue;
+            };
+            let in_repeat = info
+                .ancestors
+                .iter()
+                .any(|a| matches!(a.kind, SKind::Repeat(_)));
+            if h.viewport.is_some() || in_repeat {
+                continue;
+            }
+            let (first, last) = (self.first_frame(info.node), self.last_frame(info.node));
+            for k in 0..=HTML_SIZE_SAMPLES {
+                let f = first + (last - first) * k / HTML_SIZE_SAMPLES;
+                let list = plan.entry(f).or_default();
+                if !list.contains(&i) {
+                    list.push(i);
+                }
+            }
+        }
+        // Per node: the size at its first frame, and the most different one.
+        type Seen = ([f32; 2], Option<([f32; 2], u64)>);
+        let mut seen: BTreeMap<usize, Seen> = BTreeMap::new();
+        for (frame, nodes) in plan {
+            let (boxes, facts) = self.renderer.layout_facts_at(frame);
+            for i in nodes {
+                let id = &self.infos[i].node.id;
+                let Some(size) = boxes
+                    .iter()
+                    .position(|b| &b.id == id)
+                    .and_then(|b| facts.get(b))
+                    .map(|f| f.size)
+                else {
+                    continue;
+                };
+                let entry = seen.entry(i).or_insert((size, None));
+                let start = entry.0;
+                let off = |s: [f32; 2]| (s[0] - start[0]).abs().max((s[1] - start[1]).abs());
+                if off(size) > 0.5 && entry.1.is_none_or(|(s, _)| off(size) > off(s)) {
+                    entry.1 = Some((size, frame));
+                }
+            }
+        }
+        for (i, (start, other)) in seen {
+            let Some((size, frame)) = other else {
+                continue;
+            };
+            let node = self.infos[i].node;
+            let wh = |s: [f32; 2]| format!("{}x{}", s[0].round(), s[1].round());
+            let d = self.diag(
+                "html_size_changes",
+                Category::Layout,
+                node,
+                frame,
+                format!(
+                    "The box of html node \"{}\" is {} at its start but {} at {:.2}s; the page is laid out once at its start size and its capture is stretched to the box.",
+                    node.id,
+                    wh(start),
+                    wh(size),
+                    self.seconds(frame)
+                ),
+                vec![
+                    format!(
+                        "Set `viewport` on \"{}\" to the size the page should be laid out at.",
+                        node.id
+                    ),
+                    "Or keep its box the same size for its whole life.".to_string(),
+                ],
+                None,
+            );
+            self.push(d);
+        }
+    }
+}
