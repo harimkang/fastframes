@@ -108,6 +108,7 @@ impl SNode {
     pub fn sub_nodes(&self) -> impl Iterator<Item = &SNode> {
         let children: &[SNode] = match &self.kind {
             SKind::Group { children, .. } => children,
+            SKind::Repeat(r) => &r.children,
             _ => &[],
         };
         let mask: &[SNode] = self.common.mask.as_ref().map_or(&[], |m| &m.nodes);
@@ -369,6 +370,12 @@ pub enum Easing {
         damping: f32,
         mass: f32,
     },
+    /// Gradient noise around 0.5: `cycles` is the wiggle frequency times
+    /// the segment's length in seconds.
+    Wiggle {
+        cycles: f32,
+        seed: u32,
+    },
 }
 
 /// One key of an animation.
@@ -392,7 +399,15 @@ pub struct SKey {
 pub struct SAnim {
     pub prop: Prop,
     pub keys: Vec<SKey>,
+    /// Extra plays after the first; [`REPEAT_FOREVER`] for `"forever"`,
+    /// `None` without `repeat`. Each play spans the first to the last key.
+    pub repeat: Option<u32>,
+    /// Odd-numbered plays run backwards.
+    pub yoyo: bool,
 }
+
+/// [`SAnim::repeat`] of an animation that repeats until its node ends.
+pub const REPEAT_FOREVER: u32 = u32::MAX;
 
 // --- Node kinds --------------------------------------------------------------
 
@@ -430,11 +445,24 @@ pub enum SKind {
         /// `<name>@<revision>` when the group is an expanded component instance.
         component: Option<String>,
     },
+    Repeat(SRepeat),
     External {
         provider: String,
         /// `null` when the document gives none.
         params: Value,
     },
+}
+
+/// A repeater: its children drawn `count` times.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SRepeat {
+    /// `1..=1000`.
+    pub count: u32,
+    /// The static step between copies: `[x, y, rotate, scale, opacity]`.
+    pub offset: [f32; 5],
+    /// How much later each copy's children run than the copy before.
+    pub delay: Ticks,
+    pub children: Vec<SNode>,
 }
 
 /// Text styling shared by `text` and `captions`.

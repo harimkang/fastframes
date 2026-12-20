@@ -45,6 +45,7 @@ and are checked by the test suite. They expect the two Pretendard fonts in a
 - [Masks](#masks)
 - [Stroke styling](#stroke-styling)
 - [Motion paths](#motion-paths)
+- [Repeaters](#repeaters)
 - [Inputs, tokens, styles and overrides](#inputs-tokens-styles-and-overrides)
 - [Jobs](#jobs)
 - [Edit commands](#edit-commands)
@@ -234,6 +235,7 @@ transparent fill casts no shadow.
 | `video` | `src`, `fit?`, `trim?`, `speed?`, `volume?`, `muted?` |
 | `audio` | `src`, `trim?`, `speed?`, `volume?`, `fade_in?`, `fade_out?` |
 | `group` | `children` (nodes) |
+| `repeat` | `count`, `offset?`, `delay?`, `children`: draws its children several times; see [Repeaters](#repeaters) |
 | `component` | `use` (an alias from `components`), `vars?` (object) |
 | `external` | `provider`, `params?`: reserved; rejected in version 1 (`unsupported_node`) |
 
@@ -395,10 +397,11 @@ backwards (`invalid_keyframes`).
 | `stroke.width`, `stroke.color` | nodes with a `stroke` (shapes, text, captions) |
 | `stroke.dash_offset`, `stroke.trim.start`, `stroke.trim.end`, `stroke.trim.offset` | `rect`, `ellipse` and `path` with a `stroke` |
 | `motion.progress` | nodes with a `motion` |
+| `offset.x`, `offset.y`, `offset.rotate`, `offset.scale`, `offset.opacity` | `repeat` |
 
-Effect, backdrop, trim and motion values must stay in the field's range in
-`from`, `to` and keyframes (`invalid_value`); a spring or `back` easing that
-overshoots the range is clamped to it while rendering. An animated stroke
+Effect, backdrop, trim, motion and repeat offset values must stay in the
+field's range in `from`, `to` and keyframes (`invalid_value`); a spring or
+`back` easing that overshoots the range is clamped to it while rendering. An animated stroke
 width below zero draws as zero.
 
 Animating a property the node does not have is `invalid_anim_prop`. Colors
@@ -408,6 +411,30 @@ interpolate per channel in sRGB.
 animation in the list that has started; before any has started, it is the
 first animation's first value. An animated property replaces the static value.
 After its last key an animation holds its final value.
+
+### Looping animations
+
+A tween or a keyframe animation can play more than once:
+
+```json
+{ "prop": "transform.scale", "from": 1, "to": 1.15, "dur": 0.4, "repeat": "forever", "yoyo": true }
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `repeat` | none | How many times to play **again** after the first play: `2` plays three times. An integer from 0 to 10,000, or `"forever"` to keep playing until the node ends. |
+| `yoyo` | `false` | Play every second time backwards, so the value swings back and forth instead of jumping back to the start. |
+
+One play lasts from the animation's first key to its last: `at` to
+`at + dur` for a tween, the first to the last keyframe for a keyframe
+animation. Plays follow each other without a gap. Before the first key the
+first value holds, as without `repeat`. After the last play the value stays
+where that play ended: on the last value, or on the first value when the
+last play ran backwards. Easings run backwards with their play. The keys
+themselves must still lie inside the node; only the repetitions run past
+them. A `repeat` above 10,000 is `invalid_value`; repeating an animation
+whose keys all sit at one time (a single keyframe, for example) is
+`invalid_repeat`. `yoyo` without `repeat` changes nothing.
 
 ### Easing
 
@@ -420,7 +447,9 @@ After its last key an animation holds its final value.
 - `cubic-bezier(x1, y1, x2, y2)`, as in CSS, with `x1` and `x2` within 0..1;
 - `steps(n)`, `n` from 1 to 10,000: jumps at the end of each of `n` equal steps;
 - `spring`, or `{"type": "spring", "stiffness": 170, "damping": 26, "mass": 1}`
-  (those are the defaults; all three must be above zero).
+  (those are the defaults; all three must be above zero);
+- `{"type": "wiggle", "freq": 4, "seed": 1}`: a smooth random wobble (see
+  below).
 
 **The spring** describes a weight on a spring, released at the start value and
 pulled toward the end value. Depending on the parameters it either glides in
@@ -430,6 +459,25 @@ within 0.1 % of the end value for good, and stretches exactly that span over
 the animation's `dur`. So a spring animation always lasts `dur` and ends
 exactly on its `to` value; the parameters change the shape of the motion, not
 its length.
+
+**The wiggle** does not travel from the start value to the end value: it
+wobbles around the value halfway between them, reaching at most the start
+value on one side and the end value on the other. Animate from `-a` to `a`
+to shake by up to `a` around 0, or from `x - a` to `x + a` around `x`.
+
+| Field | Meaning |
+| --- | --- |
+| `freq` | Wiggles per second, above 0 and at most 60 (`invalid_value` otherwise). |
+| `seed` | An integer from 0 to 4,294,967,295 that picks the shape of the wobble. The same seed always gives the same motion; two seeds give unrelated ones. |
+
+The wobble is one-dimensional gradient noise: at every whole number of
+wiggles since the segment started it passes exactly through the middle value,
+and between those points it swings smoothly to a random height. A segment of
+`d` seconds therefore makes `freq * d` wiggles; it starts at the middle
+value, and when the segment ends the next key's value takes over, as with
+any easing. Give two animated properties different seeds so they do not
+wobble in step. The wiggle is computed with fixed integer hashing and the
+same arithmetic everywhere, so it is identical on every machine and frame.
 
 ## Transitions
 
@@ -1015,6 +1063,73 @@ with no length keeps the node at its first point. Lengths are measured as for
 outside 0 to 1 is `invalid_value`. `inspect --layout` and the lint see the
 node where the path puts it.
 
+## Repeaters
+
+A `repeat` draws its `children` several times, each copy a step further
+along than the one before:
+
+```json
+{
+  "id": "spinner", "type": "repeat", "dur": 3, "count": 12, "delay": 0.1,
+  "box": { "x": 440, "y": 860, "w": 200, "h": 200 },
+  "offset": { "rotate": 30 },
+  "children": [
+    {
+      "id": "dot", "type": "ellipse", "dur": 3, "fill": "#4fd1c5",
+      "box": { "x": 88, "y": 4, "w": 24, "h": 24 },
+      "animate": [{ "prop": "opacity", "repeat": "forever", "keyframes": [
+        { "t": 0, "value": 0.2 }, { "t": 0.3, "value": 1 }, { "t": 1.2, "value": 0.2 }
+      ] }]
+    }
+  ]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `count` | | Number of copies, 1 to 1,000 (`invalid_value` otherwise). |
+| `offset.x`, `offset.y` | `0` | Pixels each copy moves from the one before. |
+| `offset.rotate` | `0` | Degrees each copy turns from the one before. |
+| `offset.scale` | `1` | Factor each copy is scaled by from the one before (0 or more). |
+| `offset.opacity` | `1` | Factor each copy's opacity is multiplied by (0 to 1). |
+| `delay` | `0` | Seconds each copy's children run behind the copy before (0 or more). |
+
+A repeat is a group in every other respect: it has a box (the parent's size by
+default), its children are positioned in that box and timed from its start,
+and its transform, opacity, clip, effects and mask apply to all copies
+together.
+
+- **Placement.** The step translates by `offset.x`/`offset.y`, rotates by
+  `offset.rotate` and scales by `offset.scale`, all about the repeat's
+  transform origin (the center of its box unless `transform.origin` is
+  set). Copy 0 is the children as written; copy `i` applies the step `i`
+  times, so rotations add up, scales multiply and moves follow the turned,
+  scaled steps (a constant `x` with a `rotate` walks around a circle).
+- **Opacity.** Copy `i` is drawn with `offset.opacity` to the power `i`,
+  composited as one layer like a translucent group, so the children of one
+  copy do not show through each other.
+- **Time.** Copy `i` sees the time `i * delay` earlier than the repeat:
+  its children start `i * delay` later and their animations run that much
+  behind. Copies are only drawn while the repeat itself is on screen, so
+  delayed copies are cut off when it ends; a copy whose children have not
+  started yet draws nothing.
+- **Order.** Copies are painted in order, copy 0 at the bottom.
+- **Animation.** The five `offset.*` values can be animated (see
+  [Animation](#animation)); the spacing then changes from frame to frame.
+- Children may be any node, including groups, masks and other repeats.
+  Every copy of a node carries its effects, masks, motion path and the rest;
+  a mask follows its node's time, so it is delayed with its copy. Video
+  inside a repeat is fetched once per copy at that copy's time. Sound plays
+  once: audio inside a repeat, and the sound of its videos, are mixed as if
+  the repeat had one copy.
+- Ids stay unique in the document. `inspect --layout` and the lint report
+  the boxes of copy `i` with `#<i>` appended to the child's id (`dot#0`,
+  `dot#1`, ...); nested repeats append one suffix per level, outermost
+  first (`dot#2#0`).
+- A repeat counts as a group level for `nesting_too_deep`, and the number of
+  nodes a document expands to counts every copy: nested repeats of 1,000
+  copies each quickly pass the 100,000-node limit (`scene_too_large`).
+
 ## Inputs, tokens, styles and overrides
 
 These are applied to the document before anything else, in this order:
@@ -1140,7 +1255,7 @@ id:
 | `op` | Fields | Effect |
 | --- | --- | --- |
 | `set` | `id`, `path`, `value` | Sets a field by dotted path; `null` removes it. `id`, `type` and `children` cannot be set. |
-| `add_node` | `track` or `parent`, `index?`, `node` | Inserts a node into a track or a group, at `index` or at the end. |
+| `add_node` | `track` or `parent`, `index?`, `node` | Inserts a node into a track, a group or a repeat, at `index` or at the end. |
 | `remove_node` | `id` | Removes a node and everything in it. |
 | `move_node` | `id`, `track?` or `parent?`, `index?` | Moves a node to another container, or to another index in its own. |
 | `set_timing` | `id`, `at?`, `dur?`, `end?` | Sets timing; giving `dur` removes `end` and the other way round. |
@@ -1227,7 +1342,7 @@ Codes by stage:
   `transition_overlap_mismatch`, `overlapping_transitions`, `transition_not_top_level`, `fps_not_supported`,
   `empty_scene` (warning).
 - **Values:** `invalid_color`, `invalid_path_data`, `invalid_anim_prop`,
-  `invalid_keyframes`, `field_not_applicable`, `backdrop_needs_shape`,
+  `invalid_keyframes`, `invalid_repeat`, `field_not_applicable`, `backdrop_needs_shape`,
   `invalid_mask_node`, `mask_depth`, `invalid_dash`, `unsupported_text_stroke`,
   `unknown_font`, `invalid_cues`, `cues_not_found`, `caption_words_mismatch`,
   `cue_outside_node` (warning).

@@ -15,10 +15,12 @@ use crate::schema::error;
 
 use super::Loader;
 
-/// The deepest allowed group nesting (a component instance counts as a group).
+/// The deepest allowed group nesting (a component instance or a repeat
+/// counts as a group).
 pub(crate) const MAX_GROUP_DEPTH: usize = 32;
 
-/// The most nodes a document may expand to, counting component contents.
+/// The most nodes a document may expand to, counting component contents
+/// and every copy a repeat draws.
 pub(crate) const MAX_NODES: usize = 100_000;
 
 /// The deepest allowed nesting of masks inside mask nodes.
@@ -111,6 +113,9 @@ struct Work {
     in_mask: bool,
     /// Number of masks this node is inside.
     mask_depth: usize,
+    /// How many times the node is drawn: the product of the counts of the
+    /// repeats it is inside.
+    copies: usize,
     /// Components being expanded, outermost first.
     chain: Vec<String>,
     id_prefix: String,
@@ -129,6 +134,7 @@ fn common_mut(node: &mut Node) -> &mut Common {
         Node::Video(n) => &mut n.common,
         Node::Audio(n) => &mut n.common,
         Node::Group(n) => &mut n.common,
+        Node::Repeat(n) => &mut n.common,
         Node::Component(n) => &mut n.common,
         Node::External(n) => &mut n.common,
     }
@@ -173,6 +179,7 @@ pub(crate) fn flatten(
                 depth: 0,
                 in_mask: false,
                 mask_depth: 0,
+                copies: 1,
                 chain: Vec::new(),
                 id_prefix: String::new(),
                 scope_prefix: String::new(),
@@ -181,14 +188,17 @@ pub(crate) fn flatten(
         }
     }
     stack.extend(initial.into_iter().rev());
+    // Nodes drawn, counting each copy of a repeat.
+    let mut drawn: usize = 0;
 
     while let Some(mut w) = stack.pop() {
-        if entries.len() >= MAX_NODES {
+        drawn = drawn.saturating_add(w.copies);
+        if entries.len() >= MAX_NODES || drawn > MAX_NODES {
             diags.push(error(
                 "scene_too_large",
                 w.ptr.clone(),
-                format!("the document expands to more than {MAX_NODES} nodes"),
-                vec!["Reduce nesting of components or the number of clips.".to_string()],
+                format!("the document expands to more than {MAX_NODES} nodes, counting every copy a repeat draws"),
+                vec!["Reduce nesting of components, repeat counts or the number of clips.".to_string()],
             ));
             break;
         }
@@ -262,8 +272,17 @@ pub(crate) fn flatten(
 
         let mut instance: Option<(String, Option<Value>)> = None;
         let mut captions: Option<Cues> = None;
+        let mut kid_copies = w.copies;
         match &mut entry.node {
             Node::Group(g) => kids = std::mem::take(&mut g.children),
+            Node::Repeat(r) => {
+                kids = std::mem::take(&mut r.children);
+                // An out-of-range count is reported when the node is
+                // lowered; here it only must not overflow.
+                kid_copies = w
+                    .copies
+                    .saturating_mul(r.count.clamp(1, super::lower::MAX_REPEAT_COUNT) as usize);
+            }
             Node::Component(c) => instance = Some((c.use_.clone(), c.vars.clone())),
             Node::Captions(c) => captions = Some(c.cues.clone()),
             _ => {}
@@ -310,7 +329,10 @@ pub(crate) fn flatten(
             ));
         }
 
-        let is_group = matches!(entry.node, Node::Group(_) | Node::Component(_));
+        let is_group = matches!(
+            entry.node,
+            Node::Group(_) | Node::Repeat(_) | Node::Component(_)
+        );
         if is_group && w.depth + 1 > MAX_GROUP_DEPTH {
             diags.push(entry.error(
                 "nesting_too_deep",
@@ -345,6 +367,7 @@ pub(crate) fn flatten(
                 depth: child_depth,
                 in_mask: false,
                 mask_depth: w.mask_depth,
+                copies: kid_copies,
                 chain: kid_chain.clone(),
                 id_prefix: kid_prefix.0.clone(),
                 scope_prefix: kid_prefix.1.clone(),
@@ -364,6 +387,7 @@ pub(crate) fn flatten(
             depth: child_depth,
             in_mask: true,
             mask_depth: w.mask_depth + 1,
+            copies: w.copies,
             chain: w.chain.clone(),
             id_prefix: w.id_prefix.clone(),
             scope_prefix: w.scope_prefix.clone(),

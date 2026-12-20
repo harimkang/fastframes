@@ -8,8 +8,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::contrast::Outcome;
 use super::{
-    is_text, kind_label, text_props, Cx, FrameView, Worst, EDGE_PX, MAX_GRAPHEMES_PER_SECOND,
-    MIN_CONTRAST, MIN_SIZE_PER_SIDE, OVERLAP_PX,
+    base_id, copy_path, is_text, kind_label, text_props, Cx, FrameView, Worst, EDGE_PX,
+    MAX_GRAPHEMES_PER_SECOND, MIN_CONTRAST, MIN_SIZE_PER_SIDE, OVERLAP_PX,
 };
 use crate::effects::MAX_EFFECT_SPREAD;
 use crate::layout::frame_time;
@@ -109,16 +109,18 @@ impl Cx<'_> {
 
     fn check_shape_off_canvas(&mut self, i: usize, frame: u64, view: &FrameView) {
         let node = self.infos[i].node;
-        let Some(&idx) = view.index.get(node.id.as_str()) else {
+        let (w, h) = self.canvas();
+        // The first box (of the first copy, inside a repeat) that is outside.
+        let outside = view.boxes_of(&node.id).iter().find(|&&idx| {
+            let b = &view.boxes[idx];
+            let [x0, y0, x1, y1] = b.bounds;
+            b.visible && (x1 <= 0.0 || x0 >= w || y1 <= 0.0 || y0 >= h)
+        });
+        let Some(&idx) = outside else {
             return;
         };
         let b = &view.boxes[idx];
-        let (w, h) = self.canvas();
         let [x0, y0, x1, y1] = b.bounds;
-        let outside = b.visible && (x1 <= 0.0 || x0 >= w || y1 <= 0.0 || y0 >= h);
-        if !outside {
-            return;
-        }
         let fix = self.fix_inside(i, b.bounds);
         let mut next = vec![format!(
             "Move \"{}\" so that it is on the canvas, or remove it.",
@@ -128,7 +130,7 @@ impl Cx<'_> {
         let msg = format!(
             "{} \"{}\" lies entirely outside the {}x{} canvas at {:.2}s (x {:.0}..{:.0}, y {:.0}..{:.0}).",
             kind_label(node),
-            node.id,
+            b.id,
             w,
             h,
             self.seconds(frame),
@@ -153,24 +155,27 @@ impl Cx<'_> {
     /// the canvas than effect layers hold onto the canvas.
     fn check_effects_cut_off(&mut self, i: usize, frame: u64, view: &FrameView) {
         let node = self.infos[i].node;
-        let Some(&idx) = view.index.get(node.id.as_str()) else {
+        let (w, h) = self.canvas();
+        let m = MAX_EFFECT_SPREAD;
+        // The first box (of the first copy, inside a repeat) that is cut off.
+        let cut = view.boxes_of(&node.id).iter().find(|&&idx| {
+            let b = &view.boxes[idx];
+            let reach = b.effects_reach;
+            // A blur that reaches only a little past the bound loses a tail
+            // too faint to show; warn when it reaches 10% further than the
+            // bound.
+            if !b.visible || reach <= m * 1.1 {
+                return false;
+            }
+            let [x0, y0, x1, y1] = b.bounds;
+            let beyond = x0 < -m || y0 < -m || x1 > w + m || y1 > h + m;
+            let within_reach = x1 > -reach && y1 > -reach && x0 < w + reach && y0 < h + reach;
+            beyond && within_reach
+        });
+        let Some(&idx) = cut else {
             return;
         };
-        let b = &view.boxes[idx];
-        let reach = b.effects_reach;
-        // A blur that reaches only a little past the bound loses a tail too
-        // faint to show; warn when it reaches 10% further than the bound.
-        if !b.visible || reach <= MAX_EFFECT_SPREAD * 1.1 {
-            return;
-        }
-        let (w, h) = self.canvas();
-        let [x0, y0, x1, y1] = b.bounds;
-        let m = MAX_EFFECT_SPREAD;
-        let beyond = x0 < -m || y0 < -m || x1 > w + m || y1 > h + m;
-        let within_reach = x1 > -reach && y1 > -reach && x0 < w + reach && y0 < h + reach;
-        if !(beyond && within_reach) {
-            return;
-        }
+        let reach = view.boxes[idx].effects_reach;
         let msg = format!(
             "The effects of {} \"{}\" reach {:.0} px, but content more than {m:.0} px outside the canvas is left out of them, so the blur may end in a hard edge at {:.2}s.",
             kind_label(node).to_lowercase(),
@@ -207,12 +212,15 @@ impl Cx<'_> {
         let (w, h) = self.canvas();
         let too_large = bounds[2] - bounds[0] > w || bounds[3] - bounds[1] > h;
         // A motion path places the node, so `box.x`/`box.y` would not move it.
+        // Inside a repeat, one `box` places every copy, so moving it cannot
+        // be told to fix just one.
         let movable = !node.id.contains('/')
             && !moves(&node.common.anims)
             && node.common.motion.is_none()
             && !info.ancestors.iter().any(|g| {
                 let t = &g.common.transform;
-                t.translate != [0.0, 0.0]
+                matches!(g.kind, SKind::Repeat(_))
+                    || t.translate != [0.0, 0.0]
                     || t.scale != [1.0, 1.0]
                     || t.rotate != 0.0
                     || g.common.motion.is_some()
@@ -320,11 +328,30 @@ impl Cx<'_> {
     /// Runs the per-frame checks of one text probe and folds the result into
     /// the node's aggregate.
     fn probe_text(&mut self, i: usize, cue: Option<usize>, frame: u64, view: &FrameView) -> Probe {
+        // Every copy of a node inside a repeat is probed; the node is
+        // checked when any copy was.
+        let mut result = Probe::Nothing;
+        for &idx in view.boxes_of(&self.infos[i].node.id) {
+            match self.probe_box(i, cue, frame, view, idx) {
+                Probe::Checked => result = Probe::Checked,
+                Probe::Hidden if result == Probe::Nothing => result = Probe::Hidden,
+                _ => {}
+            }
+        }
+        result
+    }
+
+    /// [`Cx::probe_text`] for the box at `idx`.
+    fn probe_box(
+        &mut self,
+        i: usize,
+        cue: Option<usize>,
+        frame: u64,
+        view: &FrameView,
+        idx: usize,
+    ) -> Probe {
         let node = self.infos[i].node;
         let Some(props) = text_props(node) else {
-            return Probe::Nothing;
-        };
-        let Some(&idx) = view.index.get(node.id.as_str()) else {
             return Probe::Nothing;
         };
         let nb = &view.boxes[idx];
@@ -572,20 +599,20 @@ impl Cx<'_> {
     /// the two is sampled here. Boxes are swept along x so that the cost
     /// follows the number of x-overlapping pairs rather than all pairs.
     fn overlaps_at(&mut self, frame: u64, view: &FrameView, sampled: &BTreeSet<usize>) {
-        let mut live: Vec<(usize, [f32; 4])> = view
+        let mut live: Vec<(usize, [f32; 4], &str)> = view
             .boxes
             .iter()
             .filter(|b| b.visible)
             .filter_map(|b| {
                 let tb = b.text.as_ref()?;
-                Some((*self.by_id.get(b.id.as_str())?, tb.content))
+                Some((*self.by_id.get(base_id(&b.id))?, tb.content, b.id.as_str()))
             })
             .collect();
         live.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
         let t = frame_time(self.fps, frame);
         for a in 0..live.len() {
-            let (na, ca) = live[a];
-            for &(nb, cb) in &live[a + 1..] {
+            let (na, ca, ida) = live[a];
+            for &(nb, cb, idb) in &live[a + 1..] {
                 // Sorted by left edge: nothing further right can overlap.
                 if cb[0] >= ca[2] - OVERLAP_PX {
                     break;
@@ -602,6 +629,9 @@ impl Cx<'_> {
                 if self.in_transition(na, t) || self.in_transition(nb, t) || na == nb {
                     continue;
                 }
+                if self.other_copies(na, ida, nb, idb) {
+                    continue;
+                }
                 let key = if x.id < y.id {
                     (x.id.clone(), y.id.clone())
                 } else {
@@ -610,6 +640,28 @@ impl Cx<'_> {
                 self.overlaps.entry(key).or_insert(frame);
             }
         }
+    }
+
+    /// Whether boxes `ida` of node `na` and `idb` of node `nb` belong to
+    /// different copies of a repeat both nodes are inside: copies are
+    /// placed on purpose and may overlap.
+    fn other_copies(&self, na: usize, ida: &str, nb: usize, idb: &str) -> bool {
+        let repeats = |i: usize| {
+            self.infos[i]
+                .ancestors
+                .iter()
+                .filter(|g| matches!(g.kind, SKind::Repeat(_)))
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        let (ra, rb) = (repeats(na), repeats(nb));
+        // Repeats nest, so the ones both are inside are a common prefix, and
+        // the copy suffixes list copies outermost first.
+        let shared = ra.iter().zip(&rb).take_while(|(a, b)| a == b).count();
+        copy_path(ida)
+            .zip(copy_path(idb))
+            .take(shared)
+            .any(|(a, b)| a != b)
     }
 
     fn emit_overlaps(&mut self) {

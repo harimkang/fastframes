@@ -8,12 +8,12 @@ use serde_json::Value;
 use crate::diag::{Diagnostic, Severity};
 use crate::model::{
     Backdrop, BoxSpec, Clip, ClipKind, Effect, Fill, Fit, Gradient, MaskSpec, Motion, Node,
-    ScaleSpec, Shadow, Stroke, StrokeCap, StrokeJoin, Transition, TransitionKind,
+    RepeatNode, ScaleSpec, Shadow, Stroke, StrokeCap, StrokeJoin, Transition, TransitionKind,
 };
 use crate::scene::{
     Rgba, SActive, SAudio, SBackdrop, SBox, SCaptions, SClip, SCommon, SEffect, SFill, SKind,
-    SMask, SMotion, SNode, SShadow, SStop, SStroke, SText, STransform, STransition, SVideo,
-    EFFECT_LIMIT,
+    SMask, SMotion, SNode, SRepeat, SShadow, SStop, SStroke, SText, STransform, STransition,
+    SVideo, EFFECT_LIMIT,
 };
 use crate::syntax::{parse_color, validate_path_data};
 use crate::time::{Fps, Ticks};
@@ -21,6 +21,9 @@ use crate::time::{Fps, Ticks};
 use super::anim::{Lowering, Target};
 use super::flatten::Entry;
 use super::times::{media_spec, Times};
+
+/// The most copies a repeat may draw.
+pub(crate) const MAX_REPEAT_COUNT: u32 = 1000;
 
 pub(crate) struct Lower<'a> {
     pub entries: &'a [Entry],
@@ -791,10 +794,54 @@ impl Lower<'_> {
                 children,
                 component: e.component.clone(),
             },
+            Node::Repeat(n) => SKind::Repeat(self.repeat(e, n, children)),
             Node::External(n) => SKind::External {
                 provider: n.provider.clone(),
                 params: n.params.clone().unwrap_or(Value::Null),
             },
+        }
+    }
+
+    // --- repeat -----------------------------------------------------------
+
+    fn repeat(&mut self, e: &Entry, n: &RepeatNode, children: Vec<SNode>) -> SRepeat {
+        if !(1..=MAX_REPEAT_COUNT).contains(&n.count) {
+            self.err(
+                e,
+                "invalid_value",
+                "/count",
+                format!(
+                    "count of repeat \"{}\" must be within 1..={MAX_REPEAT_COUNT}, got {}",
+                    e.id, n.count
+                ),
+                &format!("Use a count from 1 to {MAX_REPEAT_COUNT}."),
+            );
+        }
+        let limit = f64::from(EFFECT_LIMIT);
+        let o = n.offset.as_ref();
+        let get = |f: fn(&crate::model::RepeatOffset) -> Option<f64>| o.and_then(f);
+        let offset = [
+            get(|o| o.x).map_or(0.0, |v| self.finite(e, "/offset/x", v, "offset.x")),
+            get(|o| o.y).map_or(0.0, |v| self.finite(e, "/offset/y", v, "offset.y")),
+            get(|o| o.rotate).map_or(0.0, |v| {
+                self.finite(e, "/offset/rotate", v, "offset.rotate")
+            }),
+            get(|o| o.scale).map_or(1.0, |v| {
+                self.ranged(e, "/offset/scale", v, (0.0, limit), "offset.scale")
+            }),
+            get(|o| o.opacity).map_or(1.0, |v| {
+                self.ranged(e, "/offset/opacity", v, (0.0, 1.0), "offset.opacity")
+            }),
+        ];
+        let delay = n.delay.map_or(Ticks(0), |d| {
+            self.ranged(e, "/delay", d, (0.0, super::MAX_SECONDS), "repeat delay");
+            super::ticks(d.max(0.0))
+        });
+        SRepeat {
+            count: n.count.clamp(1, MAX_REPEAT_COUNT),
+            offset,
+            delay,
+            children,
         }
     }
 

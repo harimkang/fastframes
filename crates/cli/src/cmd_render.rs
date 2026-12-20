@@ -347,7 +347,9 @@ fn plan_media(
     stack.reverse();
     while let Some(node) = stack.pop() {
         let (src, sound) = match &node.kind {
-            SKind::Group { children, .. } => {
+            // Sound plays once: copies of a repeat are only drawn again.
+            SKind::Group { children, .. }
+            | SKind::Repeat(fastframes_doc::SRepeat { children, .. }) => {
                 stack.extend(children.iter().rev());
                 continue;
             }

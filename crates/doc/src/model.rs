@@ -161,6 +161,7 @@ pub enum Node {
     Video(VideoNode),
     Audio(AudioNode),
     Group(GroupNode),
+    Repeat(RepeatNode),
     Component(ComponentNode),
     External(ExternalNode),
 }
@@ -177,6 +178,7 @@ impl Node {
             Node::Video(n) => &n.common,
             Node::Audio(n) => &n.common,
             Node::Group(n) => &n.common,
+            Node::Repeat(n) => &n.common,
             Node::Component(n) => &n.common,
             Node::External(n) => &n.common,
         }
@@ -550,6 +552,12 @@ pub struct Tween {
     pub dur: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ease: Option<Ease>,
+    /// Extra plays after the first (0..=10000), or `"forever"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<AnimRepeat>,
+    /// Every other play runs backwards; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yoyo: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -557,6 +565,28 @@ pub struct Tween {
 pub struct KeyframeAnim {
     pub prop: Prop,
     pub keyframes: Vec<Keyframe>,
+    /// Extra plays after the first (0..=10000), or `"forever"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<AnimRepeat>,
+    /// Every other play runs backwards; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yoyo: Option<bool>,
+}
+
+/// How often an animation plays again after its first play.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum AnimRepeat {
+    /// That many extra plays: `2` plays three times.
+    Times(u32),
+    /// Plays until the node ends.
+    Forever(ForeverTag),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForeverTag {
+    Forever,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -585,6 +615,25 @@ pub enum AnimAt {
 pub enum Ease {
     Name(String),
     Spring(Spring),
+    Wiggle(Wiggle),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WiggleTag {
+    Wiggle,
+}
+
+/// A smooth random wobble around the middle of the segment's values.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Wiggle {
+    #[serde(rename = "type")]
+    pub kind: WiggleTag,
+    /// Wiggles per second, above 0 and at most 60.
+    pub freq: f64,
+    /// Picks the random shape; the same seed always wiggles the same way.
+    pub seed: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -911,6 +960,46 @@ pub struct GroupNode {
     #[serde(flatten)]
     pub common: Common,
     pub children: Vec<Node>,
+}
+
+/// Draws its children `count` times, each copy moved by `offset` from the
+/// one before and started `delay` seconds later.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatNode {
+    #[serde(flatten)]
+    pub common: Common,
+    /// Number of copies, 1..=1000.
+    pub count: u32,
+    /// The step from one copy to the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<RepeatOffset>,
+    /// Seconds each copy starts after the one before; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay: Option<f64>,
+    pub children: Vec<Node>,
+}
+
+/// The step between consecutive copies of a repeat, applied about the
+/// repeat's transform origin.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatOffset {
+    /// Pixels; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    /// Pixels; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    /// Degrees; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<f64>,
+    /// Default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    /// Multiplies the opacity once per copy; 0..=1, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

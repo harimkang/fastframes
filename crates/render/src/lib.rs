@@ -18,6 +18,7 @@ mod media_draw;
 mod motion;
 mod paint;
 mod raster;
+mod repeat;
 mod stroke;
 pub mod svg;
 mod text_draw;
@@ -33,7 +34,7 @@ use tiny_skia::Pixmap;
 
 pub use assets::{Assets, Image, NoAssets};
 pub use cache::{FrameCache, DEFAULT_CACHE_BYTES};
-pub use ease::ease;
+pub use ease::{ease, wiggle_noise};
 pub use eval::value_at;
 pub use layout::{frame_time, kind_name, NodeBox, TextBox};
 pub use lint::{contrast_ratio, lint, safe_zone_margins, LintOptions, Margins, SafeZone};

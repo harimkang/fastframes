@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fastframes_doc::{Fps, SFill, SKind, SNode, Scene};
+use fastframes_doc::{Easing, Fps, SAnim, SFill, SKind, SNode, Scene};
 use fastframes_render::{frame_time, kind_name, NodeBox};
 use serde_json::{json, Value};
 
@@ -198,6 +198,12 @@ impl Walk {
         if !n.common.anims.is_empty() {
             self.features.insert("animation");
         }
+        self.anim_features(&n.common.anims);
+        if let SKind::Text(t) = &n.kind {
+            if let Some(st) = &t.stagger {
+                self.anim_features(&st.anims);
+            }
+        }
         if n.transition.is_some() {
             self.features.insert("transition");
         }
@@ -284,12 +290,33 @@ impl Walk {
                     self.node(child, track, Some(&n.id), depth + 1);
                 }
             }
+            SKind::Repeat(r) => {
+                for child in &r.children {
+                    self.node(child, track, Some(&n.id), depth + 1);
+                }
+            }
             SKind::External { .. } => {}
         }
         if let Some(mask) = &n.common.mask {
             self.features.insert("mask");
             for m in &mask.nodes {
                 self.node(m, track, Some(&n.id), depth + 1);
+            }
+        }
+    }
+
+    /// `anim_repeat` and `wiggle` for animations that repeat or wiggle.
+    fn anim_features(&mut self, anims: &[SAnim]) {
+        for a in anims {
+            if a.repeat.is_some() {
+                self.features.insert("anim_repeat");
+            }
+            if a.keys
+                .iter()
+                .skip(1)
+                .any(|k| matches!(k.ease, Easing::Wiggle { .. }))
+            {
+                self.features.insert("wiggle");
             }
         }
     }

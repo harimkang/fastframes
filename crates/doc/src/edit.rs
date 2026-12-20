@@ -506,8 +506,10 @@ impl Editing {
             (None, Some(p)) => {
                 let ptr = self.node_ptr(i, p)?;
                 let node = self.doc.pointer(&ptr);
-                let is_group =
-                    node.and_then(|n| n.get("type")).and_then(Value::as_str) == Some("group");
+                let is_group = matches!(
+                    node.and_then(|n| n.get("type")).and_then(Value::as_str),
+                    Some("group" | "repeat")
+                );
                 let children = format!("{ptr}/children");
                 if is_group && self.doc.pointer(&children).is_some_and(Value::is_array) {
                     Ok(children)
@@ -516,8 +518,8 @@ impl Editing {
                         i,
                         "edit_invalid_command",
                         Some(("node", p)),
-                        format!("\"{p}\" is not a group, so it cannot hold nodes"),
-                        vec!["Name a group as `parent`, or a track as `track`.".into()],
+                        format!("\"{p}\" is not a group or repeat, so it cannot hold nodes"),
+                        vec!["Name a group or repeat as `parent`, or a track as `track`.".into()],
                     )))
                 }
             }

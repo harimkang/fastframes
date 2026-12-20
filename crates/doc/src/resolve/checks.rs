@@ -268,6 +268,7 @@ fn node_type(node: &Node) -> &'static str {
         Node::Video(_) => "video",
         Node::Audio(_) => "audio",
         Node::Group(_) => "group",
+        Node::Repeat(_) => "repeat",
         Node::Component(_) => "component",
         Node::External(_) => "external",
     }

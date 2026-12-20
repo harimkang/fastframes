@@ -71,8 +71,10 @@ other node lies entirely outside the canvas.
   canvas on that axis. A fix is only offered when applying it makes the node
   fully inside on both axes; a node that is larger than the canvas gets none, and
   `next` says so. No fix is offered for nodes inside component instances
-  (ids containing `/`) or inside groups that move, scale or rotate their
-  children.
+  (ids containing `/`), inside repeats (one `box` places every copy), or
+  inside groups that move, scale or rotate their children.
+- Inside a repeat every copy is checked; the first copy that is outside is
+  reported, named with its copy suffix (`dot#3`) in the message.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
 
 ### `effects_cut_off` (layout)
@@ -101,6 +103,9 @@ Two text or captions nodes show text in the same place at the same time.
 - Frames inside a transition window are ignored for the clips on both sides
   of it, and for the text inside those clips when they are groups, so a
   crossfade between two titles or two scenes is not an overlap.
+- Copies of a repeat are placed on purpose, so two boxes from different
+  copies of the same repeat never count as an overlap; two text nodes inside
+  the same copy still do.
 - How to fix: move one of them, or end one before the other starts.
 
 ### `low_contrast` (legibility)

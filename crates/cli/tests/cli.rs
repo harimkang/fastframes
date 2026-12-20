@@ -1649,3 +1649,49 @@ fn inspect_reports_masks_motion_dash_and_trim() {
         .collect();
     assert!(nodes.contains(&"m"), "{nodes:?}");
 }
+
+#[test]
+fn inspect_reports_repeats_loops_and_wiggle() {
+    let p = Project::new();
+    p.write(
+        "rep.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "repeat", "id": "row", "dur": 2, "count": 3, "offset": {"x": 60},
+                 "children": [{"type": "rect", "id": "dot", "dur": 2, "fill": "#fff",
+                     "box": {"x": 0, "y": 0, "w": 40, "h": 40},
+                     "animate": [
+                         {"prop": "opacity", "from": 0, "to": 1, "dur": 0.5, "repeat": "forever", "yoyo": true},
+                         {"prop": "box.y", "from": 0, "to": 20, "dur": 2,
+                          "ease": {"type": "wiggle", "freq": 3, "seed": 7}}]}]}
+            ]}]}"##,
+    );
+    let o = p.run(&[
+        "inspect",
+        "rep.ff.json",
+        "--json",
+        "--layout",
+        "--at",
+        "0.25",
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let features: Vec<&str> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    for f in ["repeat", "anim_repeat", "wiggle"] {
+        assert!(features.contains(&f), "{f} in {features:?}");
+    }
+    let ids: Vec<&str> = v["layout"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["row", "dot#0", "dot#1", "dot#2"]);
+    assert_eq!(v["layout"][2]["type"], "rect");
+}

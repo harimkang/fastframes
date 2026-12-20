@@ -3,9 +3,9 @@
 
 use std::cell::RefCell;
 
-use fastframes_doc::{Blend, Rgba, SFill, SKind, SNode, SShadow, SStroke, Ticks};
+use fastframes_doc::{Blend, Rgba, SFill, SKind, SNode, SRepeat, SShadow, SStroke, Ticks};
 use tiny_skia::{
-    Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Path, Pixmap, Point,
+    Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Path, Pixmap, PixmapPaint, Point,
     RadialGradient, Shader, SpreadMode, Stroke, Transform,
 };
 
@@ -18,6 +18,7 @@ use crate::layer::draw_layered;
 use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
 use crate::media_draw::{draw_media, video_request};
 use crate::raster::{clip_path, ellipse_path, rect_path, svg_path};
+use crate::repeat::{copy_time, copy_transform};
 use crate::stroke::styled_stroke;
 use crate::text_draw::{text_state, TextFrame};
 use crate::text_prep::TextEngine;
@@ -425,6 +426,19 @@ impl Painter<'_> {
                 }
                 acc?
             }
+            SKind::Repeat(r) => {
+                let mut acc: Option<[f32; 4]> = None;
+                for copy in self.copies(p, r) {
+                    for child in &r.children {
+                        if let Some(cp) = copy.painter.place(child, &copy.m, [p.s.w, p.s.h]) {
+                            if let Some(cb) = copy.painter.bounds(&cp) {
+                                acc = Some(acc.map_or(cb, |a| union(a, cb)));
+                            }
+                        }
+                    }
+                }
+                acc?
+            }
             _ => match (&p.shape, &p.text) {
                 (Some(shape), _) => shape.bounds(&p.m),
                 (None, Some(text)) => text.bounds(&p.m)?,
@@ -457,7 +471,7 @@ impl Painter<'_> {
         let p = self.place(node, parent, psize)?;
         let bounds = self.bounds(&p).and_then(IRect::round_out)?;
         let area = bounds.intersect(rect)?;
-        let is_group = matches!(p.node.kind, SKind::Group { .. });
+        let is_group = matches!(p.node.kind, SKind::Group { .. } | SKind::Repeat(_));
         let ops = p.shape.as_ref().map_or(1, Shape::draw_ops);
         let effects = !p.s.effects.is_empty();
         let layered = (p.s.opacity < 1.0 && (is_group || ops > 1))
@@ -566,6 +580,11 @@ impl Painter<'_> {
                     self.draw(child, &p.m, [p.s.w, p.s.h], area, target)?;
                 }
             }
+            SKind::Repeat(r) => {
+                for copy in self.copies(p, r) {
+                    copy.draw(&r.children, [p.s.w, p.s.h], area, target)?;
+                }
+            }
             SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. } => {
                 if let Some(shape) = &p.shape {
                     shape.draw(target, p.m, opacity, self.cache);
@@ -622,6 +641,14 @@ impl Painter<'_> {
                     self.needs(child, &p.m, [p.s.w, p.s.h], &area, out);
                 }
             }
+            SKind::Repeat(r) => {
+                for copy in self.copies(&p, r) {
+                    for child in &r.children {
+                        copy.painter
+                            .needs(child, &copy.m, [p.s.w, p.s.h], &area, out);
+                    }
+                }
+            }
             SKind::Video(_) => out.extend(video_request(p.node, self.t)),
             _ => {}
         }
@@ -631,6 +658,86 @@ impl Painter<'_> {
                 self.needs(node, &p.m, [p.s.w, p.s.h], &layer, out);
             }
         }
+    }
+}
+
+impl<'a> Painter<'a> {
+    /// The same painter at another scene time.
+    fn at(&self, t: Ticks) -> Painter<'a> {
+        Painter {
+            t,
+            assets: self.assets,
+            text: self.text,
+            cache: self.cache,
+            canvas: self.canvas,
+        }
+    }
+
+    /// The copies of repeat `p` that can show: those with some opacity and a
+    /// finite transform, in paint order.
+    fn copies(&self, p: &Placed<'_>, r: &SRepeat) -> Vec<RepeatCopy<'a>> {
+        let origin = [p.s.origin[0] * p.s.w, p.s.origin[1] * p.s.h];
+        (0..r.count)
+            .filter_map(|i| {
+                let (ct, opacity) = copy_transform(r, p.s.offset, origin, i);
+                let m = p.m.pre_concat(ct);
+                (opacity > 0.0 && is_finite(&m)).then(|| RepeatCopy {
+                    painter: self.at(copy_time(self.t, r.delay, i)),
+                    m,
+                    opacity,
+                })
+            })
+            .collect()
+    }
+}
+
+/// One copy of a repeat's children: its own clock, transform and opacity.
+struct RepeatCopy<'a> {
+    painter: Painter<'a>,
+    m: Transform,
+    opacity: f32,
+}
+
+impl RepeatCopy<'_> {
+    /// Draws the children of the copy. A translucent copy is drawn through
+    /// a layer of its own, so overlapping children do not show through each
+    /// other.
+    fn draw(
+        &self,
+        children: &[SNode],
+        size: [f32; 2],
+        area: &IRect,
+        target: &mut Target,
+    ) -> Result<(), RenderError> {
+        if self.opacity >= 1.0 {
+            for child in children {
+                self.painter.draw(child, &self.m, size, area, target)?;
+            }
+            return Ok(());
+        }
+        let Some(mut layer) = Target::new(*area) else {
+            return Err(RenderError::Canvas {
+                width: area.w as u32,
+                height: area.h as u32,
+            });
+        };
+        for child in children {
+            self.painter.draw(child, &self.m, size, area, &mut layer)?;
+        }
+        let paint = PixmapPaint {
+            opacity: self.opacity,
+            quality: tiny_skia::FilterQuality::Nearest,
+            ..PixmapPaint::default()
+        };
+        target.pixmap.draw_pixmap(
+            layer.x - target.x,
+            layer.y - target.y,
+            layer.pixmap.as_ref(),
+            &paint,
+            Transform::identity(),
+            target.mask.as_ref(),
+        );
+        Ok(())
     }
 }
 
@@ -661,6 +768,13 @@ pub(crate) fn find_external(nodes: &[SNode], t: Ticks) -> Option<RenderError> {
             SKind::Group { children, .. } => {
                 if let Some(e) = find_external(children, t) {
                     return Some(e);
+                }
+            }
+            SKind::Repeat(r) => {
+                for i in 0..r.count {
+                    if let Some(e) = find_external(&r.children, copy_time(t, r.delay, i)) {
+                        return Some(e);
+                    }
                 }
             }
             _ => {}

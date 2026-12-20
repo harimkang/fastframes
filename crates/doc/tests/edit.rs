@@ -186,6 +186,20 @@ fn add_node_into_a_group() {
 }
 
 #[test]
+fn add_node_into_a_repeat() {
+    let raw = doc1(vec![json!({
+        "type": "repeat", "id": "rep", "at": 0, "dur": 4, "count": 3,
+        "children": [rect("c1", json!(0), 1.0)]
+    })]);
+    let out = run(
+        &raw,
+        vec![json!({"op": "add_node", "parent": "rep", "node": rect("c2", json!(1), 1.0)})],
+    )
+    .unwrap();
+    assert_eq!(out.changed, vec!["/tracks/0/clips/0/children/1"]);
+}
+
+#[test]
 fn move_node_to_another_track_at_index_zero() {
     let raw = base();
     let out = run(

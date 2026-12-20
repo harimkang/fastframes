@@ -187,7 +187,7 @@ fn prepare_node(
         }
     }
     let (props, texts): (&STextProps, Vec<(String, &str)>) = match &node.kind {
-        SKind::Group { children, .. } => {
+        SKind::Group { children, .. } | SKind::Repeat(fastframes_doc::SRepeat { children, .. }) => {
             for child in children {
                 prepare_node(engine, child, fps, fonts_ok, diags, skipped);
             }
