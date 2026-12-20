@@ -162,7 +162,16 @@ fn parses_local_at() {
     assert_eq!(parse_local_at("start").unwrap(), LocalAt::FromStart(0.0));
     assert_eq!(parse_local_at("end").unwrap(), LocalAt::FromEnd(0.0));
     assert_eq!(parse_local_at("0.25").unwrap(), LocalAt::Seconds(0.25));
-    for bad in ["end + 1", "start - 1", "middle", "", "end - ", "start + x"] {
+    for bad in [
+        "end + 1",
+        "end + 0",
+        "start - 1",
+        "start - 0",
+        "middle",
+        "",
+        "end - ",
+        "start + x",
+    ] {
         assert!(parse_local_at(bad).is_err(), "{bad:?} should not parse");
     }
 }

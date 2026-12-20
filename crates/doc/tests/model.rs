@@ -283,3 +283,51 @@ fn json_schema_can_be_generated_for_all_roots() {
     assert!(doc["properties"]["canvas"].is_object());
     assert_eq!(doc["additionalProperties"], json!(false));
 }
+
+#[test]
+fn unknown_fields_are_rejected_in_nested_objects() {
+    let rejects = |path: &[&str], extra: (&str, Value)| {
+        let mut v = full();
+        let mut node = &mut v["tracks"][0]["clips"][0]["children"][0];
+        for p in path {
+            node = match p.parse::<usize>() {
+                Ok(i) => &mut node[i],
+                Err(_) => &mut node[*p],
+            };
+        }
+        node[extra.0] = extra.1;
+        assert!(
+            serde_json::from_value::<Document>(v).is_err(),
+            "unknown key under {path:?} was accepted"
+        );
+    };
+    rejects(&["box"], ("bogus", json!(1)));
+    rejects(&["transform"], ("bogus", json!(1)));
+    rejects(&["transform", "translate"], ("z", json!(1)));
+    rejects(&["clip"], ("bogus", json!(1)));
+    rejects(&["stroke"], ("bogus", json!(1)));
+    rejects(&["shadow"], ("bogus", json!(1)));
+    rejects(&["transition"], ("bogus", json!(1)));
+    rejects(&["animate", "0"], ("bogus", json!(1)));
+}
+
+#[test]
+fn unknown_fields_are_rejected_on_captions_and_rational_fps() {
+    // clips[4] is the inline captions node in `full()`.
+    let mut v = full();
+    assert_eq!(v["tracks"][0]["clips"][4]["type"], json!("captions"));
+    v["tracks"][0]["clips"][4]["bogus"] = json!(1);
+    assert!(serde_json::from_value::<Document>(v).is_err());
+
+    let mut v = full();
+    v["tracks"][0]["clips"][4]["active"]["bogus"] = json!(1);
+    assert!(serde_json::from_value::<Document>(v).is_err());
+
+    let mut v = full();
+    v["tracks"][0]["clips"][4]["cues"][0]["bogus"] = json!(1);
+    assert!(serde_json::from_value::<Document>(v).is_err());
+
+    let mut v = full();
+    v["canvas"]["fps"]["x"] = json!(1);
+    assert!(serde_json::from_value::<Document>(v).is_err());
+}

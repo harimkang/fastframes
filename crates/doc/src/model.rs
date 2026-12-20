@@ -4,7 +4,10 @@
 //! numbers or expression strings, `$input` bindings and styles are already
 //! applied (they operate on `serde_json::Value` before deserialization), and
 //! nothing is resolved. All field names are snake_case and every struct rejects
-//! unknown fields.
+//! unknown fields, with one exception: `Common` and `TextProps` are flattened
+//! into the node structs (serde cannot combine `deny_unknown_fields` with
+//! `flatten` on the inner type), so the enclosing node struct enforces the
+//! check for their fields.
 
 use std::collections::BTreeMap;
 
@@ -70,7 +73,7 @@ pub struct Canvas {
 
 /// Frames per second as a number (`30`) or an exact ratio (`{num: 30000, den: 1001}`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum FpsSpec {
     Number(f64),
     Rational { num: u32, den: u32 },

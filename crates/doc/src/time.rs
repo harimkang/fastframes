@@ -247,15 +247,15 @@ impl<'a> Cursor<'a> {
     }
 
     /// Optional ` + n` / ` - n` after at least one whitespace; must reach the end.
-    fn offset_and_end(&mut self) -> Result<f64, String> {
+    fn offset_and_end(&mut self) -> Result<Option<f64>, String> {
         if self.at_end() {
-            return Ok(0.0);
+            return Ok(None);
         }
         if !self.skip_ws() {
             return Err(format!("unexpected text {:?}", self.rest()));
         }
         if self.at_end() {
-            return Ok(0.0);
+            return Ok(None);
         }
         let sign = match self.bump() {
             Some('+') => 1.0,
@@ -270,7 +270,7 @@ impl<'a> Cursor<'a> {
         if !self.at_end() {
             return Err(format!("unexpected text {:?}", self.rest()));
         }
-        Ok(sign * n)
+        Ok(Some(sign * n))
     }
 }
 
@@ -359,7 +359,7 @@ pub fn parse_time_expr(s: &str) -> Result<TimeExpr, String> {
             ));
         }
     };
-    let offset = c.offset_and_end()?;
+    let offset = c.offset_and_end()?.unwrap_or(0.0);
     Ok(TimeExpr::Anchored { anchor, offset })
 }
 
@@ -385,11 +385,14 @@ pub fn parse_local_at(s: &str) -> Result<LocalAt, String> {
             "expected a number, `start + n` or `end - n`, got {s:?}"
         ));
     };
-    let offset = c.offset_and_end()?;
-    match (from_start, offset) {
-        (true, o) if o >= 0.0 => Ok(LocalAt::FromStart(o)),
-        (false, o) if o <= 0.0 => Ok(LocalAt::FromEnd(0.0 - o)),
-        (true, _) => Err("`start` can only be followed by `+ n`".into()),
-        (false, _) => Err("`end` can only be followed by `- n`".into()),
+    // The sign is read from the sign bit so that `end + 0` and `start - 0` are
+    // rejected like any other wrong-direction offset.
+    match (from_start, c.offset_and_end()?) {
+        (true, None) => Ok(LocalAt::FromStart(0.0)),
+        (false, None) => Ok(LocalAt::FromEnd(0.0)),
+        (true, Some(o)) if o.is_sign_positive() => Ok(LocalAt::FromStart(o)),
+        (false, Some(o)) if o.is_sign_negative() => Ok(LocalAt::FromEnd(-o)),
+        (true, Some(_)) => Err("`start` can only be followed by `+ n`".into()),
+        (false, Some(_)) => Err("`end` can only be followed by `- n`".into()),
     }
 }
