@@ -1,0 +1,345 @@
+//! `fastframes render`: the whole document (or a frame range) to an MP4.
+//!
+//! Order of work: locate FFmpeg, load, run the full check (errors stop here
+//! and nothing is written; warnings are printed), probe every media source
+//! once, refuse an existing output unless `--force`, then encode into a
+//! temporary sibling file that is renamed onto the output only once FFmpeg
+//! has finished successfully. Any failure, and Ctrl-C, removes the temporary
+//! file and leaves the output path untouched.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use fastframes_doc::{Report, SKind, SNode, Scene, Severity, Target};
+use fastframes_media::{AudioClip, EncodeConfig, Encoder, MediaError, Tools};
+use fastframes_render::frame_time;
+use serde_json::json;
+
+use crate::args::RenderArgs;
+use crate::cmd_frame::ensure_frames;
+use crate::cmd_hash::parse_range;
+use crate::load::{self, FsLoader};
+use crate::output::{error_diag, format_report, round3, write_stderr, Failure, Outcome};
+use crate::pipeline::Pipeline;
+
+/// Set by the Ctrl-C handler; checked between batches.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Progress lines are at least this far apart.
+const PROGRESS_EVERY: Duration = Duration::from_millis(500);
+
+pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
+    let tools = Tools::locate(args.ffmpeg_path.as_deref(), args.ffprobe_path.as_deref())
+        .map_err(|e| Failure::Environment(e.to_string()))?;
+    let mut loaded = load::open(
+        &args.doc,
+        args.bind.inputs.as_deref(),
+        args.bind.overrides.as_deref(),
+        args.bind.tokens.as_deref(),
+    )?;
+    loaded.loader.set_tools(tools.clone());
+
+    let (report, renderer) = load::check_all(&loaded, None)?;
+    let Some(renderer) = renderer else {
+        return Err(Failure::Document(report));
+    };
+    let warnings = Report {
+        diagnostics: report
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .collect(),
+        skipped: Vec::new(),
+    };
+    if !warnings.diagnostics.is_empty() {
+        write_stderr(&format_report(&warnings, false));
+    }
+
+    let scene = renderer.scene();
+    let total = ensure_frames(&renderer)?;
+    let (from, to) = match &args.range {
+        Some(spec) => parse_range("--range", spec, total)?,
+        None => (0, total),
+    };
+    let canvas = &scene.canvas;
+    if canvas.width % 2 != 0 || canvas.height % 2 != 0 {
+        return Err(Failure::document_error(
+            "canvas_not_encodable",
+            "/canvas",
+            format!(
+                "the canvas is {}x{}, but H.264 video (yuv420p) needs an even width and height",
+                canvas.width, canvas.height
+            ),
+            &["Make `canvas.width` and `canvas.height` even."],
+        ));
+    }
+    let audio = plan_media(scene, &loaded.loader, from, to)?;
+
+    if std::fs::symlink_metadata(&args.output).is_ok() && !args.force {
+        return Err(Failure::Environment(format!(
+            "{} already exists; pass --force to replace it",
+            args.output.display()
+        )));
+    }
+
+    let workers = match args.workers {
+        Some(n) => n as usize,
+        None => std::thread::available_parallelism().map_or(1, |n| n.get()),
+    };
+    let frames: Vec<u64> = (from..to).collect();
+    let mut pipeline = Pipeline::new(&renderer, &loaded.loader, workers, !args.no_cache)?;
+
+    let partial = partial_path(&args.output);
+    let mut cfg = EncodeConfig::new(
+        canvas.width,
+        canvas.height,
+        canvas.fps,
+        partial.clone(),
+        frames.len() as u64,
+    );
+    cfg.crf = args.crf;
+    cfg.preset = args.preset.clone();
+    cfg.audio = audio;
+    let audio_clips = cfg.audio.len();
+
+    // Without a handler Ctrl-C simply ends the process; with one the
+    // encoder is stopped and the partial file removed first.
+    let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst));
+    let started = Instant::now();
+    let mut encoder = Encoder::start(&tools, &cfg).map_err(|e| encode_failure(&e))?;
+
+    let n = frames.len();
+    let mut last_progress = Instant::now();
+    let json_mode = args.json;
+    let result = pipeline.run(
+        &frames,
+        Some(&INTERRUPTED),
+        |_, image| {
+            encoder
+                .write_frame(&image.rgba)
+                .map_err(|e| encode_failure(&e))
+        },
+        |done| {
+            if !json_mode && done < n && last_progress.elapsed() >= PROGRESS_EVERY {
+                last_progress = Instant::now();
+                let secs = started.elapsed().as_secs_f64();
+                write_stderr(&format!(
+                    "frame {done}/{n} ({}%) {:.1} fps\n",
+                    done * 100 / n,
+                    done as f64 / secs.max(1e-9)
+                ));
+            }
+        },
+    );
+    if let Err(e) = result {
+        encoder.abort();
+        return Err(interrupted_or(e));
+    }
+    let finishing = Instant::now();
+    if let Err(e) = encoder.finish() {
+        return Err(interrupted_or(encode_failure(&e)));
+    }
+    let mut stats = pipeline.stats;
+    stats.consume += finishing.elapsed();
+    let elapsed = started.elapsed().as_secs_f64();
+    move_into_place(&partial, &args.output, args.force)?;
+
+    let fps = canvas.fps.num as f64 / canvas.fps.den as f64;
+    let seconds = n as f64 * canvas.fps.den as f64 / canvas.fps.num as f64;
+    let render_fps = n as f64 / elapsed.max(1e-9);
+    let output = args.output.display().to_string();
+    let mut summary = json!({
+        "ok": true,
+        "output": output,
+        "frames": n,
+        "width": canvas.width,
+        "height": canvas.height,
+        "fps": round3(fps),
+        "seconds": round3(seconds),
+        "render_fps": round3(render_fps),
+        "workers": workers,
+        "audio_clips": audio_clips,
+    });
+    if let Some(path) = &args.stats_json {
+        let mut full = summary.clone();
+        if let Some(obj) = full.as_object_mut() {
+            obj.insert("elapsed_seconds".into(), json!(round3(elapsed)));
+            obj.insert(
+                "render_seconds".into(),
+                json!(round3(stats.render.as_secs_f64())),
+            );
+            obj.insert(
+                "decode_seconds".into(),
+                json!(round3(stats.decode.as_secs_f64())),
+            );
+            obj.insert(
+                "encode_wait_seconds".into(),
+                json!(round3(stats.consume.as_secs_f64())),
+            );
+            obj.insert("peak_batch_frames".into(), json!(stats.peak_batch));
+        }
+        load::write_json_file(path, &full)?;
+    }
+    if let Some(obj) = summary.as_object_mut() {
+        let list = warnings.to_json()["diagnostics"].clone();
+        obj.insert("warnings".into(), list);
+    }
+
+    let plural = |k: usize, one: &str| format!("{k} {one}{}", if k == 1 { "" } else { "s" });
+    let human = format!(
+        "rendered {} ({seconds:.3} s, {}x{} at {} fps) to {output} in {elapsed:.2} s ({render_fps:.1} fps, {}, {})\n",
+        plural(n, "frame"),
+        canvas.width,
+        canvas.height,
+        round3(fps),
+        plural(workers, "worker"),
+        plural(audio_clips, "audio clip"),
+    );
+    Ok(Outcome::ok(summary, human))
+}
+
+/// Ctrl-C makes FFmpeg (in the same process group) fail too; report the
+/// interruption rather than the error it caused.
+fn interrupted_or(e: Failure) -> Failure {
+    if INTERRUPTED.load(Ordering::SeqCst) {
+        Failure::Interrupted
+    } else {
+        e
+    }
+}
+
+fn encode_failure(e: &MediaError) -> Failure {
+    Failure::Environment(format!("encoding failed: {e}"))
+}
+
+/// `out.mp4` -> `out.partial.mp4` (the extension stays last so FFmpeg still
+/// picks the container from it).
+fn partial_path(out: &Path) -> PathBuf {
+    let stem = out
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = match out.extension() {
+        Some(ext) => format!("{stem}.partial.{}", ext.to_string_lossy()),
+        None => format!("{stem}.partial"),
+    };
+    out.with_file_name(name)
+}
+
+/// Renames the finished file onto the output path; on failure the finished
+/// file is removed and the output path is left as it was.
+fn move_into_place(partial: &Path, output: &Path, force: bool) -> Result<(), Failure> {
+    let mut result = std::fs::rename(partial, output);
+    if result.is_err() && force && output.is_file() {
+        // Platforms where rename does not replace an existing file.
+        result = std::fs::remove_file(output).and_then(|()| std::fs::rename(partial, output));
+    }
+    result.map_err(|e| {
+        let _ = std::fs::remove_file(partial);
+        Failure::Environment(format!("cannot write {}: {e}", output.display()))
+    })
+}
+
+// --- media pre-flight ------------------------------------------------------------
+
+/// Probes every video and audio source once (through the loader's cache),
+/// checks that every video clip has the source frames it shows, and builds
+/// the audio clips of the frame range `from..to`.
+///
+/// Audio comes from every `audio` node and from every `video` node that is
+/// not muted, has a volume above zero and whose file has an audio stream.
+/// Clip times are moved so the range starts at zero: clips entirely outside
+/// the range are dropped, and a clip that starts before the range has its
+/// source offset advanced by the part that is cut off.
+fn plan_media(
+    scene: &Scene,
+    loader: &FsLoader,
+    from: u64,
+    to: u64,
+) -> Result<Vec<AudioClip>, Failure> {
+    let range_start = frame_time(scene.canvas.fps, from).seconds();
+    let range_end = frame_time(scene.canvas.fps, to).seconds();
+    let mut clips = Vec::new();
+    let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        let (src, sound) = match &node.kind {
+            SKind::Group { children, .. } => {
+                stack.extend(children.iter().rev());
+                continue;
+            }
+            SKind::Video(v) => {
+                let info = loader.probe(&v.src)?;
+                let video = info.video.ok_or_else(|| {
+                    Failure::Environment(format!("\"{}\" has no video stream", v.src))
+                })?;
+                let needed_end =
+                    v.trim_in.seconds() + (node.end.seconds() - node.start.seconds()) * v.speed;
+                let one_frame = video.fps_den as f64 / video.fps_num as f64;
+                if needed_end > info.duration + one_frame + 1e-6 {
+                    return Err(video_too_short(node, &v.src, needed_end, info.duration));
+                }
+                let sound = (!v.muted && v.volume > 0.0 && info.has_audio)
+                    .then_some((v.trim_in, v.speed, v.volume, 0.0, 0.0));
+                (&v.src, sound)
+            }
+            SKind::Audio(a) => {
+                let info = loader.probe(&a.src)?;
+                if !info.has_audio {
+                    return Err(Failure::Environment(format!(
+                        "\"{}\" (node \"{}\") has no audio stream",
+                        a.src, node.id
+                    )));
+                }
+                let sound = Some((
+                    a.trim_in,
+                    a.speed,
+                    a.volume,
+                    a.fade_in.seconds(),
+                    a.fade_out.seconds(),
+                ));
+                (&a.src, sound)
+            }
+            _ => continue,
+        };
+        let Some((trim_in, speed, volume, fade_in, fade_out)) = sound else {
+            continue;
+        };
+        let (start, end) = (node.start.seconds(), node.end.seconds());
+        if end <= range_start || start >= range_end {
+            continue;
+        }
+        let cut = (range_start - start).max(0.0);
+        clips.push(AudioClip {
+            path: loader.resolve(src).map_err(Failure::Environment)?,
+            start: (start - range_start).max(0.0),
+            duration: end - start - cut,
+            trim_in: trim_in.seconds() + cut * speed,
+            speed,
+            volume,
+            fade_in: (fade_in - cut).max(0.0),
+            fade_out,
+        });
+    }
+    Ok(clips)
+}
+
+fn video_too_short(node: &SNode, src: &str, needed: f64, available: f64) -> Failure {
+    Failure::Document(Report {
+        diagnostics: vec![error_diag(
+            "video_too_short",
+            &node.pointer,
+            format!(
+                "\"{}\" shows \"{src}\" up to {needed:.3} s, but the file is only {available:.3} s long",
+                node.id
+            ),
+            &["Shorten the clip, lower `speed`, or trim less from the start."],
+            Some(Target {
+                kind: "node".to_string(),
+                id: node.id.clone(),
+            }),
+        )],
+        skipped: Vec::new(),
+    })
+}

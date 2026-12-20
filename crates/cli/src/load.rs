@@ -1,15 +1,16 @@
 //! Opening documents and jobs, the project-confined file loader, and the
 //! stages every command shares: structure, asset existence, renderer.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fastframes_doc::{
     bind, build_scene, validate_structure, BindInputs, Diagnostic, JobFile, Loader, Override,
     Report, SKind, SNode, Scene, SchemaKind, Severity, Skipped, Target,
 };
-use fastframes_media::{probe, Tools};
-use fastframes_render::Renderer;
+use fastframes_media::{probe, MediaInfo, Tools};
+use fastframes_render::{lint, LintOptions, Renderer, SafeZone};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -22,6 +23,8 @@ use crate::output::{error_diag, Failure};
 pub struct FsLoader {
     root: PathBuf,
     tools: Option<Tools>,
+    /// ffprobe results by `src`, so every media file is probed once.
+    probes: Mutex<BTreeMap<String, Result<MediaInfo, String>>>,
 }
 
 impl FsLoader {
@@ -30,7 +33,35 @@ impl FsLoader {
         Ok(FsLoader {
             root: std::fs::canonicalize(root)?,
             tools,
+            probes: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Uses these FFmpeg programs from now on.
+    pub fn set_tools(&mut self, tools: Tools) {
+        self.tools = Some(tools);
+        self.probes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// What ffprobe knows about the media file `src` (probed once, then
+    /// remembered). FFmpeg missing, a path outside the project and a file
+    /// ffprobe cannot read are environment failures.
+    pub fn probe(&self, src: &str) -> Result<MediaInfo, Failure> {
+        let Some(tools) = self.tools.as_ref() else {
+            return Err(Failure::Environment(tools_missing()));
+        };
+        let mut probes = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+        let result = probes
+            .entry(src.to_string())
+            .or_insert_with(|| {
+                let path = self.resolve(src)?;
+                probe(tools, &path).map_err(|e| format!("cannot read media \"{src}\": {e}"))
+            })
+            .clone();
+        result.map_err(Failure::Environment)
     }
 
     pub fn root(&self) -> &Path {
@@ -68,9 +99,16 @@ impl Loader for FsLoader {
     }
 
     fn media_duration(&self, path: &str) -> Option<f64> {
-        let tools = self.tools.as_ref()?;
-        let full = self.resolve(path).ok()?;
-        probe(tools, &full).ok().map(|info| info.duration)
+        self.tools.as_ref()?;
+        self.probe(path).ok().map(|info| info.duration)
+    }
+}
+
+/// Why FFmpeg is not available, with the install hint.
+pub fn tools_missing() -> String {
+    match Tools::locate(None, None) {
+        Err(e) => e.to_string(),
+        Ok(_) => "ffmpeg was not found".to_string(),
     }
 }
 
@@ -567,6 +605,46 @@ pub fn skipped(check: &str, reason: &str) -> Skipped {
         check: check.to_string(),
         target: None,
         reason: reason.to_string(),
+    }
+}
+
+/// The full check, as `fastframes check` runs it: structure, assets, text
+/// layout and the design lint, in order; a stage with errors skips the ones
+/// after it (and says so in `skipped`). The renderer comes back when the
+/// document has no errors.
+pub fn check_all(
+    loaded: &Loaded,
+    zone: Option<SafeZone>,
+) -> Result<(Report, Option<Renderer>), Failure> {
+    let blocked = "document has errors";
+    let (scene, mut report) = build(loaded);
+    let Some(scene) = scene else {
+        for check in ["assets", "layout", "lint"] {
+            report.skipped.push(skipped(check, blocked));
+        }
+        return Ok((report, None));
+    };
+
+    report.merge(check_assets(&scene, &loaded.loader));
+    if !report.ok() {
+        for check in ["layout", "lint"] {
+            report.skipped.push(skipped(check, blocked));
+        }
+        return Ok((report, None));
+    }
+
+    let (renderer, layout) = make_renderer(scene, &loaded.loader)?;
+    report.merge(layout);
+    match renderer {
+        Some(renderer) if report.ok() => {
+            report.merge(lint(&renderer, &LintOptions { safe_zone: zone }));
+            let renderer = report.ok().then_some(renderer);
+            Ok((report, renderer))
+        }
+        _ => {
+            report.skipped.push(skipped("lint", blocked));
+            Ok((report, None))
+        }
     }
 }
 

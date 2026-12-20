@@ -22,6 +22,8 @@ pub enum ExitCode {
     /// The environment is wrong: FFmpeg missing, a file not found or
     /// unreadable, an output that cannot be written.
     Environment = 3,
+    /// Stopped by Ctrl-C (128 + SIGINT).
+    Interrupted = 130,
 }
 
 /// Why a command could not produce its result.
@@ -35,6 +37,8 @@ pub enum Failure {
     Environment(String),
     /// A bug (exit 1).
     Internal(String),
+    /// Stopped by Ctrl-C (exit 130).
+    Interrupted,
 }
 
 impl Failure {
@@ -43,6 +47,7 @@ impl Failure {
             Failure::Usage(_) | Failure::Document(_) => ExitCode::Document,
             Failure::Environment(_) => ExitCode::Environment,
             Failure::Internal(_) => ExitCode::Internal,
+            Failure::Interrupted => ExitCode::Interrupted,
         }
     }
 
@@ -139,6 +144,7 @@ fn failure_json(failure: &Failure) -> Value {
         Failure::Usage(m) => simple("usage", m),
         Failure::Environment(m) => simple("environment", m),
         Failure::Internal(m) => simple("internal", m),
+        Failure::Interrupted => simple("interrupted", "interrupted"),
         Failure::Document(report) => report.to_json(),
     }
 }
@@ -147,6 +153,7 @@ fn failure_text(failure: &Failure) -> String {
     match failure {
         Failure::Usage(m) | Failure::Environment(m) => format!("error: {m}\n"),
         Failure::Internal(m) => format!("internal error: {m}\n"),
+        Failure::Interrupted => "interrupted\n".to_string(),
         Failure::Document(report) => format_report(report, false),
     }
 }
@@ -158,7 +165,7 @@ fn write_stdout(s: &str) {
     let _ = out.flush();
 }
 
-fn write_stderr(s: &str) {
+pub fn write_stderr(s: &str) {
     let _ = std::io::stderr().write_all(s.as_bytes());
 }
 

@@ -2,7 +2,7 @@
 //!
 //! Exit codes: 0 success, 1 internal error (including panics), 2 document or
 //! usage error, 3 environment error (FFmpeg missing, file not found or
-//! unwritable).
+//! unwritable), 130 interrupted by Ctrl-C (`render`).
 
 mod args;
 mod assets;
@@ -12,10 +12,12 @@ mod cmd_frame;
 mod cmd_hash;
 mod cmd_inspect;
 mod cmd_measure;
+mod cmd_render;
 mod cmd_schema;
 mod cmd_sheet;
 mod load;
 mod output;
+mod pipeline;
 
 use clap::Parser;
 
@@ -30,8 +32,14 @@ fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let json = cli.command.json();
     JSON_MODE.store(json, std::sync::atomic::Ordering::Relaxed);
-    let code = emit(run(cli.command), json);
-    std::process::ExitCode::from(code as u8)
+    // A panic unwinds to here (after the hook has reported it), so the
+    // destructors on the way run: FFmpeg children are killed and reaped and
+    // a partial output file is removed.
+    let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli.command))) {
+        Ok(result) => emit(result, json) as u8,
+        Err(_) => output::ExitCode::Internal as u8,
+    };
+    std::process::ExitCode::from(code)
 }
 
 fn run(command: Command) -> Result<Outcome, Failure> {
@@ -44,10 +52,11 @@ fn run(command: Command) -> Result<Outcome, Failure> {
         Command::Edit(a) => cmd_edit::run(&a),
         Command::Schema(a) => cmd_schema::run(&a),
         Command::Hash(a) => cmd_hash::run(&a),
+        Command::Render(a) => cmd_render::run(&a),
     }
 }
 
-/// A panic is a bug: say so on one line and exit 1.
+/// A panic is a bug: say so on one line; `main` then exits 1.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let payload = info.payload();
@@ -67,6 +76,5 @@ fn install_panic_hook() {
                 serde_json::json!({"ok": false, "error": {"kind": "internal", "message": line}});
             println!("{v}");
         }
-        std::process::exit(1);
     }));
 }

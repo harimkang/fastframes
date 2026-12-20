@@ -1,14 +1,14 @@
 //! `fastframes sheet`: a contact sheet of frames.
 
 use fastframes_doc::{SKind, SNode, Scene, Ticks};
-use fastframes_render::{frame_time, FrameCache, Image};
+use fastframes_render::{frame_time, Image};
 use serde_json::json;
 
 use crate::args::SheetArgs;
-use crate::assets::{render_frames, DiskAssets};
 use crate::cmd_frame::{check_frame, ensure_frames, frame_at, save_png, visible_ids};
 use crate::load;
 use crate::output::{round3, Failure, Outcome};
+use crate::pipeline::Pipeline;
 
 /// Width of a cell in pixels.
 const CELL_WIDTH: u32 = 360;
@@ -63,16 +63,11 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
         *px = image::Rgba([BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 255]);
     }
 
-    let mut assets = DiskAssets::new();
-    assets.load_images(scene, &loaded.loader)?;
-    let mut cache = FrameCache::new(true);
+    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, true)?;
     let mut cell = 0u32;
-    render_frames(
-        renderer,
-        &mut assets,
-        &loaded.loader,
+    pipeline.run(
         &frames,
-        &mut cache,
+        None,
         |_, shot| {
             let (col, row) = (cell % columns, cell / columns);
             let x0 = GUTTER + col * (cell_w + GUTTER);
@@ -95,6 +90,7 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
             cell += 1;
             Ok(())
         },
+        |_| {},
     )?;
     save_png(&args.output, &sheet)?;
 

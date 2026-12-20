@@ -299,17 +299,33 @@ fn trim_and_clip_length_are_checked_against_the_media() {
     // clip longer than the remaining source
     fails_with(
         &video(json!({"trim": {"in": 9}})),
-        "media_too_short",
+        "video_too_short",
         &loader,
     );
     fails_with(
         &video(json!({"dur": 6, "speed": 2})),
-        "media_too_short",
+        "video_too_short",
         &loader,
     );
     ok_with(&video(json!({"dur": 5, "speed": 2})), &loader);
     let d = fails_with(&video(json!({"speed": 0})), "invalid_value", &loader);
     assert!(d.path.ends_with("/speed"), "{}", d.path);
+}
+
+#[test]
+fn audio_longer_than_its_source_is_a_warning_and_still_builds() {
+    let loader = MemLoader::default().with_media("a.wav", 2.0);
+    let audio = json!({"type": "audio", "id": "music", "src": "a.wav", "dur": 3});
+    let (scene, report) = build_with(&doc(vec![audio]), &loader);
+    assert!(scene.is_some(), "{:#?}", report.diagnostics);
+    assert!(report.ok());
+    let d = diag(&report, "audio_shorter_than_clip");
+    assert_eq!(d.severity, Severity::Warning);
+    assert!(d.message.contains("music"), "{}", d.message);
+    // An audio clip that fits gets no warning.
+    let audio = json!({"type": "audio", "id": "music", "src": "a.wav", "dur": 2});
+    let (_, report) = build_with(&doc(vec![audio]), &loader);
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! `fastframes check`: structure, assets, text layout and design lint.
 
 use fastframes_doc::{apply_edits, Report};
-use fastframes_render::{lint, LintOptions, SafeZone};
+use fastframes_render::SafeZone;
 use serde_json::{json, Value};
 
 use crate::args::{CheckArgs, SafeZoneArg};
@@ -75,34 +75,8 @@ pub fn run(args: &CheckArgs) -> Result<Outcome, Failure> {
     })
 }
 
-/// Runs the stages in order; a stage with errors skips the ones after it.
 fn check(loaded: &Loaded, zone: Option<SafeZone>) -> Result<Report, Failure> {
-    let blocked = "document has errors";
-    let (scene, mut report) = load::build(loaded);
-    let Some(scene) = scene else {
-        for check in ["assets", "layout", "lint"] {
-            report.skipped.push(load::skipped(check, blocked));
-        }
-        return Ok(report);
-    };
-
-    report.merge(load::check_assets(&scene, &loaded.loader));
-    if !report.ok() {
-        for check in ["layout", "lint"] {
-            report.skipped.push(load::skipped(check, blocked));
-        }
-        return Ok(report);
-    }
-
-    let (renderer, layout) = load::make_renderer(scene, &loaded.loader)?;
-    report.merge(layout);
-    match renderer {
-        Some(renderer) if report.ok() => {
-            report.merge(lint(&renderer, &LintOptions { safe_zone: zone }));
-        }
-        _ => report.skipped.push(load::skipped("lint", blocked)),
-    }
-    Ok(report)
+    load::check_all(loaded, zone).map(|(report, _)| report)
 }
 
 /// Every distinct edit command the diagnostics offer, in report order.

@@ -1,8 +1,7 @@
 # Command-line reference
 
-`fastframes` checks, inspects and edits scene documents and renders single
-frames of them without a browser. This page documents every command except
-`render`, which is documented with the video pipeline.
+`fastframes` checks, inspects and edits scene documents and renders them,
+frame by frame or to an MP4 file, without a browser.
 
 ```
 fastframes <command> [arguments] [--json]
@@ -60,7 +59,7 @@ When a command fails before it has a result, the JSON is
 {"ok": false, "error": {"kind": "environment", "message": "cannot read document a.ff.json: no such file"}}
 ```
 
-with `kind` one of `usage`, `environment` or `internal`; a failing document
+with `kind` one of `usage`, `environment`, `internal` or `interrupted`; a failing document
 prints its report (see `check`).
 
 **Exit codes.**
@@ -70,7 +69,8 @@ prints its report (see `check`).
 | 0 | Success. |
 | 1 | Internal error, including a panic (one line `internal error: ...` on stderr). |
 | 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). |
-| 3 | Environment error: FFmpeg missing when the scene needs video frames, a file not found or undecodable, an output that cannot be written. |
+| 3 | Environment error: FFmpeg missing when the scene needs video frames (always for `render`), a file not found or undecodable, an output that cannot be written or already exists (`render` without `--force`), FFmpeg failing while encoding. |
+| 130 | `render` was interrupted with Ctrl-C. |
 
 **Pixels.** Frames are rendered as premultiplied RGBA8; PNG files are written
 with straight alpha. `hash` hashes the premultiplied buffer.
@@ -256,6 +256,94 @@ $ fastframes hash doc.ff.json --frames 0..2
 
 With `--json`: `{"ok": true, "frames": [{"frame": 0, "sha256": "..."}, ...]}`.
 
+## render
+
+```
+fastframes render <doc> -o <out.mp4> [--workers N] [--range a..b] [--crf N]
+    [--preset NAME] [--no-cache] [--stats-json <file>] [--ffmpeg-path <path>]
+    [--ffprobe-path <path>] [--force] [--json]
+```
+
+Renders the document (or a job) to an MP4 file: H.264 video (yuv420p, BT.709)
+and, when the scene has sound, an AAC stereo track at 48 kHz.
+
+| Flag | Meaning |
+| --- | --- |
+| `-o, --output <file>` | The file to write. |
+| `--workers <n>` | Frames rendered in parallel, at least 1. Default: the number of CPUs. The output does not depend on it. |
+| `--range <a..b>` | Render only frames `a` to `b - 1` (half-open; `10..`, `..30` work too). The file has `b - a` frames and its sound is cut to the same span. |
+| `--crf <n>` | x264 constant rate factor, `0` (lossless) to `51`. Default `20`. |
+| `--preset <name>` | x264 preset, `ultrafast` ... `placebo`. Default `fast`. |
+| `--no-cache` | Render without the frame cache (slower; the pixels are the same). |
+| `--stats-json <file>` | Also write the summary and timings to this file. |
+| `--ffmpeg-path`, `--ffprobe-path` | Use these programs instead of the ones on `PATH`. |
+| `--force` | Replace an existing output file. It is replaced only when the render succeeded. |
+| `--json` | Print the JSON summary instead of the text line, and no progress. |
+
+What happens, in order:
+
+1. FFmpeg and ffprobe are located (missing: exit 3 with install instructions).
+2. The document is loaded and fully checked, exactly like `check` (structure,
+   assets, text layout, design lint). Any error stops the render with exit 2
+   and nothing is written; warnings are printed on stderr and the render goes
+   on. `external` nodes are `unsupported_node` errors.
+3. Every video and audio file is probed once. A video clip that shows more of
+   its file than there is (`trim.in + clip length * speed` past the end of the
+   file by more than one frame) is the error `video_too_short`; `check`
+   reports the same when ffprobe is available. An `audio` clip longer than its
+   file is allowed: the sound ends early and the warning
+   `audio_shorter_than_clip` says so. A canvas with an odd width or height
+   cannot be encoded (`canvas_not_encodable`, exit 2).
+4. An existing output file stops the render with exit 3 unless `--force` is
+   given.
+5. Frames are rendered in batches of `2 * workers` and streamed to FFmpeg in
+   order. The file is written as `<name>.partial.<ext>` next to the output and
+   renamed onto the output once FFmpeg has finished successfully. On any
+   failure, or Ctrl-C, FFmpeg is stopped, the partial file is removed and the
+   output path is left as it was. Ctrl-C exits with code 130.
+
+**Sound.** Every `audio` node is mixed in, and so is the sound of every
+`video` node that is not `muted`, has a `volume` above zero and whose file has
+an audio stream. Clips are placed at their scene times with their `trim`,
+`speed`, `volume` and fades; with `--range` they are shifted so the range
+starts at zero, clips outside the range are dropped and a clip that starts
+before the range starts that much later in its file.
+
+**Memory.** At most one batch of rendered frames is held, plus the decoded
+video frames that batch shows. Each video file keeps its decoders open between
+batches and reads forward; it seeks only when a clip needs a frame behind the
+decoder or more than 60 frames ahead. The frame caches of all workers share a
+512 MiB budget.
+
+**Progress** goes to stderr, at most two lines a second, and is not printed
+with `--json`:
+
+```
+frame 120/180 (66%) 85.3 fps
+```
+
+The summary goes to stdout:
+
+```
+rendered 180 frames (6.000 s, 1080x1920 at 30 fps) to out.mp4 in 2.11 s (85.3 fps, 8 workers, 2 audio clips)
+```
+
+With `--json`:
+
+```json
+{"ok": true, "output": "out.mp4", "frames": 180, "width": 1080, "height": 1920,
+ "fps": 30.0, "seconds": 6.0, "render_fps": 85.3, "workers": 8, "audio_clips": 2,
+ "warnings": []}
+```
+
+`seconds` is the length of the video, `render_fps` frames per second of wall
+time from the start of encoding to the finished file, and `warnings` the
+check's warning diagnostics. The `--stats-json` file holds the same fields
+(without `warnings`) plus `elapsed_seconds` (encoding wall time),
+`render_seconds` (drawing frames), `decode_seconds` (decoding video frames),
+`encode_wait_seconds` (waiting for FFmpeg to take frames and to finish) and
+`peak_batch_frames` (the largest batch held at once).
+
 ## Environment
 
 FFmpeg and ffprobe are found on `PATH`. They are only needed for video and
@@ -263,4 +351,5 @@ audio: `ffprobe` reads the length of media files while a document is
 resolved (a video without `dur` reports `missing_duration` when it cannot, with
 a note saying ffprobe was not found), and `ffmpeg` decodes video frames for
 `frame`, `sheet` and `hash`. Without FFmpeg, a scene that needs video frames
-exits with code 3 and install instructions.
+exits with code 3 and install instructions. `render` always needs both; use
+`--ffmpeg-path` and `--ffprobe-path` to pick other builds.

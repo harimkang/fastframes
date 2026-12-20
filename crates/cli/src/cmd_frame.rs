@@ -3,13 +3,14 @@
 use std::path::Path;
 
 use fastframes_doc::Ticks;
-use fastframes_render::{frame_time, FrameCache, Image, Renderer};
+use fastframes_render::{frame_time, Image, Renderer};
 use serde_json::json;
 
 use crate::args::FrameArgs;
-use crate::assets::{render_frames, unpremultiply, DiskAssets};
+use crate::assets::unpremultiply;
 use crate::load::{self, write_atomic};
 use crate::output::{round3, Failure, Outcome};
+use crate::pipeline::Pipeline;
 
 pub fn run(args: &FrameArgs) -> Result<Outcome, Failure> {
     let loaded = load::open(
@@ -27,16 +28,12 @@ pub fn run(args: &FrameArgs) -> Result<Outcome, Failure> {
     };
     check_frame(renderer, frame)?;
 
-    let mut assets = DiskAssets::new();
-    assets.load_images(renderer.scene(), &loaded.loader)?;
-    let mut cache = FrameCache::new(false);
-    render_frames(
-        renderer,
-        &mut assets,
-        &loaded.loader,
+    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, false)?;
+    pipeline.run(
         &[frame],
-        &mut cache,
+        None,
         |_, image| write_png(&args.output, image),
+        |_| {},
     )?;
 
     let time = round3(frame_time(renderer.scene().canvas.fps, frame).seconds());

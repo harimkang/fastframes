@@ -34,6 +34,8 @@ pub enum Command {
     Schema(SchemaArgs),
     /// Print a SHA-256 of each rendered frame
     Hash(HashArgs),
+    /// Render a document to an MP4 file (H.264, with AAC audio when there is sound)
+    Render(RenderArgs),
 }
 
 impl Command {
@@ -48,6 +50,7 @@ impl Command {
             Command::Edit(a) => a.json,
             Command::Schema(a) => a.json,
             Command::Hash(a) => a.json,
+            Command::Render(a) => a.json,
         }
     }
 }
@@ -243,6 +246,61 @@ pub struct HashArgs {
     /// Render without the frame cache
     #[arg(long)]
     pub no_cache: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// The x264 presets, fastest first.
+pub const PRESETS: [&str; 10] = [
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+    "placebo",
+];
+
+#[derive(Args, Debug)]
+pub struct RenderArgs {
+    /// A `.ff.json` document or a `.job.json` job
+    pub doc: PathBuf,
+    #[command(flatten)]
+    pub bind: BindArgs,
+    /// Output file (MP4)
+    #[arg(short, long, value_name = "FILE")]
+    pub output: PathBuf,
+    /// Frames rendered in parallel (default: the number of CPUs)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1024))]
+    pub workers: Option<u32>,
+    /// Render only the half-open frame range `a..b` (either end may be omitted)
+    #[arg(long, value_name = "A..B")]
+    pub range: Option<String>,
+    /// x264 constant rate factor: 0 is lossless, 51 the smallest file
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u8).range(0..=51))]
+    pub crf: u8,
+    /// x264 preset: slower presets give smaller files at the same quality
+    #[arg(long, default_value = "fast", value_parser = PRESETS)]
+    pub preset: String,
+    /// Render without the frame cache
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Also write the summary and timing statistics to this JSON file
+    #[arg(long, value_name = "FILE")]
+    pub stats_json: Option<PathBuf>,
+    /// The ffmpeg program to use instead of the one on PATH
+    #[arg(long, value_name = "PATH")]
+    pub ffmpeg_path: Option<PathBuf>,
+    /// The ffprobe program to use instead of the one on PATH
+    #[arg(long, value_name = "PATH")]
+    pub ffprobe_path: Option<PathBuf>,
+    /// Replace the output file if it exists (only once the render succeeded)
+    #[arg(long)]
+    pub force: bool,
+    /// Print one JSON summary instead of text, and no progress
     #[arg(long)]
     pub json: bool,
 }

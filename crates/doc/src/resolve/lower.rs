@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, Severity};
 use crate::model::{
     BoxSpec, Clip, ClipKind, Fill, Fit, Gradient, Node, ScaleSpec, Shadow, Stroke, Transition,
     TransitionKind,
@@ -586,19 +586,32 @@ impl Lower<'_> {
             .frame_ticks()
             .map_or(0.0, |f| Ticks(f).seconds() * m.speed);
         if needed > available + frame / 2.0 + eps {
-            self.err(
-                e,
-                "media_too_short",
-                "",
-                format!(
-                    "\"{}\" runs {:.3} s at speed {}, which needs {needed:.3} s of \"{}\", but only {available:.3} s remain after the trim",
-                    e.id,
-                    d.seconds(),
-                    m.speed,
-                    m.src
-                ),
-                "Shorten the clip, lower `speed`, or trim less from the start.",
+            let message = format!(
+                "\"{}\" runs {:.3} s at speed {}, which needs {needed:.3} s of \"{}\", but only {available:.3} s remain after the trim",
+                e.id,
+                d.seconds(),
+                m.speed,
+                m.src
             );
+            if matches!(e.node, Node::Audio(_)) {
+                // Audio that runs out simply ends early; the rest is silence.
+                let mut d = e.error(
+                    "audio_shorter_than_clip",
+                    "",
+                    format!("{message}; the audio ends early and the rest of the clip is silent"),
+                    "Shorten the clip, lower `speed`, or trim less from the start if the silence is not wanted.",
+                );
+                d.severity = Severity::Warning;
+                self.diags.push(d);
+            } else {
+                self.err(
+                    e,
+                    "video_too_short",
+                    "",
+                    message,
+                    "Shorten the clip, lower `speed`, or trim less from the start.",
+                );
+            }
         }
     }
 }
