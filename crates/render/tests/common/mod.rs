@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fastframes_doc::{build_scene, BindInputs, Loader, Report, Scene, Ticks};
+use fastframes_doc::{build_scene, BindInputs, Loader, MediaKind, Report, Scene, Ticks};
 use fastframes_render::{Assets, FrameCache, Image, NodeBox, Renderer};
 use serde_json::Value;
 
@@ -25,7 +25,7 @@ impl Loader for MemLoader {
             .ok_or_else(|| format!("no such file: {path}"))
     }
 
-    fn media_duration(&self, path: &str) -> Option<f64> {
+    fn media_duration(&self, path: &str, _kind: MediaKind) -> Option<f64> {
         self.media.get(path).copied()
     }
 }

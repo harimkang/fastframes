@@ -647,3 +647,271 @@ fn ctrl_c_stops_the_render_and_removes_the_partial_file() {
     assert!(!p.exists("out.mp4"));
     assert!(p.partial_files().is_empty(), "{:?}", p.partial_files());
 }
+
+// --- review fixes ------------------------------------------------------------
+
+#[test]
+fn a_video_stream_shorter_than_its_file_is_too_short() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    // 1 s of video and 2.5 s of sound in one file: the container says 2.5 s.
+    p.ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x288:rate=30:duration=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=2.5",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "clip.mp4",
+    ]);
+    p.write("doc.ff.json", &video_doc(2.0));
+    let o = p.run(&["render", "doc.ff.json", "-o", "out.mp4", "--json"]);
+    assert_eq!(code(&o), 2, "{} {}", stdout(&o), stderr(&o));
+    let v = json(&o);
+    assert!(codes(&v).contains(&"video_too_short".to_string()), "{v}");
+    assert_eq!(v["diagnostics"][0]["target"]["id"], "vid", "{v}");
+    assert!(!p.exists("out.mp4"));
+    assert!(p.partial_files().is_empty());
+    // `check` says the same.
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2);
+    assert!(codes(&json(&o)).contains(&"video_too_short".to_string()));
+    // The first second fits.
+    p.write("ok.ff.json", &video_doc(1.0));
+    let o = p.run(&["render", "ok.ff.json", "-o", "ok.mp4"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+}
+
+/// Six clips of one file read at six places at once.
+#[test]
+fn six_clips_of_one_file_keep_one_decoder_each() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.clip("clip.mp4", 16.0);
+    let mut clips = Vec::new();
+    for i in 0..6 {
+        let (x, y) = ((i % 2) * 135, (i / 2) * 160);
+        clips.push(format!(
+            r##"{{"id": "t{i}", "clips": [{{"id": "v{i}", "type": "video", "src": "clip.mp4",
+                "dur": 1, "trim": {{"in": {}}}, "box": {{"x": {x}, "y": {y}, "w": 135, "h": 160}}}}]}}"##,
+            i as f64 * 2.5
+        ));
+    }
+    p.write(
+        "doc.ff.json",
+        &format!(
+            r##"{{"format": "fastframes", "version": 1,
+                "canvas": {{"width": 270, "height": 480, "fps": 30}},
+                "tracks": [{}]}}"##,
+            clips.join(",")
+        ),
+    );
+    let mut md5 = Vec::new();
+    for workers in ["1", "4"] {
+        let out = format!("w{workers}.mp4");
+        let stats = format!("w{workers}.json");
+        let o = p.run(&[
+            "render",
+            "doc.ff.json",
+            "-o",
+            &out,
+            "--crf",
+            "0",
+            "--workers",
+            workers,
+            "--stats-json",
+            &stats,
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let s: Value = serde_json::from_slice(&std::fs::read(p.path(&stats)).unwrap()).unwrap();
+        let opens = s["decoder_opens"].as_u64().unwrap();
+        assert!(opens <= 8, "{opens} decoder opens with {workers} workers");
+        md5.push(frame_md5s(&p.path(&out)));
+    }
+    assert_eq!(md5[0].len(), 30);
+    assert_eq!(md5[0], md5[1]);
+}
+
+#[test]
+fn a_range_shifts_the_audio_to_its_start() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=1",
+        "tone.wav",
+    ]);
+    p.write(
+        "doc.ff.json",
+        &DOC.replace(
+            r##""tracks": ["##,
+            r##""tracks": [{"id": "a", "clips": [{"id": "tone", "type": "audio", "src": "tone.wav", "at": 1, "dur": 1}]},"##,
+        ),
+    );
+    let o = p.run(&[
+        "render",
+        "doc.ff.json",
+        "-o",
+        "out.mp4",
+        "--range",
+        "30..60",
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let info = probe(&p.path("out.mp4"));
+    let audio = stream(&info, "audio").expect("an audio stream");
+    let start: f64 = audio["start_time"].as_str().unwrap().parse().unwrap();
+    let dur: f64 = audio["duration"].as_str().unwrap().parse().unwrap();
+    assert!(start.abs() < 0.05, "audio starts at {start}");
+    assert!((dur - 1.0).abs() < 0.1, "audio lasts {dur}");
+    // The tone is audible from the start of the file.
+    let o = Command::new("ffmpeg")
+        .args(["-v", "info", "-nostdin", "-t", "0.2", "-i"])
+        .arg(p.path("out.mp4"))
+        .args(["-map", "0:a", "-af", "volumedetect", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let log = stderr(&o);
+    let mean: f64 = log
+        .lines()
+        .find_map(|l| l.split("mean_volume:").nth(1))
+        .and_then(|v| v.trim().trim_end_matches("dB").trim().parse().ok())
+        .unwrap_or_else(|| panic!("no volume in {log}"));
+    assert!(mean > -30.0, "mean volume {mean} dB in the first 0.2 s");
+}
+
+/// Workers 1 and 4 agree, and a frame rendered alone (decoder opened with a
+/// seek) equals the same frame of a sequential run.
+fn assert_seek_independent(p: &Project) {
+    p.write(
+        "doc.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+              {"id": "a", "type": "video", "src": "clip.mp4", "dur": 1.3, "trim": {"in": 0.5}},
+              {"id": "b", "type": "video", "src": "clip.mp4", "at": 0.8, "dur": 1.2,
+               "trim": {"in": 3}, "transition": {"type": "crossfade", "dur": 0.5}}]}]}"##,
+    );
+    let mut md5 = Vec::new();
+    for workers in ["1", "4"] {
+        let out = format!("w{workers}.mp4");
+        let o = p.run(&[
+            "render",
+            "doc.ff.json",
+            "-o",
+            &out,
+            "--crf",
+            "0",
+            "--workers",
+            workers,
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        md5.push(frame_md5s(&p.path(&out)));
+    }
+    assert_eq!(md5[0].len(), 60);
+    assert_eq!(md5[0], md5[1]);
+    let all = p.run(&["hash", "doc.ff.json"]);
+    assert_eq!(code(&all), 0, "{}", stderr(&all));
+    let all: Vec<String> = stdout(&all).lines().map(String::from).collect();
+    for f in [7, 33, 50] {
+        let one = p.run(&[
+            "hash",
+            "doc.ff.json",
+            "--frames",
+            &format!("{f}..{}", f + 1),
+        ]);
+        assert_eq!(stdout(&one).trim(), all[f], "frame {f}");
+    }
+}
+
+#[test]
+fn b_frames_do_not_change_the_output() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x288:rate=30:duration=5",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-bf",
+        "2",
+        "-pix_fmt",
+        "yuv420p",
+        "clip.mp4",
+    ]);
+    assert_seek_independent(&p);
+}
+
+#[test]
+fn a_non_zero_start_time_does_not_change_the_output() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x288:rate=30:duration=5",
+        "-c:v",
+        "libx264",
+        "-bf",
+        "2",
+        "-pix_fmt",
+        "yuv420p",
+        "-output_ts_offset",
+        "1.5",
+        "clip.mp4",
+    ]);
+    let info = probe(&p.path("clip.mp4"));
+    let start: f64 = stream(&info, "video").unwrap()["start_time"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(start > 1.0, "start_time {start}");
+    assert_seek_independent(&p);
+}
+
+#[test]
+fn an_unwritable_stats_file_is_only_a_warning() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.write("doc.ff.json", DOC);
+    let o = p.run(&[
+        "render",
+        "doc.ff.json",
+        "-o",
+        "out.mp4",
+        "--stats-json",
+        "missing-dir/stats.json",
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stderr(&o).contains("warning"), "{}", stderr(&o));
+    assert!(p.exists("out.mp4"));
+}

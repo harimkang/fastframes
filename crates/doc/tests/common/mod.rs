@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use fastframes_doc::{build_scene, BindInputs, Diagnostic, Loader, Report, SNode, Scene};
+use fastframes_doc::{
+    build_scene, BindInputs, Diagnostic, Loader, MediaKind, Report, SNode, Scene,
+};
 use serde_json::{json, Value};
 
 /// An in-memory loader: files by relative path, media durations by path.
@@ -33,7 +35,7 @@ impl Loader for MemLoader {
             .ok_or_else(|| format!("no such file: {path}"))
     }
 
-    fn media_duration(&self, path: &str) -> Option<f64> {
+    fn media_duration(&self, path: &str, _kind: MediaKind) -> Option<f64> {
         self.media.get(path).copied()
     }
 }

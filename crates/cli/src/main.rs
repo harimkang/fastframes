@@ -32,10 +32,14 @@ fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let json = cli.command.json();
     JSON_MODE.store(json, std::sync::atomic::Ordering::Relaxed);
-    // A panic unwinds to here (after the hook has reported it), so the
+    // A panic on this thread (or a render worker, which rayon re-raises
+    // here) unwinds to here after the hook has reported it, so the
     // destructors on the way run: FFmpeg children are killed and reaped and
-    // a partial output file is removed.
+    // a partial output file is removed. A panic on any other thread only
+    // sets the flag; the render loop stops on it, and the result is not
+    // printed since the hook already reported the failure.
     let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli.command))) {
+        Ok(_) if output::panicked() => output::ExitCode::Internal as u8,
         Ok(result) => emit(result, json) as u8,
         Err(_) => output::ExitCode::Internal as u8,
     };
@@ -70,6 +74,11 @@ fn install_panic_hook() {
             .map(|l| format!(" ({}:{})", l.file(), l.line()))
             .unwrap_or_default();
         let line = format!("internal error: {message}{place}").replace('\n', " ");
+        // Only the first panic is reported (several render workers can
+        // panic at once), so `--json` never prints two documents.
+        if output::PANICKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         eprintln!("{line}");
         if JSON_MODE.load(std::sync::atomic::Ordering::Relaxed) {
             let v =

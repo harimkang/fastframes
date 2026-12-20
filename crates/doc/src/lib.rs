@@ -16,7 +16,7 @@ pub use bind::{annotate_origins, bind, find_node_pointer, BindInputs, Bound};
 pub use diag::{Category, Diagnostic, Report, Severity, Skipped, Target};
 pub use edit::{apply_edits, edit_command_schema, EditCommand, EditOutcome};
 pub use model::*;
-pub use resolve::{build_scene, Loader};
+pub use resolve::{build_scene, media_runs_out, Loader, MediaKind};
 pub use scene::*;
 pub use schema::{json_schema, validate_structure, SchemaKind};
 pub use time::{

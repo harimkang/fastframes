@@ -31,12 +31,13 @@ pub(crate) struct MediaSpec<'a> {
     pub trim_in: f64,
     pub trim_out: Option<f64>,
     pub speed: f64,
+    pub kind: super::MediaKind,
 }
 
 pub(crate) fn media_spec(node: &Node) -> Option<MediaSpec<'_>> {
-    let (src, trim, speed) = match node {
-        Node::Video(v) => (&v.src, &v.trim, v.speed),
-        Node::Audio(a) => (&a.src, &a.trim, a.speed),
+    let (src, trim, speed, kind) = match node {
+        Node::Video(v) => (&v.src, &v.trim, v.speed, super::MediaKind::Video),
+        Node::Audio(a) => (&a.src, &a.trim, a.speed, super::MediaKind::Audio),
         _ => return None,
     };
     Some(MediaSpec {
@@ -44,6 +45,7 @@ pub(crate) fn media_spec(node: &Node) -> Option<MediaSpec<'_>> {
         trim_in: trim.as_ref().and_then(|t| t.in_).unwrap_or(0.0),
         trim_out: trim.as_ref().and_then(|t| t.out),
         speed: speed.unwrap_or(1.0),
+        kind,
     })
 }
 
@@ -495,7 +497,7 @@ pub(crate) fn resolve_times(
         .iter()
         .map(|e| {
             media_spec(&e.node)
-                .and_then(|m| loader.media_duration(m.src))
+                .and_then(|m| loader.media_duration(m.src, m.kind))
                 .filter(|s| s.is_finite() && *s >= 0.0)
                 .map(super::ticks)
         })

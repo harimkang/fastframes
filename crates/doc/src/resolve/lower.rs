@@ -581,11 +581,13 @@ impl Lower<'_> {
         };
         let available = avail_end - m.trim_in;
         let needed = d.seconds() * m.speed;
-        let frame = self
-            .fps
-            .frame_ticks()
-            .map_or(0.0, |f| Ticks(f).seconds() * m.speed);
-        if needed > available + frame / 2.0 + eps {
+        let frame = self.fps.frame_ticks().map_or(0.0, |f| Ticks(f).seconds());
+        // The clip samples its source once per canvas frame; the last sample
+        // is one canvas frame before the clip ends and must fall before the
+        // end of the stream (so a clip whose length was snapped up to the
+        // frame grid still fits). The render pre-flight applies the same
+        // rule, see `fastframes_doc::media_runs_out`.
+        if media_runs_out(m.trim_in, d.seconds() - frame, m.speed, avail_end) {
             let message = format!(
                 "\"{}\" runs {:.3} s at speed {}, which needs {needed:.3} s of \"{}\", but only {available:.3} s remain after the trim",
                 e.id,
@@ -614,4 +616,12 @@ impl Lower<'_> {
             }
         }
     }
+}
+
+/// Whether a media clip runs out of source: `true` when the last source
+/// instant it samples, `trim_in + last_offset * speed` (`last_offset` being
+/// the clip time of its last frame), is at or after `source_end` (seconds).
+/// `check` and the render pre-flight both use this rule.
+pub fn media_runs_out(trim_in: f64, last_offset: f64, speed: f64, source_end: f64) -> bool {
+    trim_in + last_offset.max(0.0) * speed >= source_end - 1e-9
 }

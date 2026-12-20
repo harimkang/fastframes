@@ -287,20 +287,32 @@ What happens, in order:
    assets, text layout, design lint). Any error stops the render with exit 2
    and nothing is written; warnings are printed on stderr and the render goes
    on. `external` nodes are `unsupported_node` errors.
-3. Every video and audio file is probed once. A video clip that shows more of
-   its file than there is (`trim.in + clip length * speed` past the end of the
-   file by more than one frame) is the error `video_too_short`; `check`
-   reports the same when ffprobe is available. An `audio` clip longer than its
-   file is allowed: the sound ends early and the warning
-   `audio_shorter_than_clip` says so. A canvas with an odd width or height
-   cannot be encoded (`canvas_not_encodable`, exit 2).
+3. Every video and audio file is probed once. Lengths are those of the
+   stream a node uses, not of the file: a file whose video ends before its
+   sound has a shorter video than the file. A clip samples its source once
+   per canvas frame; the last sample, `trim.in + (clip length - one canvas
+   frame) * speed`, must fall before the end of the stream (or of `trim.out`).
+   A video clip that breaks this rule is the error `video_too_short`; `check`
+   applies exactly the same rule (when ffprobe is available), so a document
+   that passes `check` passes this step. An `audio` clip that breaks it is
+   allowed: the sound ends early and the warning `audio_shorter_than_clip`
+   says so. Should a video stream still end before a frame the clip shows
+   while rendering (a file whose stated length is wrong), its last frame is
+   shown once more if the stream ended exactly one frame early; otherwise the
+   render stops with `video_too_short` naming the clip and the frame. A
+   canvas with an odd width or height cannot be encoded
+   (`canvas_not_encodable`, exit 2).
 4. An existing output file stops the render with exit 3 unless `--force` is
    given.
 5. Frames are rendered in batches of `2 * workers` and streamed to FFmpeg in
-   order. The file is written as `<name>.partial.<ext>` next to the output and
-   renamed onto the output once FFmpeg has finished successfully. On any
-   failure, or Ctrl-C, FFmpeg is stopped, the partial file is removed and the
-   output path is left as it was. Ctrl-C exits with code 130.
+   order. The file is written as `<name>.partial-<pid>.<ext>` next to the
+   output (the render refuses to start, exit 3, if that file exists) and
+   renamed onto the output once FFmpeg has finished successfully; where a
+   rename cannot replace a file, the old output is moved aside first and put
+   back if the new one cannot take its place. On any failure, or Ctrl-C
+   (checked between batches and once more before the file is finished),
+   FFmpeg is stopped, the partial file is removed and the output path is left
+   as it was. Ctrl-C exits with code 130.
 
 **Sound.** Every `audio` node is mixed in, and so is the sound of every
 `video` node that is not `muted`, has a `volume` above zero and whose file has
@@ -309,11 +321,16 @@ an audio stream. Clips are placed at their scene times with their `trim`,
 starts at zero, clips outside the range are dropped and a clip that starts
 before the range starts that much later in its file.
 
-**Memory.** At most one batch of rendered frames is held, plus the decoded
-video frames that batch shows. Each video file keeps its decoders open between
-batches and reads forward; it seeks only when a clip needs a frame behind the
-decoder or more than 60 frames ahead. The frame caches of all workers share a
-512 MiB budget.
+**Memory and decoding.** At most one batch of rendered frames is held, plus
+the decoded video frames that batch shows. Each video file keeps one decoder
+per place it is read at (up to 16 per file; a file used by several clips at
+once gets several) open between batches, reading forward; a decoder is opened
+with a seek only when no open one is at or at most 60 frames before the
+wanted frame. A seek starts decoding up to 10 seconds earlier and drops the
+frames in between, so it gives exactly the frames a sequential decode would,
+also in containers without an index (MPEG-TS) and with B-frames, provided the
+file has a keyframe at least every 10 seconds. The frame caches of all
+workers share a 512 MiB budget.
 
 **Progress** goes to stderr, at most two lines a second, and is not printed
 with `--json`:
@@ -341,8 +358,11 @@ time from the start of encoding to the finished file, and `warnings` the
 check's warning diagnostics. The `--stats-json` file holds the same fields
 (without `warnings`) plus `elapsed_seconds` (encoding wall time),
 `render_seconds` (drawing frames), `decode_seconds` (decoding video frames),
-`encode_wait_seconds` (waiting for FFmpeg to take frames and to finish) and
-`peak_batch_frames` (the largest batch held at once).
+`encode_wait_seconds` (waiting for FFmpeg to take frames and to finish),
+`peak_batch_frames` (the largest batch held at once) and `decoder_opens`
+(video decoders started, including seeks). The stats file is written after
+the video; if it cannot be written, a warning goes to stderr and the exit code
+stays 0.
 
 ## Environment
 

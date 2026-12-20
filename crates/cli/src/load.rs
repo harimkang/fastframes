@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fastframes_doc::{
-    bind, build_scene, validate_structure, BindInputs, Diagnostic, JobFile, Loader, Override,
-    Report, SKind, SNode, Scene, SchemaKind, Severity, Skipped, Target,
+    bind, build_scene, validate_structure, BindInputs, Diagnostic, JobFile, Loader, MediaKind,
+    Override, Report, SKind, SNode, Scene, SchemaKind, Severity, Skipped, Target,
 };
 use fastframes_media::{probe, MediaInfo, Tools};
 use fastframes_render::{lint, LintOptions, Renderer, SafeZone};
@@ -98,9 +98,15 @@ impl Loader for FsLoader {
         std::fs::read(&full).map_err(|e| format!("cannot read \"{path}\": {e}"))
     }
 
-    fn media_duration(&self, path: &str) -> Option<f64> {
+    /// The length of the stream the node uses: a file's video can end
+    /// before its audio and the other way round.
+    fn media_duration(&self, path: &str, kind: MediaKind) -> Option<f64> {
         self.tools.as_ref()?;
-        self.probe(path).ok().map(|info| info.duration)
+        let info = self.probe(path).ok()?;
+        Some(match kind {
+            MediaKind::Video => info.video.map_or(info.duration, |v| v.duration),
+            MediaKind::Audio => info.audio_duration.unwrap_or(info.duration),
+        })
     }
 }
 

@@ -239,6 +239,7 @@ fn partial_frame_is_a_decode_error() {
         height: 240,
         fps_num: 30,
         fps_den: 1,
+        duration: 10.0,
     };
     let mut dec = VideoDecoder::open(&t, Path::new("x.mp4"), &info, 0).unwrap();
     assert!(matches!(dec.read(), Err(MediaError::Decode(_))));
@@ -251,6 +252,7 @@ fn source_frame_index_is_exact() {
         height: 240,
         fps_num: 30,
         fps_den: 1,
+        duration: 10.0,
     };
     assert_eq!(source_frame_index(&info, Ticks(TICKS_PER_SECOND)), 30);
     assert_eq!(source_frame_index(&info, Ticks(TICKS_PER_SECOND - 1)), 29);
@@ -502,6 +504,68 @@ fn seeking_is_exact_on_ntsc_matroska() {
     let v = probe(&t, &mkv).unwrap().video.unwrap();
     assert_eq!((v.fps_num, v.fps_den), (30000, 1001));
     assert_seeks_match(&t, &mkv, &[1, 11, 12, 13, 30, 47, 60]);
+}
+
+#[test]
+fn seeking_is_exact_in_mpeg_ts_with_b_frames() {
+    // MPEG-TS has no index: an input seek lands on an arbitrary packet.
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let ts = dir.path("bframes.ts");
+    run_ffmpeg(
+        &t,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=30:duration=14",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "2",
+            "-g",
+            "120",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mpegts",
+            ts.to_str().unwrap(),
+        ],
+    );
+    assert_seeks_match(&t, &ts, &[3, 37, 121, 200, 333]);
+}
+
+#[test]
+fn a_video_stream_shorter_than_the_file_reports_its_own_duration() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let src = dir.path("short-video.mp4");
+    run_ffmpeg(
+        &t,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=30:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            src.to_str().unwrap(),
+        ],
+    );
+    let info = probe(&t, &src).unwrap();
+    assert!((info.duration - 2.5).abs() < 0.1, "{}", info.duration);
+    let v = info.video.unwrap();
+    assert!((v.duration - 1.0).abs() < 0.05, "video {}", v.duration);
+    let a = info.audio_duration.unwrap();
+    assert!((a - 2.5).abs() < 0.1, "audio {a}");
 }
 
 #[test]

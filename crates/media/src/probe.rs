@@ -12,7 +12,7 @@ use crate::{safe_path, MediaError, Tools};
 /// `width` and `height` are the displayed size: when the file carries a
 /// 90/270 degree rotation, they are already swapped, because the decoder lets
 /// FFmpeg auto-rotate and so produces frames of this size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoInfo {
     pub width: u32,
     pub height: u32,
@@ -20,6 +20,10 @@ pub struct VideoInfo {
     pub fps_num: u32,
     /// Average frame rate denominator.
     pub fps_den: u32,
+    /// Length of the video stream itself in seconds: the stream's
+    /// `duration`, else `nb_frames / frame rate`, else the container's. A
+    /// file's video can end before its audio (or the container) does.
+    pub duration: f64,
 }
 
 /// What `ffprobe` knows about a media file.
@@ -30,6 +34,9 @@ pub struct MediaInfo {
     /// `None` for audio-only files (and for cover art, which is not video).
     pub video: Option<VideoInfo>,
     pub has_audio: bool,
+    /// Length of the (first) audio stream in seconds, by the same rules as
+    /// [`VideoInfo::duration`]; `None` without audio.
+    pub audio_duration: Option<f64>,
 }
 
 /// Probes `path`. A missing file or a file that is not media is a
@@ -63,11 +70,11 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, MediaError> {
 
 fn parse(json: &Value) -> Result<MediaInfo, MediaError> {
     let streams = json["streams"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+    let audio_stream = streams.iter().find(|s| s["codec_type"] == "audio");
+    let has_audio = audio_stream.is_some();
     let video_stream = streams
         .iter()
         .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1);
-    let video = video_stream.map(parse_video).transpose()?;
 
     let duration = json["format"]["duration"]
         .as_str()
@@ -79,14 +86,31 @@ fn parse(json: &Value) -> Result<MediaInfo, MediaError> {
                 .reduce(f64::max)
         })
         .ok_or_else(|| MediaError::Probe("the file has no known duration".to_string()))?;
+    let video = video_stream.map(|s| parse_video(s, duration)).transpose()?;
+    let audio_duration = audio_stream.map(|s| stream_duration(s, None).unwrap_or(duration));
     Ok(MediaInfo {
         duration,
         video,
         has_audio,
+        audio_duration,
     })
 }
 
-fn parse_video(stream: &Value) -> Result<VideoInfo, MediaError> {
+/// A stream's own length: its `duration`, else `nb_frames` at `rate`.
+fn stream_duration(stream: &Value, rate: Option<(u32, u32)>) -> Option<f64> {
+    let positive = |d: f64| (d.is_finite() && d > 0.0).then_some(d);
+    stream["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .and_then(positive)
+        .or_else(|| {
+            let (num, den) = rate?;
+            let frames = stream["nb_frames"].as_str()?.parse::<u64>().ok()?;
+            positive(frames as f64 * den as f64 / num as f64)
+        })
+}
+
+fn parse_video(stream: &Value, container: f64) -> Result<VideoInfo, MediaError> {
     let width = stream["width"].as_u64().unwrap_or(0) as u32;
     let height = stream["height"].as_u64().unwrap_or(0) as u32;
     if width == 0 || height == 0 {
@@ -104,11 +128,13 @@ fn parse_video(stream: &Value) -> Result<VideoInfo, MediaError> {
     } else {
         (width, height)
     };
+    let duration = stream_duration(stream, Some((fps_num, fps_den))).unwrap_or(container);
     Ok(VideoInfo {
         width,
         height,
         fps_num,
         fps_den,
+        duration,
     })
 }
 

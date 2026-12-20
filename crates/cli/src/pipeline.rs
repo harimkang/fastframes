@@ -15,14 +15,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fastframes_doc::Ticks;
-use fastframes_media::{source_frame_index, MediaError, VideoDecoder, VideoInfo};
-use fastframes_render::{FrameCache, Image, RenderError, Renderer};
+use fastframes_doc::{SKind, SNode, Scene, Target, Ticks};
+use fastframes_media::{source_frame_index, MediaError, Tools, VideoDecoder, VideoInfo};
+use fastframes_render::{frame_time, video_source_time, FrameCache, Image, RenderError, Renderer};
 use rayon::prelude::*;
 
 use crate::assets::{premultiply, DiskAssets, VideoFrames};
 use crate::load::FsLoader;
-use crate::output::Failure;
+use crate::output::{error_diag, panicked, Failure};
 
 /// Total pixel budget of the frame caches, split evenly between workers.
 pub const CACHE_BUDGET: usize = 512 << 20;
@@ -32,9 +32,10 @@ pub const CACHE_BUDGET: usize = 512 << 20;
 /// the gap.
 const SEEK_THRESHOLD: u64 = 60;
 
-/// Open decoders per source file at most (a file used by several clips at
-/// once gets one decoder per position).
-const MAX_DECODERS_PER_SOURCE: usize = 4;
+/// Open decoders per source file at most: a file used by several clips at
+/// once gets one decoder per position it is read at; beyond this many
+/// positions decoders are reopened.
+const MAX_DECODERS_PER_SOURCE: usize = 16;
 
 /// Timings of a pipeline run.
 #[derive(Clone, Copy, Debug, Default)]
@@ -48,6 +49,8 @@ pub struct Stats {
     pub consume: Duration,
     /// The largest batch processed, in frames.
     pub peak_batch: usize,
+    /// FFmpeg video decoders started (first opens and seeks).
+    pub decoder_opens: u64,
 }
 
 /// Renders frames of one scene.
@@ -126,6 +129,9 @@ impl<'a> Pipeline<'a> {
                 if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                     return Err(Failure::Interrupted);
                 }
+                if panicked() {
+                    return Err(Failure::Internal("a background thread panicked".into()));
+                }
                 self.stats.peak_batch = self.stats.peak_batch.max(batch.len());
 
                 let started = Instant::now();
@@ -135,7 +141,14 @@ impl<'a> Pipeline<'a> {
                 }
                 // Release the previous batch's pictures before decoding.
                 self.assets.set_video_frames(VideoFrames::new());
-                let video = self.pool.load(&needed)?;
+                let video = self.pool.load(&needed).map_err(|e| match e {
+                    PoolError::Failure(f) => f,
+                    PoolError::Short { src, index, info } => {
+                        short_video(self.renderer.scene(), batch, &src, index, &info)
+                    }
+                });
+                self.stats.decoder_opens = self.pool.opens;
+                let video = video?;
                 self.assets.set_video_frames(video);
                 self.stats.decode += started.elapsed();
 
@@ -156,6 +169,7 @@ impl<'a> Pipeline<'a> {
         })();
         // Nothing is kept once the run is over.
         self.assets.set_video_frames(VideoFrames::new());
+        self.stats.decoder_opens = self.pool.opens;
         self.pool.clear();
         result
     }
@@ -191,18 +205,39 @@ pub fn render_failure(frame: u64, e: RenderError) -> Failure {
 
 // --- video ----------------------------------------------------------------------
 
+/// Why the pool could not provide a batch's frames.
+pub enum PoolError {
+    Failure(Failure),
+    /// The video stream of `src` ended before frame `index`.
+    Short {
+        src: String,
+        index: u64,
+        info: VideoInfo,
+    },
+}
+
+impl From<Failure> for PoolError {
+    fn from(f: Failure) -> Self {
+        PoolError::Failure(f)
+    }
+}
+
 /// Decoded video frames for the batches of one run.
 ///
 /// Every source keeps its decoders open between batches and reads forward;
-/// a decoder is reopened with a seek only when the wanted frame is behind it
-/// or more than [`SEEK_THRESHOLD`] frames ahead. A decoded frame is stored
-/// once per `(src, frame index)`, premultiplied in place, and shared by every
-/// time that shows it; it is dropped as soon as a batch no longer needs it.
+/// a decoder is (re)opened with a seek only when no open decoder is at or a
+/// little before (at most [`SEEK_THRESHOLD`] frames) the wanted frame. A
+/// decoded frame is stored once per `(src, frame index)`, premultiplied in
+/// place, and shared by every time that shows it; it is dropped as soon as a
+/// batch no longer needs it. A source the batch does not use is closed, and
+/// so is a decoder not positioned at any frame the batch needs.
 pub struct VideoPool<'a> {
     loader: &'a FsLoader,
     sources: BTreeMap<String, Source>,
     /// Batch counter, for picking the least recently used decoder.
     clock: u64,
+    /// Decoders started so far.
+    pub opens: u64,
 }
 
 struct Source {
@@ -215,8 +250,7 @@ struct Source {
 
 struct Decoder {
     decoder: VideoDecoder,
-    /// The last frame this decoder produced, kept for a source that ends one
-    /// frame early (container length rounding): that frame is shown again.
+    /// The last frame this decoder produced.
     last: Option<(u64, Last)>,
     used: u64,
 }
@@ -224,7 +258,17 @@ struct Decoder {
 enum Last {
     /// Read past, not premultiplied.
     Raw(Vec<u8>),
-    Ready(Arc<Image>),
+    /// Handed out; `repeat` when it stands in for a frame past the end.
+    Ready { image: Arc<Image>, repeat: bool },
+}
+
+impl Decoder {
+    /// Whether the decoder can give frame `index` without a seek.
+    fn positioned_for(&self, index: u64) -> bool {
+        let next = self.decoder.next_index();
+        matches!(self.last, Some((at, _)) if at == index)
+            || (next <= index && index - next <= SEEK_THRESHOLD)
+    }
 }
 
 impl<'a> VideoPool<'a> {
@@ -233,6 +277,7 @@ impl<'a> VideoPool<'a> {
             loader,
             sources: BTreeMap::new(),
             clock: 0,
+            opens: 0,
         }
     }
 
@@ -242,13 +287,10 @@ impl<'a> VideoPool<'a> {
     }
 
     /// The pictures for `needed` (`(src, source time)` pairs as
-    /// `Renderer::required_video_frames` lists them). Frames of earlier
-    /// batches that are not in `needed` are dropped, and a source this batch
-    /// does not use is closed (its decoders and frames dropped). A source in
-    /// use keeps up to [`MAX_DECODERS_PER_SOURCE`] decoders open, the least
-    /// recently used one being replaced.
-    pub fn load(&mut self, needed: &[(String, Ticks)]) -> Result<VideoFrames, Failure> {
+    /// `Renderer::required_video_frames` lists them).
+    pub fn load(&mut self, needed: &[(String, Ticks)]) -> Result<VideoFrames, PoolError> {
         self.clock += 1;
+        let clock = self.clock;
         let mut by_src: BTreeMap<&str, BTreeSet<Ticks>> = BTreeMap::new();
         for (src, t) in needed {
             by_src.entry(src).or_default().insert(*t);
@@ -261,6 +303,7 @@ impl<'a> VideoPool<'a> {
                 let source = self.open_source(src)?;
                 self.sources.insert(src.to_string(), source);
             }
+            let tools = self.loader.tools().expect("probing needed the tools");
             let source = self.sources.get_mut(src).expect("inserted above");
             let mut by_index: BTreeMap<u64, Vec<Ticks>> = BTreeMap::new();
             for t in times {
@@ -270,17 +313,37 @@ impl<'a> VideoPool<'a> {
                     .push(t);
             }
             source.frames.retain(|i, _| by_index.contains_key(i));
-            let tools = self.loader.tools().expect("probing needed the tools");
-            let mut pictures = BTreeMap::new();
-            for (&index, times) in &by_index {
-                let image = match source.frames.get(&index) {
-                    Some(image) => image.clone(),
-                    None => {
-                        let image = source.fetch(tools, src, index, self.clock)?;
-                        source.frames.insert(index, image.clone());
-                        image
+            // Decoders positioned at a frame this batch shows stay open
+            // (also when that frame is already stored).
+            for d in &mut source.decoders {
+                if by_index.keys().any(|&i| d.positioned_for(i)) {
+                    d.used = clock;
+                }
+            }
+            let missing: Vec<u64> = by_index
+                .keys()
+                .copied()
+                .filter(|i| !source.frames.contains_key(i))
+                .collect();
+            for (k, &index) in missing.iter().enumerate() {
+                let image = source.fetch(tools, index, &missing[k + 1..], clock, &mut self.opens);
+                let image = match image {
+                    Ok(image) => image,
+                    Err(Fetch::Failure(e)) => return Err(decode_failure(src, e).into()),
+                    Err(Fetch::Short) => {
+                        return Err(PoolError::Short {
+                            src: src.to_string(),
+                            index,
+                            info: source.info,
+                        })
                     }
                 };
+                source.frames.insert(index, image);
+            }
+            source.decoders.retain(|d| d.used == clock);
+            let mut pictures = BTreeMap::new();
+            for (index, times) in &by_index {
+                let image = &source.frames[index];
                 for t in times {
                     pictures.insert(*t, image.clone());
                 }
@@ -305,20 +368,27 @@ impl<'a> VideoPool<'a> {
     }
 }
 
+enum Fetch {
+    Failure(MediaError),
+    /// The stream ended before the frame.
+    Short,
+}
+
 impl Source {
-    /// Decodes frame `index`, reusing an open decoder when one is at or a
-    /// little before it.
+    /// Decodes frame `index` with a decoder at or a little before it, or a
+    /// new one. `later` are the frames this batch still needs after this
+    /// one: a decoder positioned for one of them is not replaced.
     fn fetch(
         &mut self,
-        tools: &fastframes_media::Tools,
-        src: &str,
+        tools: &Tools,
         index: u64,
+        later: &[u64],
         clock: u64,
-    ) -> Result<Arc<Image>, Failure> {
-        let fail = |e: MediaError| decode_failure(src, e);
+        opens: &mut u64,
+    ) -> Result<Arc<Image>, Fetch> {
         // A decoder that just produced this frame.
         for d in &mut self.decoders {
-            if let Some((at, Last::Ready(image))) = &d.last {
+            if let Some((at, Last::Ready { image, .. })) = &d.last {
                 if *at == index {
                     d.used = clock;
                     return Ok(image.clone());
@@ -338,8 +408,9 @@ impl Source {
         let slot = match usable {
             Some(i) => i,
             None => {
-                let decoder =
-                    VideoDecoder::open(tools, &self.path, &self.info, index).map_err(fail)?;
+                let decoder = VideoDecoder::open(tools, &self.path, &self.info, index)
+                    .map_err(Fetch::Failure)?;
+                *opens += 1;
                 let fresh = Decoder {
                     decoder,
                     last: None,
@@ -349,11 +420,14 @@ impl Source {
                     self.decoders.push(fresh);
                     self.decoders.len() - 1
                 } else {
+                    // Replace the least recently used decoder, preferring
+                    // one that no later frame of this batch needs.
+                    let needed_later = |d: &Decoder| later.iter().any(|&i| d.positioned_for(i));
                     let (i, _) = self
                         .decoders
                         .iter()
                         .enumerate()
-                        .min_by_key(|(_, d)| d.used)
+                        .min_by_key(|(_, d)| (needed_later(d), d.used))
                         .expect("at least one decoder");
                     self.decoders[i] = fresh;
                     i
@@ -365,7 +439,7 @@ impl Source {
         let mut found: Option<Vec<u8>> = None;
         loop {
             let at = d.decoder.next_index();
-            match d.decoder.read().map_err(fail)? {
+            match d.decoder.read().map_err(Fetch::Failure)? {
                 Some(buf) if at == index => {
                     found = Some(buf);
                     break;
@@ -375,29 +449,39 @@ impl Source {
             }
         }
         let (width, height) = (self.info.width, self.info.height);
-        let image = match found {
-            Some(mut rgba) => {
-                premultiply(&mut rgba);
-                Arc::new(Image {
-                    width,
-                    height,
-                    rgba,
-                })
-            }
-            None => match d.last.take() {
-                Some((last, Last::Raw(mut rgba))) if last + 1 == index => {
-                    premultiply(&mut rgba);
-                    Arc::new(Image {
-                        width,
-                        height,
-                        rgba,
-                    })
-                }
-                Some((last, Last::Ready(image))) if last + 1 == index => image,
-                _ => return Err(ended_early(src, index)),
-            },
+        let picture = |mut rgba: Vec<u8>| {
+            premultiply(&mut rgba);
+            Arc::new(Image {
+                width,
+                height,
+                rgba,
+            })
         };
-        d.last = Some((index, Last::Ready(image.clone())));
+        let (image, repeat) = match found {
+            Some(rgba) => (picture(rgba), false),
+            // The stream ended exactly at this frame (its stated length
+            // rounds up by one frame): show the last real frame once more.
+            // A repeated frame is never repeated again.
+            None if d.decoder.next_index() == index => match d.last.take() {
+                Some((last, Last::Raw(rgba))) if last + 1 == index => (picture(rgba), true),
+                Some((
+                    last,
+                    Last::Ready {
+                        image,
+                        repeat: false,
+                    },
+                )) if last + 1 == index => (image, true),
+                _ => return Err(Fetch::Short),
+            },
+            None => return Err(Fetch::Short),
+        };
+        d.last = Some((
+            index,
+            Last::Ready {
+                image: image.clone(),
+                repeat,
+            },
+        ));
         Ok(image)
     }
 }
@@ -406,12 +490,105 @@ fn decode_failure(src: &str, e: MediaError) -> Failure {
     Failure::Environment(format!("video \"{src}\": {e}"))
 }
 
-/// The source has fewer frames than the clip shows.
-fn ended_early(src: &str, index: u64) -> Failure {
-    Failure::document_error(
-        "video_too_short",
-        "",
-        format!("video \"{src}\" ended before its frame {index}, which a clip shows"),
-        &["Shorten the clip, lower `speed`, or trim less from the start."],
-    )
+/// `video_too_short` for the clip that shows frame `index` of `src` during
+/// `batch`.
+fn short_video(scene: &Scene, batch: &[u64], src: &str, index: u64, info: &VideoInfo) -> Failure {
+    let fps = scene.canvas.fps;
+    let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
+    let mut culprit: Option<(&SNode, u64)> = None;
+    while let Some(node) = stack.pop() {
+        match &node.kind {
+            SKind::Group { children, .. } => stack.extend(children),
+            SKind::Video(v) if v.src == src => {
+                let hit = batch.iter().copied().find(|&f| {
+                    let t = frame_time(fps, f);
+                    node.start <= t
+                        && t < node.end
+                        && source_frame_index(info, video_source_time(v, node.start, t)) == index
+                });
+                if let Some(f) = hit {
+                    if culprit.is_none_or(|(_, g)| f < g) {
+                        culprit = Some((node, f));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let next = ["Shorten the clip, lower `speed`, or trim less from the start."];
+    let length = format!("{:.3} s", info.duration);
+    match culprit {
+        Some((node, frame)) => Failure::Document(fastframes_doc::Report {
+            diagnostics: vec![error_diag(
+                "video_too_short",
+                &node.pointer,
+                format!(
+                    "frame {frame}: \"{}\" shows frame {index} of \"{src}\", but its video stream ends before it ({length})",
+                    node.id
+                ),
+                &next,
+                Some(Target {
+                    kind: "node".to_string(),
+                    id: node.id.clone(),
+                }),
+            )],
+            skipped: Vec::new(),
+        }),
+        None => Failure::document_error(
+            "video_too_short",
+            "",
+            format!("the video stream of \"{src}\" ends before its frame {index} ({length})"),
+            &next,
+        ),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A stand-in for ffmpeg that writes three 1x1 RGBA frames, whatever it
+    /// is asked.
+    fn three_frame_tools(dir: &std::path::Path) -> Tools {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-ffmpeg");
+        std::fs::write(&path, "#!/bin/sh\nprintf 'AAA\\377BBB\\377CCC\\377'\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Tools {
+            ffmpeg: path.clone(),
+            ffprobe: path,
+        }
+    }
+
+    #[test]
+    fn a_stream_one_frame_short_repeats_its_last_frame_once() {
+        let dir = std::env::temp_dir().join(format!("fastframes-pool-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tools = three_frame_tools(&dir);
+        let mut source = Source {
+            path: dir.join("x.mp4"),
+            info: VideoInfo {
+                width: 1,
+                height: 1,
+                fps_num: 30,
+                fps_den: 1,
+                duration: 0.1,
+            },
+            decoders: Vec::new(),
+            frames: BTreeMap::new(),
+        };
+        let mut opens = 0;
+        let mut fetch = |i: u64| source.fetch(&tools, i, &[], 1, &mut opens);
+        let rgba = |r: Result<Arc<Image>, Fetch>| match r {
+            Ok(image) => image.rgba.clone(),
+            Err(_) => panic!("expected a frame"),
+        };
+        assert_eq!(rgba(fetch(0)), b"AAA\xff");
+        assert_eq!(rgba(fetch(2)), b"CCC\xff");
+        // Frame 3 does not exist: the last frame stands in once...
+        assert_eq!(rgba(fetch(3)), b"CCC\xff");
+        // ... but never twice.
+        assert!(matches!(fetch(4), Err(Fetch::Short)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

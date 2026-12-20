@@ -22,6 +22,34 @@ pub fn source_frame_index(info: &VideoInfo, source_time: Ticks) -> u64 {
     .frame_of(source_time)
 }
 
+/// How far before a wanted frame decoding starts when seeking (see
+/// [`VideoDecoder::open`]).
+pub const SEEK_MARGIN_SECONDS: u64 = 10;
+
+/// `units / per_frame` frame durations as seconds with six decimals,
+/// rounded down.
+fn frame_seconds(info: &VideoInfo, units: u64, per_frame: u64) -> String {
+    let micros = units as u128 * info.fps_den as u128 * 1_000_000
+        / (info.fps_num as u128 * per_frame as u128);
+    format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
+}
+
+/// The input seek (`-ss` before `-i`) and output discard (`-ss` after `-i`)
+/// that make frame `start` the first frame out. The input seek goes to a
+/// frame boundary up to the margin earlier; the discard point is a quarter
+/// frame into the wanted frame, so rounding can neither keep the frame
+/// before it nor drop it.
+fn seek_points(info: &VideoInfo, start: u64) -> (Option<String>, Option<String>) {
+    let margin_frames = (SEEK_MARGIN_SECONDS as u128 * info.fps_num as u128)
+        .div_ceil(info.fps_den as u128)
+        .min(u64::MAX as u128) as u64;
+    let margin = start.min(margin_frames);
+    let from = start - margin;
+    let input = (from > 0).then(|| frame_seconds(info, from, 1));
+    let discard = (margin > 0).then(|| frame_seconds(info, margin * 4 + 1, 4));
+    (input, discard)
+}
+
 /// Reads RGBA frames in order at the source's average frame rate.
 pub struct VideoDecoder {
     child: Child,
@@ -34,7 +62,15 @@ pub struct VideoDecoder {
 }
 
 impl VideoDecoder {
-    /// Starts decoding at `start_frame` (seeking with `-ss` before `-i`).
+    /// Starts decoding at `start_frame`.
+    ///
+    /// Seeking is decode-and-discard: the input is opened up to
+    /// [`SEEK_MARGIN_SECONDS`] before the frame (`-ss` before `-i`, which
+    /// may land on any packet in containers without an index, such as
+    /// MPEG-TS) and the frames in between are decoded and dropped by
+    /// timestamp (`-ss` after `-i`), so the first frame read is exactly
+    /// frame `start_frame` of a sequential decode, provided the source has a
+    /// keyframe at least every [`SEEK_MARGIN_SECONDS`].
     pub fn open(
         tools: &Tools,
         path: &Path,
@@ -46,16 +82,15 @@ impl VideoDecoder {
         }
         let mut cmd = Command::new(&tools.ffmpeg);
         cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
-        if start_frame > 0 {
-            // start_frame * den / num seconds, in exact integer microseconds.
-            let micros =
-                start_frame as u128 * info.fps_den as u128 * 1_000_000 / info.fps_num as u128;
-            cmd.arg("-ss")
-                .arg(format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000));
+        let (input_seek, discard) = seek_points(info, start_frame);
+        if let Some(at) = input_seek {
+            cmd.arg("-ss").arg(at);
         }
-        cmd.arg("-i")
-            .arg(safe_path(path))
-            .args(["-map", "0:v:0", "-an", "-sn", "-dn"])
+        cmd.arg("-i").arg(safe_path(path));
+        if let Some(at) = discard {
+            cmd.arg("-ss").arg(at);
+        }
+        cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn"])
             .arg("-vf")
             .arg(format!("fps={}/{}", info.fps_num, info.fps_den))
             .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])

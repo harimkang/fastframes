@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use fastframes_doc::{Report, SKind, SNode, Scene, Severity, Target};
+use fastframes_doc::{media_runs_out, Report, SKind, SNode, Scene, Severity, Target};
 use fastframes_media::{AudioClip, EncodeConfig, Encoder, MediaError, Tools};
 use fastframes_render::frame_time;
 use serde_json::json;
@@ -20,7 +20,7 @@ use crate::args::RenderArgs;
 use crate::cmd_frame::ensure_frames;
 use crate::cmd_hash::parse_range;
 use crate::load::{self, FsLoader};
-use crate::output::{error_diag, format_report, round3, write_stderr, Failure, Outcome};
+use crate::output::{error_diag, format_report, panicked, round3, write_stderr, Failure, Outcome};
 use crate::pipeline::Pipeline;
 
 /// Set by the Ctrl-C handler; checked between batches.
@@ -91,6 +91,12 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     let mut pipeline = Pipeline::new(&renderer, &loaded.loader, workers, !args.no_cache)?;
 
     let partial = partial_path(&args.output);
+    if std::fs::symlink_metadata(&partial).is_ok() {
+        return Err(Failure::Environment(format!(
+            "{} already exists; remove it (it would be overwritten by this render's temporary file)",
+            partial.display()
+        )));
+    }
     let mut cfg = EncodeConfig::new(
         canvas.width,
         canvas.height,
@@ -132,6 +138,17 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
             }
         },
     );
+    // Ctrl-C (or a crashed helper thread) after the last batch still
+    // discards the file.
+    let result = result.and_then(|()| {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            Err(Failure::Interrupted)
+        } else if panicked() {
+            Err(Failure::Internal("a background thread panicked".into()))
+        } else {
+            Ok(())
+        }
+    });
     if let Err(e) = result {
         encoder.abort();
         return Err(interrupted_or(e));
@@ -178,8 +195,17 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
                 json!(round3(stats.consume.as_secs_f64())),
             );
             obj.insert("peak_batch_frames".into(), json!(stats.peak_batch));
+            obj.insert("decoder_opens".into(), json!(stats.decoder_opens));
         }
-        load::write_json_file(path, &full)?;
+        // The video is done; a stats file that cannot be written is only
+        // worth a warning.
+        if let Err(e) = load::write_json_file(path, &full) {
+            let why = match e {
+                Failure::Environment(m) | Failure::Usage(m) | Failure::Internal(m) => m,
+                other => format!("{other:?}"),
+            };
+            write_stderr(&format!("warning: --stats-json not written: {why}\n"));
+        }
     }
     if let Some(obj) = summary.as_object_mut() {
         let list = warnings.to_json()["diagnostics"].clone();
@@ -213,16 +239,21 @@ fn encode_failure(e: &MediaError) -> Failure {
     Failure::Environment(format!("encoding failed: {e}"))
 }
 
-/// `out.mp4` -> `out.partial.mp4` (the extension stays last so FFmpeg still
-/// picks the container from it).
+/// `out.mp4` -> `out.partial-<pid>.mp4` (the extension stays last so FFmpeg
+/// still picks the container from it; the process id keeps two renders to
+/// the same output apart).
 fn partial_path(out: &Path) -> PathBuf {
     let stem = out
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let name = match out.extension() {
-        Some(ext) => format!("{stem}.partial.{}", ext.to_string_lossy()),
-        None => format!("{stem}.partial"),
+        Some(ext) => format!(
+            "{stem}.partial-{}.{}",
+            std::process::id(),
+            ext.to_string_lossy()
+        ),
+        None => format!("{stem}.partial-{}", std::process::id()),
     };
     out.with_file_name(name)
 }
@@ -230,15 +261,35 @@ fn partial_path(out: &Path) -> PathBuf {
 /// Renames the finished file onto the output path; on failure the finished
 /// file is removed and the output path is left as it was.
 fn move_into_place(partial: &Path, output: &Path, force: bool) -> Result<(), Failure> {
-    let mut result = std::fs::rename(partial, output);
-    if result.is_err() && force && output.is_file() {
-        // Platforms where rename does not replace an existing file.
-        result = std::fs::remove_file(output).and_then(|()| std::fs::rename(partial, output));
-    }
-    result.map_err(|e| {
+    let fail = |e: std::io::Error| {
         let _ = std::fs::remove_file(partial);
         Failure::Environment(format!("cannot write {}: {e}", output.display()))
-    })
+    };
+    let Err(first) = std::fs::rename(partial, output) else {
+        return Ok(());
+    };
+    if !(force && output.is_file()) {
+        return Err(fail(first));
+    }
+    // Platforms where rename does not replace an existing file: move the
+    // old output aside, put the new one in place, then delete the old one
+    // (or put it back if that failed).
+    let name = output
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let backup = output.with_file_name(format!(".{name}.backup-{}", std::process::id()));
+    std::fs::rename(output, &backup).map_err(fail)?;
+    match std::fs::rename(partial, output) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::rename(&backup, output);
+            Err(fail(e))
+        }
+    }
 }
 
 // --- media pre-flight ------------------------------------------------------------
@@ -260,6 +311,7 @@ fn plan_media(
 ) -> Result<Vec<AudioClip>, Failure> {
     let range_start = frame_time(scene.canvas.fps, from).seconds();
     let range_end = frame_time(scene.canvas.fps, to).seconds();
+    let canvas_frame = frame_time(scene.canvas.fps, 1).seconds();
     let mut clips = Vec::new();
     let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
     stack.reverse();
@@ -274,11 +326,12 @@ fn plan_media(
                 let video = info.video.ok_or_else(|| {
                     Failure::Environment(format!("\"{}\" has no video stream", v.src))
                 })?;
-                let needed_end =
-                    v.trim_in.seconds() + (node.end.seconds() - node.start.seconds()) * v.speed;
-                let one_frame = video.fps_den as f64 / video.fps_num as f64;
-                if needed_end > info.duration + one_frame + 1e-6 {
-                    return Err(video_too_short(node, &v.src, needed_end, info.duration));
+                // The same rule as `check` (`media_runs_out`), against the
+                // video stream's own length.
+                let last = node.end.seconds() - node.start.seconds() - canvas_frame;
+                if media_runs_out(v.trim_in.seconds(), last, v.speed, video.duration) {
+                    let needed = v.trim_in.seconds() + last.max(0.0) * v.speed;
+                    return Err(video_too_short(node, &v.src, needed, video.duration));
                 }
                 let sound = (!v.muted && v.volume > 0.0 && info.has_audio)
                     .then_some((v.trim_in, v.speed, v.volume, 0.0, 0.0));
@@ -331,7 +384,7 @@ fn video_too_short(node: &SNode, src: &str, needed: f64, available: f64) -> Fail
             "video_too_short",
             &node.pointer,
             format!(
-                "\"{}\" shows \"{src}\" up to {needed:.3} s, but the file is only {available:.3} s long",
+                "\"{}\" shows \"{src}\" at {needed:.3} s, but its video stream is only {available:.3} s long",
                 node.id
             ),
             &["Shorten the clip, lower `speed`, or trim less from the start."],

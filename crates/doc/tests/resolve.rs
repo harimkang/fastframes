@@ -313,6 +313,26 @@ fn trim_and_clip_length_are_checked_against_the_media() {
 }
 
 #[test]
+fn a_clip_fits_when_its_last_frame_samples_inside_the_source() {
+    // 1 s of video at a 30 fps canvas: 30 frames fit, 31 do not.
+    let loader = MemLoader::default().with_media("a.mp4", 1.0);
+    let video = |dur: Value| {
+        doc(vec![
+            json!({"type": "video", "id": "v", "src": "a.mp4", "dur": dur}),
+        ])
+    };
+    ok_with(&video(json!(1.0)), &loader);
+    fails_with(&video(json!(31.0 / 30.0)), "video_too_short", &loader);
+    // Without `dur` the clip takes the source length, snapped up to the
+    // NTSC frame grid (30 frames = 1.001 s): it still fits.
+    let mut raw = doc(vec![json!({"type": "video", "id": "v", "src": "a.mp4"})]);
+    raw["canvas"]["fps"] = json!({"num": 30000, "den": 1001});
+    ok_with(&raw, &loader);
+    assert!(fastframes_doc::media_runs_out(0.0, 1.0, 1.0, 1.0));
+    assert!(!fastframes_doc::media_runs_out(0.0, 0.99, 1.0, 1.0));
+}
+
+#[test]
 fn audio_longer_than_its_source_is_a_warning_and_still_builds() {
     let loader = MemLoader::default().with_media("a.wav", 2.0);
     let audio = json!({"type": "audio", "id": "music", "src": "a.wav", "dur": 3});

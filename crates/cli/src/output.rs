@@ -10,6 +10,14 @@ use std::io::Write;
 use fastframes_doc::{Category, Diagnostic, Report, Severity, Target};
 use serde_json::{json, Value};
 
+/// Set by the panic hook when any thread panicked.
+pub static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any thread has panicked; the process then exits 1.
+pub fn panicked() -> bool {
+    PANICKED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Process exit codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitCode {

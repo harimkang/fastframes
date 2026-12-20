@@ -9,6 +9,7 @@ mod anim;
 mod checks;
 mod flatten;
 mod lower;
+pub use lower::media_runs_out;
 mod lower_text;
 mod times;
 
@@ -30,8 +31,17 @@ use crate::time::{Fps, Ticks};
 pub trait Loader {
     /// Reads a file; `path` is relative to the document directory.
     fn read(&self, path: &str) -> Result<Vec<u8>, String>;
-    /// The length in seconds of a media file, `None` when unknown.
-    fn media_duration(&self, path: &str) -> Option<f64>;
+    /// The length in seconds of the `kind` stream of a media file (a file's
+    /// video may end before its audio, or the other way round), `None` when
+    /// unknown.
+    fn media_duration(&self, path: &str, kind: MediaKind) -> Option<f64>;
+}
+
+/// Which stream of a media file a node uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Audio,
 }
 
 const MAX_CANVAS_SIDE: u32 = 16_384;
