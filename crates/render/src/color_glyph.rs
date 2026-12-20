@@ -21,6 +21,15 @@ use crate::text_prep::TextEngine;
 pub(crate) const MAX_LAYERS: usize = 16;
 /// Most nested COLR clips; deeper clips are ignored.
 pub(crate) const MAX_CLIPS: usize = 16;
+/// Most estimated work of a COLR glyph, in ems squared ([`ColorInfo::work`]):
+/// a glyph over it is not drawn and counts as missing. The most detailed glyphs
+/// of a full COLRv1 emoji font measure about 72; at 900 pixels per em this
+/// budget is about 130 million weighted pixels.
+pub(crate) const MAX_WORK: f32 = 160.0;
+/// Most outline points a COLR glyph may transform and rasterize over all its
+/// paints and clips ([`ColorInfo::points`]); the most detailed glyphs of a full
+/// COLRv1 emoji font use about 161,000.
+pub(crate) const MAX_POINTS: u64 = 400_000;
 /// Wedges of the sweep gradient approximation.
 const SWEEP_WEDGES: usize = 64;
 
@@ -56,8 +65,40 @@ struct Measure<'a> {
     layers: Vec<u16>,
     /// What each layer covers, in `push_layer` order.
     layer_bounds: Vec<Option<[f32; 4]>>,
-    /// Indices into `layer_bounds` of the open layers.
-    open: Vec<usize>,
+    /// Indices into `layer_bounds` of the open layers, with their blend modes
+    /// and ids.
+    open: Vec<(usize, ColrComposite, u64)>,
+    /// Per open clip: a unique id and whether it is a glyph clip.
+    clip_ids: Vec<(u64, bool)>,
+    next_id: u64,
+    /// The clip mask the drawing would have made last (see `Canvas::mask_key`).
+    last_mask: Option<(u64, u64)>,
+    /// Outline bounds by glyph (font units, y up, untransformed).
+    boxes: std::collections::HashMap<u16, Option<([f32; 4], u64)>>,
+    /// Outline points transformed and rasterized, over all paints and clips.
+    points: u64,
+    /// Estimated pixel work in font units squared (see [`ColorInfo::work`]),
+    /// and the part that scales with the whole glyph's area (in glyph areas).
+    work: f64,
+    glyph_areas: f64,
+}
+
+/// What filling a pixel costs, relative to a solid fill.
+fn paint_weight(p: &ColrPaint) -> f64 {
+    match p {
+        ColrPaint::Solid(_) => 1.0,
+        ColrPaint::Linear { .. } | ColrPaint::Radial { .. } => 2.0,
+        // An offscreen layer, its wedges and the fill through the outline.
+        ColrPaint::Sweep { .. } => 4.0,
+    }
+}
+
+fn area(r: [f32; 4]) -> f64 {
+    if r[2] > r[0] && r[3] > r[1] {
+        (r[2] - r[0]) as f64 * (r[3] - r[1]) as f64
+    } else {
+        0.0
+    }
 }
 
 fn union(a: Option<[f32; 4]>, r: [f32; 4]) -> [f32; 4] {
@@ -77,22 +118,59 @@ impl Measure<'_> {
         self.transforms.last().copied().unwrap_or_default()
     }
 
-    fn add(&mut self, b: [f32; 4], t: &Transform) {
-        let r = crate::layout::rect_bounds(t, b[0], b[1], b[2] - b[0], b[3] - b[1]);
-        self.bounds = Some(union(self.bounds, r));
-        if let Some(&i) = self.open.last() {
-            self.layer_bounds[i] = Some(union(self.layer_bounds[i], r));
+    /// Opens a clip (`glyph` for a glyph clip, else a clip box).
+    fn open_clip(&mut self, clip: Option<[f32; 4]>, glyph: bool) {
+        self.next_id += 1;
+        self.clip_ids.push((self.next_id, glyph));
+        self.clips.push(clip);
+    }
+
+    /// A paint inside clips other than its own glyph's needs a mask of those
+    /// clips, the size of the surface; drawing makes a new one when they
+    /// change. Counted as a whole glyph area each.
+    fn mask_work(&mut self) {
+        let skip = self.outline.is_some() && self.clip_ids.last().is_some_and(|c| c.1);
+        let n = self.clip_ids.len() - usize::from(skip);
+        if n == 0 {
+            return;
+        }
+        let key = (self.open.last().map_or(0, |o| o.2), self.clip_ids[n - 1].0);
+        if self.last_mask != Some(key) {
+            self.last_mask = Some(key);
+            // The mask, and the clip outlines rasterized into it.
+            self.glyph_areas += 1.0;
+            for c in self.clips[..n].iter().flatten() {
+                self.work += area(*c);
+            }
         }
     }
 
-    /// Bounds of the outline of `glyph` (font units, y up, untransformed).
-    fn outline_box(&self, glyph: u16) -> Option<[f32; 4]> {
-        let mut b = BoxSink([0.0; 4], false);
-        (self.db.outline(self.font, glyph, &mut b) && b.1).then_some(b.0)
+    /// Adds `r` (transformed) to the bounds; it is filled with a paint of
+    /// `weight`. Clips do not reduce the work: an outline is rasterized over
+    /// its whole bounds and only then masked.
+    fn add_rect(&mut self, r: [f32; 4], weight: f64) {
+        self.bounds = Some(union(self.bounds, r));
+        if let Some(&(i, ..)) = self.open.last() {
+            self.layer_bounds[i] = Some(union(self.layer_bounds[i], r));
+        }
+        self.work += weight * area(r);
+    }
+
+    /// Bounds of the outline of `glyph` (font units, y up, untransformed),
+    /// counting its points as used once more.
+    fn outline_box(&mut self, glyph: u16) -> Option<[f32; 4]> {
+        let (db, font) = (self.db, self.font);
+        let (b, points) = (*self.boxes.entry(glyph).or_insert_with(|| {
+            let mut b = BoxSink([0.0; 4], false, 0);
+            (db.outline(font, glyph, &mut b) && b.1).then_some((b.0, b.2))
+        }))?;
+        self.points += points;
+        Some(b)
     }
 }
 
-struct BoxSink([f32; 4], bool);
+/// Bounds, whether any point was seen, and the number of points.
+struct BoxSink([f32; 4], bool, u64);
 
 impl fastframes_text::OutlineSink for BoxSink {
     fn move_to(&mut self, x: f32, y: f32) {
@@ -115,6 +193,7 @@ impl fastframes_text::OutlineSink for BoxSink {
 
 impl BoxSink {
     fn point(&mut self, x: f32, y: f32) {
+        self.2 += 1;
         if !self.1 {
             self.0 = [x, y, x, y];
             self.1 = true;
@@ -136,14 +215,17 @@ impl ColrSink for Measure<'_> {
             self.layers.push(glyph);
         }
     }
-    fn paint(&mut self, _: ColrPaint) {
+    fn paint(&mut self, p: ColrPaint) {
+        let weight = paint_weight(&p);
+        self.mask_work();
         if let Some((g, t)) = self.outline {
             if let Some(b) = self.outline_box(g) {
-                self.add(b, &t);
+                let r = crate::layout::rect_bounds(&t, b[0], b[1], b[2] - b[0], b[3] - b[1]);
+                self.add_rect(r, weight);
             }
         } else if let Some(b) = self.clips.iter().rev().find_map(|c| *c) {
             // A paint without its own glyph fills the innermost known clip.
-            self.add(b, &Transform::identity());
+            self.add_rect(b, weight);
         }
     }
     fn push_clip(&mut self) {
@@ -157,24 +239,33 @@ impl ColrSink for Measure<'_> {
                 b[3] - b[1],
             ))
         });
-        self.clips.push(clip);
+        self.open_clip(clip, true);
     }
     fn push_clip_box(&mut self, b: [f32; 4]) {
         let t = self.current();
         let r = crate::layout::rect_bounds(&t, b[0], b[1], b[2] - b[0], b[3] - b[1]);
-        self.clips.push(Some(r));
+        self.open_clip(Some(r), false);
     }
     fn pop_clip(&mut self) {
         self.clips.pop();
+        self.clip_ids.pop();
         self.outline = None;
     }
-    fn push_layer(&mut self, _: ColrComposite) {
-        self.open.push(self.layer_bounds.len());
+    fn push_layer(&mut self, mode: ColrComposite) {
+        self.next_id += 1;
+        self.open
+            .push((self.layer_bounds.len(), mode, self.next_id));
         self.layer_bounds.push(None);
     }
     fn pop_layer(&mut self) {
-        if let Some(i) = self.open.pop() {
-            if let (Some(&parent), Some(b)) = (self.open.last(), self.layer_bounds[i]) {
+        if let Some((i, mode, _)) = self.open.pop() {
+            // Allocating, clearing and compositing the layer.
+            if unbounded(mode) {
+                self.glyph_areas += 3.0;
+            } else if let Some(b) = self.layer_bounds[i] {
+                self.work += 3.0 * area(b);
+            }
+            if let (Some(&(parent, ..)), Some(b)) = (self.open.last(), self.layer_bounds[i]) {
                 self.layer_bounds[parent] = Some(union(self.layer_bounds[parent], b));
             }
         }
@@ -197,6 +288,20 @@ pub(crate) struct ColorInfo {
     pub outlines: Vec<u16>,
     /// What each COLR layer covers, in `push_layer` order (font units, y up).
     pub layers: Vec<Option<[f32; 4]>>,
+    /// Estimated pixel work of drawing the glyph, in ems squared: pixels
+    /// filled, cleared or composited, weighted by what they cost, for a glyph
+    /// one pixel per em. At `s` pixels per em it is `work * s * s` pixels.
+    pub work: f32,
+    /// Outline points transformed and rasterized while drawing, whatever the
+    /// size.
+    pub points: u64,
+}
+
+impl ColorInfo {
+    /// Whether drawing the glyph stays within [`MAX_WORK`] and [`MAX_POINTS`].
+    pub fn drawable(&self) -> bool {
+        self.work <= MAX_WORK && self.points <= MAX_POINTS
+    }
 }
 
 /// Measures a color glyph drawn as `kind`.
@@ -214,15 +319,27 @@ pub(crate) fn measure(db: &FontDb, font: FontId, glyph: u16, kind: ColorKind) ->
                 layers: Vec::new(),
                 layer_bounds: Vec::new(),
                 open: Vec::new(),
+                boxes: Default::default(),
+                points: 0,
+                clip_ids: Vec::new(),
+                next_id: 0,
+                last_mask: None,
+                work: 0.0,
+                glyph_areas: 0.0,
             };
             if !db.paint_colr(font, glyph, [0, 0, 0, 255], &mut m) {
                 return ColorInfo::default();
             }
+            let upem = (db.units_per_em(font) as f64).max(1.0);
+            let whole = m.bounds.map_or(0.0, area);
+            let work = (m.work + m.glyph_areas * whole) / (upem * upem);
             ColorInfo {
                 // y up to y down.
                 bounds: m.bounds.map(|b| [b[0], -b[3], b[2], -b[1]]),
                 outlines: m.layers,
                 layers: m.layer_bounds,
+                work: work as f32,
+                points: m.points,
             }
         }
         ColorKind::Bitmap { strike_ppem } => {
@@ -237,8 +354,11 @@ pub(crate) fn measure(db: &FontDb, font: FontId, glyph: u16, kind: ColorKind) ->
             let x1 = (b.x as f32 + b.width as f32) * u;
             let y0 = -(b.y as f32 + b.height as f32) * u;
             let y1 = -(b.y as f32) * u;
+            let bounds = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
             ColorInfo {
-                bounds: Some([x0 - pad, y0 - pad, x1 + pad, y1 + pad]),
+                bounds: Some(bounds),
+                // One filtered draw of the image.
+                work: (2.0 * area(bounds) / (upem as f64 * upem as f64)) as f32,
                 ..ColorInfo::default()
             }
         }
@@ -370,13 +490,19 @@ fn rasterize(
             let upem = engine.units_per_em(font);
             let outline = |g: u16| engine.glyph(font, g).map(|p| p.into_owned());
             let measured;
-            let layers: &[Option<[f32; 4]>] = match engine.colr_layers(font, glyph, kind) {
-                Some(l) => l,
+            let info: &ColorInfo = match engine.color_info(font, glyph, kind) {
+                Some(i) => i,
                 None => {
-                    measured = measure(&engine.db, font, glyph, kind).layers;
+                    measured = measure(&engine.db, font, glyph, kind);
                     &measured
                 }
             };
+            // Preparing reports such a glyph; a layout made later is guarded
+            // here.
+            if !info.drawable() {
+                return None;
+            }
+            let layers = info.layers.as_slice();
             let mut canvas = Canvas {
                 glyph: &outline,
                 base: local.pre_concat(flip()),
@@ -391,7 +517,8 @@ fn rasterize(
                 target: &mut glyph_pm,
                 reach: upem * 4.0,
                 mask: None,
-                generation: 0,
+                clip_ids: Vec::new(),
+                next_id: 0,
             };
             engine.db.paint_colr(font, glyph, foreground, &mut canvas);
         }
@@ -540,6 +667,8 @@ struct Surface {
     x: i32,
     y: i32,
     mode: ColrComposite,
+    /// Unique per layer, for mask reuse.
+    id: u64,
 }
 
 /// Paints COLR operations into a pixmap.
@@ -563,10 +692,12 @@ struct Canvas<'a> {
     target: &'a mut Pixmap,
     /// Radius of the sweep wedges, in font units.
     reach: f32,
-    /// The last clip mask made: for which clip stack state (`generation`, and
-    /// whether the innermost clip was left to the outline) and surface.
-    mask: Option<(u64, bool, Mask)>,
-    generation: u64,
+    /// The last clip mask made, keyed by [`Canvas::mask_key`].
+    mask: Option<((u64, u64), Mask)>,
+    /// Ids of the open clips (parallel to `clips`), unique per push, so a
+    /// clip stack prefix is named by the id of its last clip.
+    clip_ids: Vec<u64>,
+    next_id: u64,
 }
 
 /// Blend modes that change the destination where the source is transparent,
@@ -649,7 +780,19 @@ impl Canvas<'_> {
             c => c,
         };
         self.clips.push(clip);
-        self.generation += 1;
+        self.next_id += 1;
+        self.clip_ids.push(self.next_id);
+    }
+
+    /// What the mask of the open clips (without the innermost when
+    /// `skip_last`) depends on: the surface and the clip stack prefix. A
+    /// prefix stays the same while its last clip is open, so later paints
+    /// under the same outer clips reuse the mask.
+    fn mask_key(&self, skip_last: bool) -> (u64, u64) {
+        let n = self.clips.len() - usize::from(skip_last);
+        let prefix = if n == 0 { 0 } else { self.clip_ids[n - 1] };
+        let surface = self.layers.last().map_or(0, |s| s.id);
+        (surface, prefix)
     }
 
     /// The mask of the open clips for the current surface, leaving out the
@@ -662,8 +805,8 @@ impl Canvas<'_> {
         {
             return None;
         }
-        let fresh =
-            matches!(&self.mask, Some((g, s, _)) if *g == self.generation && *s == skip_last);
+        let key = self.mask_key(skip_last);
+        let fresh = matches!(&self.mask, Some((k, _)) if *k == key);
         if !fresh {
             let (_, _, w, h, _) = self.surface_rect();
             let ts = self.to_surface();
@@ -681,9 +824,9 @@ impl Canvas<'_> {
                     }
                 }
             }
-            self.mask = Some((self.generation, skip_last, mask?));
+            self.mask = Some((key, mask?));
         }
-        self.mask.as_ref().map(|(_, _, m)| m)
+        self.mask.as_ref().map(|(_, m)| m)
     }
 
     fn fill(&mut self, shader: Shader<'_>) {
@@ -736,8 +879,9 @@ impl Canvas<'_> {
         );
         // Borrow the mask and the surface apart.
         self.clip_mask(skip_last);
+        let key = self.mask_key(skip_last);
         let mask = match &self.mask {
-            Some((g, s, m)) if *g == self.generation && *s == skip_last => {
+            Some((k, m)) if *k == key => {
                 let needed = self.clips[..self.clips.len() - usize::from(skip_last)]
                     .iter()
                     .any(|c| matches!(c, Clip::Path { .. }));
@@ -1085,7 +1229,7 @@ impl ColrSink for Canvas<'_> {
 
     fn pop_clip(&mut self) {
         self.clips.pop();
-        self.generation += 1;
+        self.clip_ids.pop();
         // The outline belonged to the clip just closed; a later paint without a
         // glyph of its own fills the clip that is now current.
         self.outline = Outline::Unset;
@@ -1141,13 +1285,14 @@ impl ColrSink for Canvas<'_> {
         } else {
             None
         };
+        self.next_id += 1;
         self.layers.push(Surface {
             x: region[0] as i32,
             y: region[1] as i32,
             pm,
             mode,
+            id: self.next_id,
         });
-        self.generation += 1;
     }
 
     fn pop_layer(&mut self) {
@@ -1158,7 +1303,6 @@ impl ColrSink for Canvas<'_> {
         let Some(top) = self.layers.pop() else {
             return;
         };
-        self.generation += 1;
         let (px, py, ..) = self.surface_rect();
         let parent = match self.layers.last_mut() {
             Some(s) => s.pm.as_mut(),
@@ -1244,7 +1388,8 @@ mod tests {
             target,
             reach: 100.0,
             mask: None,
-            generation: 0,
+            clip_ids: Vec::new(),
+            next_id: 0,
         }
     }
 
@@ -1260,6 +1405,40 @@ mod tests {
         let mut db = FontDb::new();
         let font = db.add("emoji", Arc::new(data)).ok()?;
         Some((db, font))
+    }
+
+    /// The smile of the COLRv1 fixture is a gradient body (840 x 840 units,
+    /// twice the weight of a solid fill) and solid eyes (360 x 120): about
+    /// 1.46 square ems. 495 solid fills of the body are far over the budget,
+    /// and so are 70 composites of it.
+    #[test]
+    fn work_counts_the_area_of_every_fill() {
+        let Some((db, font)) = fixture("COLRv1") else {
+            return;
+        };
+        let info = measure(&db, font, 3, ColorKind::Colr1);
+        assert!((info.work - 1.46).abs() < 0.05, "{}", info.work);
+        assert!(info.drawable());
+        for name in ["COLRv1Heavy", "COLRv1HeavyComposite"] {
+            let Some((db, font)) = fixture(name) else {
+                return;
+            };
+            let info = measure(&db, font, 3, ColorKind::Colr1);
+            assert!(info.work > MAX_WORK, "{name}: {}", info.work);
+            assert!(!info.drawable(), "{name}");
+        }
+    }
+
+    /// Paints under the same outer clip share one mask: the nested clip
+    /// fixture makes one body mask for its three paints (about 2.2 square
+    /// ems in all, where a mask per paint would make it over 3.6).
+    #[test]
+    fn paints_under_the_same_clips_share_a_mask() {
+        let Some((db, font)) = fixture("COLRv1NestedClip") else {
+            return;
+        };
+        let info = measure(&db, font, 3, ColorKind::Colr1);
+        assert!(info.work > 2.0 && info.work < 2.5, "{}", info.work);
     }
 
     /// A paint without a glyph of its own inside a glyph clip covers that
@@ -1315,5 +1494,68 @@ mod tests {
         c.pop_clip();
         let p = pm.pixel(30, 30).unwrap();
         assert_eq!((p.red(), p.alpha()), (255, 255));
+    }
+}
+
+#[cfg(test)]
+mod work_measure {
+    use super::*;
+
+    /// Prints the distribution of the estimated pixel work of every COLR glyph
+    /// of the font at `FASTFRAMES_COLR_FONT` (a local measurement; no font is
+    /// checked in).
+    #[test]
+    #[ignore]
+    fn colr_work_distribution() {
+        let Ok(path) = std::env::var("FASTFRAMES_COLR_FONT") else {
+            println!("set FASTFRAMES_COLR_FONT to a font path");
+            return;
+        };
+        let data = std::fs::read(&path).expect("font reads");
+        let mut db = FontDb::new();
+        let font = db.add("f", Arc::new(data)).expect("font loads");
+        let mut works: Vec<(f32, u16)> = Vec::new();
+        let mut points: Vec<(u64, u16)> = Vec::new();
+        let start = std::time::Instant::now();
+        for g in 0..=u16::MAX {
+            let kind = db.color_kind(font, g, 64.0);
+            if !matches!(kind, ColorKind::Colr0 | ColorKind::Colr1) {
+                continue;
+            }
+            let info = measure(&db, font, g, kind);
+            works.push((info.work, g));
+            points.push((info.points, g));
+        }
+        let took = start.elapsed();
+        works.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let n = works.len();
+        if n == 0 {
+            println!("no COLR glyphs");
+            return;
+        }
+        let pct = |p: usize| works[(n - 1) * p / 100].0;
+        println!("{n} glyphs measured in {took:?}");
+        println!(
+            "work (em^2): p50 {:.2} p90 {:.2} p99 {:.2} max {:.2}",
+            pct(50),
+            pct(90),
+            pct(99),
+            pct(100)
+        );
+        for (w, g) in works.iter().rev().take(20) {
+            println!("glyph {g}: {w:.2}");
+        }
+        points.sort();
+        let ppct = |p: usize| points[(n - 1) * p / 100].0;
+        println!(
+            "points: p50 {} p90 {} p99 {} max {}",
+            ppct(50),
+            ppct(90),
+            ppct(99),
+            ppct(100)
+        );
+        for (p, g) in points.iter().rev().take(5) {
+            println!("glyph {g}: {p} points");
+        }
     }
 }

@@ -29,6 +29,7 @@ pub(crate) enum Joining {
 /// font and shaping style are shaped together with the default features of their
 /// script, so kerning and ligatures continue across runs that differ only in paint
 /// (fill, decorations); a glyph belongs to the cluster of its first character.
+/// A cluster that starts with a regional indicator starts a new shaping run.
 pub(crate) fn shape(
     faces: &[Option<rustybuzz::Face>],
     text: &str,
@@ -48,12 +49,25 @@ pub(crate) fn shape(
     };
     let spaced = off(&["liga", "clig"]);
     let none = off(&["liga", "clig", "dlig", "calt"]);
+    // Regional indicators pair up from the start of a run of them, and each
+    // pair is a cluster; shaping stops before every such cluster so a font's
+    // flag ligature cannot join the second letter of one pair with the first
+    // of the next.
+    let flag_start = |k: usize| {
+        text.get(graphemes[k].0..)
+            .and_then(|t| t.chars().next())
+            .is_some_and(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c))
+    };
     let mut out = Vec::new();
     let mut i = 0;
     while i < graphemes.len() {
         let (font, key) = (graphemes[i].1, style(graphemes[i].2));
-        let mut j = i;
-        while j < graphemes.len() && graphemes[j].1 == font && style(graphemes[j].2) == key {
+        let mut j = i + 1;
+        while j < graphemes.len()
+            && graphemes[j].1 == font
+            && style(graphemes[j].2) == key
+            && !flag_start(j)
+        {
             j += 1;
         }
         let features: &[rustybuzz::Feature] = match key.1 {

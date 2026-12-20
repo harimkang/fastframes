@@ -708,16 +708,29 @@ A glyph that a font maps but cannot draw is `missing_glyph`, or comes from the
 next font that can draw it. That covers a glyph with no outline, color layers
 or bitmap, and color data that is refused:
 
-- a `COLR` paint graph that expands to 1,000 paint operations or more (paints
+- a `COLR` paint graph that expands to 16,384 paint operations or more (paints
   shared by several layers count at every use; a composite counts 10 because
   it paints through two offscreen layers, and so does a sweep gradient, which
   is drawn into a layer of its own), nests deeper than 64 levels, loops, or
-  cannot be read. Real emoji glyphs use tens of operations;
+  cannot be read. Most emoji glyphs use tens of operations, the most detailed
+  flags of a full emoji font about 6,700;
+- a `COLR` glyph that would take too much drawing: the area of every fill,
+  offscreen layer and clip mask, in square ems and weighted by what it costs
+  (a gradient twice a solid color, a sweep four times), may add up to 160 (the
+  most detailed glyphs of a full emoji font need about 72), and the outlines
+  it fills or clips with may have 400,000 points in all (about 161,000). This
+  is decided when the document is checked, whatever the size the glyph is
+  drawn at, and the glyph is `missing_glyph` there rather than replaced by a
+  later font;
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
   pixels on a side.
 
 The `missing_glyph` hints say which of these applies to each character: too
 complex, too large, or damaged.
+
+Regional indicator letters pair up from the start of a run of them, and each
+pair is drawn on its own: a font's flag for two letters is used only when the
+two form one pair.
 
 While a `COLR` glyph is drawn, at most 16 offscreen layers and 16 clips are
 open at once; each layer is only as large as what it paints (within its

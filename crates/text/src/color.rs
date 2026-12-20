@@ -353,9 +353,11 @@ pub(crate) fn bitmap_of(face: &ttf_parser::Face<'_>, glyph: u16, ppem: u16) -> O
 }
 
 /// Most paint operations a COLR glyph may expand to (layers, nested glyphs and
-/// paints of every kind, counted as if the paint graph were a tree). Real emoji
-/// glyphs use tens of operations.
-pub const COLR_MAX_OPERATIONS: u32 = 1_000;
+/// paints of every kind, counted as if the paint graph were a tree). Most emoji
+/// glyphs use tens of operations; the most detailed flags of a full COLRv1
+/// emoji font use about 6,700. How much drawing a glyph takes at its size is
+/// bounded separately by the renderer.
+pub const COLR_MAX_OPERATIONS: u32 = 16_384;
 /// What a `PaintComposite` counts toward [`COLR_MAX_OPERATIONS`]: it paints
 /// through two offscreen layers, each as large as what it covers.
 pub const COLR_COMPOSITE_COST: u32 = 10;
@@ -389,12 +391,17 @@ struct Walk<'a> {
     /// Set when the walk gave up because the glyph is too complex (rather
     /// than unreadable).
     over: bool,
+    /// Most operations allowed (exclusive).
+    limit: u32,
+    /// What a composite and a sweep gradient count.
+    composite: u32,
+    sweep: u32,
 }
 
-/// Adds `c` operations to `total`, flagging `over` past the budget.
-fn add_cost(total: &mut u32, c: u32, over: &mut bool) -> Option<()> {
+/// Adds `c` operations to `total`, flagging `over` at `limit` or more.
+fn add_cost(total: &mut u32, c: u32, limit: u32, over: &mut bool) -> Option<()> {
     match total.checked_add(c) {
-        Some(t) if t < COLR_MAX_OPERATIONS => {
+        Some(t) if t < limit => {
             *total = t;
             Some(())
         }
@@ -461,26 +468,26 @@ impl Walk<'_> {
                         return None;
                     }
                     let c = self.cost(self.layers.checked_add(off)?, depth + 1)?;
-                    add_cost(&mut total, c, &mut self.over)?;
+                    add_cost(&mut total, c, self.limit, &mut self.over)?;
                 }
             }
             2..=7 => {}
-            8 | 9 => add_cost(&mut total, COLR_SWEEP_COST - 1, &mut self.over)?,
+            8 | 9 => add_cost(&mut total, self.sweep - 1, self.limit, &mut self.over)?,
             10 | 12..=31 => {
                 let c = self.cost(self.child(at, 1)?, depth + 1)?;
-                add_cost(&mut total, c, &mut self.over)?;
+                add_cost(&mut total, c, self.limit, &mut self.over)?;
             }
             11 => {
                 let glyph = read_u16(self.data, at + 1)?;
                 let c = self.cost(self.base_paint(glyph)?, depth + 1)?;
-                add_cost(&mut total, c, &mut self.over)?;
+                add_cost(&mut total, c, self.limit, &mut self.over)?;
             }
             32 => {
-                add_cost(&mut total, COLR_COMPOSITE_COST - 1, &mut self.over)?;
+                add_cost(&mut total, self.composite - 1, self.limit, &mut self.over)?;
                 let a = self.cost(self.child(at, 1)?, depth + 1)?;
-                add_cost(&mut total, a, &mut self.over)?;
+                add_cost(&mut total, a, self.limit, &mut self.over)?;
                 let b = self.cost(self.child(at, 5)?, depth + 1)?;
-                add_cost(&mut total, b, &mut self.over)?;
+                add_cost(&mut total, b, self.limit, &mut self.over)?;
             }
             _ => return None,
         }
@@ -507,6 +514,9 @@ fn colr_check(face: &ttf_parser::Face<'_>, glyph: u16) -> Result<(), ColorProble
                 memo: Default::default(),
                 steps: 0,
                 over: false,
+                limit: COLR_MAX_OPERATIONS,
+                composite: COLR_COMPOSITE_COST,
+                sweep: COLR_SWEEP_COST,
             };
             let root = w.base_paint(glyph)?;
             return match w.cost(root, 0) {
@@ -712,6 +722,77 @@ impl FontDb {
             underline_thickness: u.1,
             strike_position: s.0,
             strike_thickness: s.1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod measure {
+    use super::*;
+
+    /// Prints the cost distribution of every COLR glyph of the font at
+    /// `FASTFRAMES_COLR_FONT` (a local measurement; no font is checked in).
+    #[test]
+    #[ignore]
+    fn colr_cost_distribution() {
+        let Ok(path) = std::env::var("FASTFRAMES_COLR_FONT") else {
+            println!("set FASTFRAMES_COLR_FONT to a font path");
+            return;
+        };
+        let data = std::fs::read(&path).expect("font reads");
+        let face = ttf_parser::Face::parse(&data, 0).expect("font parses");
+        let colr = face.raw_face().table(Tag::from_bytes(b"COLR")).unwrap();
+        let list = read_u32(colr, 14).unwrap() as usize;
+        let layers = read_u32(colr, 18).unwrap() as usize;
+        let mut costs: Vec<(u32, u16)> = Vec::new();
+        let mut refused = Vec::new();
+        let walk = |g: u16, composite: u32, sweep: u32| {
+            let mut w = Walk {
+                data: colr,
+                list,
+                layers,
+                memo: Default::default(),
+                steps: 0,
+                over: false,
+                limit: u32::MAX,
+                composite,
+                sweep,
+            };
+            let root = w.base_paint(g).unwrap();
+            (w.cost(root, 0), w.over)
+        };
+        let mut plain = std::collections::BTreeMap::new();
+        for g in 0..face.number_of_glyphs() {
+            if !colr_v1_has(&face, g) {
+                continue;
+            }
+            match walk(g, COLR_COMPOSITE_COST, COLR_SWEEP_COST) {
+                (Some(c), _) => costs.push((c, g)),
+                (None, over) => refused.push((g, over)),
+            }
+            let ops = walk(g, 1, 1).0.unwrap_or(0);
+            let comps = (walk(g, 2, 1).0.unwrap_or(0) - ops) as i64;
+            let sweeps = (walk(g, 1, 2).0.unwrap_or(0) - ops) as i64;
+            plain.insert(g, (ops, comps, sweeps));
+        }
+        costs.sort();
+        let n = costs.len();
+        let pct = |p: usize| costs[(n - 1) * p / 100].0;
+        println!(
+            "{n} glyphs measured, {} refused {:?}",
+            refused.len(),
+            refused
+        );
+        println!(
+            "p50 {} p90 {} p99 {} max {}",
+            pct(50),
+            pct(90),
+            pct(99),
+            pct(100)
+        );
+        for (c, g) in costs.iter().rev().take(20) {
+            let (ops, comps, sweeps) = plain[g];
+            println!("glyph {g}: {c} ({ops} paints, {comps} composites, {sweeps} sweeps)");
         }
     }
 }

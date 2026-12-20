@@ -16,6 +16,8 @@ Fonts (1000 units per em, ascender 800, descender -200, every emoji 1000 wide):
 - sbix: PNG strikes at 32 and 64 ppem.
 - CBDT: CBDT/CBLC with format 17 PNG bitmaps at 109 ppem, compiled from TTX XML.
 - Empty: U+1F600 maps to a glyph with no outline and no color data.
+- Flags: outline glyphs for regional indicators A to D (U+1F1E6..U+1F1E9) and a
+  `ccmp` ligature for B followed by C only (no color data).
 - COLRv1Sweep: smile fills its body with one sweep gradient (red at 0 degrees
   to blue at 360); man stacks 100 sweep layers, too complex to draw.
 
@@ -320,6 +322,34 @@ def build_colr1_sweep(path):
     fb.save(path)
 
 
+def build_flags(path):
+    """Outline glyphs for regional indicators A to D and a flag ligature for B+C only."""
+    letters = "abcd"
+    order = [".notdef"] + ["ri_" + c for c in letters] + ["flag_bc"]
+    fb = FontBuilder(UPEM, isTTF=True)
+    fb.setupGlyphOrder(order)
+    fb.setupCharacterMap({0x1F1E6 + i: "ri_" + c for i, c in enumerate(letters)})
+    glyphs = {".notdef": draw([("rect", 100, 0, 500, 700)])}
+    for i, c in enumerate(letters):
+        glyphs["ri_" + c] = draw([("rect", 100, 0, 200 + 150 * i, 700)])
+    glyphs["flag_bc"] = draw([("rect", 50, 100, 1950, 600)])
+    fb.setupGlyf(glyphs)
+    metrics = {g: (2000 if g == "flag_bc" else ADV, 0) for g in order}
+    metrics[".notdef"] = (600, 0)
+    fb.setupHorizontalMetrics(metrics)
+    fb.setupHorizontalHeader(ascent=800, descent=-200)
+    fb.setupOS2(sTypoAscender=800, sTypoDescender=-200, usWinAscent=800, usWinDescent=200)
+    fb.setupPost()
+    fb.setupNameTable({"familyName": "FFTestEmoji Flags", "styleName": "Regular"})
+    addOpenTypeFeaturesFromString(
+        fb.font,
+        "languagesystem DFLT dflt;\nfeature ccmp { sub ri_b ri_c by flag_bc; } ccmp;\n",
+    )
+    fb.font["head"].created = fb.font["head"].modified = TIMESTAMP
+    fb.font.recalcTimestamp = False
+    fb.save(path)
+
+
 def build_sbix(path):
     fb = base_font("FFTestEmoji sbix", False)
     font = fb.font
@@ -546,7 +576,7 @@ def nested_clip(order):
 
 def heavy(order):
     """The smile: 3 layers, each of 165 layers filling the body (994 paint
-    operations, just under the budget of 1000)."""
+    operations: within the operation budget, but too much drawing work)."""
     c = RawColr()
     item = c.paint("glyph", c.paint("solid", 0), order.index("smile.body"))
     mid = c.colr_layers([item] * 165)
@@ -557,7 +587,7 @@ def heavy(order):
 def heavy_composite(order):
     """The smile: 70 layers, each a composite (multiply) of the body over the
     body. A composite counts 10 operations, so this is 1 + 70 * (10 + 2 + 2) =
-    981, just under the budget of 1000."""
+    981 operations: within the operation budget, but too much drawing work."""
     c = RawColr()
     body = c.paint("glyph", c.paint("solid", 0), order.index("smile.body"))
     item = c.paint("composite", body, body, 24)
@@ -617,6 +647,7 @@ def main():
     build_cbdt(os.path.join(here, "FFTestEmoji-CBDT.ttf"))
     build_empty(os.path.join(here, "FFTestEmoji-Empty.ttf"))
     build_colr1_sweep(os.path.join(here, "FFTestEmoji-COLRv1Sweep.ttf"))
+    build_flags(os.path.join(here, "FFTestEmoji-Flags.ttf"))
     # Hostile fonts: color data that must be refused rather than drawn.
     build_colr_fanout(
         os.path.join(here, "FFTestEmoji-COLRv1.ttf"),

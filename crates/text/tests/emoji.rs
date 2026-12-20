@@ -294,8 +294,9 @@ fn oversized_bitmap_is_not_drawable() {
     assert_eq!(l.glyphs[0].font, good);
 }
 
-/// Glyphs just under the operation budget (994 operations of layers and glyphs;
-/// 70 composites counted at 10 operations each, 981 in all) are drawn.
+/// Glyphs within the operation budget (994 operations of layers and glyphs;
+/// 70 composites counted at 10 operations each, 981 in all) are laid out in
+/// color (the renderer bounds their drawing work separately).
 #[test]
 fn glyphs_just_under_the_budget_are_drawable() {
     for name in ["COLRv1Heavy", "COLRv1HeavyComposite", "COLRv1NestedClip"] {
@@ -307,4 +308,35 @@ fn glyphs_just_under_the_budget_are_drawable() {
         let l = lay(&db, vec![font], "\u{1F600}", 40.0).unwrap();
         assert_eq!(l.glyphs[0].color, ColorKind::Colr1, "{name}");
     }
+}
+
+/// Regional indicators pair from the start of their run; a flag ligature of the
+/// font never joins letters of two different pairs.
+#[test]
+fn flag_ligatures_stay_inside_their_pair() {
+    let Some(data) = common::emoji_font("Flags") else {
+        return;
+    };
+    let mut db = FontDb::new();
+    let f = db.add("flags", data).unwrap();
+    let ri = |s: &str| -> String {
+        s.chars()
+            .map(|c| char::from_u32(0x1F1E6 + (c as u32 - 'A' as u32)).unwrap())
+            .collect()
+    };
+    let flag_bc = |l: &TextLayout| l.glyphs.iter().filter(|g| g.advance > 60.0).count();
+    // B+C as a pair is the flag.
+    let l = lay(&db, vec![f], &ri("BC"), 40.0).unwrap();
+    assert_eq!((l.glyphs.len(), flag_bc(&l)), (1, 1));
+    // In "AB CD" and "DB CA" the B and C belong to different pairs.
+    for text in ["ABCD", "DBCA"] {
+        let l = lay(&db, vec![f], &ri(text), 40.0).unwrap();
+        assert_eq!((l.glyphs.len(), flag_bc(&l)), (4, 0), "{text}");
+        // Two glyphs per pair cluster.
+        let bytes: Vec<u32> = l.glyphs.iter().map(|g| g.byte).collect();
+        assert_eq!(bytes, vec![0, 0, 8, 8], "{text}");
+    }
+    // "A BC D" pairs as AB, CD too; "BC" after a pair is a flag again.
+    let l = lay(&db, vec![f], &ri("ADBC"), 40.0).unwrap();
+    assert_eq!((l.glyphs.len(), flag_bc(&l)), (3, 1));
 }

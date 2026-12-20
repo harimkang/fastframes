@@ -564,7 +564,7 @@ fn a_paint_inside_a_glyph_clip_fills_the_clip() {
 /// raster is reused for all of them).
 #[test]
 fn repeated_color_glyphs_draw_the_same_pixels() {
-    let Some(emoji) = emoji_font("COLRv1Heavy") else {
+    let Some(emoji) = emoji_font("COLRv1") else {
         return;
     };
     // 1000 units per em at 40 px: every smile is 40 px after the previous one.
@@ -584,6 +584,21 @@ fn repeated_color_glyphs_draw_the_same_pixels() {
     assert!(first.iter().any(|p| p[0] > 200), "the first smile is drawn");
     for k in 1..6 {
         assert_eq!(block(10 + 40 * k), first, "smile {k}");
+    }
+}
+
+/// Within the operation budget, but hundreds of fills of the whole body: too
+/// much drawing work for one glyph.
+#[test]
+fn glyphs_with_too_much_drawing_work_are_missing_glyph() {
+    for name in ["COLRv1Heavy", "COLRv1HeavyComposite"] {
+        if let Some(d) = smile_missing(name) {
+            assert!(
+                d.next.iter().any(|n| n.contains("too complex")),
+                "{name}: {:?}",
+                d.next
+            );
+        }
     }
 }
 
@@ -874,7 +889,8 @@ fn a_sweep_gradient_moves_with_its_glyph() {
     assert!(lit > 1000, "{lit}");
 }
 
-/// A sweep counts 10 operations: 100 stacked sweeps are too complex.
+/// A sweep fills through a layer of its own: 100 stacked sweeps of the body are
+/// too much drawing work.
 #[test]
 fn stacked_sweeps_are_too_complex() {
     let Some(emoji) = emoji_font("COLRv1Sweep") else {

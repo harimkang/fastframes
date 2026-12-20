@@ -117,6 +117,16 @@ impl TextEngine {
         true
     }
 
+    /// Measures the COLR glyph `glyph` drawn as `kind` once; whether drawing
+    /// it stays within the work budgets of [`crate::color_glyph`].
+    fn check_colr(&mut self, font: FontId, glyph: u16, kind: ColorKind) -> bool {
+        let info = self
+            .color_bounds
+            .entry((font.0, glyph, kind))
+            .or_insert_with(|| crate::color_glyph::measure(&self.db, font, glyph, kind));
+        info.drawable()
+    }
+
     /// Whether any prepared layout has a glyph drawn in color.
     pub fn uses_color_glyphs(&self) -> bool {
         self.nodes.values().any(|p| {
@@ -144,16 +154,15 @@ impl TextEngine {
         }
     }
 
-    /// What each COLR layer of `glyph` covers, when it was measured while preparing.
-    pub fn colr_layers(
+    /// What measuring `glyph` drawn as `kind` found, when it was measured
+    /// while preparing.
+    pub fn color_info(
         &self,
         font: FontId,
         glyph: u16,
         kind: ColorKind,
-    ) -> Option<&[Option<[f32; 4]>]> {
-        self.color_bounds
-            .get(&(font.0, glyph, kind))
-            .map(|i| i.layers.as_slice())
+    ) -> Option<&crate::color_glyph::ColorInfo> {
+        self.color_bounds.get(&(font.0, glyph, kind))
     }
 
     /// Lays out `runs` for a frame of a node whose size or width is animated.
@@ -336,14 +345,15 @@ pub(crate) fn prepare(
             }
         }
     }
+    colored.sort();
+    colored.dedup();
     for (font, id, kind) in colored {
-        if let std::collections::btree_map::Entry::Vacant(e) =
-            engine.color_bounds.entry((font.0, id, kind))
-        {
-            let info = crate::color_glyph::measure(&engine.db, font, id, kind);
-            wanted.extend(info.outlines.iter().map(|l| (font, *l)));
-            e.insert(info);
-        }
+        let db = &engine.db;
+        let info = engine
+            .color_bounds
+            .entry((font.0, id, kind))
+            .or_insert_with(|| crate::color_glyph::measure(db, font, id, kind));
+        wanted.extend(info.outlines.iter().map(|l| (font, *l)));
     }
     for (font, id) in wanted {
         if let std::collections::btree_map::Entry::Vacant(e) = engine.glyphs.entry((font.0, id)) {
@@ -467,8 +477,9 @@ fn prepare_node(
             }
         }
     }
-    // Bitmap glyphs are decoded once here; one that cannot be decoded makes its
-    // characters missing.
+    // Bitmap glyphs are decoded and COLR glyphs measured once here; a bitmap
+    // that cannot be decoded, or a COLR glyph that would take too much work to
+    // draw, makes its characters missing.
     if !failed {
         for (k, b) in blocks.iter().enumerate() {
             let Some((field, runs)) = texts.get(k) else {
@@ -476,13 +487,23 @@ fn prepare_node(
             };
             let text: String = runs.iter().map(|r| r.text).collect();
             let mut bad: Vec<char> = Vec::new();
+            let mut unusable: Vec<(char, ColorProblem)> = Vec::new();
             for g in &b.layout.glyphs {
-                let ColorKind::Bitmap { strike_ppem } = g.color else {
-                    continue;
+                let problem = match g.color {
+                    ColorKind::Bitmap { strike_ppem } => {
+                        if engine.check_bitmap(g.font, g.id, strike_ppem) {
+                            continue;
+                        }
+                        ColorProblem::Damaged
+                    }
+                    ColorKind::Colr0 | ColorKind::Colr1 => {
+                        if engine.check_colr(g.font, g.id, g.color) {
+                            continue;
+                        }
+                        ColorProblem::TooComplex
+                    }
+                    ColorKind::Outline => continue,
                 };
-                if engine.check_bitmap(g.font, g.id, strike_ppem) {
-                    continue;
-                }
                 let cluster = text
                     .get(g.byte as usize..)
                     .and_then(|t| t.graphemes(true).next())
@@ -491,12 +512,12 @@ fn prepare_node(
                     let joiner = matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}');
                     if !joiner && !bad.contains(&c) {
                         bad.push(c);
+                        unusable.push((c, problem));
                     }
                 }
             }
             if !bad.is_empty() {
                 failed = true;
-                let unusable = bad.iter().map(|c| (*c, ColorProblem::Damaged)).collect();
                 let mut diag = d.text_error(
                     &TextError::MissingGlyph {
                         chars: bad,
@@ -926,8 +947,10 @@ impl Diags<'_> {
                     (
                         ColorProblem::TooComplex,
                         format!(
-                            "is too complex to draw ({} paint operations or more)",
-                            fastframes_text::COLR_MAX_OPERATIONS
+                            "is too complex to draw ({} paint operations or more, more than {} square ems of weighted fills, layers and masks, or more than {} outline points)",
+                            fastframes_text::COLR_MAX_OPERATIONS,
+                            crate::color_glyph::MAX_WORK,
+                            crate::color_glyph::MAX_POINTS
                         ),
                     ),
                     (
