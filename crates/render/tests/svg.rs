@@ -226,3 +226,38 @@ fn golden_svg_logo() {
     let json = doc_tracks(&refs).replace("#000000", "#202830");
     assert_golden("svg-logo", &render_ok(&json, 0));
 }
+
+#[test]
+fn css_references_outside_the_file_are_external() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+        <style>@import "theme.css"; @import url('more.css');
+            rect { fill: url(#g); } circle { fill: url( "pat.svg#p" ); }</style>
+        <linearGradient id="g"><stop offset="0" stop-color="red"/></linearGradient>
+        <rect width="5" height="5" fill="url(#g)"/>
+        <rect width="5" height="5" fill="url(other.svg#x)"/>
+        <rect width="5" height="5" style="stroke: url('http://example.com/s.svg#y'); fill: url(#g)"/>
+        <rect width="5" height="5" clip-path="url( #g )"/>
+    </svg>"##;
+    let f = inspect_svg(svg).unwrap();
+    assert_eq!(
+        f.external_refs,
+        [
+            "theme.css",
+            "more.css",
+            "pat.svg#p",
+            "other.svg#x",
+            "http://example.com/s.svg#y"
+        ]
+    );
+    // Same-document references only: nothing external.
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+        <style>rect { fill: url(#g) }</style>
+        <rect width="5" height="5" fill="url(#g)" style="stroke:url('#g')"/></svg>"##;
+    assert!(inspect_svg(svg).unwrap().external_refs.is_empty());
+}
+
+#[test]
+fn gzip_input_is_reported_as_unsupported_svgz() {
+    let e = SvgImage::parse(b"\x1f\x8b\x08\x00\x00\x00\x00\x00").unwrap_err();
+    assert_eq!(e, "gzip-compressed SVG (.svgz) is not supported");
+}

@@ -698,12 +698,13 @@ Only the file itself is used. These parts of an SVG are not drawn, and
 | --- | --- |
 | `<script>` elements and `on…` event attributes (never run) | `svg_script_ignored` |
 | `<animate>`, `<animateMotion>`, `<animateTransform>`, `<animateColor>`, `<set>` (the static state is drawn) | `svg_animation_ignored` |
-| `href` / `xlink:href` values that are not `#id` or `data:` URLs (other files, web addresses) | `svg_external_reference_ignored` |
+| References to other files or web addresses: `href` / `xlink:href` values that are not `#id` or `data:` URLs, `url(...)` in attributes, `style` and `<style>` that is not `url(#id)`, and CSS `@import` | `svg_external_reference_ignored` |
 | `<image>` elements (embedded or linked raster pictures) | `svg_image_ignored` |
 | `<text>` elements (convert text to outlines in your editor, or use a `text` node) | `svg_text_unsupported` |
 
 A file that cannot be read as an SVG (not well-formed XML, not an `<svg>`
-root, or a zero or negative `width`/`height`) is the error `svg_invalid`. Compressed `.svgz` files are not
+root, or a zero or negative `width`/`height`) is the error `svg_invalid`, as
+is a gzip-compressed file named `.svg`. Compressed `.svgz` files are not
 supported: such a source is treated as a raster image and refused as
 `invalid_media`. The rest of static SVG is drawn: paths and basic shapes,
 fills and strokes, linear and radial gradients, patterns, `<use>` within the

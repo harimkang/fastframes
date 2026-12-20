@@ -10,7 +10,10 @@ use fastframes_doc::{
     Override, Report, SKind, SNode, Scene, SchemaKind, Severity, Skipped, Target,
 };
 use fastframes_media::{probe, MediaError, MediaInfo, Tools};
-use fastframes_render::{inspect_svg, is_svg_src, lint, LintOptions, Renderer, SafeZone, SvgImage};
+use fastframes_render::svg::is_gzip;
+use fastframes_render::{
+    inspect_svg, is_svg_src, lint, LintOptions, Renderer, SafeZone, SvgFindings, SvgImage,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -642,6 +645,16 @@ fn image_findings(src: &str, loader: &FsLoader) -> Vec<ImageFinding> {
         Ok(b) => b,
         Err(e) => return vec![invalid_image(src, e.to_string())],
     };
+    if is_gzip(&bytes) {
+        return vec![(
+            "svg_invalid",
+            true,
+            format!(
+                "\"{src}\" cannot be read as an SVG: gzip-compressed SVG (.svgz) is not supported"
+            ),
+            "Export the artwork as plain SVG (uncompressed XML) and point `src` at that file.",
+        )];
+    }
     if let Err(e) = SvgImage::parse(&bytes) {
         return vec![(
             "svg_invalid",
@@ -650,8 +663,23 @@ fn image_findings(src: &str, loader: &FsLoader) -> Vec<ImageFinding> {
             "Fix the SVG so it is well-formed XML with an `<svg>` root and a positive `width` and `height` (or a `viewBox`), or export the artwork as PNG.",
         )];
     }
-    let Ok(f) = inspect_svg(&bytes) else {
-        return Vec::new();
+    svg_scan_findings(src, inspect_svg(&bytes))
+}
+
+/// The findings of an SVG content scan. A file that parses but cannot be
+/// scanned is refused rather than reported clean, since what it contains
+/// that would not be drawn is unknown.
+fn svg_scan_findings(src: &str, scan: Result<SvgFindings, String>) -> Vec<ImageFinding> {
+    let f = match scan {
+        Ok(f) => f,
+        Err(e) => {
+            return vec![(
+            "svg_invalid",
+            true,
+            format!("\"{src}\" could not be scanned for content that is not drawn: {e}"),
+            "Re-export the SVG as plain UTF-8 XML from your editor, or export the artwork as PNG.",
+        )]
+        }
     };
     let mut out = Vec::new();
     if f.scripts > 0 {
@@ -950,5 +978,21 @@ pub fn structure(loaded: &Loaded) -> Result<Scene, Failure> {
         Ok(scene)
     } else {
         Err(Failure::Document(report))
+    }
+}
+
+#[cfg(test)]
+mod svg_tests {
+    use super::*;
+
+    #[test]
+    fn an_svg_that_cannot_be_scanned_is_not_silently_clean() {
+        let f = svg_scan_findings("a.svg", Err("too many nodes".to_string()));
+        assert_eq!(f.len(), 1);
+        let (code, error, message, next) = &f[0];
+        assert_eq!(*code, "svg_invalid");
+        assert!(*error);
+        assert!(message.contains("too many nodes"), "{message}");
+        assert!(!next.is_empty());
     }
 }

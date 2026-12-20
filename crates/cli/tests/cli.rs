@@ -1544,3 +1544,44 @@ fn svg_images_render_hash_and_inspect() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(p.path("out.mp4").exists());
 }
+
+#[test]
+fn a_gzip_file_named_svg_is_svg_invalid() {
+    let p = svg_project("packed.svg");
+    std::fs::write(
+        p.path("img/packed.svg"),
+        b"\x1f\x8b\x08\x00\x00\x00\x00\x00",
+    )
+    .unwrap();
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2);
+    let v = json(&o);
+    let d = diag(&v, "svg_invalid");
+    let m = d["message"].as_str().unwrap();
+    assert!(
+        m.contains("gzip-compressed SVG (.svgz) is not supported"),
+        "{m}"
+    );
+    assert!(!m.contains("feature"), "{m}");
+    let next = d["next"][0].as_str().unwrap();
+    assert!(next.contains("plain SVG"), "{next}");
+}
+
+#[test]
+fn css_references_in_an_svg_are_warned_about() {
+    let p = svg_project("css.svg");
+    p.write(
+        "img/css.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+            <style>@import "theme.css";</style>
+            <rect width="10" height="10" fill="url(other.svg#x)"/></svg>"##,
+    );
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stdout(&o));
+    let v = json(&o);
+    let m = diag(&v, "svg_external_reference_ignored")["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(m.contains("theme.css") && m.contains("other.svg#x"), "{m}");
+}
