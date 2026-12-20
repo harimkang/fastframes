@@ -137,6 +137,7 @@ pub fn lint(renderer: &Renderer, options: &LintOptions) -> Report {
     }
     cx.aggs = (0..cx.infos.len()).map(|_| Agg::default()).collect();
     cx.run();
+    cx.check_html_sizes();
     cx.finish()
 }
 

@@ -29,6 +29,19 @@ use std::time::{Duration, SystemTime};
 /// exist (inside the directory).
 pub const ABSENT: &str = "absent";
 
+/// The value [`ProjectServer::served`] gives a requested file that exists
+/// but could not be read.
+pub const UNREADABLE: &str = "unreadable";
+
+/// What a file is now, as [`ProjectServer::served`] records it: the SHA-256
+/// hex of its contents, [`ABSENT`] or [`UNREADABLE`].
+pub fn file_state(path: &Path) -> String {
+    if std::fs::symlink_metadata(path).is_err() {
+        return ABSENT.to_string();
+    }
+    sha256_file(path).unwrap_or_else(|_| UNREADABLE.to_string())
+}
+
 /// Most connections handled at once.
 const MAX_CONNECTIONS: usize = 32;
 /// Longest time a client may take to send its request head.
@@ -56,24 +69,25 @@ pub struct ProjectServer {
 struct Record {
     served: Mutex<BTreeMap<String, String>>,
     violations: Mutex<Vec<String>>,
-    /// A file was served with different contents at different times (it
-    /// changed while the pages were open).
-    changed: AtomicBool,
+    /// A file that was served with different contents at different times
+    /// (it changed while the pages were open), the first one found.
+    changed: Mutex<Option<String>>,
 }
 
 impl Record {
+    fn mark_changed(&self, rel: &str) {
+        lock(&self.changed).get_or_insert_with(|| rel.to_string());
+    }
+
     fn serve(&self, rel: &str, hash: &str) {
         let mut served = lock(&self.served);
         if let Some(old) = served.insert(rel.to_string(), hash.to_string()) {
             if old != hash {
-                self.changed.store(true, Ordering::SeqCst);
+                self.mark_changed(rel);
             }
         }
     }
 }
-
-/// A file hash valid for one (length, modification time).
-type HashEntry = (u64, Option<SystemTime>, String);
 
 struct Shared {
     root: PathBuf,
@@ -82,8 +96,6 @@ struct Shared {
     all: Arc<Record>,
     /// Token -> the record of its scope (the server's own token included).
     scopes: Mutex<HashMap<String, Arc<Record>>>,
-    /// Hash cache keyed by canonical path, valid for one (len, mtime).
-    hashes: Mutex<HashMap<PathBuf, HashEntry>>,
     active: Mutex<usize>,
     slot_free: Condvar,
     /// `Content-Security-Policy` sent with every file, if any.
@@ -117,7 +129,6 @@ impl ProjectServer {
             stop: AtomicBool::new(false),
             all: Arc::clone(&all),
             scopes: Mutex::new(scopes),
-            hashes: Mutex::new(HashMap::new()),
             active: Mutex::new(0),
             slot_free: Condvar::new(),
             csp: Mutex::new(None),
@@ -176,7 +187,13 @@ impl ProjectServer {
     /// files.
     pub fn served_consistently(&self) -> Option<BTreeMap<String, String>> {
         let served = self.served();
-        (!self.record.changed.load(Ordering::SeqCst)).then_some(served)
+        self.changed_file().is_none().then_some(served)
+    }
+
+    /// A file that was served with different contents at different times,
+    /// or that changed while it was being sent, if any (the first found).
+    pub fn changed_file(&self) -> Option<String> {
+        lock(&self.record.changed).clone()
     }
 
     /// Send `csp` as the `Content-Security-Policy` of every file from now on
@@ -189,8 +206,14 @@ impl ProjectServer {
 
     /// Request targets refused because they lead outside the directory (for
     /// a scope, those of its pages).
+    /// This server's (or scope's) own token is left out (`/<token>/../x` is
+    /// reported as `../x`), so reports do not change from run to run.
     pub fn violations(&self) -> Vec<String> {
-        lock(&self.record.violations).clone()
+        let prefix = format!("/{}/", self.token);
+        lock(&self.record.violations)
+            .iter()
+            .map(|v| v.strip_prefix(&prefix).unwrap_or(v).to_string())
+            .collect()
     }
 }
 
@@ -408,13 +431,24 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
         }
         Err(Refusal::NotFound) => return respond_status(&mut stream, "404 Not Found", ""),
     };
+    // There but not readable: recorded as such, so a cache made without it
+    // is invalidated when it becomes readable.
+    let unreadable = |stream: &mut TcpStream| {
+        for r in records() {
+            r.serve(&rel, UNREADABLE);
+        }
+        respond_status(stream, "404 Not Found", "")
+    };
     let Ok(mut file) = File::open(&file_path) else {
-        return respond_status(&mut stream, "404 Not Found", "");
+        return unreadable(&mut stream);
     };
     let meta = file.metadata()?;
     let len = meta.len();
-    // The hash of what is sent: read from the same open file.
-    let hash = file_hash(sh, &mut file, &file_path, len, meta.modified().ok())?;
+    // The hash of what is sent, read from the same open file (every time:
+    // a length and modification time do not prove the contents unchanged).
+    let Ok(hash) = sha256_reader(&mut file) else {
+        return unreadable(&mut stream);
+    };
     for r in records() {
         r.serve(&rel, &hash);
     }
@@ -454,7 +488,7 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
         let after = file.metadata()?;
         if after.len() != len || after.modified().ok() != meta.modified().ok() {
             for r in records() {
-                r.changed.store(true, Ordering::SeqCst);
+                r.mark_changed(&rel);
             }
         }
     }
@@ -673,23 +707,6 @@ fn sha256_reader(mut f: impl Read) -> io::Result<String> {
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn file_hash(
-    sh: &Shared,
-    file: &mut File,
-    path: &Path,
-    len: u64,
-    mtime: Option<SystemTime>,
-) -> io::Result<String> {
-    if let Some((l, m, h)) = lock(&sh.hashes).get(path) {
-        if *l == len && *m == mtime && mtime.is_some() {
-            return Ok(h.clone());
-        }
-    }
-    let h = sha256_reader(&mut *file)?;
-    lock(&sh.hashes).insert(path.to_path_buf(), (len, mtime, h.clone()));
-    Ok(h)
 }
 
 /// MIME type by file extension.

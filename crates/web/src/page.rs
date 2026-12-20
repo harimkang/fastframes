@@ -174,6 +174,50 @@ pub struct Page {
     time: Arc<AtomicU64>,
     /// When set, every wait ends early with [`WebError::Cancelled`].
     stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The page's base URL (with its token) and the server's origin plus
+    /// `/`, removed from reported URLs (see [`relative_urls`]).
+    base: String,
+    origin: String,
+}
+
+/// `text` with the project server's URLs made project-relative: `base`
+/// (origin and token) is removed and the bare `origin` becomes `/`, so what
+/// is reported does not change from run to run
+/// (`http://127.0.0.1:57852/<token>/p.html` becomes `p.html`).
+fn relative_urls(text: &str, base: &str, origin: &str) -> String {
+    if base.is_empty() {
+        return text.to_string();
+    }
+    let text = text.replace(base, "");
+    if origin.is_empty() {
+        text
+    } else {
+        text.replace(origin, "/")
+    }
+}
+
+impl PageEvent {
+    fn map_text(self, f: impl Fn(&str) -> String) -> PageEvent {
+        match self {
+            PageEvent::NetworkBlocked(t) => PageEvent::NetworkBlocked(f(&t)),
+            PageEvent::NetworkUsed(t) => PageEvent::NetworkUsed(f(&t)),
+            PageEvent::Mapped(t) => PageEvent::Mapped(f(&t)),
+            PageEvent::OutsideProject(t) => PageEvent::OutsideProject(f(&t)),
+            PageEvent::Unsupported(t) => PageEvent::Unsupported(f(&t)),
+            PageEvent::ScriptError(t) => PageEvent::ScriptError(f(&t)),
+            PageEvent::Console(t) => PageEvent::Console(f(&t)),
+        }
+    }
+}
+
+/// The scheme, host and port of `base`, plus `/`.
+fn origin_of(base: &str) -> String {
+    let after_scheme = base.find("://").map(|i| i + 3).unwrap_or(0);
+    let slash = base[after_scheme..]
+        .find('/')
+        .map(|i| after_scheme + i + 1)
+        .unwrap_or(base.len());
+    base[..slash].to_string()
 }
 
 /// How an intercepted request is answered.
@@ -359,14 +403,7 @@ impl Page {
         server.set_content_security_policy(csp.clone());
         let rx = conn.subscribe(&session);
         let base = server.base_url().to_string();
-        let origin = {
-            let after_scheme = base.find("://").map(|i| i + 3).unwrap_or(0);
-            let slash = base[after_scheme..]
-                .find('/')
-                .map(|i| after_scheme + i + 1)
-                .unwrap_or(base.len());
-            base[..slash].to_string()
-        };
+        let origin = origin_of(&base);
         {
             let conn = Arc::clone(&conn);
             let state = Arc::clone(&state);
@@ -394,6 +431,8 @@ impl Page {
             poisoned: false,
             time,
             stop: None,
+            base: base.clone(),
+            origin: origin_of(&base),
         };
 
         let config = json!({
@@ -610,7 +649,8 @@ impl Page {
             Ok(Ok(v)) => v,
             Ok(Err(msg)) => {
                 return Err(WebError::SeekFailed(format!(
-                    "the page did not become ready: {msg}"
+                    "the page did not become ready: {}",
+                    self.relative(&msg)
                 )))
             }
             Err(WebError::Timeout { .. }) => return Err(WebError::LoadTimeout),
@@ -664,7 +704,7 @@ impl Page {
         self.time.store(t_seconds.to_bits(), Ordering::SeqCst);
         match self.evaluate(&format!("window.__ffShim.frame({t})"), deadline, "frame")? {
             Ok(_) => {}
-            Err(msg) => return Err(WebError::SeekFailed(msg)),
+            Err(msg) => return Err(WebError::SeekFailed(self.relative(&msg))),
         }
         let shot = self.cmd(
             "Page.captureScreenshot",
@@ -686,7 +726,16 @@ impl Page {
 
     /// Everything recorded since the last call.
     pub fn take_events(&mut self) -> Vec<PageEvent> {
-        std::mem::take(&mut self.state.lock().events)
+        let events = std::mem::take(&mut self.state.lock().events);
+        events
+            .into_iter()
+            .map(|e| e.map_text(|t| self.relative(t)))
+            .collect()
+    }
+
+    /// `text` with the server's URLs made project-relative.
+    fn relative(&self, text: &str) -> String {
+        relative_urls(text, &self.base, &self.origin)
     }
 }
 
@@ -1109,6 +1158,29 @@ mod tests {
         assert!(worker_clock(2.5).contains(".set(2.5)"));
         assert!(worker_clock(0.0).contains(".set(0.0)"));
         assert!(worker_clock(f64::NAN).contains(".set(0.0)"));
+    }
+
+    #[test]
+    fn reported_urls_are_project_relative() {
+        let base = "http://127.0.0.1:57852/tok123/";
+        let origin = origin_of(base);
+        assert_eq!(origin, "http://127.0.0.1:57852/");
+        assert_eq!(
+            relative_urls(
+                "Error: x\n    at http://127.0.0.1:57852/tok123/p.html:3:9",
+                base,
+                &origin
+            ),
+            "Error: x\n    at p.html:3:9"
+        );
+        assert_eq!(
+            relative_urls("http://127.0.0.1:57852/outside.txt", base, &origin),
+            "/outside.txt"
+        );
+        assert_eq!(
+            relative_urls("https://example.invalid/a", base, &origin),
+            "https://example.invalid/a"
+        );
     }
 
     #[test]

@@ -901,6 +901,8 @@ fn many_nodes_doc(src: &str, n: usize, secs: f64) -> Value {
 /// JavaScript, until dropped.
 struct ScriptServer {
     port: u16,
+    /// Requests answered so far.
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -913,6 +915,8 @@ impl ScriptServer {
         let port = listener.local_addr().unwrap().port();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -926,6 +930,7 @@ impl ScriptServer {
                             "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
+                        counter.fetch_add(1, Ordering::SeqCst);
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
@@ -933,6 +938,7 @@ impl ScriptServer {
         });
         ScriptServer {
             port,
+            hits,
             stop,
             thread: Some(thread),
         }
@@ -1476,4 +1482,245 @@ fn read_only_cache_serves_warm_runs() {
         .is_empty(),
         "{v2:#}"
     );
+}
+
+/// A page with a stylesheet and a slow seek (`ms` per frame), so a run lasts
+/// long enough to edit the stylesheet while it renders. With `beacon`, the
+/// first seek requests that URL (to tell the test the page is loaded).
+fn styled_page(p: &Project, ms: u32, beacon: Option<String>) {
+    p.write("s.css", "#b{background:rgb(255,0,0)}");
+    let ping = beacon
+        .map(|u| {
+            format!(
+                "if (!window.__pinged) {{ window.__pinged = 1; fetch('{u}').catch(() => {{}}); }}"
+            )
+        })
+        .unwrap_or_default();
+    p.write(
+        "p.html",
+        &format!(
+            "<!doctype html><html><head><link rel=stylesheet href=s.css></head>\
+             <body style=\"margin:0\"><div id=b style=\"width:100vw;height:100vh\"></div><script>\
+             window.__ff.seek = t => new Promise(r => {{ {ping} setTimeout(r, {ms}); }});\
+             </script></body></html>\n"
+        ),
+    );
+}
+
+fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !f() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn changed_error(o: &Output) {
+    assert_eq!(code(o), 2, "{}{}", stdout(o), stderr(o));
+    let v = json_of(o);
+    let d = diags(&v, "html_files_changed_during_render");
+    assert!(!d.is_empty(), "{v:#}");
+    let m = d[0]["message"].as_str().unwrap();
+    assert!(m.contains("s.css") && m.contains("\"page\""), "{m}");
+    assert_eq!(
+        d[0]["next"],
+        json!(["Render again; do not edit the page's files while it renders."]),
+        "{v:#}"
+    );
+}
+
+/// Warm frames from the red stylesheet, then a longer run during which it
+/// turns blue: an error, never a video that is red then blue.
+#[cfg(unix)]
+#[test]
+fn editing_a_file_during_a_warm_render_is_an_error() {
+    let Some(chrome) = chrome_or_skip("editing_a_file_during_a_warm_render_is_an_error") else {
+        return;
+    };
+    let p = Project::new();
+    let wrapper = logging_wrapper(&p.dir, &chrome.0);
+    let w = wrapper.to_str().unwrap();
+    styled_page(&p, 40, None);
+    p.doc("short.ff.json", &html_doc("p.html", 1.0, json!({})));
+    p.doc("long.ff.json", &html_doc("p.html", 4.0, json!({})));
+    hashes(&p, &["hash", "short.ff.json", "--chrome-path", w]);
+    let before = launches(&p.dir);
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_fastframes"))
+        .current_dir(&p.dir)
+        .args([
+            "hash",
+            "long.ff.json",
+            "--json",
+            "--html-pages",
+            "1",
+            "--chrome-path",
+            w,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Chrome starts once the cache was read: the warm frames are red.
+    wait_until("Chrome to start", || launches(&p.dir) > before);
+    p.write("s.css", "#b{background:rgb(0,0,255)}");
+    let o = child.wait_with_output().unwrap();
+    changed_error(&o);
+    // Nothing the run captured is kept; the next run is all blue.
+    let after = hashes(&p, &["hash", "long.ff.json", "--chrome-path", w]);
+    let fresh = hashes(
+        &p,
+        &["hash", "long.ff.json", "--no-cache", "--chrome-path", w],
+    );
+    assert_eq!(after, fresh);
+}
+
+/// The same without the cache, edited once the page is loaded; `render`
+/// leaves no output file.
+#[cfg(unix)]
+#[test]
+fn editing_a_file_during_an_uncached_render_is_an_error() {
+    let Some(chrome) = chrome_or_skip("editing_a_file_during_an_uncached_render_is_an_error")
+    else {
+        return;
+    };
+    if !have_ffmpeg("editing_a_file_during_an_uncached_render_is_an_error") {
+        return;
+    }
+    let p = Project::new();
+    let server = ScriptServer::start("1;");
+    styled_page(
+        &p,
+        40,
+        Some(format!("http://127.0.0.1:{}/b.js", server.port)),
+    );
+    p.doc("doc.ff.json", &html_doc("p.html", 3.0, json!({})));
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_fastframes"))
+        .current_dir(&p.dir)
+        .args([
+            "render",
+            "doc.ff.json",
+            "-o",
+            "out.mp4",
+            "--json",
+            "--no-cache",
+            "--allow-network",
+            "--html-pages",
+            "1",
+            "--chrome-path",
+            chrome.arg(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("the page's first seek", || {
+        server.hits.load(Ordering::SeqCst) > 0
+    });
+    p.write("s.css", "#b{background:rgb(0,0,255)}");
+    let o = child.wait_with_output().unwrap();
+    changed_error(&o);
+    assert!(!p.path("out.mp4").exists(), "a partial render was left");
+    let leftovers: Vec<_> = std::fs::read_dir(&p.dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("out"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// A file the page loads only after a while is not a change, cold or warm.
+#[test]
+fn a_file_loaded_late_is_no_change() {
+    let Some(chrome) = chrome_or_skip("a_file_loaded_late_is_no_change") else {
+        return;
+    };
+    let p = Project::new();
+    p.write("late.css", "body{background:rgb(0,255,0)}");
+    p.write(
+        "late.html",
+        "<!doctype html><html><body><script>\
+         window.__ff.seek = t => { if (t >= 0.5 && !window.__late) { window.__late = 1;\
+         const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = 'late.css';\
+         document.head.appendChild(l); return new Promise(r => l.onload = r); } };\
+         </script></body></html>\n",
+    );
+    p.doc("doc.ff.json", &html_doc("late.html", 1.0, json!({})));
+    let cold = hashes(
+        &p,
+        &[
+            "hash",
+            "doc.ff.json",
+            "--html-pages",
+            "1",
+            "--chrome-path",
+            chrome.arg(),
+        ],
+    );
+    let warm = hashes(
+        &p,
+        &[
+            "hash",
+            "doc.ff.json",
+            "--html-pages",
+            "3",
+            "--chrome-path",
+            chrome.arg(),
+        ],
+    );
+    assert_eq!(cold, warm);
+    let fresh = hashes(
+        &p,
+        &[
+            "hash",
+            "doc.ff.json",
+            "--no-cache",
+            "--html-pages",
+            "1",
+            "--chrome-path",
+            chrome.arg(),
+        ],
+    );
+    assert_eq!(cold, fresh);
+}
+
+/// Script errors name the page by its project path, the same in every run
+/// (not by the run's loopback address).
+#[test]
+fn page_urls_in_reports_are_project_paths() {
+    let Some(chrome) = chrome_or_skip("page_urls_in_reports_are_project_paths") else {
+        return;
+    };
+    let p = Project::new();
+    p.write(
+        "throw.html",
+        "<!doctype html><html><body><script>\
+         window.__ff.seek = () => {}; setTimeout(() => { throw new Error('boom'); }, 0);\
+         </script></body></html>\n",
+    );
+    p.doc("doc.ff.json", &html_doc("throw.html", 0.2, json!({})));
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "hash",
+            "doc.ff.json",
+            "--json",
+            "--chrome-path",
+            chrome.arg(),
+        ];
+        args.extend(extra);
+        let o = p.run(&args);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        json_of(&o)["warnings"].clone()
+    };
+    let cold = run(&[]);
+    let warm = run(&[]);
+    let fresh = run(&["--no-cache"]);
+    let text = cold.to_string();
+    assert!(text.contains("html_script_error"), "{cold:#}");
+    assert!(!text.contains("127.0.0.1"), "{cold:#}");
+    assert_eq!(cold, warm);
+    assert_eq!(cold, fresh);
 }

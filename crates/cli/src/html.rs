@@ -15,9 +15,9 @@ use std::sync::Arc;
 use fastframes_doc::{Category, Diagnostic, HtmlSeek, Report, Severity, Skipped, Target, Ticks};
 use fastframes_render::{HtmlNodeInfo, Image, Renderer};
 use fastframes_web::{
-    decode_png_premultiplied, extra_args_from_env, find_chrome, Browser, CacheKey, ChromeConfig,
-    ChromeIdentity, HtmlCache, NetworkPolicy, Page, PageEvent, PageProbe, PageSpec, ProjectServer,
-    SeekMode, Timeouts, WebError,
+    decode_png_premultiplied, extra_args_from_env, file_state, find_chrome, Browser, CacheKey,
+    ChromeConfig, ChromeIdentity, HtmlCache, NetworkPolicy, Page, PageEvent, PageProbe, PageSpec,
+    ProjectServer, SeekMode, Timeouts, WebError,
 };
 
 use crate::load::{sha256_hex, FsLoader, Loaded};
@@ -358,6 +358,38 @@ struct Node {
     loaded: bool,
     /// A page of the node used the network this run.
     network: bool,
+    /// The file lists of the cache generations this run stored frames in.
+    created: Vec<Files>,
+}
+
+/// Served path to contents (SHA-256 hex, [`fastframes_web::ABSENT`] or
+/// [`fastframes_web::UNREADABLE`]).
+type Files = BTreeMap<String, String>;
+
+/// The one version of every page file a run uses: path to (contents, the
+/// node that first saw it).
+#[derive(Default)]
+struct Snapshot(BTreeMap<String, (String, String)>);
+
+impl Snapshot {
+    /// Adds `files` seen by node `id`; `Err((path, other node))` when a path
+    /// was seen with other contents before.
+    fn note(&mut self, id: &str, files: &Files) -> Result<(), (String, String)> {
+        for (path, hash) in files {
+            match self.0.get(path) {
+                Some((h, other)) if h != hash => return Err((path.clone(), other.clone())),
+                Some(_) => {}
+                None => {
+                    self.0.insert(path.clone(), (hash.clone(), id.to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&String, &(String, String))> {
+        self.0.iter()
+    }
 }
 
 /// An open tab and the node it shows.
@@ -434,6 +466,8 @@ pub struct HtmlPool<'a> {
     browser: Option<Browser>,
     server: Option<ProjectServer>,
     clock: u64,
+    /// Every page file this run's frames came from (see [`Snapshot`]).
+    snapshot: Snapshot,
     launches: u32,
     page_loads: u64,
     warnings: Vec<Diagnostic>,
@@ -468,6 +502,7 @@ impl<'a> HtmlPool<'a> {
             browser: None,
             server: None,
             clock: 0,
+            snapshot: Snapshot::default(),
             launches: 0,
             page_loads: 0,
             warnings: Vec::new(),
@@ -533,6 +568,7 @@ impl<'a> HtmlPool<'a> {
                     replayed: false,
                     loaded: false,
                     network: false,
+                    created: Vec::new(),
                 },
             );
             if let Some(e) = trouble {
@@ -598,24 +634,41 @@ impl<'a> HtmlPool<'a> {
             found.iter().map(|(id, t, _)| (id.clone(), *t)).collect();
         // Decoding is the costly part of a hit: in parallel, each file once.
         let nodes = &self.nodes;
-        let decoded: Vec<Lookup> = wanted
+        type Hit = (Lookup, Option<Arc<Files>>);
+        let decoded: Vec<Hit> = wanted
             .par_iter()
             .filter(|w| !from_memory.contains(*w))
             .map(|(id, t)| {
-                let img = nodes[id]
+                let got = nodes[id]
                     .cache
                     .as_ref()
-                    .and_then(|c| c.get_decoded(t.0))
-                    .map(|(width, height, rgba)| {
-                        Arc::new(Image {
+                    .and_then(|c| c.get_decoded_with_files(t.0));
+                match got {
+                    Some(((width, height, rgba), files)) => {
+                        let img = Arc::new(Image {
                             width,
                             height,
                             rgba,
-                        })
-                    });
-                ((id.clone(), *t), img)
+                        });
+                        (((id.clone(), *t), Some(img)), Some(files))
+                    }
+                    None => (((id.clone(), *t), None), None),
+                }
             })
             .collect();
+        // Every generation read from joins the run's snapshot of the files.
+        let mut read: Vec<(String, Arc<Files>)> = Vec::new();
+        for (((id, _), _), files) in &decoded {
+            if let Some(f) = files {
+                if !read.iter().any(|(i, g)| i == id && Arc::ptr_eq(g, f)) {
+                    read.push((id.clone(), Arc::clone(f)));
+                }
+            }
+        }
+        for (id, files) in read {
+            self.note_files(&id, &files)?;
+        }
+        let decoded: Vec<Lookup> = decoded.into_iter().map(|(l, _)| l).collect();
         let remembered: Vec<Lookup> = found
             .into_par_iter()
             .map(|(id, t, png)| ((id, t), decode(&png).ok()))
@@ -732,7 +785,22 @@ impl<'a> HtmlPool<'a> {
     /// pages were loaded and did not use the network loses the mark of a
     /// page that used it (see [`HtmlCache::mark_network_used`]), so its
     /// frames are cached again from the next run on.
-    pub fn finish(&mut self) {
+    ///
+    /// First every file of the run's snapshot is hashed again: one that
+    /// changed since its frames were captured (or read from the cache) is
+    /// the error `html_files_changed_during_render`, so a run never
+    /// reflects one version of a file in some frames and another in others,
+    /// nor ends with frames of files that are no longer there.
+    pub fn finish(&mut self) -> Result<(), Failure> {
+        let root = self.loader.root().to_path_buf();
+        let changed = self
+            .snapshot
+            .iter()
+            .find(|(path, (hash, _))| file_state(&root.join(path.as_str())) != *hash)
+            .map(|(path, (_, id))| (path.clone(), id.clone()));
+        if let Some((path, id)) = changed {
+            return Err(self.files_changed(&path, &[id]));
+        }
         for node in self.nodes.values() {
             if let (Some(cache), true, false) = (&node.cache, node.loaded, node.network) {
                 if node.writable && cache.network_used() {
@@ -740,6 +808,56 @@ impl<'a> HtmlPool<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Adds what node `id` was captured from (served path to contents) to
+    /// the run's snapshot; a path seen with other contents before (by any
+    /// node, in a cached generation or a tab) is the error
+    /// `html_files_changed_during_render`. A path seen for the first time
+    /// (a file a page loads late) is no change.
+    fn note_files(&mut self, id: &str, files: &Files) -> Result<(), Failure> {
+        match self.snapshot.note(id, files) {
+            Ok(()) => Ok(()),
+            Err((path, other)) => {
+                let mut ids = vec![id.to_string()];
+                if other != id {
+                    ids.push(other);
+                }
+                Err(self.files_changed(&path, &ids))
+            }
+        }
+    }
+
+    /// The error for `path` of the pages of `ids` changing during the run.
+    /// What this run stored in the cache for those nodes is deleted.
+    fn files_changed(&mut self, path: &str, ids: &[String]) -> Failure {
+        let mut diagnostics = Vec::new();
+        for id in ids {
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            if let Some(cache) = &node.cache {
+                for files in std::mem::take(&mut node.created) {
+                    cache.discard_generation(&files);
+                }
+            }
+            node.writable = false;
+            diagnostics.push(diag(
+                &node.info,
+                "html_files_changed_during_render",
+                Severity::Error,
+                format!(
+                    "the file \"{path}\", loaded by the page of html node \"{}\", changed during the run; its frames would mix the file from before and after the change",
+                    node.info.id
+                ),
+                &["Render again; do not edit the page's files while it renders."],
+            ));
+        }
+        Failure::Document(Report {
+            diagnostics,
+            skipped: Vec::new(),
+        })
     }
 
     /// Captures one round: for each `(node, tabs)` its batch misses and its
@@ -798,7 +916,7 @@ impl<'a> HtmlPool<'a> {
                 });
             }
         }
-        type Captured = (Vec<Shot>, Option<BTreeMap<String, String>>);
+        type Captured = (Vec<Shot>, Files, Option<String>);
         let results: Vec<(String, Result<Captured, Failure>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
@@ -826,7 +944,7 @@ impl<'a> HtmlPool<'a> {
                         }
                         // Read after the captures: every file the page was
                         // served until then.
-                        Ok((out, tab.scope.served_consistently()))
+                        Ok((out, tab.scope.served(), tab.scope.changed_file()))
                     });
                     (id, handle)
                 })
@@ -851,10 +969,16 @@ impl<'a> HtmlPool<'a> {
         for (id, r) in results {
             done.push((id, r?));
         }
-        for (id, (shots, served)) in done {
-            if let Some(served) = served {
-                self.store(&id, &shots, &served);
+        // One version of every file for the whole run: checked before
+        // anything is stored or drawn.
+        for (id, (_, served, changed)) in &done {
+            if let Some(path) = changed {
+                return Err(self.files_changed(path, std::slice::from_ref(id)));
             }
+            self.note_files(id, served)?;
+        }
+        for (id, (shots, served, _)) in done {
+            self.store(&id, &shots, &served);
             out.entry(id).or_default().extend(shots);
         }
         Ok(out.into_iter().collect())
@@ -942,6 +1066,7 @@ impl<'a> HtmlPool<'a> {
         if !mapped_same {
             return;
         }
+        let fresh = !node.created.contains(served);
         let result = cache.generation(served).and_then(|gen| {
             for (t, png, _) in shots {
                 gen.put(t.0, png)?;
@@ -953,7 +1078,12 @@ impl<'a> HtmlPool<'a> {
             // generation: these frames are out of date for it too.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => self.cache_trouble(id, &e),
-            Ok(()) => {}
+            Ok(()) => {
+                if fresh {
+                    let node = self.nodes.get_mut(id).expect("known node");
+                    node.created.push(served.clone());
+                }
+            }
         }
     }
 
@@ -1335,4 +1465,46 @@ fn probe_diags(info: &HtmlNodeInfo, p: &PageProbe) -> Vec<Diagnostic> {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files(list: &[(&str, &str)]) -> Files {
+        list.iter()
+            .map(|(p, h)| (p.to_string(), h.to_string()))
+            .collect()
+    }
+
+    /// The reviewer's case, step by step: frames read from a generation of
+    /// the red stylesheet, then a tab that was served the blue one.
+    #[test]
+    fn a_run_keeps_one_version_of_every_file() {
+        let mut s = Snapshot::default();
+        let red = files(&[("p.html", "h1"), ("s.css", "red")]);
+        let blue = files(&[("p.html", "h1"), ("s.css", "blue")]);
+        assert_eq!(s.note("h", &red), Ok(()));
+        assert_eq!(s.note("h", &red), Ok(()));
+        assert_eq!(s.note("h", &blue), Err(("s.css".into(), "h".into())));
+        // Across nodes too, naming the node that saw it first.
+        let mut s = Snapshot::default();
+        s.note("a", &red).unwrap();
+        assert_eq!(s.note("b", &blue), Err(("s.css".into(), "a".into())));
+        // A file that appears or turns unreadable is a change as well.
+        let mut s = Snapshot::default();
+        s.note("a", &files(&[("late.png", fastframes_web::ABSENT)]))
+            .unwrap();
+        assert!(s.note("a", &files(&[("late.png", "h9")])).is_err());
+    }
+
+    #[test]
+    fn a_file_loaded_late_is_no_change() {
+        let mut s = Snapshot::default();
+        s.note("h", &files(&[("p.html", "h1")])).unwrap();
+        s.note("h", &files(&[("p.html", "h1"), ("late.png", "h2")]))
+            .unwrap();
+        s.note("h", &files(&[("p.html", "h1")])).unwrap();
+        assert_eq!(s.iter().count(), 2);
+    }
 }

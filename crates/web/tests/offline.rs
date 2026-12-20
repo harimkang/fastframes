@@ -395,7 +395,12 @@ fn server_refuses_escapes() {
     }
     let violations = server.violations();
     assert_eq!(violations.len(), attempts.len(), "{violations:?}");
+    // Reported without the token, the same in every run.
+    let prefix_path = format!("/{}", server.base_url().split('/').nth(3).unwrap());
     for target in &attempts {
+        let target = target
+            .strip_prefix(&format!("{prefix_path}/"))
+            .unwrap_or(target);
         assert!(
             violations.iter().any(|v| v == target),
             "{target} not in {violations:?}"
@@ -576,7 +581,8 @@ fn server_scopes_record_their_own_requests() {
     assert_eq!(a.served().keys().collect::<Vec<_>>(), vec!["ok.txt"]);
     assert_eq!(b.served().keys().collect::<Vec<_>>(), vec!["b.txt"]);
     assert_eq!(a.violations(), vec!["/outside.txt".to_string()]);
-    assert_eq!(b.violations(), vec![format!("{pb}%2e%2e/outside.txt")]);
+    // Reported without the token.
+    assert_eq!(b.violations(), vec!["%2e%2e/outside.txt".to_string()]);
     assert_eq!(server.violations().len(), 3, "{:?}", server.violations());
     assert_eq!(server.served().len(), 2);
 
@@ -989,4 +995,57 @@ fn html_cache_resets_when_a_missing_file_appears() {
         cache.get(0).is_none(),
         "stale frame survived a file that appeared"
     );
+}
+
+/// A file that is there but cannot be read is recorded as such, and every
+/// request is hashed afresh (an edit that keeps the length and time is
+/// still seen).
+#[cfg(unix)]
+#[test]
+fn server_records_unreadable_files_and_hashes_every_send() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TempDir::new("srv-unreadable");
+    let root = t.path().join("doc");
+    write(&root.join("locked.css"), b"x");
+    write(&root.join("same.css"), b"aaaa");
+    std::fs::set_permissions(root.join("locked.css"), std::fs::Permissions::from_mode(0o000))
+        .unwrap();
+    let server = ProjectServer::start(&root).unwrap();
+    let prefix = token_prefix(&server);
+    // Running as root can read anything: then there is nothing to check.
+    let readable_anyway = std::fs::read(root.join("locked.css")).is_ok();
+    let (st, _, _) = http(&server, &format!("{prefix}locked.css"), "");
+    if !readable_anyway {
+        assert_eq!(st, 404);
+        assert_eq!(
+            server.served().get("locked.css").map(String::as_str),
+            Some(fastframes_web::UNREADABLE)
+        );
+        assert_eq!(
+            fastframes_web::file_state(&root.join("locked.css")),
+            fastframes_web::UNREADABLE
+        );
+    }
+    std::fs::set_permissions(root.join("locked.css"), std::fs::Permissions::from_mode(0o644))
+        .unwrap();
+    assert_ne!(
+        fastframes_web::file_state(&root.join("locked.css")),
+        fastframes_web::UNREADABLE
+    );
+
+    let path = root.join("same.css");
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(http(&server, &format!("{prefix}same.css"), "").0, 200);
+    let first = server.served()["same.css"].clone();
+    write(&path, b"bbbb");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let (_, _, body) = http(&server, &format!("{prefix}same.css"), "");
+    assert_eq!(body, b"bbbb");
+    assert_ne!(server.served()["same.css"], first);
+    assert_eq!(server.changed_file().as_deref(), Some("same.css"));
 }
