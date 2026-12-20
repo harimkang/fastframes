@@ -14,10 +14,12 @@ use fastframes_doc::{
     TICKS_PER_SECOND,
 };
 use fastframes_text::{
-    layout, Align, BreakMode, FontDb, FontId, OutlineSink, TextError, TextLayout, TextStyle,
+    layout_runs, Align, BreakMode, ColorKind, ColorProblem, Direction, FontDb, FontId, OutlineSink,
+    ParaStyle, Run, RunStyle, TextError, TextLayout,
 };
 use serde_json::json;
 use tiny_skia::{Path, PathBuilder};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::cache::Fnv;
 
@@ -28,7 +30,7 @@ const FIT_EPS: f32 = 0.01;
 #[derive(Clone, Debug)]
 pub(crate) struct Block {
     pub layout: Arc<TextLayout>,
-    /// The font size after any shrinking.
+    /// The node's font size after any shrinking.
     pub size: f32,
     /// Hash of everything the layout depends on.
     pub key: u128,
@@ -37,7 +39,8 @@ pub(crate) struct Block {
 /// The prepared text of one node.
 #[derive(Clone, Debug)]
 pub(crate) struct Prepared {
-    pub fonts: Vec<FontId>,
+    /// The fonts of each span (`text`) or of every cue (`captions`, one entry).
+    pub fonts: Vec<Vec<FontId>>,
     /// One block for `text`, one per cue for `captions`.
     pub blocks: Vec<Block>,
     /// `size` or `box.w` is animated: lay out again at each frame.
@@ -51,6 +54,11 @@ pub(crate) struct TextEngine {
     pub fonts_key: u128,
     /// Glyph outlines in font units, y down; `None` for glyphs without one.
     glyphs: BTreeMap<(u32, u16), Option<Path>>,
+    /// Bounds `[x0, y0, x1, y1]` (font units, y down) of color glyphs.
+    color_bounds: BTreeMap<(u32, u16, ColorKind), crate::color_glyph::ColorInfo>,
+    /// Checked bitmap glyphs by (font, glyph, strike).
+    bitmaps: BTreeMap<(u32, u16, u16), BitmapState>,
+    bitmap_bytes: usize,
     nodes: BTreeMap<String, Prepared>,
 }
 
@@ -73,17 +81,91 @@ impl TextEngine {
         self.db.units_per_em(font) as f32
     }
 
-    /// Lays out `text` for a frame of a node whose size or width is animated.
+    /// The decoded bitmap of `glyph` from strike `strike`, when it was decoded
+    /// while preparing.
+    pub fn bitmap(
+        &self,
+        font: FontId,
+        glyph: u16,
+        strike: u16,
+    ) -> Option<&crate::color_glyph::Bitmap> {
+        match self.bitmaps.get(&(font.0, glyph, strike))? {
+            BitmapState::Cached(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Decodes the bitmap of `glyph` from strike `strike` once; whether it can
+    /// be drawn.
+    fn check_bitmap(&mut self, font: FontId, glyph: u16, strike: u16) -> bool {
+        let key = (font.0, glyph, strike);
+        if let Some(b) = self.bitmaps.get(&key) {
+            return !matches!(b, BitmapState::Invalid);
+        }
+        let Some(b) = crate::color_glyph::load_bitmap(&self.db, font, glyph, strike) else {
+            self.bitmaps.insert(key, BitmapState::Invalid);
+            return false;
+        };
+        let bytes = b.image.data().len();
+        let state = if self.bitmap_bytes + bytes <= BITMAP_CACHE_BYTES {
+            self.bitmap_bytes += bytes;
+            BitmapState::Cached(Arc::new(b))
+        } else {
+            BitmapState::Valid
+        };
+        self.bitmaps.insert(key, state);
+        true
+    }
+
+    /// Whether any prepared layout has a glyph drawn in color.
+    pub fn uses_color_glyphs(&self) -> bool {
+        self.nodes.values().any(|p| {
+            p.blocks.iter().any(|b| {
+                b.layout
+                    .glyphs
+                    .iter()
+                    .any(|g| g.color != ColorKind::Outline)
+            })
+        })
+    }
+
+    /// Bounds `[x0, y0, x1, y1]` (font units, y down) of what `glyph` draws as
+    /// `kind`, if anything.
+    pub fn glyph_bounds(&self, font: FontId, glyph: u16, kind: ColorKind) -> Option<[f32; 4]> {
+        if kind == ColorKind::Outline {
+            return self.glyph(font, glyph).map(|p| {
+                let b = p.bounds();
+                [b.left(), b.top(), b.right(), b.bottom()]
+            });
+        }
+        match self.color_bounds.get(&(font.0, glyph, kind)) {
+            Some(info) => info.bounds,
+            None => crate::color_glyph::measure(&self.db, font, glyph, kind).bounds,
+        }
+    }
+
+    /// What each COLR layer of `glyph` covers, when it was measured while preparing.
+    pub fn colr_layers(
+        &self,
+        font: FontId,
+        glyph: u16,
+        kind: ColorKind,
+    ) -> Option<&[Option<[f32; 4]>]> {
+        self.color_bounds
+            .get(&(font.0, glyph, kind))
+            .map(|i| i.layers.as_slice())
+    }
+
+    /// Lays out `runs` for a frame of a node whose size or width is animated.
     pub fn relayout(
         &self,
-        text: &str,
+        runs: &[RunIn<'_>],
         props: &STextProps,
-        fonts: &[FontId],
         size: f32,
         w: f32,
         h: Option<f32>,
     ) -> Option<Block> {
-        match fit_text(self, text, props, fonts, size, w, h) {
+        match fit_text(self, runs, props, size, w, h) {
             Fitted::Fits(b) | Fitted::Shrunk(b) | Fitted::Overflows(b) => Some(b),
             Fitted::Failed(_) => None,
         }
@@ -92,6 +174,89 @@ impl TextEngine {
 
 /// Builds the text engine for `scene` with the supplied fonts, adding the
 /// layout diagnostics to `diags`.
+/// The warning `span_splits_ligature` when a glyph formed across a span boundary
+/// hides the look of the later span (its fill, highlight or decorations differ).
+fn split_ligature(
+    d: &Diags,
+    spans: &[fastframes_doc::SSpan],
+    layout: &fastframes_text::TextLayout,
+) -> Option<Diagnostic> {
+    let fill_animated = d
+        .node
+        .common
+        .anims
+        .iter()
+        .any(|a| a.prop == Prop::Fill && !a.keys.is_empty());
+    let mut start = 0usize;
+    let mut starts = Vec::with_capacity(spans.len());
+    for s in spans {
+        starts.push(start);
+        start += s.text.len();
+    }
+    for k in 1..spans.len() {
+        let span = &spans[k];
+        let at = starts[k] as u32;
+        let first = span.text.chars().next();
+        if first.is_none_or(|c| c == '\n' || c == '\r') {
+            continue;
+        }
+        if layout.glyphs.iter().any(|g| g.byte == at) {
+            continue;
+        }
+        // The glyph that took the span's first character.
+        let Some(g) = layout
+            .glyphs
+            .iter()
+            .filter(|g| g.byte < at)
+            .max_by_key(|g| g.byte)
+        else {
+            continue;
+        };
+        let owner = &spans[(g.run as usize).min(spans.len() - 1)];
+        // Fills are resolved: a span that inherits the node fill and one that
+        // sets the same color look alike, unless the node fill is animated.
+        let same_fill = owner.fill == span.fill
+            && (owner.inherits_fill == span.inherits_fill || !fill_animated);
+        let same_look = same_fill
+            && owner.highlight == span.highlight
+            && owner.underline == span.underline
+            && owner.strike == span.strike;
+        if same_look {
+            continue;
+        }
+        return Some(d.make(
+            "span_splits_ligature",
+            Severity::Warning,
+            &format!("/spans/{k}"),
+            format!(
+                "text \"{}\": the font joins the end of span {} and the start of span {k} into one glyph, which is drawn in the style of span {} (span {k}'s fill, highlight and decorations do not show on it)",
+                d.node.id,
+                g.run,
+                g.run
+            ),
+            vec![
+                "Set `ligatures` to false on the spans so the characters stay separate glyphs."
+                    .into(),
+                "Or move the span boundary so the joined characters are in one span.".into(),
+            ],
+        ));
+    }
+    None
+}
+
+/// What preparing found about a bitmap glyph.
+#[derive(Debug)]
+enum BitmapState {
+    /// It cannot be decoded.
+    Invalid,
+    /// It decodes, but the cache was full: it is decoded again when drawn.
+    Valid,
+    Cached(Arc<crate::color_glyph::Bitmap>),
+}
+
+/// Most bytes of decoded bitmap glyphs kept between frames.
+const BITMAP_CACHE_BYTES: usize = 64 << 20;
+
 pub(crate) fn prepare(
     scene: &Scene,
     fonts: &[(String, Arc<Vec<u8>>)],
@@ -145,6 +310,9 @@ pub(crate) fn prepare(
         db,
         fonts_key: h.finish(),
         glyphs: BTreeMap::new(),
+        color_bounds: BTreeMap::new(),
+        bitmaps: BTreeMap::new(),
+        bitmap_bytes: 0,
         nodes: BTreeMap::new(),
     };
     let fonts_ok = !diags.iter().any(|d| d.severity == Severity::Error);
@@ -154,11 +322,27 @@ pub(crate) fn prepare(
             prepare_node(&mut engine, node, fps, fonts_ok, diags, skipped);
         }
     }
-    // Outlines of every glyph the prepared layouts use, built once.
+    // Outlines of every glyph the prepared layouts use (with the layers of color
+    // glyphs) and the bounds of color glyphs, built once.
     let mut wanted: Vec<(FontId, u16)> = Vec::new();
+    let mut colored: Vec<(FontId, u16, ColorKind)> = Vec::new();
     for p in engine.nodes.values() {
         for b in &p.blocks {
-            wanted.extend(b.layout.glyphs.iter().map(|g| (g.font, g.id)));
+            for g in &b.layout.glyphs {
+                wanted.push((g.font, g.id));
+                if g.color != ColorKind::Outline {
+                    colored.push((g.font, g.id, g.color));
+                }
+            }
+        }
+    }
+    for (font, id, kind) in colored {
+        if let std::collections::btree_map::Entry::Vacant(e) =
+            engine.color_bounds.entry((font.0, id, kind))
+        {
+            let info = crate::color_glyph::measure(&engine.db, font, id, kind);
+            wanted.extend(info.outlines.iter().map(|l| (font, *l)));
+            e.insert(info);
         }
     }
     for (font, id) in wanted {
@@ -186,22 +370,15 @@ fn prepare_node(
             prepare_node(engine, m, fps, fonts_ok, diags, skipped);
         }
     }
-    let (props, texts): (&STextProps, Vec<(String, &str)>) = match &node.kind {
+    let props = match &node.kind {
         SKind::Group { children, .. } | SKind::Repeat(fastframes_doc::SRepeat { children, .. }) => {
             for child in children {
                 prepare_node(engine, child, fps, fonts_ok, diags, skipped);
             }
             return;
         }
-        SKind::Text(t) => (&t.props, vec![("/text".to_string(), t.text.as_str())]),
-        SKind::Captions(c) => (
-            &c.props,
-            c.cues
-                .iter()
-                .enumerate()
-                .map(|(k, cue)| (format!("/cues/{k}/text"), cue.text.as_str()))
-                .collect(),
-        ),
+        SKind::Text(t) => &t.props,
+        SKind::Captions(c) => &c.props,
         _ => return,
     };
     let d = Diags { node };
@@ -224,14 +401,34 @@ fn prepare_node(
         // repeat them.
         return;
     }
-    let mut fonts = Vec::new();
-    for name in std::iter::once(&props.font).chain(props.fallback.iter()) {
-        match engine.db.id(name) {
-            Some(id) => fonts.push(id),
-            // The resolver reports undeclared fonts.
-            None => return,
+    let ids = |names: &mut dyn Iterator<Item = &String>| -> Option<Vec<FontId>> {
+        names.map(|n| engine.db.id(n)).collect()
+    };
+    // The resolver reports undeclared fonts.
+    let fonts: Vec<Vec<FontId>> = match &node.kind {
+        SKind::Text(t) => {
+            let Some(f) = t
+                .spans
+                .iter()
+                .map(|s| ids(&mut s.fonts.iter()))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return;
+            };
+            f
         }
+        _ => {
+            let Some(f) = ids(&mut std::iter::once(&props.font).chain(props.fallback.iter()))
+            else {
+                return;
+            };
+            vec![f]
+        }
+    };
+    if fonts.iter().any(Vec::is_empty) {
+        return;
     }
+    let texts = node_runs(node, &fonts);
     let h = node.common.boxx.h;
     let dynamic = node
         .common
@@ -241,10 +438,10 @@ fn prepare_node(
     let mut blocks = Vec::new();
     let mut failed = false;
     let mut shrunk: Vec<(usize, f32)> = Vec::new();
-    for (k, (field, text)) in texts.iter().enumerate() {
+    for (k, (field, runs)) in texts.iter().enumerate() {
         let at = cue_time(node, k);
         let cue = matches!(node.kind, SKind::Captions(_)).then_some(k);
-        match fit_text(engine, text, props, &fonts, props.size, w, h) {
+        match fit_text(engine, runs, props, props.size, w, h) {
             Fitted::Fits(b) => blocks.push(b),
             Fitted::Shrunk(b) => {
                 shrunk.push((k, b.size));
@@ -270,6 +467,56 @@ fn prepare_node(
             }
         }
     }
+    // Bitmap glyphs are decoded once here; one that cannot be decoded makes its
+    // characters missing.
+    if !failed {
+        for (k, b) in blocks.iter().enumerate() {
+            let Some((field, runs)) = texts.get(k) else {
+                continue;
+            };
+            let text: String = runs.iter().map(|r| r.text).collect();
+            let mut bad: Vec<char> = Vec::new();
+            for g in &b.layout.glyphs {
+                let ColorKind::Bitmap { strike_ppem } = g.color else {
+                    continue;
+                };
+                if engine.check_bitmap(g.font, g.id, strike_ppem) {
+                    continue;
+                }
+                let cluster = text
+                    .get(g.byte as usize..)
+                    .and_then(|t| t.graphemes(true).next())
+                    .unwrap_or("");
+                for c in cluster.chars() {
+                    let joiner = matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}');
+                    if !joiner && !bad.contains(&c) {
+                        bad.push(c);
+                    }
+                }
+            }
+            if !bad.is_empty() {
+                failed = true;
+                let unusable = bad.iter().map(|c| (*c, ColorProblem::Damaged)).collect();
+                let mut diag = d.text_error(
+                    &TextError::MissingGlyph {
+                        chars: bad,
+                        unusable,
+                    },
+                    field,
+                );
+                diag.at = cue_time(node, k);
+                diags.push(diag);
+            }
+        }
+    }
+    // A ligature across a span boundary draws in the style of the earlier span.
+    if let (SKind::Text(t), Some(b)) = (&node.kind, blocks.first()) {
+        if !failed {
+            if let Some(diag) = split_ligature(&d, &t.spans, &b.layout) {
+                diags.push(diag);
+            }
+        }
+    }
     // An animated height alone does not lay the text out again, so only the
     // `error` mode can be decided for it here.
     let animated_h = node
@@ -284,17 +531,7 @@ fn prepare_node(
     };
     if check_frames && !failed {
         let samples = dynamic_samples(node, fps);
-        let found = dynamic_overflow(
-            engine,
-            node,
-            props,
-            &fonts,
-            &texts,
-            w,
-            h,
-            &samples.times,
-            &d,
-        );
+        let found = dynamic_overflow(engine, node, props, &texts, w, h, &samples.times, &d);
         if let Some(diag) = found {
             failed = true;
             diags.push(diag);
@@ -445,8 +682,7 @@ fn dynamic_overflow(
     engine: &TextEngine,
     node: &SNode,
     props: &STextProps,
-    fonts: &[FontId],
-    texts: &[(String, &str)],
+    texts: &[(String, Vec<RunIn<'_>>)],
     w: f32,
     h: Option<f32>,
     samples: &[Ticks],
@@ -472,7 +708,7 @@ fn dynamic_overflow(
             }
             _ => (0, None),
         };
-        let Some((_, text)) = texts.get(k) else {
+        let Some((_, runs)) = texts.get(k) else {
             continue;
         };
         let size = anim_num(anims, Prop::Size, local, props.size);
@@ -486,7 +722,7 @@ fn dynamic_overflow(
             continue;
         }
         let at = Some((node.start.0 + local.0) as f64 / TICKS_PER_SECOND as f64);
-        match fit_text(engine, text, props, fonts, size, w_t, h_t) {
+        match fit_text(engine, runs, props, size, w_t, h_t) {
             Fitted::Overflows(b) => {
                 let mut diag = d.overflow(props, &b, w_t, h_t, cue);
                 diag.message = format!("{} (at {} px while it animates)", diag.message, b.size);
@@ -502,6 +738,63 @@ fn dynamic_overflow(
         }
     }
     None
+}
+
+/// A run of text to lay out: a span of a `text` node or a whole cue.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunIn<'a> {
+    pub text: &'a str,
+    pub fonts: &'a [FontId],
+    /// Pixels at the node's unshrunk size.
+    pub size: f32,
+    pub letter_spacing: f32,
+    pub ligatures: bool,
+}
+
+/// The pieces of text of a node with the pointer to report them at: the spans of a
+/// `text` node as one piece, or one piece per cue.
+pub(crate) fn node_runs<'a>(
+    node: &'a SNode,
+    fonts: &'a [Vec<FontId>],
+) -> Vec<(String, Vec<RunIn<'a>>)> {
+    match &node.kind {
+        SKind::Text(t) => {
+            let runs = t
+                .spans
+                .iter()
+                .zip(fonts)
+                .map(|(s, f)| RunIn {
+                    text: &s.text,
+                    fonts: f,
+                    size: s.size,
+                    letter_spacing: s.letter_spacing,
+                    ligatures: s.ligatures,
+                })
+                .collect();
+            let field = if t.spans.len() == 1 {
+                "/text"
+            } else {
+                "/spans"
+            };
+            vec![(field.to_string(), runs)]
+        }
+        SKind::Captions(c) => c
+            .cues
+            .iter()
+            .enumerate()
+            .map(|(k, cue)| {
+                let run = RunIn {
+                    text: &cue.text,
+                    fonts: &fonts[0],
+                    size: c.props.size,
+                    letter_spacing: c.props.letter_spacing,
+                    ligatures: c.props.ligatures,
+                };
+                (format!("/cues/{k}/text"), vec![run])
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn kind_word(node: &SNode) -> &'static str {
@@ -624,21 +917,56 @@ impl Diags<'_> {
 
     fn text_error(&self, e: &TextError, field: &str) -> Diagnostic {
         match e {
-            TextError::MissingGlyph { chars } => self.make(
-                "missing_glyph",
-                Severity::Error,
-                field,
-                format!(
-                    "{} \"{}\" has characters no declared font can draw: {}",
-                    kind_word(self.node),
-                    self.node.id,
-                    describe_chars(chars)
-                ),
-                vec![
+            TextError::MissingGlyph { chars, unusable } => {
+                let mut next = vec![
                     "Remove the characters, or declare a font that has them and list it in `fallback`."
-                        .into(),
-                ],
-            ),
+                        .to_string(),
+                ];
+                for (problem, why) in [
+                    (
+                        ColorProblem::TooComplex,
+                        format!(
+                            "is too complex to draw ({} paint operations or more)",
+                            fastframes_text::COLR_MAX_OPERATIONS
+                        ),
+                    ),
+                    (
+                        ColorProblem::TooLarge,
+                        format!(
+                            "is a bitmap larger than {} px on a side",
+                            fastframes_text::MAX_BITMAP_SIDE
+                        ),
+                    ),
+                    (
+                        ColorProblem::Damaged,
+                        "is damaged and cannot be decoded".to_string(),
+                    ),
+                ] {
+                    let these: Vec<char> = unusable
+                        .iter()
+                        .filter(|(_, p)| *p == problem)
+                        .map(|(c, _)| *c)
+                        .collect();
+                    if !these.is_empty() {
+                        next.push(format!(
+                            "The font's color glyph for {} {why}, so it counts as missing; use another color font for it.",
+                            describe_chars(&these)
+                        ));
+                    }
+                }
+                self.make(
+                    "missing_glyph",
+                    Severity::Error,
+                    field,
+                    format!(
+                        "{} \"{}\" has characters no declared font can draw: {}",
+                        kind_word(self.node),
+                        self.node.id,
+                        describe_chars(chars)
+                    ),
+                    next,
+                )
+            }
             TextError::UnsupportedScript { script, chars } => self.make(
                 "unsupported_script",
                 Severity::Error,
@@ -661,9 +989,7 @@ impl Diags<'_> {
                     self.node.id,
                     describe_controls(chars)
                 ),
-                vec![
-                    "Remove the characters; use \"\\n\" for a line break.".into(),
-                ],
+                vec!["Remove the characters; use \"\\n\" for a line break.".into()],
             ),
             TextError::InvalidStyle(m) | TextError::InvalidFont(m) => self.make(
                 "invalid_value",
@@ -715,41 +1041,75 @@ fn fits(l: &TextLayout, w: f32, h: Option<f32>) -> bool {
 /// (default half the size) and `size` that fits.
 pub(crate) fn fit_text(
     engine: &TextEngine,
-    text: &str,
+    runs: &[RunIn<'_>],
     props: &STextProps,
-    fonts: &[FontId],
     size: f32,
     w: f32,
     h: Option<f32>,
 ) -> Fitted {
+    let para = ParaStyle {
+        line_height: props.line_height,
+        align: match props.align {
+            DocAlign::Left => Align::Left,
+            DocAlign::Center => Align::Center,
+            DocAlign::Right => Align::Right,
+        },
+        break_mode: match props.break_mode {
+            DocBreak::Word => BreakMode::Word,
+            DocBreak::Char => BreakMode::Char,
+        },
+        direction: match props.direction {
+            fastframes_doc::TextDirection::Auto => Direction::Auto,
+            fastframes_doc::TextDirection::Ltr => Direction::Ltr,
+            fastframes_doc::TextDirection::Rtl => Direction::Rtl,
+        },
+    };
     let at = |size: f32| -> Result<Block, TextError> {
-        let style = TextStyle {
-            fonts: fonts.to_vec(),
-            size,
-            line_height: props.line_height,
-            letter_spacing: props.letter_spacing,
-            align: match props.align {
-                DocAlign::Left => Align::Left,
-                DocAlign::Center => Align::Center,
-                DocAlign::Right => Align::Right,
-            },
-            break_mode: match props.break_mode {
-                DocBreak::Word => BreakMode::Word,
-                DocBreak::Char => BreakMode::Char,
-            },
-        };
-        let l = layout(&engine.db, text, &style, Some(w))?;
+        // Every run scales by the node's factor; a run at the node size is the
+        // node size exactly.
+        let factor = size / props.size;
+        let sizes: Vec<f32> = runs
+            .iter()
+            .map(|r| {
+                if r.size == props.size {
+                    size
+                } else {
+                    r.size * factor
+                }
+            })
+            .collect();
+        let styled: Vec<Run<'_>> = runs
+            .iter()
+            .zip(&sizes)
+            .map(|(r, s)| Run {
+                text: r.text,
+                style: RunStyle {
+                    fonts: r.fonts.to_vec(),
+                    size: *s,
+                    letter_spacing: r.letter_spacing,
+                    ligatures: r.ligatures,
+                },
+            })
+            .collect();
+        let l = layout_runs(&engine.db, &styled, &para, Some(w))?;
         let mut k = Fnv::new();
         k.u128(engine.fonts_key);
-        k.str(text);
-        for f in fonts {
-            k.u32(f.0);
+        for (r, s) in runs.iter().zip(&sizes) {
+            k.str(r.text);
+            k.u32(r.fonts.len() as u32);
+            for f in r.fonts {
+                k.u32(f.0);
+            }
+            k.f32(*s);
+            k.f32(r.letter_spacing);
+            k.u8(r.ligatures as u8);
         }
-        for v in [size, props.line_height, props.letter_spacing, w] {
+        for v in [size, props.line_height, w] {
             k.f32(v);
         }
-        k.u8(style.align as u8);
-        k.u8(style.break_mode as u8);
+        k.u8(para.align as u8);
+        k.u8(para.break_mode as u8);
+        k.u8(para.direction as u8);
         Ok(Block {
             layout: Arc::new(l),
             size,

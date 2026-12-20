@@ -123,7 +123,10 @@ Two text or captions nodes show text in the same place at the same time.
 The text color is too close to what is behind it.
 
 - Threshold: WCAG 2.x contrast ratio below 3.0 at the settled frame. For
-  captions each cue is checked, including the active-word color.
+  captions each cue is checked, including the active-word color. For text with
+  `spans` every span color is checked and the worst ratio counts; a span with
+  an opaque `highlight` is checked against the highlight color (a translucent
+  highlight skips the check).
 - The backdrop is, in order: the text's own `background` plate if it is opaque;
   otherwise the topmost opaque solid-color `rect` that fully covers the text, or
   the canvas background if nothing is in the way. Animated fills are evaluated
@@ -157,7 +160,8 @@ The text is drawn smaller than it can be read comfortably on a phone.
 - Threshold: rendered size below `32 * shorter side / 1080` px, where the
   shorter side is the smaller of the canvas width and height (32 px on 1080 x
   1920 and on 1920 x 1080, 16 px on 540 x 960). The size is the one used after any
-  `overflow: "shrink"` and after the node's and its groups' scale.
+  `overflow: "shrink"` and after the node's and its groups' scale; for text
+  with `spans` it is the smallest span.
 - How to fix: raise `size`, or shorten the text so that it fits at a larger
   size.
 
@@ -197,6 +201,20 @@ Only checked when a safe zone is selected.
   table lives in one place in the code (`safe_zone_margins`) so tools print the
   same numbers.
 - How to fix: move the text toward the center of the frame.
+
+### `span_splits_ligature` (layout)
+
+A ligature joins the last character of one span and the first character of the
+next, so the joined glyph is drawn in the style of the earlier span and the
+later span's fill, highlight or decorations do not show on it.
+
+- Reported once when the text is laid out (not per sampled frame), only when the
+  two spans look different (fill, highlight, underline or strikethrough). Fills
+  are compared as resolved colors: a span that inherits the node's fill and one
+  that sets the same color look alike, unless the node's fill is animated.
+- How to fix: set `ligatures: false` on the spans (or the node) so the
+  characters stay separate glyphs, or move the span boundary so the joined
+  characters are in one span.
 
 ## Transforms
 

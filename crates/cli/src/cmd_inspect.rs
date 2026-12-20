@@ -22,6 +22,9 @@ pub fn run(args: &InspectArgs) -> Result<Outcome, Failure> {
         let renderer = load::prepare(&loaded)?;
         let scene = renderer.scene();
         let (mut value, mut human) = describe(scene);
+        if renderer.uses_color_glyphs() {
+            add_feature(&mut value, &mut human, "color_glyphs");
+        }
         let frame = frame_at(&renderer, args.at.unwrap_or(0.0))?;
         check_frame(&renderer, frame)?;
         let at = round3(frame_time(scene.canvas.fps, frame).seconds());
@@ -48,7 +51,22 @@ pub fn run(args: &InspectArgs) -> Result<Outcome, Failure> {
         );
         (value, human)
     } else {
-        describe(&load::structure(&loaded)?)
+        let scene = load::structure(&loaded)?;
+        let (mut value, mut human) = describe(&scene);
+        // Color glyphs show only once text is laid out; when the fonts cannot
+        // be read or the text cannot be laid out, the feature is left out.
+        let has_text = value["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|v| v == "text" || v == "captions"));
+        if has_text {
+            let laid = load::make_renderer(scene, &loaded.loader)
+                .ok()
+                .and_then(|(r, _)| r);
+            if laid.is_some_and(|r| r.uses_color_glyphs()) {
+                add_feature(&mut value, &mut human, "color_glyphs");
+            }
+        }
+        (value, human)
     };
     value
         .as_object_mut()
@@ -57,6 +75,24 @@ pub fn run(args: &InspectArgs) -> Result<Outcome, Failure> {
     human.truncate(human.trim_end().len());
     human.push('\n');
     Ok(Outcome::ok(value, human))
+}
+
+/// Adds `name` to the sorted feature list of `value` and the human summary.
+fn add_feature(value: &mut Value, human: &mut String, name: &str) {
+    let Some(list) = value["features"].as_array_mut() else {
+        return;
+    };
+    list.push(json!(name));
+    list.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    list.dedup();
+    let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+    let line = format!("features: {}\n", names.join(", "));
+    if let Some(start) = human.find("features: ") {
+        let end = human[start..]
+            .find('\n')
+            .map_or(human.len(), |e| start + e + 1);
+        human.replace_range(start..end, &line);
+    }
 }
 
 fn fps_json(fps: Fps) -> Value {
@@ -259,6 +295,15 @@ impl Walk {
                 }
             }
             SKind::Text(t) => {
+                if t.spans.len() > 1 {
+                    self.features.insert("spans");
+                }
+                if t.spans
+                    .iter()
+                    .any(|s| s.underline || s.strike || s.highlight.is_some())
+                {
+                    self.features.insert("text_decoration");
+                }
                 if t.stagger.is_some() {
                     self.features.insert("stagger");
                 }
@@ -267,6 +312,9 @@ impl Walk {
                 }
             }
             SKind::Captions(c) => {
+                if c.props.underline || c.props.strike || c.props.highlight.is_some() {
+                    self.features.insert("text_decoration");
+                }
                 if c.props.shadow.is_some() {
                     self.features.insert("shadow");
                 }

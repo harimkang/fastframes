@@ -38,6 +38,8 @@ and are checked by the test suite. They expect the two Pretendard fonts in a
 - [Animation](#animation)
 - [Transitions](#transitions)
 - [Text](#text)
+- [Rich text](#rich-text)
+- [Emoji and color fonts](#emoji-and-color-fonts)
 - [Captions](#captions)
 - [Images, video and audio](#images-video-and-audio)
 - [Groups and components](#groups-and-components)
@@ -523,16 +525,23 @@ A clip on a track may enter over the clip before it:
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `text` | string | | The text; `\n` starts a new line. |
-| `font` | string | | A name from `assets.fonts` (`unknown_font` otherwise). |
-| `fallback` | array of names | `[]` | More declared fonts, tried in order for characters the first font lacks. |
+| `text` | string | | The text; `\n` starts a new line. Give `text` or `spans`, not both. |
+| `spans` | array of spans | | Styled pieces of text; see [Rich text](#rich-text). |
+| `font` | name or array of names | | A name from `assets.fonts` (`unknown_font` otherwise), or a list of names: the first is the main font, the rest are its fallbacks. |
+| `fallback` | array of names | `[]` | More declared fonts, tried in order for characters the first font lacks. Not allowed together with a `font` list (`font_fallback_conflict`). |
 | `size` | px | | Font size, above zero. |
 | `fill` | color | `#ffffff` | Text color (solid colors only). |
 | `align` | `left`, `center`, `right` | `left` | Horizontal alignment of each line in the box. |
 | `valign` | `top`, `middle`, `bottom` | `top` | Vertical placement in the box when `box.h` is given. |
 | `line_height` | multiplier | `1.2` | Line spacing as a multiple of `size`. |
-| `letter_spacing` | px | `0` | Extra space after each character. |
+| `letter_spacing` | px | `0` | Extra space after each character. Turns off the `liga` and `clig` ligatures. |
+| `ligatures` | bool | `true` | `false` turns off the font's `liga`, `clig`, `dlig` and `calt` features, so characters are never joined into one glyph. |
 | `break` | `word`, `char` | `word` | Where lines may break. |
+| `underline` | bool | `false` | Underline the text. |
+| `strike` | bool | `false` | Strike the text through. |
+| `highlight` | color | none | A rectangle of this color behind each line of the text. |
+| `text_transform` | `none`, `uppercase`, `lowercase`, `capitalize` | `none` | Changes letter case before layout. |
+| `direction` | `auto`, `ltr`, `rtl` | `auto` | The paragraph direction. Accepted and stored; text is still laid out left to right (see [Limitations](#limitations)). |
 | `overflow` | `error`, `shrink`, `visible` | `error` | What happens when the text does not fit. |
 | `min_size` | px | `size / 2` | The smallest size `shrink` may use. |
 | `stroke` | stroke | none | An outline; takes `cap` and `join`, not dashes or trims ([Stroke styling](#stroke-styling)). |
@@ -585,9 +594,11 @@ with `unsupported_script` rather than drawn wrong.
 lines; `mode: "line"` draws one per line, each as wide as its line. `padding`
 grows the plates on every side.
 
-**Paint order.** A text node paints its shadow, then its plates, then the
-stroke, then the fill. The stroke is centred on the glyph outline and drawn
-under the fill, so only its outer half shows.
+**Paint order.** A text node paints its shadow, then its plates, then
+highlights, underlines, the stroke, the fill and finally strikethrough lines.
+The stroke is centred on the glyph outline and drawn under the fill, so only
+its outer half shows. Underlines and strikethrough lines are part of the
+shadow but are not stroked.
 
 **Stagger.** `stagger` animates units of the text one after another:
 
@@ -609,10 +620,117 @@ starts, around its own center. Only `opacity` and `transform.*` may be
 animated here; an omitted `from` is the neutral value (opacity 1, scale 1,
 translate and rotate 0). Plates do not stagger.
 
+## Rich text
+
+`spans` replaces `text` when parts of the text need their own look. The spans
+are laid out as one paragraph: lines wrap across span boundaries, and a
+character cluster never straddles two spans, so splitting an emoji sequence
+(a ZWJ family, a flag, a skin tone) or a letter and its combining mark between
+two spans breaks it into separate pieces.
+
+Shaping (kerning, ligatures, contextual forms) runs across span boundaries as
+long as the font, the size and which ligatures are allowed (`ligatures`, and
+whether there is `letter_spacing`) stay the same; color and decorations never
+interrupt it. A glyph formed from characters of two spans (a ligature across
+the boundary) takes the color, decorations and letter spacing of the span of
+its first character. When that hides a different look of the later span, the
+warning `span_splits_ligature` says so; set `ligatures: false` on the spans or
+move the boundary.
+
+```json
+{
+  "id": "promo", "type": "text", "dur": 3, "box": { "x": 64, "y": 300, "w": 900 },
+  "font": "regular", "size": 64, "fill": "#ffffff",
+  "spans": [
+    { "text": "Big ", "font": "bold", "size": "1.5x", "fill": "#ffcc00" },
+    { "text": "sale", "underline": true },
+    { "text": " today only", "highlight": "#2060ff" }
+  ]
+}
+```
+
+| Span field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `text` | string | | The text of the span. |
+| `fill` | color | the node's `fill` | Text color of the span. |
+| `font` | name or array of names | the node's fonts | A name keeps the node's `fallback` list behind it; a list is used exactly. |
+| `size` | px or `"<k>x"` | the node's `size` | A size in pixels, or a multiple of the node size such as `"1.5x"` (`invalid_value` otherwise). |
+| `underline`, `strike` | bool | the node's | Decorations of the span. |
+| `highlight` | color | the node's | A rectangle behind the span. |
+| `letter_spacing` | px | the node's | Extra space after each character of the span. |
+| `ligatures` | bool | the node's | Whether the span's characters may be joined into ligatures. |
+
+The node fields `underline`, `strike`, `highlight` and `letter_spacing` are
+defaults that each span may override. A span without its own `fill` follows
+the node fill, including an animated one. `stroke`, `shadow`, `background`,
+alignment, line height and overflow belong to the whole node. A node with
+neither `text` nor `spans` is `missing_field`; a node with both is
+`text_and_spans`.
+
+**Mixed sizes.** A line is as tall as `line_height` times its largest span
+size, and all spans on a line share one baseline placed for the tallest
+ascent. With `overflow: "shrink"` every span is scaled by the same factor, so
+their proportions stay. `small_text` is judged on the smallest span.
+
+**Decorations.** Underline position and thickness come from the font's `post`
+table, strikethrough from its `OS/2` table; a font without them gets an
+underline 0.1 em below the baseline and a strikethrough 0.3 em above it, each
+1/18 em thick. Both use the span's color and its main font. A highlight covers,
+on each line, the span's glyphs from the first to the end of the last, and
+reaches from the ascender to the descender of the span's main font.
+Decorations follow staggered units and the active caption word.
+
+**Letter case.** `text_transform` is applied to each span before layout
+(`capitalize` upper-cases the first letter of each word, also across spans).
+For captions it is applied to each cue and its words, so word timing still
+matches.
+
+## Emoji and color fonts
+
+Emoji are drawn from declared fonts like any other character: list a color
+font as a fallback, for example `"font": ["regular", "emoji"]`. Fallback works
+per grapheme cluster, so a whole emoji sequence (a ZWJ family, a skin tone
+modifier, a keycap or a flag) comes from one font and is one unit for
+`stagger`. Variation selectors and joiners never force a font change on their
+own.
+
+Supported color formats, in order of preference when a font has several:
+
+1. `COLR` version 1 (gradients, layers, clips and blend modes);
+2. `COLR` version 0 (solid color layers);
+3. `sbix` and `CBDT` bitmaps in PNG format.
+
+Color fonts use their first palette. The special foreground color of `COLR`
+is the text color of the span. Sweep gradients are approximated with 64
+solid wedges. A bitmap glyph uses the smallest strike at least as large as the
+glyph's size on screen, or the largest one, and is scaled with bilinear
+filtering. Color glyphs are not stroked; their shadow follows their alpha.
+A glyph that a font maps but cannot draw is `missing_glyph`, or comes from the
+next font that can draw it. That covers a glyph with no outline, color layers
+or bitmap, and color data that is refused:
+
+- a `COLR` paint graph that expands to 1,000 paint operations or more (paints
+  shared by several layers count at every use; a composite counts 10 because
+  it paints through two offscreen layers, and so does a sweep gradient, which
+  is drawn into a layer of its own), nests deeper than 64 levels, loops, or
+  cannot be read. Real emoji glyphs use tens of operations;
+- a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
+  pixels on a side.
+
+The `missing_glyph` hints say which of these applies to each character: too
+complex, too large, or damaged.
+
+While a `COLR` glyph is drawn, at most 16 offscreen layers and 16 clips are
+open at once; each layer is only as large as what it paints (within its
+clips). A deeper layer paints directly into the one below it (its blend
+mode is lost), and a deeper clip is ignored (its paint is bounded by the outer
+clips only). A bitmap glyph is drawn from the strike chosen for the laid-out
+size, also when the node is scaled.
+
 ## Captions
 
 A `captions` node shows timed cues with the text fields of `text` (all of
-them except `text` and `stagger`), plus `cues` and `active`. Cue and word
+them except `text`, `spans` and `stagger`), plus `cues` and `active`. Cue and word
 times are seconds **from the captions node's start**. A cue is visible while
 `start <= t < end`; cues are in order and must not overlap (`invalid_cues`).
 A cue that ends after the node gets the warning `cue_outside_node`.
@@ -1361,7 +1479,7 @@ Codes by stage:
 - **Values:** `invalid_color`, `invalid_path_data`, `invalid_anim_prop`,
   `invalid_keyframes`, `invalid_repeat`, `field_not_applicable`, `backdrop_needs_shape`,
   `invalid_mask_node`, `mask_depth`, `invalid_dash`, `unsupported_text_stroke`,
-  `unknown_font`, `invalid_cues`, `cues_not_found`, `caption_words_mismatch`,
+  `unknown_font`, `text_and_spans`, `font_fallback_conflict`, `invalid_cues`, `cues_not_found`, `caption_words_mismatch`,
   `cue_outside_node` (warning).
 - **Files and media:** `path_outside_project`, `asset_not_found`,
   `invalid_media`, `no_video_stream`, `unsupported_media_format`,
@@ -1372,7 +1490,7 @@ Codes by stage:
   `unsupported_node`.
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,
   `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
-  `text_shrunk` (warning).
+  `text_shrunk` (warning), `span_splits_ligature` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `dash_too_dense`, `text_overlap`, `low_contrast`, `small_text`,
   `reading_speed`, `outside_safe_zone`.
@@ -1404,9 +1522,11 @@ Version 1 deliberately leaves these out:
   version 1. Strings like `"$5off"` (a digit after `$`), `"$5 off"` or
   `"Price: $name"` are not bindings and stay literal.
 - **Scripts.** Only horizontal left-to-right text without complex shaping;
-  see [Text](#text). No vertical text, no bidirectional text.
+  see [Text](#text). No vertical text, no bidirectional text; `direction` is
+  stored but does not reorder text yet.
 - **Emoji** need a declared font that contains them; there is no color emoji
-  font built in.
+  font built in. `SVG` color glyphs and bitmap formats other than PNG are not
+  drawn.
 - **Overrides** cannot change ids, types, children or styles, and cannot reach
   inside component instances.
 - **Images and video** are scaled bilinearly without mipmaps, so a large
@@ -1414,6 +1534,7 @@ Version 1 deliberately leaves these out:
 - **`external` nodes** are reserved for later versions and rejected.
 - **No expressions.** There is no scripting and no arithmetic beyond
   `anchor + n` / `anchor - n` in times.
-- **Text color** is solid; gradients apply to shapes and text plates only.
+- **Text color** is solid (per span); gradients apply to shapes and text
+  plates only, and inside `COLR` glyphs.
 - **Audio** is mixed at 48 kHz stereo; there are no audio effects besides
   volume and fades.
