@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fastframes_doc::{Easing, Fps, SAnim, SFill, SKind, SNode, Scene};
+use fastframes_doc::{Fps, SAnim, SFill, SKind, SNode, Scene};
 use fastframes_render::{frame_time, kind_name, NodeBox};
 use serde_json::{json, Value};
 
@@ -295,6 +295,11 @@ impl Walk {
                 }
             }
             SKind::Text(t) => {
+                if t.props.direction == fastframes_doc::TextDirection::Rtl
+                    || t.spans.iter().any(|s| fastframes_text::needs_bidi(&s.text))
+                {
+                    self.features.insert("bidi");
+                }
                 if t.spans.len() > 1 {
                     self.features.insert("spans");
                 }
@@ -312,6 +317,11 @@ impl Walk {
                 }
             }
             SKind::Captions(c) => {
+                if c.props.direction == fastframes_doc::TextDirection::Rtl
+                    || c.cues.iter().any(|q| fastframes_text::needs_bidi(&q.text))
+                {
+                    self.features.insert("bidi");
+                }
                 if c.props.underline || c.props.strike || c.props.highlight.is_some() {
                     self.features.insert("text_decoration");
                 }
@@ -360,11 +370,7 @@ impl Walk {
             if a.repeat.is_some() {
                 self.features.insert("anim_repeat");
             }
-            if a.keys
-                .iter()
-                .skip(1)
-                .any(|k| matches!(k.ease, Easing::Wiggle { .. }))
-            {
+            if a.wiggle.is_some() {
                 self.features.insert("wiggle");
             }
         }

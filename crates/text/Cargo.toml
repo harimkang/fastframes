@@ -11,3 +11,4 @@ rustybuzz.workspace = true
 unicode-linebreak.workspace = true
 unicode-segmentation.workspace = true
 unicode-script.workspace = true
+unicode-bidi.workspace = true

@@ -3,13 +3,13 @@
 use serde_json::Value;
 
 use crate::diag::Diagnostic;
-use crate::model::AnimRepeat;
-use crate::model::{Anim, AnimAt, KeyframeAnim, Prop, Tween};
+use crate::model::{Anim, AnimAt, KeyframeAnim, Prop, Tween, WiggleAnim};
+use crate::model::{AnimRepeat, MAX_ANIM_REPEAT};
 use crate::scene::{
-    AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, SStroke, STextProps, EFFECT_LIMIT,
-    REPEAT_FOREVER,
+    AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, SStroke, STextProps, SWiggle,
+    EFFECT_LIMIT, REPEAT_FOREVER,
 };
-use crate::syntax::{is_wiggle_freq, parse_color, parse_easing, MAX_WIGGLE_FREQ};
+use crate::syntax::{is_wiggle_freq, parse_color, parse_easing, MAX_WIGGLE_AMP, MAX_WIGGLE_FREQ};
 use crate::time::{parse_local_at, Fps, LocalAt, Ticks};
 
 use super::flatten::Entry;
@@ -382,20 +382,6 @@ fn anim_value(prop: Prop, v: &Value, range: Option<(f32, f32)>) -> Result<AnimVa
     Ok(AnimValue::Number(n as f32))
 }
 
-/// The largest finite `repeat` of an animation.
-const MAX_ANIM_REPEAT: u32 = 10_000;
-
-/// Turns the frequency a wiggle easing was parsed with into its number of
-/// cycles over the segment it shapes (the one ending at its key).
-fn scale_wiggles(keys: &mut [SKey]) {
-    for i in 1..keys.len() {
-        let seconds = (keys[i].t - keys[i - 1].t).seconds();
-        if let Easing::Wiggle { cycles, .. } = &mut keys[i].ease {
-            *cycles = (f64::from(*cycles) * seconds) as f32;
-        }
-    }
-}
-
 pub(crate) struct Lowering<'a> {
     pub entry: &'a Entry,
     /// Pointer suffix of the animation list, e.g. `/animate`.
@@ -414,6 +400,16 @@ impl Lowering<'_> {
             let lowered = match anim {
                 Anim::Tween(t) => self.tween(t, &at, diags),
                 Anim::Keyframes(kf) => self.keyframes(kf, &at, diags),
+                Anim::Wiggle(w) => {
+                    // A wiggle shakes around a value: the static one, or a
+                    // tween's or keyframes' of the same property.
+                    let keyed = anims.iter().any(|a| match a {
+                        Anim::Tween(t) => t.prop == w.prop,
+                        Anim::Keyframes(kf) => kf.prop == w.prop,
+                        Anim::Wiggle(_) => false,
+                    });
+                    self.wiggle(w, keyed, &at, diags)
+                }
             };
             out.extend(lowered);
         }
@@ -508,20 +504,6 @@ impl Lowering<'_> {
     ) -> Option<Easing> {
         match e {
             None => Some(Easing::Linear),
-            Some(crate::model::Ease::Wiggle(w)) if !is_wiggle_freq(w.freq) => {
-                self.fail(
-                    diags,
-                    "invalid_value",
-                    format!("{field}/freq"),
-                    format!(
-                        "animation of \"{}\": wiggle `freq` must be above 0 and at most {MAX_WIGGLE_FREQ} wiggles per second, got {}",
-                        self.entry.id,
-                        super::compact(w.freq)
-                    ),
-                    "Use a frequency above 0 and up to 60, e.g. 4.",
-                );
-                None
-            }
             Some(e) => match parse_easing(e) {
                 Ok(e) => Some(e),
                 Err(why) => {
@@ -587,23 +569,12 @@ impl Lowering<'_> {
             );
             ok = false;
         }
-        let start = match &t.at {
-            None => Some(Ticks(0)),
-            Some(AnimAt::Seconds(s)) => self.local_at(LocalAt::Seconds(*s)),
-            Some(AnimAt::Expr(e)) => match parse_local_at(e) {
-                Ok(l) => self.local_at(l),
-                Err(why) => {
-                    self.fail(
-                        diags,
-                        "invalid_keyframes",
-                        format!("{at}/at"),
-                        why,
-                        "Write `at` as seconds, \"start + n\" or \"end - n\".",
-                    );
-                    ok = false;
-                    None
-                }
-            },
+        let start = match self.start(&t.at, at, diags) {
+            Some(s) => s,
+            None => {
+                ok = false;
+                None
+            }
         };
         let (Some(to), Some(from), Some(ease), true) = (to, from, ease, ok) else {
             return None;
@@ -634,7 +605,7 @@ impl Lowering<'_> {
             );
             return None;
         };
-        let mut keys = vec![
+        let keys = vec![
             SKey {
                 t: t0,
                 value: from,
@@ -646,13 +617,13 @@ impl Lowering<'_> {
                 ease,
             },
         ];
-        scale_wiggles(&mut keys);
         let repeat = self.repeat(&t.repeat, at, &keys, diags).ok()?;
         Some(SAnim {
             prop: t.prop,
             keys,
             repeat,
             yoyo: t.yoyo.unwrap_or(false),
+            wiggle: None,
         })
     }
 
@@ -782,13 +753,227 @@ impl Lowering<'_> {
         if !ok {
             return None;
         }
-        scale_wiggles(&mut keys);
         let repeat = self.repeat(&kf.repeat, at, &keys, diags).ok()?;
         Some(SAnim {
             prop: kf.prop,
             keys,
             repeat,
             yoyo: kf.yoyo.unwrap_or(false),
+            wiggle: None,
+        })
+    }
+
+    /// The start of an animation from its `at` (0 without one): `None` when
+    /// `at` does not parse (reported), `Some(None)` when it lands before the
+    /// node (for the caller to report).
+    fn start(
+        &self,
+        a: &Option<AnimAt>,
+        at: &str,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<Option<Ticks>> {
+        match a {
+            None => Some(Some(Ticks(0))),
+            Some(AnimAt::Seconds(s)) => Some(self.local_at(LocalAt::Seconds(*s))),
+            Some(AnimAt::Expr(e)) => match parse_local_at(e) {
+                Ok(l) => Some(self.local_at(l)),
+                Err(why) => {
+                    self.fail(
+                        diags,
+                        "invalid_keyframes",
+                        format!("{at}/at"),
+                        why,
+                        "Write `at` as seconds, \"start + n\" or \"end - n\".",
+                    );
+                    None
+                }
+            },
+        }
+    }
+
+    fn wiggle(
+        &self,
+        w: &WiggleAnim,
+        keyed: bool,
+        at: &str,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<SAnim> {
+        if !self.check_prop(w.prop, at, diags) {
+            return None;
+        }
+        let id = &self.entry.id;
+        let name = prop_name(w.prop);
+        if !w.prop.is_color() && !keyed && static_value(&self.target, w.prop).is_none() {
+            if w.prop == Prop::TransformScale {
+                self.fail(
+                    diags,
+                    "invalid_anim_prop",
+                    format!("{at}/prop"),
+                    format!(
+                        "animation of \"{id}\": `transform.scale` wiggles a uniform scale, but the node's scale differs between x and y"
+                    ),
+                    "Wiggle `transform.scale.x` and `transform.scale.y` instead, or make the scale uniform.",
+                );
+                return None;
+            }
+            self.fail(
+                diags,
+                "invalid_anim_prop",
+                format!("{at}/prop"),
+                format!(
+                    "animation of \"{id}\": `{name}` has no value to wiggle around: the node does not set it and no tween or keyframes animate it"
+                ),
+                &format!("Set `{name}` on the node, or remove the wiggle."),
+            );
+            return None;
+        }
+        if w.prop.is_color() {
+            self.fail(
+                diags,
+                "invalid_anim_prop",
+                format!("{at}/prop"),
+                format!(
+                    "animation of \"{id}\": `{}` is a color, and only numbers can wiggle",
+                    prop_name(w.prop)
+                ),
+                "Wiggle a numeric property, or change the color with a tween or keyframes.",
+            );
+            return None;
+        }
+        let mut ok = true;
+        let (amp, freq) = (w.wiggle.amp, w.wiggle.freq);
+        if !(amp.is_finite() && amp > 0.0 && amp <= MAX_WIGGLE_AMP) {
+            self.fail(
+                diags,
+                "invalid_value",
+                format!("{at}/wiggle/amp"),
+                format!(
+                    "animation of \"{id}\": wiggle `amp` must be above 0 and at most {}, got {}",
+                    super::compact(MAX_WIGGLE_AMP),
+                    super::compact(amp)
+                ),
+                "Use a positive amplitude in the property's units, e.g. 3 (degrees) for `transform.rotate`.",
+            );
+            ok = false;
+        }
+        if !is_wiggle_freq(freq) {
+            self.fail(
+                diags,
+                "invalid_value",
+                format!("{at}/wiggle/freq"),
+                format!(
+                    "animation of \"{id}\": wiggle `freq` must be above 0 and at most {MAX_WIGGLE_FREQ} wiggles per second, got {}",
+                    super::compact(freq)
+                ),
+                "Use a frequency above 0 and up to 60, e.g. 4.",
+            );
+            ok = false;
+        }
+        if let Some(d) = w.dur {
+            if !(d.is_finite() && d > 0.0) {
+                self.fail(
+                    diags,
+                    "invalid_keyframes",
+                    format!("{at}/dur"),
+                    format!("wiggle `dur` must be above zero, got {d}"),
+                    "Give the wiggle a positive `dur`, or leave it out to shake until the node ends.",
+                );
+                ok = false;
+            }
+        }
+        let start = self.start(&w.at, at, diags);
+        let (Some(start), true) = (start, ok) else {
+            return None;
+        };
+        let Some(t0) = start else {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/at"),
+                "the wiggle starts before the node does".to_string(),
+                "Use a start inside the node's duration.",
+            );
+            return None;
+        };
+        let t1 = match w.dur {
+            Some(d) => t0 + super::ticks(d),
+            None => self.duration,
+        };
+        // Seconds to the millisecond, without trailing zeros.
+        let secs = |t: Ticks| format!("{}", (t.seconds() * 1000.0).round() / 1000.0);
+        let end = secs(self.duration);
+        let Some(t0) = self.in_range(t0) else {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/at"),
+                format!(
+                    "the wiggle starts at {} s, after the node ends at {end} s",
+                    secs(t0)
+                ),
+                "Start the wiggle inside the node's duration.",
+            );
+            return None;
+        };
+        let Some(t1) = self.in_range(t1) else {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/dur"),
+                format!(
+                    "the wiggle runs from {} s to {} s, past the node's end at {end} s",
+                    secs(t0),
+                    secs(t1)
+                ),
+                "Shorten the wiggle, move it earlier, or lengthen the node.",
+            );
+            return None;
+        };
+        if t1 <= t0 {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/at"),
+                "the wiggle starts where the node ends, so it has no time to run".to_string(),
+                "Start the wiggle earlier.",
+            );
+            return None;
+        }
+        let dur = t1 - t0;
+        let half = dur.seconds() / 2.0;
+        let fade = match w.fade {
+            None => (1.0 / freq).min(half),
+            // A fade written as exactly half of `dur` may come out a hair
+            // above half of the tick-rounded length.
+            Some(f) if f.is_finite() && f >= 0.0 && f <= half + 1e-9 => f.min(half),
+            Some(f) => {
+                self.fail(
+                    diags,
+                    "invalid_value",
+                    format!("{at}/fade"),
+                    format!(
+                        "animation of \"{id}\": wiggle `fade` must be at least 0 and at most half of its {} s, got {}",
+                        super::compact(dur.seconds()),
+                        super::compact(f)
+                    ),
+                    "Use a fade from 0 up to half of the wiggle's `dur`, or leave it out.",
+                );
+                return None;
+            }
+        };
+        Some(SAnim {
+            prop: w.prop,
+            keys: Vec::new(),
+            repeat: None,
+            yoyo: false,
+            wiggle: Some(SWiggle {
+                start: t0,
+                dur,
+                amp,
+                freq,
+                seed: w.wiggle.seed.unwrap_or(0),
+                fade,
+            }),
         })
     }
 }

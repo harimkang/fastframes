@@ -293,6 +293,94 @@ fn image_radius_golden() {
     assert_golden("image-radius", &render_ok(&json, 0, &assets));
 }
 
+/// The largest channel difference between two frames, with where it is.
+fn worst_diff(a: &Image, b: &Image) -> (u8, usize) {
+    a.rgba
+        .iter()
+        .zip(&b.rgba)
+        .enumerate()
+        .map(|(i, (x, y))| (x.abs_diff(*y), i / 4))
+        .max()
+        .unwrap()
+}
+
+/// A rounded, translucent image looks the same as the image drawn opaque
+/// into a layer (a group of one) and composited with that opacity: no
+/// bright fringe on the rounded edge.
+#[test]
+fn translucent_rounded_media_match_the_layered_reference() {
+    let pic = image(16, 16, |x, y| {
+        [(x * 16 + 8) as u8, (y * 16 + 8) as u8, 200, 255]
+    });
+    let assets = Mem::default()
+        .image("pic", pic.clone())
+        .video("clip.mp4", pic);
+    for fit in ["cover", "contain", "fill"] {
+        for (kind, src, radius) in [
+            ("image", "pic", 20),
+            ("image", "pic", 0),
+            ("video", "clip.mp4", 0),
+        ] {
+            let leaf = |opacity: &str| {
+                format!(
+                    r#"{{"type": "{kind}", "id": "m", "src": "{src}", "dur": 1, "fit": "{fit}",
+                        "radius": {radius}, "opacity": {opacity},
+                        "box": {{"x": 20.3, "y": 30.6, "w": 150, "h": 90}},
+                        "transform": {{"rotate": 7}}}}"#
+                )
+                .replace(
+                    r#""radius": 0, "#,
+                    if kind == "video" {
+                        ""
+                    } else {
+                        r#""radius": 0, "#
+                    },
+                )
+            };
+            let direct = doc_tracks(&[&leaf("0.25")]).replace("#000000", "#80c0a0");
+            let layered = doc_tracks(&[&format!(
+                r#"{{"type": "group", "id": "g", "dur": 1, "opacity": 0.25,
+                    "children": [{}]}}"#,
+                leaf("1")
+            )])
+            .replace("#000000", "#80c0a0");
+            let (worst, at) = worst_diff(
+                &render_ok(&direct, 0, &assets),
+                &render_ok(&layered, 0, &assets),
+            );
+            assert!(
+                worst <= 1,
+                "{kind} {fit} radius {radius}: {worst} at pixel {at}"
+            );
+        }
+    }
+}
+
+/// Translucent copies of a lone rounded image, drawn without a layer each,
+/// match the copies drawn through layers (the image wrapped in a group).
+#[test]
+fn translucent_copies_of_a_rounded_image_match_layered_copies() {
+    let pic = image(16, 16, |x, y| {
+        [(x * 16 + 8) as u8, (y * 16 + 8) as u8, 200, 255]
+    });
+    let assets = Mem::default().image("pic", pic);
+    let leaf = r#"{"type": "image", "id": "m", "src": "pic", "dur": 1, "fit": "cover",
+        "radius": 20, "box": {"x": 10, "y": 10, "w": 80, "h": 80}}"#;
+    let repeat = |child: &str| {
+        doc_tracks(&[&format!(
+            r#"{{"type": "repeat", "id": "row", "dur": 1, "count": 4,
+                "offset": {{"x": 50, "y": 90, "opacity": 0.6}}, "children": [{child}]}}"#
+        )])
+        .replace("#000000", "#80c0a0")
+    };
+    let group = format!(r#"{{"type": "group", "id": "g", "dur": 1, "children": [{leaf}]}}"#);
+    let (worst, at) = worst_diff(
+        &render_ok(&repeat(leaf), 0, &assets),
+        &render_ok(&repeat(&group), 0, &assets),
+    );
+    assert!(worst <= 1, "{worst} at pixel {at}");
+}
+
 // --- Missing assets ----------------------------------------------------------------
 
 #[test]

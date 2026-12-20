@@ -130,6 +130,33 @@ fn radius_rounds_the_corners() {
 }
 
 #[test]
+fn translucent_rounded_svgs_match_the_layered_reference() {
+    for fit in ["cover", "contain", "fill"] {
+        let leaf = |opacity: &str| {
+            logo_node(&format!(
+                r#""fit": "{fit}", "radius": 24, "opacity": {opacity}, "transform": {{"rotate": 7}},
+                   "box": {{"x": 20.3, "y": 30.6, "w": 150, "h": 90}}"#
+            ))
+        };
+        let direct = doc(&leaf("0.25")).replace("#000000", "#80c0a0");
+        let layered = doc(&format!(
+            r#"{{"type": "group", "id": "g", "dur": 1, "opacity": 0.25, "children": [{}]}}"#,
+            leaf("1")
+        ))
+        .replace("#000000", "#80c0a0");
+        let (a, b) = (render_ok(&direct, 0), render_ok(&layered, 0));
+        let worst = a
+            .rgba
+            .iter()
+            .zip(&b.rgba)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap();
+        assert!(worst <= 1, "{fit}: {worst}");
+    }
+}
+
+#[test]
 fn an_svg_without_a_parsed_tree_falls_back_to_image_or_is_missing() {
     let json = doc(&logo_node(r#""box": {"x": 0, "y": 0, "w": 10, "h": 10}"#));
     let e = render(&json, 0, &Svgs::default(), false).unwrap_err();

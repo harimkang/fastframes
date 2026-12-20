@@ -17,6 +17,7 @@ pub enum Category {
     Layout,
     Legibility,
     SafeZone,
+    Animation,
 }
 
 /// The thing a diagnostic is about, e.g. `{kind: "node", id: "title"}`.
