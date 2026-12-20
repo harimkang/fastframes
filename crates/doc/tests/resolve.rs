@@ -1118,3 +1118,21 @@ fn style_filled_fields_are_annotated_in_late_diagnostics() {
     let d = fails(&raw, "invalid_color");
     assert!(d.message.contains("(from $tokens.c)"), "{}", d.message);
 }
+
+#[test]
+fn playback_speed_is_bounded() {
+    for kind in ["video", "audio"] {
+        let with = |speed: f64| {
+            doc(vec![
+                json!({"type": kind, "id": "m", "src": "a.mp4", "dur": 1, "speed": speed}),
+            ])
+        };
+        for bad in [0.0, -1.0, 0.005, 101.0, 1e30] {
+            let d = fails(&with(bad), "invalid_value");
+            assert!(d.path.ends_with("/speed"), "{}", d.path);
+            assert!(!d.next.is_empty());
+        }
+        ok(&with(0.01));
+        ok(&with(100.0));
+    }
+}

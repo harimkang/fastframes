@@ -88,6 +88,18 @@ fn image_node(extra: &str) -> String {
     format!(r#"{{"type": "image", "id": "i", "src": "pic", "dur": 1, {extra}}}"#)
 }
 
+/// The requests a draw made and the frames listed are the same set.
+fn same_set(asked: Vec<(String, Ticks)>, listed: Vec<(String, Ticks)>, frame: u64) {
+    let a: std::collections::BTreeSet<_> = asked.into_iter().collect();
+    let l: std::collections::BTreeSet<_> = listed.iter().cloned().collect();
+    assert_eq!(a, l, "frame {frame}");
+    assert_eq!(
+        l.len(),
+        listed.len(),
+        "listed pairs are unique (frame {frame})"
+    );
+}
+
 fn secs(s: f64) -> Ticks {
     Ticks::from_seconds(s)
 }
@@ -348,9 +360,20 @@ fn video_source_time_is_exact() {
     third.speed = 1.0 / 3.0;
     let got = video_source_time(&third, start, secs(6.0));
     assert!((got.seconds() - 2.0).abs() < 1e-5, "{got:?}");
-    // large times do not overflow
-    let far = Ticks(i64::MAX / 4);
-    let _ = video_source_time(v, Ticks(0), far);
+    // absurd speeds and times saturate instead of overflowing
+    let mut huge = v.clone();
+    huge.speed = 1e30;
+    assert_eq!(
+        video_source_time(&huge, Ticks(0), Ticks(i64::MAX)),
+        Ticks(i64::MAX)
+    );
+    assert_eq!(
+        video_source_time(&huge, Ticks(i64::MAX), Ticks(0)),
+        Ticks(i64::MIN)
+    );
+    huge.speed = f64::MAX;
+    let _ = video_source_time(&huge, Ticks(i64::MIN), Ticks(i64::MAX));
+    let _ = video_source_time(v, Ticks(0), Ticks(i64::MAX / 4));
 }
 
 #[test]
@@ -370,9 +393,7 @@ fn draw_asks_for_exactly_the_frames_required_video_frames_lists() {
             .video("other.mp4", solid(BLUE));
         r.render_frame(frame, &assets, &mut FrameCache::new(false))
             .unwrap();
-        let mut asked = assets.requests();
-        asked.dedup();
-        assert_eq!(asked, r.required_video_frames(frame), "frame {frame}");
+        same_set(assets.requests(), r.required_video_frames(frame), frame);
     }
     // spot-check the values: frame 30 is t = 1 s, so the first clip is at
     // 1 + 1 * 2 = 3 s of its source
@@ -429,10 +450,8 @@ fn required_frames_agree_with_draws_for_culled_and_nested_nodes() {
     }
     r.render_frame(0, &all, &mut FrameCache::new(false))
         .unwrap();
-    let mut asked = all.requests();
-    asked.dedup();
     let listed = r.required_video_frames(0);
-    assert_eq!(asked, listed);
+    same_set(all.requests(), listed.clone(), 0);
     let names: Vec<&str> = listed.iter().map(|(s, _)| s.as_str()).collect();
     assert_eq!(names, ["on.mp4", "in.mp4", "shown.mp4"]);
 }
@@ -579,9 +598,7 @@ fn video_in_a_transition_is_requested_for_both_clips() {
             .video("b.mp4", solid(BLUE));
         r.render_frame(frame, &assets, &mut FrameCache::new(false))
             .unwrap();
-        let mut asked = assets.requests();
-        asked.dedup();
-        assert_eq!(asked, r.required_video_frames(frame), "frame {frame}");
+        same_set(assets.requests(), r.required_video_frames(frame), frame);
     }
     let names = |f: u64| -> Vec<String> {
         r.required_video_frames(f)
@@ -623,10 +640,96 @@ fn slide_shifts_video_with_the_window_for_culling() {
             .video("b.mp4", solid(BLUE));
         r.render_frame(frame, &assets, &mut FrameCache::new(false))
             .unwrap();
-        let mut asked = assets.requests();
-        asked.dedup();
-        assert_eq!(asked, r.required_video_frames(frame), "frame {frame}");
+        same_set(assets.requests(), r.required_video_frames(frame), frame);
     }
     assert_eq!(r.required_video_frames(18).len(), 1);
     assert_eq!(r.required_video_frames(24).len(), 2);
+}
+
+#[test]
+fn back_to_back_transitions_on_one_track() {
+    let a = r##"{"type": "rect", "id": "a", "at": 0, "dur": 1, "fill": "#ff0000"}"##;
+    let b = r##"{"type": "rect", "id": "b", "at": 0.6, "dur": 1, "fill": "#0000ff",
+        "transition": {"type": "crossfade", "dur": 0.4}}"##;
+    let c = r##"{"type": "rect", "id": "c", "at": 1.2, "dur": 1, "fill": "#00ff00",
+        "transition": {"type": "crossfade", "dur": 0.4}}"##;
+    let json = doc(&format!("{a}, {b}, {c}"));
+    assert_px_near(
+        &render_ok(&json, 24, &NoAssets),
+        100,
+        100,
+        [128, 0, 128, 255],
+        2,
+    );
+    assert_px_near(&render_ok(&json, 30, &NoAssets), 100, 100, BLUE, 0);
+    assert_px_near(&render_ok(&json, 33, &NoAssets), 100, 100, BLUE, 0);
+    assert_px_near(
+        &render_ok(&json, 42, &NoAssets),
+        100,
+        100,
+        [0, 128, 128, 255],
+        2,
+    );
+    assert_px_near(
+        &render_ok(&json, 48, &NoAssets),
+        100,
+        100,
+        [0, 255, 0, 255],
+        0,
+    );
+}
+
+#[test]
+fn an_outgoing_group_with_a_clip_and_opacity_crossfades() {
+    let a = r##"{"type": "group", "id": "a", "at": 0, "dur": 1, "opacity": 0.5,
+        "clip": {"type": "rect", "x": 0, "y": 0, "w": 135, "h": 480},
+        "children": [{"type": "rect", "id": "r", "dur": 1, "fill": "#ff0000"}]}"##;
+    let b = r##"{"type": "rect", "id": "b", "at": 0.6, "dur": 1, "fill": "#0000ff",
+        "transition": {"type": "crossfade", "dur": 0.4}}"##;
+    let json = doc(&format!("{a}, {b}"));
+    let img = render_ok(&json, 24, &NoAssets);
+    // left: a at 0.5 alpha faded to 0.25 plus b at 0.5; right: b only
+    assert_px_near(&img, 50, 100, [64, 0, 128, 255], 3);
+    assert_px_near(&img, 200, 100, [0, 0, 128, 255], 3);
+}
+
+#[test]
+fn the_last_frame_of_a_window_is_almost_all_b() {
+    let json = transition_doc(r#"{"type": "crossfade", "dur": 0.4}"#);
+    // frame 29 is raw 11/12, eased 0.9977
+    let got = px(&render_ok(&json, 29, &NoAssets), 100, 100);
+    assert!(got[0] <= 3 && got[2] >= 252 && got[1] == 0, "{got:?}");
+    assert_px_near(&render_ok(&json, 30, &NoAssets), 100, 100, BLUE, 0);
+    let json = transition_doc(r#"{"type": "slide", "dur": 0.4, "direction": "left"}"#);
+    let img = render_ok(&json, 29, &NoAssets);
+    assert_px_near(&img, 100, 100, BLUE, 0);
+}
+
+#[test]
+fn unusable_decoded_images_are_errors_not_panics() {
+    let json = doc(&image_node(r#""box": {"x": 0, "y": 0, "w": 10, "h": 10}"#));
+    let empty = Arc::new(Image {
+        width: 0,
+        height: 0,
+        rgba: Vec::new(),
+    });
+    let short = Arc::new(Image {
+        width: 4,
+        height: 2,
+        rgba: vec![0; 10],
+    });
+    for bad in [empty, short] {
+        let e = render(&json, 0, &Mem::default().image("pic", bad)).unwrap_err();
+        assert!(matches!(e, RenderError::Unsupported { .. }), "{e:?}");
+    }
+    let json = doc(
+        r#"{"type": "video", "id": "v", "src": "clip.mp4", "dur": 1, "box": {"x": 0, "y": 0, "w": 10, "h": 10}}"#,
+    );
+    let short = Arc::new(Image {
+        width: 4,
+        height: 2,
+        rgba: vec![0; 10],
+    });
+    let e = render(&json, 0, &Mem::default().video("clip.mp4", short)).unwrap_err();
+    assert!(matches!(e, RenderError::Unsupported { .. }), "{e:?}");
 }

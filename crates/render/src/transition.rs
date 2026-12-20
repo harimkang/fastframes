@@ -188,12 +188,14 @@ impl Painter<'_> {
         match w.kind {
             TransitionKind::Crossfade => {
                 // a * (1 - p) + b * p, computed on premultiplied layers.
+                // Two canvas layers: the mix, and one reused for each clip.
                 let mut mix = new_layer(rect)?;
+                let mut layer = new_layer(rect)?;
                 for (node, draw, weight) in [(w.a, w.draw_a, 1.0 - w.p), (w.b, w.draw_b, w.p)] {
                     if !draw {
                         continue;
                     }
-                    let mut layer = new_layer(rect)?;
+                    layer.pixmap.fill(tiny_skia::Color::TRANSPARENT);
                     self.draw(node, &Transform::identity(), canvas, rect, &mut layer)?;
                     let paint = PixmapPaint {
                         opacity: weight,

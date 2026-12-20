@@ -525,13 +525,16 @@ impl Lower<'_> {
     fn check_media(&mut self, e: &Entry, source: Option<Ticks>, duration: Option<Ticks>) {
         let Some(m) = media_spec(&e.node) else { return };
         let mut ok = true;
-        if !(m.speed.is_finite() && m.speed > 0.0) {
+        if !(m.speed.is_finite() && (0.01..=100.0).contains(&m.speed)) {
             self.err(
                 e,
                 "invalid_value",
                 "/speed",
-                format!("speed of \"{}\" must be above zero, got {}", e.id, m.speed),
-                "Use a positive speed.",
+                format!(
+                    "speed of \"{}\" must be between 0.01 and 100, got {}",
+                    e.id, m.speed
+                ),
+                "Use a speed from 0.01 to 100.",
             );
             ok = false;
         }

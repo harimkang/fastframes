@@ -19,17 +19,23 @@ const SPEED_SCALE: i128 = 1_000_000;
 /// The speed is converted to fixed point with six decimals (rounded to the
 /// nearest millionth) and everything else is integer math in `i128`, so a
 /// given `(speed, t)` always gives the same tick; the product is rounded to
-/// the nearest tick (halves toward positive infinity) and the result is
-/// saturated to the `i64` range.
+/// the nearest tick (halves toward positive infinity); every step saturates, and the result is
+/// clamped to the `i64` range.
 pub fn video_source_time(v: &SVideo, node_start: Ticks, t: Ticks) -> Ticks {
     let speed = if v.speed.is_finite() {
+        // Saturating float-to-int conversion keeps absurd speeds finite.
         (v.speed * SPEED_SCALE as f64).round() as i128
     } else {
         0
     };
     let elapsed = t.0 as i128 - node_start.0 as i128;
-    let advanced = (elapsed * speed + SPEED_SCALE / 2).div_euclid(SPEED_SCALE);
-    let total = v.trim_in.0 as i128 + advanced;
+    // |elapsed| < 2^64 and |speed| can be as large as 2^127, so the product
+    // saturates instead of overflowing.
+    let advanced = elapsed
+        .saturating_mul(speed)
+        .saturating_add(SPEED_SCALE / 2)
+        .div_euclid(SPEED_SCALE);
+    let total = (v.trim_in.0 as i128).saturating_add(advanced);
     Ticks(total.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
 }
 
