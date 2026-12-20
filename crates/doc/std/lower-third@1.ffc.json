@@ -1,0 +1,52 @@
+{
+  "format": "fastframes-component",
+  "version": 1,
+  "name": "std/lower-third",
+  "revision": 1,
+  "params": {
+    "title": { "type": "text", "label": "Title" },
+    "subtitle": { "type": "text", "default": "", "label": "Subtitle" },
+    "accent": { "type": "color", "default": "#ffcc00", "label": "Accent color" },
+    "font": { "type": "text", "label": "Font name declared in assets.fonts" }
+  },
+  "size": { "w": 960, "h": 220 },
+  "nodes": [
+    {
+      "type": "rect", "id": "plate", "end": "self.end",
+      "box": { "x": 0, "y": 0, "w": 960, "h": 220 },
+      "fill": "#000000b3", "radius": 16,
+      "animate": [
+        { "prop": "opacity", "from": 0, "to": 1, "dur": 0.3, "ease": "out-cubic" },
+        { "prop": "transform.translate.x", "from": -80, "to": 0, "dur": 0.45, "ease": "out-cubic" }
+      ]
+    },
+    {
+      "type": "rect", "id": "accent-bar", "end": "self.end",
+      "box": { "x": 0, "y": 0, "w": 12, "h": 220 },
+      "fill": "$accent", "radius": 6,
+      "animate": [
+        { "prop": "transform.scale.y", "from": 0, "to": 1, "dur": 0.4, "ease": "out-cubic" }
+      ]
+    },
+    {
+      "type": "text", "id": "title", "end": "self.end",
+      "box": { "x": 48, "y": 36, "w": 880 },
+      "text": "$title", "font": "$font", "size": 64, "fill": "#ffffff",
+      "align": "left", "valign": "top", "overflow": "shrink", "min_size": 32,
+      "animate": [
+        { "prop": "opacity", "from": 0, "to": 1, "at": 0.1, "dur": 0.3, "ease": "out-cubic" },
+        { "prop": "transform.translate.y", "from": 24, "to": 0, "at": 0.1, "dur": 0.4, "ease": "out-cubic" }
+      ]
+    },
+    {
+      "type": "text", "id": "subtitle", "end": "self.end",
+      "box": { "x": 48, "y": 128, "w": 880 },
+      "text": "$subtitle", "font": "$font", "size": 36, "fill": "#e6e6e6",
+      "align": "left", "valign": "top", "overflow": "shrink", "min_size": 20,
+      "animate": [
+        { "prop": "opacity", "from": 0, "to": 1, "at": 0.25, "dur": 0.3, "ease": "out-cubic" },
+        { "prop": "transform.translate.y", "from": 24, "to": 0, "at": 0.25, "dur": 0.4, "ease": "out-cubic" }
+      ]
+    }
+  ]
+}

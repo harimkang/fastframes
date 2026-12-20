@@ -1,0 +1,382 @@
+//! The resolved, immutable scene a renderer consumes.
+//!
+//! Everything here is final: colors are parsed to non-premultiplied RGBA,
+//! times are absolute ticks snapped to the frame grid, components are expanded
+//! into groups, defaults are filled in, and animations are lowered to keyframe
+//! lists. Nothing in a [`Scene`] needs the original document.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::model::{
+    Align, BackgroundMode, BreakMode, Direction, Fit, InputDecl, Overflow, Prop, StaggerUnit,
+    TransitionKind, VAlign,
+};
+use crate::time::{Fps, Ticks};
+
+/// Non-premultiplied RGBA.
+pub type Rgba = [u8; 4];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scene {
+    pub canvas: SceneCanvas,
+    /// The latest end among all clips.
+    pub duration: Ticks,
+    /// Number of frames to render: `duration` in frames.
+    pub frames: u64,
+    /// Font name -> source path, relative to the document directory.
+    pub fonts: BTreeMap<String, String>,
+    pub tracks: Vec<STrack>,
+    /// The document's input declarations, for tools that edit inputs.
+    pub inputs: BTreeMap<String, InputDecl>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneCanvas {
+    pub width: u32,
+    pub height: u32,
+    pub fps: Fps,
+    /// Opaque black when the document gives none.
+    pub background: Rgba,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct STrack {
+    pub id: String,
+    /// Clips in document order.
+    pub nodes: Vec<SNode>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SNode {
+    /// Unique across the scene; nodes of an expanded component are
+    /// `<instance id>/<node id>`.
+    pub id: String,
+    /// JSON pointer of the node in the raw document. Nodes that come from a
+    /// component carry the pointer of the instance.
+    pub pointer: String,
+    /// Absolute scene time, snapped to the frame grid.
+    pub start: Ticks,
+    /// Absolute scene time, snapped to the frame grid; always after `start`.
+    pub end: Ticks,
+    pub common: SCommon,
+    pub kind: SKind,
+    /// The transition into this clip from the previous clip on its track.
+    pub transition: Option<STransition>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SCommon {
+    pub boxx: SBox,
+    pub transform: STransform,
+    pub opacity: f32,
+    pub clip: Option<SClip>,
+    /// In document order; see [`SAnim`].
+    pub anims: Vec<SAnim>,
+}
+
+/// `w` and `h` are `None` when the node takes the parent's size (or, for
+/// text, an automatic height).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: Option<f32>,
+    pub h: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct STransform {
+    pub translate: [f32; 2],
+    pub scale: [f32; 2],
+    /// Degrees.
+    pub rotate: f32,
+    /// Fraction of the box.
+    pub origin: [f32; 2],
+}
+
+/// A clip shape in box-relative pixels. `w`/`h` default to the box size.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SClip {
+    Rect {
+        x: f32,
+        y: f32,
+        w: Option<f32>,
+        h: Option<f32>,
+        radius: f32,
+    },
+    Ellipse {
+        x: f32,
+        y: f32,
+        w: Option<f32>,
+        h: Option<f32>,
+    },
+    Path {
+        d: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct STransition {
+    pub kind: TransitionKind,
+    /// Equal to the overlap with the previous clip.
+    pub dur: Ticks,
+    pub direction: Option<Direction>,
+}
+
+// --- Paint ------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SFill {
+    Solid(Rgba),
+    /// Coordinates are fractions of the box.
+    Linear {
+        from: [f32; 2],
+        to: [f32; 2],
+        stops: Vec<SStop>,
+    },
+    /// Center and radius are fractions of the box.
+    Radial {
+        center: [f32; 2],
+        radius: f32,
+        stops: Vec<SStop>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SStop {
+    pub offset: f32,
+    pub color: Rgba,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SStroke {
+    pub color: Rgba,
+    pub width: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SShadow {
+    pub dx: f32,
+    pub dy: f32,
+    pub blur: f32,
+    pub color: Rgba,
+}
+
+// --- Animation --------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnimValue {
+    Number(f32),
+    Color(Rgba),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EaseDir {
+    In,
+    Out,
+    InOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EaseFamily {
+    Quad,
+    Cubic,
+    Quart,
+    Quint,
+    Sine,
+    Expo,
+    Circ,
+    Back,
+}
+
+/// A parsed easing curve.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Easing {
+    #[default]
+    Linear,
+    Ease(EaseDir, EaseFamily),
+    CubicBezier {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    },
+    /// `n >= 1` jumps.
+    Steps(u32),
+    /// The analytic damped response, stretched over the segment.
+    Spring {
+        stiffness: f32,
+        damping: f32,
+        mass: f32,
+    },
+}
+
+/// One key of an animation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SKey {
+    /// Ticks from the start of the node the animation belongs to.
+    pub t: Ticks,
+    pub value: AnimValue,
+    /// Easing of the segment that *ends* at this key; ignored on the first key.
+    pub ease: Easing,
+}
+
+/// A lowered animation: shorthand `from`/`to` animations become two keys,
+/// keyframe animations keep their keys. Keys are sorted by time and inside
+/// `[0, node duration]`.
+///
+/// Several animations on one property: the value comes from the last one that
+/// has started; before any has started, from the first one's first key. Past
+/// its last key an animation holds that value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SAnim {
+    pub prop: Prop,
+    pub keys: Vec<SKey>,
+}
+
+// --- Node kinds --------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SKind {
+    Rect {
+        fill: Option<SFill>,
+        stroke: Option<SStroke>,
+        radius: f32,
+        shadow: Option<SShadow>,
+    },
+    Ellipse {
+        fill: Option<SFill>,
+        stroke: Option<SStroke>,
+        shadow: Option<SShadow>,
+    },
+    Path {
+        /// SVG path data, syntax-checked.
+        d: String,
+        fill: Option<SFill>,
+        stroke: Option<SStroke>,
+        shadow: Option<SShadow>,
+    },
+    Text(SText),
+    Captions(SCaptions),
+    Image {
+        src: String,
+        fit: Fit,
+        radius: f32,
+    },
+    Video(SVideo),
+    Audio(SAudio),
+    Group {
+        children: Vec<SNode>,
+        /// `<name>@<revision>` when the group is an expanded component instance.
+        component: Option<String>,
+    },
+    External {
+        provider: String,
+        /// `null` when the document gives none.
+        params: Value,
+    },
+}
+
+/// Text styling shared by `text` and `captions`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct STextProps {
+    pub font: String,
+    pub fallback: Vec<String>,
+    pub size: f32,
+    pub fill: Rgba,
+    pub align: Align,
+    pub valign: VAlign,
+    /// Multiplier of the font size.
+    pub line_height: f32,
+    /// Pixels.
+    pub letter_spacing: f32,
+    pub break_mode: BreakMode,
+    pub overflow: Overflow,
+    pub min_size: Option<f32>,
+    pub stroke: Option<SStroke>,
+    pub shadow: Option<SShadow>,
+    pub background: Option<SBackground>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SBackground {
+    pub fill: SFill,
+    pub padding: f32,
+    pub radius: f32,
+    pub mode: BackgroundMode,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SText {
+    /// May be empty, which renders nothing.
+    pub text: String,
+    pub props: STextProps,
+    pub stagger: Option<SStagger>,
+}
+
+/// Per-unit entrance animation. The `i`-th unit starts `i * each` after the
+/// node start; the keys of `anims` are relative to the unit's own start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SStagger {
+    pub unit: StaggerUnit,
+    pub each: Ticks,
+    /// Only `opacity` and `transform.*` properties.
+    pub anims: Vec<SAnim>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SCaptions {
+    /// Sorted and non-overlapping; times are relative to the node start.
+    pub cues: Vec<SCue>,
+    pub props: STextProps,
+    /// Style of the word being spoken.
+    pub active: Option<SActive>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SCue {
+    pub text: String,
+    pub start: Ticks,
+    pub end: Ticks,
+    /// Empty when the cue has no word timing.
+    pub words: Vec<SWord>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SWord {
+    pub text: String,
+    pub start: Ticks,
+    pub end: Ticks,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SActive {
+    pub fill: Option<Rgba>,
+    pub scale: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SVideo {
+    pub src: String,
+    pub fit: Fit,
+    /// Source time where playback starts.
+    pub trim_in: Ticks,
+    pub speed: f64,
+    pub volume: f32,
+    pub muted: bool,
+    /// Length of the source file when the loader knows it.
+    pub source_duration: Option<Ticks>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SAudio {
+    pub src: String,
+    pub trim_in: Ticks,
+    pub speed: f64,
+    pub volume: f32,
+    pub fade_in: Ticks,
+    pub fade_out: Ticks,
+    pub source_duration: Option<Ticks>,
+}

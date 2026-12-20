@@ -1,0 +1,569 @@
+//! Lowering of `animate` lists to keyframe lists.
+
+use serde_json::Value;
+
+use crate::diag::Diagnostic;
+use crate::model::{Anim, AnimAt, KeyframeAnim, Prop, Tween};
+use crate::scene::{AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, STextProps};
+use crate::syntax::{parse_color, parse_easing};
+use crate::time::{parse_local_at, Fps, LocalAt, Ticks};
+
+use super::flatten::Entry;
+
+/// What an animation may touch and what its omitted `from` means.
+pub(crate) enum Target<'a> {
+    /// A node's own animations.
+    Node {
+        common: &'a SCommon,
+        kind: &'a SKind,
+    },
+    /// A stagger's per-unit animations: opacity and transform only, starting
+    /// from the neutral values.
+    Stagger,
+}
+
+pub(crate) fn kind_name(kind: &SKind) -> &'static str {
+    match kind {
+        SKind::Rect { .. } => "rect",
+        SKind::Ellipse { .. } => "ellipse",
+        SKind::Path { .. } => "path",
+        SKind::Text(_) => "text",
+        SKind::Captions(_) => "captions",
+        SKind::Image { .. } => "image",
+        SKind::Video(_) => "video",
+        SKind::Audio(_) => "audio",
+        SKind::Group { .. } => "group",
+        SKind::External { .. } => "external",
+    }
+}
+
+fn is_color_prop(prop: Prop) -> bool {
+    matches!(prop, Prop::Fill | Prop::ShadowColor)
+}
+
+fn is_transform_prop(prop: Prop) -> bool {
+    matches!(
+        prop,
+        Prop::TransformTranslateX
+            | Prop::TransformTranslateY
+            | Prop::TransformScale
+            | Prop::TransformScaleX
+            | Prop::TransformScaleY
+            | Prop::TransformRotate
+    )
+}
+
+fn text_props(kind: &SKind) -> Option<&STextProps> {
+    match kind {
+        SKind::Text(t) => Some(&t.props),
+        SKind::Captions(c) => Some(&c.props),
+        _ => None,
+    }
+}
+
+fn has_shadow(kind: &SKind) -> bool {
+    match kind {
+        SKind::Rect { shadow, .. } | SKind::Ellipse { shadow, .. } | SKind::Path { shadow, .. } => {
+            shadow.is_some()
+        }
+        _ => text_props(kind).is_some_and(|p| p.shadow.is_some()),
+    }
+}
+
+/// Whether `prop` can be animated on this target.
+fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
+    let (common, kind) = match target {
+        Target::Stagger => {
+            return if prop == Prop::Opacity || is_transform_prop(prop) {
+                Ok(())
+            } else {
+                Err("stagger animations may only animate `opacity` and `transform.*`".into())
+            };
+        }
+        Target::Node { common, kind } => (*common, *kind),
+    };
+    let name = kind_name(kind);
+    let not_for = |what: &str| {
+        format!(
+            "`{}` cannot be animated on a {name}: {what}",
+            prop_name(prop)
+        )
+    };
+    match prop {
+        Prop::Opacity
+        | Prop::BoxX
+        | Prop::BoxY
+        | Prop::BoxW
+        | Prop::BoxH
+        | Prop::TransformTranslateX
+        | Prop::TransformTranslateY
+        | Prop::TransformScale
+        | Prop::TransformScaleX
+        | Prop::TransformScaleY
+        | Prop::TransformRotate => Ok(()),
+        Prop::ClipX | Prop::ClipY | Prop::ClipW | Prop::ClipH => match common.clip {
+            Some(SClip::Rect { .. } | SClip::Ellipse { .. }) => Ok(()),
+            Some(SClip::Path { .. }) => Err(not_for("path clips have no x/y/w/h")),
+            None => Err(not_for("the node has no `clip`")),
+        },
+        Prop::ClipRadius => match common.clip {
+            Some(SClip::Rect { .. }) => Ok(()),
+            Some(_) => Err(not_for("only rect clips have a radius")),
+            None => Err(not_for("the node has no `clip`")),
+        },
+        Prop::Fill => match kind {
+            SKind::Rect { fill, .. } | SKind::Ellipse { fill, .. } | SKind::Path { fill, .. } => {
+                match fill {
+                    None | Some(crate::scene::SFill::Solid(_)) => Ok(()),
+                    Some(_) => Err(not_for("its fill is a gradient; only solid colors animate")),
+                }
+            }
+            SKind::Text(_) | SKind::Captions(_) => Ok(()),
+            _ => Err(not_for("it has no fill")),
+        },
+        Prop::Size => {
+            if text_props(kind).is_some() {
+                Ok(())
+            } else {
+                Err(not_for("only text and captions have a size"))
+            }
+        }
+        Prop::Radius => match kind {
+            SKind::Rect { .. } | SKind::Image { .. } => Ok(()),
+            _ => Err(not_for("only rect and image have a radius")),
+        },
+        Prop::ShadowDx | Prop::ShadowDy | Prop::ShadowBlur | Prop::ShadowColor => {
+            if has_shadow(kind) {
+                Ok(())
+            } else {
+                Err(not_for("the node has no `shadow`"))
+            }
+        }
+    }
+}
+
+pub(crate) fn prop_name(prop: Prop) -> String {
+    serde_json::to_value(prop)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_else(|| format!("{prop:?}"))
+}
+
+/// The value `prop` has without animation, when there is one.
+fn static_value(target: &Target<'_>, prop: Prop) -> Option<AnimValue> {
+    let num = |v: f32| Some(AnimValue::Number(v));
+    let (common, kind) = match target {
+        Target::Stagger => {
+            return match prop {
+                Prop::Opacity
+                | Prop::TransformScale
+                | Prop::TransformScaleX
+                | Prop::TransformScaleY => num(1.0),
+                Prop::TransformTranslateX | Prop::TransformTranslateY | Prop::TransformRotate => {
+                    num(0.0)
+                }
+                _ => None,
+            };
+        }
+        Target::Node { common, kind } => (*common, *kind),
+    };
+    match prop {
+        Prop::Opacity => num(common.opacity),
+        Prop::BoxX => num(common.boxx.x),
+        Prop::BoxY => num(common.boxx.y),
+        Prop::BoxW => common.boxx.w.and_then(num),
+        Prop::BoxH => common.boxx.h.and_then(num),
+        Prop::TransformTranslateX => num(common.transform.translate[0]),
+        Prop::TransformTranslateY => num(common.transform.translate[1]),
+        Prop::TransformScale => {
+            let s = common.transform.scale;
+            (s[0] == s[1]).then_some(s[0]).and_then(num)
+        }
+        Prop::TransformScaleX => num(common.transform.scale[0]),
+        Prop::TransformScaleY => num(common.transform.scale[1]),
+        Prop::TransformRotate => num(common.transform.rotate),
+        Prop::Fill => match kind {
+            SKind::Rect { fill, .. } | SKind::Ellipse { fill, .. } | SKind::Path { fill, .. } => {
+                match fill {
+                    Some(crate::scene::SFill::Solid(c)) => Some(AnimValue::Color(*c)),
+                    _ => None,
+                }
+            }
+            _ => text_props(kind).map(|p| AnimValue::Color(p.fill)),
+        },
+        Prop::Size => text_props(kind).and_then(|p| num(p.size)),
+        Prop::Radius => match kind {
+            SKind::Rect { radius, .. } | SKind::Image { radius, .. } => num(*radius),
+            _ => None,
+        },
+        Prop::ClipX | Prop::ClipY | Prop::ClipW | Prop::ClipH | Prop::ClipRadius => {
+            match (&common.clip, prop) {
+                (Some(SClip::Rect { x, .. } | SClip::Ellipse { x, .. }), Prop::ClipX) => num(*x),
+                (Some(SClip::Rect { y, .. } | SClip::Ellipse { y, .. }), Prop::ClipY) => num(*y),
+                (Some(SClip::Rect { w, .. } | SClip::Ellipse { w, .. }), Prop::ClipW) => {
+                    w.and_then(num)
+                }
+                (Some(SClip::Rect { h, .. } | SClip::Ellipse { h, .. }), Prop::ClipH) => {
+                    h.and_then(num)
+                }
+                (Some(SClip::Rect { radius, .. }), Prop::ClipRadius) => num(*radius),
+                _ => None,
+            }
+        }
+        Prop::ShadowDx | Prop::ShadowDy | Prop::ShadowBlur | Prop::ShadowColor => {
+            let shadow = match kind {
+                SKind::Rect { shadow, .. }
+                | SKind::Ellipse { shadow, .. }
+                | SKind::Path { shadow, .. } => shadow.as_ref(),
+                _ => text_props(kind).and_then(|p| p.shadow.as_ref()),
+            }?;
+            match prop {
+                Prop::ShadowDx => num(shadow.dx),
+                Prop::ShadowDy => num(shadow.dy),
+                Prop::ShadowBlur => num(shadow.blur),
+                _ => Some(AnimValue::Color(shadow.color)),
+            }
+        }
+    }
+}
+
+/// Why a value was rejected: a malformed color is `invalid_color`, anything
+/// else `invalid_keyframes`.
+enum ValueError {
+    Color(String),
+    Other(String),
+}
+
+fn anim_value(prop: Prop, v: &Value) -> Result<AnimValue, ValueError> {
+    if is_color_prop(prop) {
+        let s = v.as_str().ok_or_else(|| {
+            ValueError::Other(format!(
+                "`{}` animates colors, but the value is {v}",
+                prop_name(prop)
+            ))
+        })?;
+        return parse_color(s)
+            .map(AnimValue::Color)
+            .map_err(ValueError::Color);
+    }
+    let n = v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+        ValueError::Other(format!(
+            "`{}` animates numbers, but the value is {v}",
+            prop_name(prop)
+        ))
+    })?;
+    if prop == Prop::Opacity && !(0.0..=1.0).contains(&n) {
+        return Err(ValueError::Other(format!(
+            "opacity must be within 0..=1, got {n}"
+        )));
+    }
+    Ok(AnimValue::Number(n as f32))
+}
+
+pub(crate) struct Lowering<'a> {
+    pub entry: &'a Entry,
+    /// Pointer suffix of the animation list, e.g. `/animate`.
+    pub base: String,
+    /// The node's duration.
+    pub duration: Ticks,
+    pub fps: Fps,
+    pub target: Target<'a>,
+}
+
+impl Lowering<'_> {
+    pub fn lower(&self, anims: &[Anim], diags: &mut Vec<Diagnostic>) -> Vec<SAnim> {
+        let mut out = Vec::new();
+        for (k, anim) in anims.iter().enumerate() {
+            let at = format!("{}/{k}", self.base);
+            let lowered = match anim {
+                Anim::Tween(t) => self.tween(t, &at, diags),
+                Anim::Keyframes(kf) => self.keyframes(kf, &at, diags),
+            };
+            out.extend(lowered);
+        }
+        out
+    }
+
+    fn fail(
+        &self,
+        diags: &mut Vec<Diagnostic>,
+        code: &str,
+        field: String,
+        message: String,
+        next: &str,
+    ) {
+        diags.push(self.entry.error(code, &field, message, next));
+    }
+
+    fn check_prop(&self, prop: Prop, at: &str, diags: &mut Vec<Diagnostic>) -> bool {
+        match check_prop(&self.target, prop) {
+            Ok(()) => true,
+            Err(message) => {
+                let next = match self.target {
+                    Target::Stagger => "Animate `opacity` or a `transform.*` property.",
+                    Target::Node { .. } => {
+                        "Animate a property this node has, or add the static value first."
+                    }
+                };
+                self.fail(
+                    diags,
+                    "invalid_anim_prop",
+                    format!("{at}/prop"),
+                    message,
+                    next,
+                );
+                false
+            }
+        }
+    }
+
+    fn value(
+        &self,
+        prop: Prop,
+        v: &Value,
+        field: String,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<AnimValue> {
+        match anim_value(prop, v) {
+            Ok(v) => Some(v),
+            Err(ValueError::Color(why)) => {
+                self.fail(
+                    diags,
+                    "invalid_color",
+                    field,
+                    why,
+                    "Write the color as #rgb, #rrggbb or #rrggbbaa.",
+                );
+                None
+            }
+            Err(ValueError::Other(why)) => {
+                self.fail(
+                    diags,
+                    "invalid_keyframes",
+                    field,
+                    why,
+                    "Fix the animated value.",
+                );
+                None
+            }
+        }
+    }
+
+    fn ease(
+        &self,
+        e: &Option<crate::model::Ease>,
+        field: String,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<Easing> {
+        match e {
+            None => Some(Easing::Linear),
+            Some(e) => match parse_easing(e) {
+                Ok(e) => Some(e),
+                Err(why) => {
+                    self.fail(
+                        diags,
+                        "invalid_keyframes",
+                        field,
+                        why,
+                        "Use a valid easing.",
+                    );
+                    None
+                }
+            },
+        }
+    }
+
+    /// Half a frame of slack: a node's end snaps to the frame grid, so an
+    /// animation written against the unsnapped length may overshoot slightly.
+    fn slack(&self) -> i64 {
+        self.fps.frame_ticks().map_or(0, |f| f / 2)
+    }
+
+    fn in_range(&self, t: Ticks) -> Option<Ticks> {
+        if t.0 < 0 {
+            return None;
+        }
+        if t <= self.duration {
+            return Some(t);
+        }
+        (t.0 <= self.duration.0 + self.slack()).then_some(self.duration)
+    }
+
+    fn tween(&self, t: &Tween, at: &str, diags: &mut Vec<Diagnostic>) -> Option<SAnim> {
+        if !self.check_prop(t.prop, at, diags) {
+            return None;
+        }
+        let mut ok = true;
+        let to = self.value(t.prop, &t.to, format!("{at}/to"), diags);
+        let from = match &t.from {
+            Some(v) => self.value(t.prop, v, format!("{at}/from"), diags),
+            None => {
+                let s = static_value(&self.target, t.prop);
+                if s.is_none() {
+                    self.fail(
+                        diags,
+                        "invalid_keyframes",
+                        at.to_string(),
+                        format!("`{}` has no static value to start from", prop_name(t.prop)),
+                        "Give the animation a `from` value.",
+                    );
+                }
+                s
+            }
+        };
+        let ease = self.ease(&t.ease, format!("{at}/ease"), diags);
+        if !(t.dur.is_finite() && t.dur > 0.0) {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/dur"),
+                format!("animation `dur` must be above zero, got {}", t.dur),
+                "Give the animation a positive `dur`.",
+            );
+            ok = false;
+        }
+        let start = match &t.at {
+            None => Some(Ticks(0)),
+            Some(AnimAt::Seconds(s)) => self.local_at(LocalAt::Seconds(*s)),
+            Some(AnimAt::Expr(e)) => match parse_local_at(e) {
+                Ok(l) => self.local_at(l),
+                Err(why) => {
+                    self.fail(
+                        diags,
+                        "invalid_keyframes",
+                        format!("{at}/at"),
+                        why,
+                        "Write `at` as seconds, \"start + n\" or \"end - n\".",
+                    );
+                    ok = false;
+                    None
+                }
+            },
+        };
+        let (Some(to), Some(from), Some(ease), true) = (to, from, ease, ok) else {
+            return None;
+        };
+        let Some(t0) = start else {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/at"),
+                "the animation starts before the node does".to_string(),
+                "Use a start inside the node's duration.",
+            );
+            return None;
+        };
+        let t1 = t0 + super::ticks(t.dur);
+        let (Some(t0), Some(t1)) = (self.in_range(t0), self.in_range(t1)) else {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                at.to_string(),
+                format!(
+                    "the animation runs from {:.3} s to {:.3} s, outside the node's 0..{:.3} s",
+                    t0.seconds(),
+                    t1.seconds(),
+                    self.duration.seconds()
+                ),
+                "Shorten the animation, move it earlier, or lengthen the node.",
+            );
+            return None;
+        };
+        Some(SAnim {
+            prop: t.prop,
+            keys: vec![
+                SKey {
+                    t: t0,
+                    value: from,
+                    ease: Easing::Linear,
+                },
+                SKey {
+                    t: t1,
+                    value: to,
+                    ease,
+                },
+            ],
+        })
+    }
+
+    /// Resolves a local `at` to ticks from the node start; `None` when it
+    /// lands before the node.
+    fn local_at(&self, l: LocalAt) -> Option<Ticks> {
+        let t = match l {
+            LocalAt::Seconds(s) => super::ticks(s),
+            LocalAt::FromStart(n) => super::ticks(n),
+            LocalAt::FromEnd(n) => self.duration - super::ticks(n),
+        };
+        (t.0 >= 0).then_some(t)
+    }
+
+    fn keyframes(&self, kf: &KeyframeAnim, at: &str, diags: &mut Vec<Diagnostic>) -> Option<SAnim> {
+        if !self.check_prop(kf.prop, at, diags) {
+            return None;
+        }
+        if kf.keyframes.is_empty() {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/keyframes"),
+                "a keyframe animation needs at least one keyframe".to_string(),
+                "Add keyframes {t, value}.",
+            );
+            return None;
+        }
+        let mut keys = Vec::with_capacity(kf.keyframes.len());
+        let mut ok = true;
+        let mut prev: Option<Ticks> = None;
+        for (j, k) in kf.keyframes.iter().enumerate() {
+            let kat = format!("{at}/keyframes/{j}");
+            let value = self.value(kf.prop, &k.value, format!("{kat}/value"), diags);
+            let ease = self.ease(&k.ease, format!("{kat}/ease"), diags);
+            let t = if k.t.is_finite() {
+                self.in_range(super::ticks(k.t))
+            } else {
+                None
+            };
+            match t {
+                None => {
+                    self.fail(
+                        diags,
+                        "invalid_keyframes",
+                        format!("{kat}/t"),
+                        format!(
+                            "keyframe time {} s is outside the node's 0..{:.3} s",
+                            k.t,
+                            self.duration.seconds()
+                        ),
+                        "Keep keyframe times within the node's duration.",
+                    );
+                    ok = false;
+                }
+                Some(t) => {
+                    if prev.is_some_and(|p| t < p) {
+                        self.fail(
+                            diags,
+                            "invalid_keyframes",
+                            format!("{kat}/t"),
+                            format!("keyframe times must not go backwards: {} s comes after a later key", k.t),
+                            "Sort the keyframes by `t`.",
+                        );
+                        ok = false;
+                    }
+                    prev = Some(t);
+                    if let (Some(value), Some(ease)) = (value, ease) {
+                        keys.push(SKey { t, value, ease });
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+            if value.is_none() || ease.is_none() {
+                ok = false;
+            }
+        }
+        ok.then_some(SAnim {
+            prop: kf.prop,
+            keys,
+        })
+    }
+}

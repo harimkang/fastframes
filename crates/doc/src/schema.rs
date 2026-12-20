@@ -143,7 +143,7 @@ pub(crate) fn child_pointer(path: &str, key: &str) -> String {
 }
 
 /// The nearest node or track at or above `path`.
-fn target_for(root: &Value, path: &str) -> Option<Target> {
+pub(crate) fn target_for(root: &Value, path: &str) -> Option<Target> {
     let mut ptr = path.to_string();
     loop {
         if let Some(Value::Object(map)) = root.pointer(&ptr) {
