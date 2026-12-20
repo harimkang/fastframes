@@ -1,0 +1,13 @@
+[package]
+name = "fastframes-text"
+description = "Font loading, shaping, line breaking and layout for the fastframes video engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustybuzz.workspace = true
+unicode-linebreak.workspace = true
+unicode-segmentation.workspace = true
+unicode-script.workspace = true
