@@ -16,6 +16,37 @@
 //! No network access happens unless the caller allows it: every request a
 //! page makes is intercepted, and anything that is not served from the project
 //! directory (or explicitly mapped to a local file) is refused and reported.
+//! When the network is off, project files also carry a content security
+//! policy that refuses connections, scripts and workers from anywhere else,
+//! so the refusal holds in every worker as well.
+//!
+//! # Time in pages and workers
+//!
+//! A page's clock (`Date`, `performance.now`, the argument-less
+//! `Intl.DateTimeFormat` methods, `Temporal.Now`, animation frame times) is
+//! the seek time of the frame being captured, and `Math.random` is reseeded
+//! from it on every seek. Dedicated workers are paused when they start until
+//! they are instrumented: their clock is the page's seek time at the moment
+//! the worker started, and it does not advance on later seeks (a worker that
+//! needs the frame time should receive it from the page).
+//!
+//! # Unsupported APIs
+//!
+//! Shared workers and service workers outlive a frame and cannot be made
+//! deterministic, so HTML layers refuse them, with or without network
+//! access: `new SharedWorker()` throws and `navigator.serviceWorker.register()`
+//! rejects, with a `NotSupportedError`, and a [`PageEvent::Unsupported`] is
+//! recorded.
+//!
+//! # Known limitations
+//!
+//! - When the network is off, a page that navigates itself (or a frame) to a
+//!   loopback address outside the project can make Chrome open a TCP
+//!   connection to it ahead of the refused request (a preconnect). No request
+//!   bytes are sent on it, and the navigation is refused and reported.
+//! - The shim does not run in a fresh `about:blank` frame a page creates and
+//!   scripts synchronously; with the network off the content security policy
+//!   still applies there.
 #![forbid(unsafe_code)]
 
 pub mod b64;

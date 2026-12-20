@@ -56,9 +56,47 @@ pub fn write_exe(path: &Path, body: &str) {
     std::fs::set_permissions(path, perm).unwrap();
 }
 
+/// Browsers the tests of one binary run at the same time. Each test starts
+/// its own Chrome; dozens at once on a busy machine stretch a first frame
+/// past the frame timeout.
+const MAX_BROWSERS: usize = 4;
+
+static RUNNING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The Chrome to test with, holding one of [`MAX_BROWSERS`] slots until it
+/// is dropped (at the end of the test).
+pub struct ChromeSlot(PathBuf);
+
+impl ChromeSlot {
+    fn take(path: PathBuf) -> ChromeSlot {
+        let mut n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= MAX_BROWSERS {
+            n = FREED.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        ChromeSlot(path)
+    }
+}
+
+impl Drop for ChromeSlot {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        FREED.notify_one();
+    }
+}
+
+impl std::ops::Deref for ChromeSlot {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// The Chrome to test with, or `None` after printing a skip note. Panics when
-/// `FASTFRAMES_REQUIRE_CHROME=1` and no Chrome is found.
-pub fn chrome_or_skip(test: &str) -> Option<PathBuf> {
+/// `FASTFRAMES_REQUIRE_CHROME=1` and no Chrome is found. Waits while
+/// [`MAX_BROWSERS`] other tests hold one.
+pub fn chrome_or_skip(test: &str) -> Option<ChromeSlot> {
     if cfg!(windows) {
         println!("skipping {test}: Chrome not available (html layers are unsupported on Windows)");
         return None;
@@ -67,7 +105,7 @@ pub fn chrome_or_skip(test: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let path_var = std::env::var_os("PATH");
     match fastframes_web::find_chrome(None, env.as_deref(), home.as_deref(), path_var.as_deref()) {
-        Ok(p) => Some(p),
+        Ok(p) => Some(ChromeSlot::take(p)),
         Err(e) => {
             if std::env::var_os("FASTFRAMES_REQUIRE_CHROME").is_some_and(|v| v == "1") {
                 panic!("{test}: FASTFRAMES_REQUIRE_CHROME=1 but no Chrome was found: {e}");

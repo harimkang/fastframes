@@ -184,7 +184,7 @@ fn never_ready_page_is_a_load_timeout() {
     };
     // Start with the normal scale; only the page timeouts are short.
     let browser = Browser::launch(&ChromeConfig {
-        path: chrome,
+        path: chrome.to_path_buf(),
         extra_args: fastframes_web::extra_args_from_env(),
         allow_network: false,
         timeouts: fastframes_web::Timeouts {
@@ -198,22 +198,26 @@ fn never_ready_page_is_a_load_timeout() {
     // timeout; either way the result is a load timeout, within the load
     // timeout (plus slack) of the navigation start.
     let started = std::time::Instant::now();
-    let (err, waited) = match browser.open(&spec("ready-never.html", [100, 100]), &server) {
-        // Tab setup (start timeout) may come first, then navigation.
+    let (err, waited, limit) = match browser.open(&spec("ready-never.html", [100, 100]), &server) {
+        // The navigation itself ran out of time: tab setup (start timeout,
+        // 20 s) plus the load timeout bound it.
         Err(e) => (
             e,
-            started
-                .elapsed()
-                .saturating_sub(std::time::Duration::from_secs(20)),
+            started.elapsed(),
+            std::time::Duration::from_millis(20_000 + 1500 + 3000),
         ),
         Ok(mut page) => {
             let started = std::time::Instant::now();
-            (page.wait_ready().unwrap_err(), started.elapsed())
+            (
+                page.wait_ready().unwrap_err(),
+                started.elapsed(),
+                std::time::Duration::from_millis(1500 + 3000),
+            )
         }
     };
     assert!(
-        waited < std::time::Duration::from_millis(1500 + 3000),
-        "load timeout took {waited:?}"
+        waited < limit,
+        "load timeout took {waited:?} (limit {limit:?})"
     );
     assert!(matches!(err, WebError::LoadTimeout), "{err:?}");
 }
@@ -763,7 +767,8 @@ fn worker_network_is_blocked() {
     let worker_src = "const base = '127.0.0.1:' + self.location.hash.slice(1);\n\
          try { new WebSocket('ws://' + base + '/w-ws'); } catch (e) {}\n\
          try { new EventSource('http://' + base + '/w-es'); } catch (e) {}\n\
-         fetch('http://' + base + '/w-fetch').catch(() => {});\n";
+         fetch('http://' + base + '/w-fetch').catch(() => {});\n\
+         try { importScripts('http://' + base + '/w-import.js'); } catch (e) {}\n";
     common::write(&t.path().join("w.js"), worker_src.as_bytes());
     common::write(
         &t.path().join("worker.html"),
@@ -898,8 +903,16 @@ function checks() {
     Date.parse("2020-01-01T00:00:00Z") === 1577836800000,
     typeof Date() === "string",
     Date.prototype.constructor === Date && Object.prototype.toString.call(now) === "[object Date]",
+    fmt.format() === fmt.format(Date.now()),
+    JSON.stringify(fmt.formatToParts()) === JSON.stringify(fmt.formatToParts(Date.now())),
+    fmt.format(new Date(0)) === "1/1/70, 12:00:00 AM",
+    typeof Temporal === "undefined" ||
+      Temporal.Now.instant().epochMilliseconds === Date.now() &&
+      Temporal.Now.zonedDateTimeISO("UTC").epochMilliseconds === Date.now() &&
+      Temporal.Now.plainDateISO("UTC").year === 2000,
   ];
 }
+const fmt = new Intl.DateTimeFormat("en", {timeZone: "UTC", dateStyle: "short", timeStyle: "medium"});
 window.__ff.seek = s => { t = s; return drawChecks(); };
 </script>"#,
         ),
@@ -912,7 +925,7 @@ window.__ff.seek = s => { t = s; return drawChecks(); };
     page.wait_ready().unwrap();
     for time in [2.5, 0.0, 1.25] {
         let img = Image::decode(&page.capture(time).unwrap());
-        assert_eq!(checks_passed(&img), 11, "t={time}");
+        assert_eq!(checks_passed(&img), 15, "t={time}");
     }
 }
 
@@ -1067,5 +1080,306 @@ try { new WebSocket("ws://127.0.0.1:" + window.__ff.vars.port + "/silenced"); } 
             .iter()
             .any(|e| matches!(e, PageEvent::NetworkUsed(_))),
         "a forged report got through: {events:?}"
+    );
+}
+
+/// Each worker's clock: virtual at the page's seek time when it started,
+/// with `Math.random` seeded from that time, nested workers included.
+#[test]
+fn worker_clock_is_virtual() {
+    let Some(chrome) = common::chrome_or_skip("worker_clock_is_virtual") else {
+        return;
+    };
+    let t = TempDir::new("chrome-worker-clock");
+    common::write(
+        &t.path().join("clock.html"),
+        &checks_page(
+            r#"<script>
+const EPOCH = 946684800000;
+const probe = `
+  const fmt = new Intl.DateTimeFormat("en", {timeZone: "UTC", dateStyle: "short", timeStyle: "medium"});
+  const report = (nested) => ({
+    now: Date.now(), date: new Date().getTime(), perf: performance.now(), r: Math.random(),
+    fmt: fmt.format() === fmt.format(Date.now()), str: typeof Date() === "string", nested,
+  });
+  const inner = new Worker(URL.createObjectURL(new Blob(["postMessage(Date.now())"])));
+  inner.onmessage = e => postMessage(report(e.data));`;
+const url = URL.createObjectURL(new Blob([probe]));
+function run() {
+  return new Promise(r => {
+    const w = new Worker(url);
+    w.onmessage = e => { w.terminate(); r(e.data); };
+    setTimeout(() => r({}), 5000);
+  });
+}
+const pageFirst = Math.random();
+const atLoad = run();
+let t = 0, now = null, firstAtT = 0;
+function checks() {
+  const a = window.__atLoad, b = now;
+  return [
+    a.now === EPOCH, a.date === EPOCH, a.perf === 0, a.r === pageFirst, a.fmt === true,
+    a.str === true, a.nested === EPOCH,
+    b.now === EPOCH + t * 1000, b.date === EPOCH + t * 1000, b.perf === t * 1000,
+    b.r === firstAtT, b.fmt === true, b.nested === EPOCH + t * 1000,
+  ];
+}
+window.__ff.ready = atLoad.then(a => { window.__atLoad = a; });
+window.__ff.seek = async s => {
+  firstAtT = Math.random();
+  t = s;
+  now = await run();
+  await drawChecks();
+};
+</script>"#,
+        ),
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("clock.html", [400, 10]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    for time in [2.5, 1.0] {
+        let img = Image::decode(&page.capture(time).unwrap());
+        assert_eq!(
+            checks_passed(&img),
+            13,
+            "t={time}: {:?}",
+            page.take_events()
+        );
+    }
+}
+
+/// A worker is paused until it is instrumented; one that exits or fails at
+/// once, or many that are terminated straight away, must leave no worker
+/// paused and the page able to capture.
+#[test]
+fn workers_never_stay_paused() {
+    let Some(chrome) = common::chrome_or_skip("workers_never_stay_paused") else {
+        return;
+    };
+    let t = TempDir::new("chrome-worker-pause");
+    common::write(
+        &t.path().join("pause.html"),
+        &checks_page(
+            r#"<script>
+const mk = s => URL.createObjectURL(new Blob([s]));
+const ask = (w) => new Promise(r => { w.onmessage = e => r(e.data); setTimeout(() => r("timeout"), 5000); });
+new Worker(mk("close()"));
+new Worker(mk("throw new Error('boom')"));
+new Worker("data:text/javascript,close()");
+for (let i = 0; i < 20; i++) new Worker(mk("postMessage(1)")).terminate();
+const nested = mk("new Worker(URL.createObjectURL(new Blob(['close()']))); postMessage('outer')");
+const alive = ask(new Worker(mk("postMessage('alive')")));
+window.__ff.ready = alive;
+async function checks() {
+  const later = await ask(new Worker(mk("postMessage('later')")));
+  return [await alive === "alive", later === "later", await ask(new Worker(nested)) === "outer"];
+}
+window.__ff.seek = () => drawChecks();
+</script>"#,
+        ),
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("pause.html", [400, 10]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    for time in [0.0, 0.5] {
+        let img = Image::decode(&page.capture(time).unwrap());
+        assert_eq!(checks_passed(&img), 3, "t={time}");
+    }
+}
+
+const SHARED_PAGE: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"></head><body>
+<script>
+const P = window.__ff.vars.port;
+const mk = s => URL.createObjectURL(new Blob([s]));
+const imp = name => `try { importScripts("http://127.0.0.1:${P}/${name}"); } catch (e) {}
+  fetch("http://127.0.0.1:${P}/${name}-fetch").catch(() => {});`;
+window.__r = {};
+try { new SharedWorker(mk(imp("blob-import.js"))); window.__r.blob = "made"; } catch (e) { window.__r.blob = e.name; }
+try { new SharedWorker("shared.js?p=" + P); window.__r.file = "made"; } catch (e) { window.__r.file = e.name; }
+if (window.__ff.vars.iframe) {
+  // A fresh realm without the shim: the content security policy still holds.
+  const fr = document.createElement("iframe");
+  document.body.appendChild(fr);
+  try { new fr.contentWindow.SharedWorker(mk(imp("iframe-import.js"))); } catch (e) {}
+}
+window.__ff.ready = (async () => {
+  try { await navigator.serviceWorker.register("sw.js?p=" + P); window.__r.sw = "registered"; }
+  catch (e) { window.__r.sw = e.name; }
+  await new Promise(r => setTimeout(r, 1000));
+})();
+</script></body></html>"#;
+
+fn shared_fixture(t: &TempDir) {
+    common::write(&t.path().join("shared.html"), SHARED_PAGE);
+    common::write(
+        &t.path().join("shared.js"),
+        b"const P = new URL(self.location.href).searchParams.get('p');\n\
+          try { importScripts('http://127.0.0.1:' + P + '/file-import.js'); } catch (e) {}\n",
+    );
+    common::write(
+        &t.path().join("sw.js"),
+        b"const P = new URL(self.location.href).searchParams.get('p');\n\
+          try { importScripts('http://127.0.0.1:' + P + '/sw-import.js'); } catch (e) {}\n",
+    );
+}
+
+fn check_shared_refused(chrome: &Path, allow: bool) {
+    let t = TempDir::new("chrome-shared");
+    shared_fixture(&t);
+    let local = listener();
+    let browser = launch_with(chrome, Timeouts::scaled(1.0), allow);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("shared.html", [50, 50]);
+    // With the network allowed nothing but the shim stands in the way, and
+    // it does not run in a fresh about:blank realm.
+    s.vars = serde_json::json!({"port": local.port, "iframe": !allow});
+    s.network.allow = allow;
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    page.capture(0.0).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(
+        local.hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a shared or service worker reached the network (allow={allow})"
+    );
+    let events = page.take_events();
+    for api in ["SharedWorker", "ServiceWorker"] {
+        assert!(
+            events.contains(&PageEvent::Unsupported(api.to_string())),
+            "{api} not reported (allow={allow}): {events:?}"
+        );
+    }
+    assert!(
+        !server.served().contains_key("sw.js") && !server.served().contains_key("shared.js"),
+        "{:?}",
+        server.served()
+    );
+}
+
+#[test]
+fn shared_and_service_workers_are_refused() {
+    let Some(chrome) = common::chrome_or_skip("shared_and_service_workers_are_refused") else {
+        return;
+    };
+    check_shared_refused(&chrome, false);
+    check_shared_refused(&chrome, true);
+}
+
+/// The stricter policy (scripts and workers only from the project, mapped
+/// URLs, blob: and data:) keeps what ordinary pages do working.
+#[test]
+fn script_policy_keeps_ordinary_pages_working() {
+    let Some(chrome) = common::chrome_or_skip("script_policy_keeps_ordinary_pages_working") else {
+        return;
+    };
+    let t = TempDir::new("chrome-script-csp");
+    common::write(&t.path().join("classic.js"), b"window.classic = 1;");
+    common::write(&t.path().join("mod.js"), b"export const v = 7;");
+    common::write(&t.path().join("dyn.js"), b"export default 'dyn';");
+    common::write(&t.path().join("wlib.js"), b"self.lib = 'lib';");
+    let mapped_lib = t.path().join("..").join("script-csp-lib.js");
+    common::write(&mapped_lib, b"window.mappedLib = 1;");
+    let mapped_mod = t.path().join("..").join("script-csp-mod.js");
+    common::write(&mapped_mod, b"export const m = 'mapped';");
+    common::write(
+        &t.path().join("scripts.html"),
+        &checks_page(
+            r#"<script src="classic.js"></script>
+<script src="https://cdn.example.test/lib.js"></script>
+<script type="module">import { v } from "./mod.js"; window.modV = v;</script>
+<script>
+window.inline = 1;
+const ask = (w) => new Promise(r => { w.onmessage = e => r(e.data); w.onerror = () => r("ERR"); setTimeout(() => r("timeout"), 5000); });
+const abs = p => new URL(p, location.href).href;
+async function checks() {
+  const dyn = (await import("./dyn.js")).default;
+  let mapped = "ERR";
+  try { mapped = (await import("https://cdn.example.test/mod.js")).m; } catch (e) {}
+  const blobW = await ask(new Worker(URL.createObjectURL(new Blob(
+    [`importScripts("${abs("wlib.js")}"); postMessage(self.lib + eval("1+1"));`]))));
+  const dataW = await ask(new Worker("data:text/javascript,postMessage('data')"));
+  const modW = await ask(new Worker(URL.createObjectURL(new Blob(
+    [`import("${abs("dyn.js")}").then(m => postMessage(m.default), () => postMessage("ERR"));`],
+    { type: "text/javascript" })), { type: "module" }));
+  const b = document.createElement("button");
+  b.setAttribute("onclick", "window.clicked = true");
+  b.click();
+  const wasm = await WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
+    .then(() => true, () => false);
+  return [
+    window.inline === 1, window.classic === 1, window.mappedLib === 1, window.modV === 7,
+    dyn === "dyn", mapped === "mapped", eval("2 + 2") === 4, new Function("return 5")() === 5,
+    blobW === "lib2", dataW === "data", modW === "dyn", window.clicked === true, wasm,
+  ];
+}
+window.__ff.seek = () => drawChecks();
+</script>"#,
+        ),
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("scripts.html", [400, 10]);
+    s.network
+        .map
+        .insert("https://cdn.example.test/lib.js".into(), mapped_lib.clone());
+    s.network
+        .map
+        .insert("https://cdn.example.test/mod.js".into(), mapped_mod.clone());
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    let img = Image::decode(&page.capture(0.0).unwrap());
+    let events = page.take_events();
+    assert_eq!(checks_passed(&img), 13, "{events:?}");
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            PageEvent::NetworkBlocked(_) | PageEvent::OutsideProject(_)
+        )),
+        "{events:?}"
+    );
+    std::fs::remove_file(mapped_lib).unwrap();
+    std::fs::remove_file(mapped_mod).unwrap();
+}
+
+/// A page's own content security policy is its business when the network is
+/// allowed: its refusals are not network refusals of ours.
+#[test]
+fn own_page_policy_is_not_reported_when_network_is_allowed() {
+    let Some(chrome) =
+        common::chrome_or_skip("own_page_policy_is_not_reported_when_network_is_allowed")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-own-csp");
+    common::write(
+        &t.path().join("own.html"),
+        br#"<!doctype html><html><head>
+<meta http-equiv="Content-Security-Policy" content="connect-src 'self'"></head><body><script>
+fetch("http://127.0.0.1:" + window.__ff.vars.port + "/own-fetch").catch(() => {});
+window.__ff.ready = new Promise(r => setTimeout(r, 300));
+</script></body></html>"#,
+    );
+    let local = listener();
+    let browser = launch_with(&chrome, Timeouts::scaled(1.0), true);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("own.html", [50, 50]);
+    s.vars = serde_json::json!({"port": local.port});
+    s.network.allow = true;
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    page.capture(0.0).unwrap();
+    let events = page.take_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PageEvent::NetworkBlocked(_))),
+        "{events:?}"
     );
 }

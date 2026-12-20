@@ -2,79 +2,31 @@
 // supplies the configuration object ({vars, mode, network, base}) as the call
 // argument.
 //
-// It virtualizes the clock (performance.now, Date.now and requestAnimationFrame
-// timestamps follow the seek time), makes Math.random deterministic (seeded at
-// load and reseeded from the time on every seek), guards the network APIs
-// that request interception cannot see, exposes window.__ff and
-// window.__timelines, and provides the internal ready/frame entry points the
-// driver evaluates.
+// It virtualizes the clock (performance.now, Date, Intl and Temporal "now",
+// requestAnimationFrame timestamps follow the seek time), makes Math.random
+// deterministic (seeded at load and reseeded from the time on every seek),
+// guards the network APIs that request interception cannot see, refuses
+// shared and service workers, exposes window.__ff and window.__timelines, and
+// provides the internal ready/frame entry points the driver evaluates.
 (function (cfg) {
   "use strict";
   if (window.__ffShim) return;
 
   var mode = cfg.mode;
-  var seconds = 0;
   var counts = { raf: 0, timer: 0 };
 
   var origRaf = window.requestAnimationFrame.bind(window);
   var origSetTimeout = window.setTimeout.bind(window);
   var origSetInterval = window.setInterval.bind(window);
 
-  // Clock. The page sees a virtual clock that is the seek time: `Date.now()`
-  // and `new Date()` give 2000-01-01T00:00:00Z plus t, `performance.now()`
-  // gives t in milliseconds. Frames are independent captures, so the clock
-  // moves backwards when a render seeks backwards.
-  var EPOCH_MS = 946684800000;
-  var virtualNow = function () { return EPOCH_MS + seconds * 1000; };
-  try {
-    Object.defineProperty(window.performance, "now", {
-      value: function now() { return seconds * 1000; }, configurable: true, writable: true
-    });
-  } catch (e) {}
-  var OrigDate = window.Date;
-  // `Date` with the virtual time for the no-argument forms; every argument
-  // form, the statics (UTC, parse), the prototype and `instanceof` are the
-  // original's.
-  var VirtualDate = function Date(year, month, day, hours, minutes, seconds_, ms) {
-    if (!new.target) return new OrigDate(virtualNow()).toString();
-    var args = arguments.length === 0 ? [virtualNow()] : Array.prototype.slice.call(arguments);
-    return Reflect.construct(OrigDate, args, new.target);
-  };
-  Object.setPrototypeOf(VirtualDate, OrigDate);
-  VirtualDate.prototype = OrigDate.prototype;
-  try {
-    Object.defineProperty(OrigDate.prototype, "constructor", {
-      value: VirtualDate, configurable: true, writable: true
-    });
-  } catch (e) {}
-  VirtualDate.now = function now() { return virtualNow(); };
-  OrigDate.now = VirtualDate.now;
-  try {
-    Object.defineProperty(window, "Date", { value: VirtualDate, configurable: true, writable: true });
-  } catch (e) {}
-
-  // Deterministic random numbers: Mulberry32 seeded with 0x5EED at load, and
-  // reseeded from the seek time on every frame so a frame's pixels do not
-  // depend on which frames the page captured before.
-  var seed = 0x5eed >>> 0;
-  function seedFor(t) {
-    var us = Math.round(t * 1e6);
-    var lo = us % 4294967296;
-    var hi = Math.floor(us / 4294967296);
-    return (0x5eed ^ Math.imul(lo | 0, 0x9e3779b1) ^ Math.imul(hi | 0, 0x85ebca6b)) >>> 0;
-  }
-  Math.random = function () {
-    seed = (seed + 0x6d2b79f5) >>> 0;
-    var t = seed;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+  // The virtual clock and deterministic Math.random (see clock.js); the time
+  // is the seek time, 0 until the first frame.
+  var clock = (__FF_CLOCK__)(window);
 
   // Frame callbacks get the seek time; timers keep running but are counted.
   window.requestAnimationFrame = function (cb) {
     counts.raf++;
-    return origRaf(function () { cb(seconds * 1000); });
+    return origRaf(function () { cb(clock.seconds() * 1000); });
   };
   window.setTimeout = function () {
     counts.timer++;
@@ -101,12 +53,15 @@
     } catch (e) {}
   }
   // The content security policy (sent with project files when the network is
-  // off) refuses connections the guards below cannot see; report those.
-  window.addEventListener("securitypolicyviolation", function (e) {
-    if (e.effectiveDirective === "connect-src" || e.violatedDirective === "connect-src") {
-      report("blocked", e.blockedURI);
-    }
-  }, true);
+  // off) refuses connections, scripts and workers from elsewhere, also where
+  // the guards below cannot see; report those. With the network allowed
+  // there is no such policy, and a page's own policy is its business.
+  if (!cfg.network) {
+    window.addEventListener("securitypolicyviolation", function (e) {
+      var d = String(e.effectiveDirective || e.violatedDirective || "");
+      if (/^(connect-src|script-src|worker-src)/.test(d)) report("blocked", e.blockedURI);
+    }, true);
+  }
   function absolute(url) {
     try { return new URL(String(url), location.href).href; } catch (e) { return String(url); }
   }
@@ -165,6 +120,37 @@
           }
           return origBeacon(url, data);
         }
+      });
+    } catch (e) {}
+  }
+
+  // Shared and service workers outlive a frame and cannot be made
+  // deterministic, so HTML layers do not support them, with or without
+  // network access: constructing a SharedWorker throws and registering a
+  // service worker rejects, with a NotSupportedError, and both are reported.
+  function unsupported(api) {
+    report("unsupported", api);
+    return new DOMException(
+      api + " is not supported in fastframes HTML layers", "NotSupportedError");
+  }
+  if (typeof window.SharedWorker === "function") {
+    var OrigShared = window.SharedWorker;
+    var Refused = function SharedWorker() { throw unsupported("SharedWorker"); };
+    Refused.prototype = OrigShared.prototype;
+    try {
+      Object.defineProperty(OrigShared.prototype, "constructor", {
+        value: Refused, configurable: true, writable: true
+      });
+    } catch (e) {}
+    try {
+      Object.defineProperty(window, "SharedWorker", { value: Refused, configurable: true, writable: true });
+    } catch (e) {}
+  }
+  if (typeof window.ServiceWorkerContainer === "function") {
+    try {
+      Object.defineProperty(ServiceWorkerContainer.prototype, "register", {
+        configurable: true, writable: true,
+        value: function register() { return Promise.reject(unsupported("ServiceWorker")); }
       });
     } catch (e) {}
   }
@@ -326,8 +312,7 @@
   }
 
   async function frame(t) {
-    seconds = t;
-    seed = seedFor(t);
+    clock.set(t);
     var ff = window.__ff || {};
     // 1. The page's own seek function.
     if (uses("function") && typeof ff.seek === "function") {

@@ -7,12 +7,36 @@ use crate::{b64, Timeouts, WebError};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-/// The seek shim, completed with a configuration object at `__FF_CONFIG__`.
+/// The seek shim, completed with the clock at `__FF_CLOCK__` and a
+/// configuration object at `__FF_CONFIG__`.
 const SHIM: &str = include_str!("shim.js");
+
+/// The virtual clock and seeded `Math.random`, a function of a global object;
+/// shared by the page shim and workers.
+const CLOCK: &str = include_str!("clock.js");
+
+/// The page shim with its configuration.
+fn page_shim(config: &Value) -> String {
+    SHIM.replace("__FF_CLOCK__", CLOCK)
+        .replace("__FF_CONFIG__", &config.to_string())
+}
+
+/// What a worker evaluates before it starts: the virtual clock, at the
+/// page's seek time when the worker started (it does not follow later
+/// seeks).
+fn worker_clock(t_seconds: f64) -> String {
+    let t = if t_seconds.is_finite() {
+        t_seconds
+    } else {
+        0.0
+    };
+    format!("(function () {{ try {{ ({CLOCK})(self).set({t:?}); }} catch (e) {{}} }})();")
+}
 
 /// The DevTools binding the shim reports network use through.
 const REPORT_BINDING: &str = "__ffReport";
@@ -92,6 +116,9 @@ pub enum PageEvent {
     Mapped(String),
     /// The page tried to load something outside the project (URL).
     OutsideProject(String),
+    /// The page used an API that HTML layers do not support and that was
+    /// refused (`SharedWorker`, `ServiceWorker`).
+    Unsupported(String),
     /// An uncaught exception.
     ScriptError(String),
     /// A browser log entry.
@@ -129,6 +156,8 @@ pub struct Page {
     nav_started: Instant,
     /// A frame timed out: the page may still be busy with that seek.
     poisoned: bool,
+    /// The current seek time (`f64` bits), for workers that start.
+    time: Arc<AtomicU64>,
 }
 
 /// How an intercepted request is answered.
@@ -191,12 +220,17 @@ fn classify(
     )
 }
 
-/// The `Content-Security-Policy` that refuses connections (fetch, XHR,
-/// WebSocket, EventSource, beacons; also from workers, which inherit or load
-/// it) to anything but the project and the mapped URLs, when the network is
-/// not allowed. Other resource kinds (scripts, images, media, fonts) are left
-/// to request interception.
-pub(crate) fn connect_policy(base: &str, policy: &NetworkPolicy) -> Option<String> {
+/// The `Content-Security-Policy` sent with every project file (and mapped
+/// file) when the network is not allowed. It refuses connections (fetch,
+/// XHR, WebSocket, EventSource, beacons) and scripts (including
+/// `importScripts` and module imports) from anything but the project, the
+/// mapped URLs, `data:` and `blob:`, and workers from anything but the
+/// project, `data:` and `blob:`. It holds in every worker, which inherits or
+/// loads it, also where neither the shim nor request interception reach
+/// (shared and service workers). Inline scripts and `eval` stay allowed.
+/// Other resource kinds (images, media, fonts, styles) are left to request
+/// interception.
+pub(crate) fn content_policy(base: &str, policy: &NetworkPolicy) -> Option<String> {
     if policy.allow {
         return None;
     }
@@ -210,7 +244,12 @@ pub(crate) fn connect_policy(base: &str, policy: &NetworkPolicy) -> Option<Strin
     }
     sources.push("data:".into());
     sources.push("blob:".into());
-    Some(format!("connect-src {}", sources.join(" ")))
+    let sources = sources.join(" ");
+    let project = csp_source(base).unwrap_or_else(|| "'self'".to_string());
+    Some(format!(
+        "connect-src {sources}; script-src {sources} 'unsafe-inline' 'unsafe-eval'; \
+         worker-src {project} blob: data:"
+    ))
 }
 
 /// A URL as a CSP source expression: query and fragment dropped (CSP matches
@@ -299,7 +338,8 @@ impl Page {
             .to_string();
 
         let state = Arc::new(PageState::default());
-        let csp = connect_policy(server.base_url(), &spec.network);
+        let time = Arc::new(AtomicU64::new(0f64.to_bits()));
+        let csp = content_policy(server.base_url(), &spec.network);
         server.set_content_security_policy(csp.clone());
         let rx = conn.subscribe(&session);
         let base = server.base_url().to_string();
@@ -320,6 +360,7 @@ impl Page {
                 base: base.clone(),
                 origin,
                 csp: csp.clone(),
+                time: Arc::clone(&time),
             };
             std::thread::Builder::new()
                 .name("fastframes-page-events".into())
@@ -335,6 +376,7 @@ impl Page {
             state,
             nav_started: Instant::now(),
             poisoned: false,
+            time,
         };
 
         let config = json!({
@@ -343,7 +385,7 @@ impl Page {
             "network": spec.network.allow,
             "base": base,
         });
-        let shim = SHIM.replace("__FF_CONFIG__", &config.to_string());
+        let shim = page_shim(&config);
         let deadline = Instant::now() + budget;
         page.cmd("Page.enable", json!({}), deadline, "open")?;
         page.cmd("Runtime.enable", json!({}), deadline, "open")?;
@@ -351,10 +393,11 @@ impl Page {
         // WebSockets bypass request interception; their creation is reported
         // through the Network domain.
         page.cmd("Network.enable", json!({}), deadline, "open")?;
-        // Workers: attach to them so their WebSockets are seen as well.
+        // Workers: attach to them, paused before their first line, so their
+        // WebSockets are seen and their clock is virtual (see the event loop).
         page.cmd(
             "Target.setAutoAttach",
-            json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+            json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
             deadline,
             "open",
         )?;
@@ -584,6 +627,7 @@ impl Page {
         }
         let deadline = Instant::now() + self.timeouts.frame;
         let t = serde_json::to_string(&t_seconds).map_err(|e| WebError::Protocol(e.to_string()))?;
+        self.time.store(t_seconds.to_bits(), Ordering::SeqCst);
         match self.evaluate(&format!("window.__ffShim.frame({t})"), deadline, "frame")? {
             Ok(_) => {}
             Err(msg) => return Err(WebError::SeekFailed(msg)),
@@ -640,10 +684,28 @@ fn push_event(state: &PageState, e: PageEvent) {
     }
 }
 
-/// The URL in Chrome's "Connecting to '<url>' violates the following Content
-/// Security Policy directive" log entry.
+/// The URL in Chrome's log entry for a request the content security policy
+/// refused: "Connecting to '<url>' violates the following Content Security
+/// Policy directive ...", "Loading the script '<url>' violates ...", and the
+/// older "Refused to load the script '<url>' because it violates ..." and
+/// "Refused to create a worker from '<url>' because ...".
 fn csp_refused_url(text: &str) -> Option<String> {
-    let rest = text.strip_prefix("Connecting to '")?;
+    let rest = if let Some(r) = text.strip_prefix("Loading the ") {
+        // "Loading the <kind> '<url>' violates ..."
+        let (kind, r) = r.split_once(" '")?;
+        if kind.contains('\'') {
+            return None;
+        }
+        r
+    } else {
+        [
+            "Connecting to '",
+            "Refused to load the script '",
+            "Refused to create a worker from '",
+        ]
+        .iter()
+        .find_map(|p| text.strip_prefix(p))?
+    };
     let (url, tail) = rest.split_once('\'')?;
     tail.contains("Content Security Policy")
         .then(|| url.to_string())
@@ -658,6 +720,8 @@ struct Intercept {
     origin: String,
     /// The policy sent with mapped files too.
     csp: Option<String>,
+    /// The page's current seek time (`f64` bits).
+    time: Arc<AtomicU64>,
 }
 
 fn event_loop(
@@ -684,6 +748,7 @@ fn event_loop(
                 match report["kind"].as_str() {
                     Some("blocked") => push_event(state, PageEvent::NetworkBlocked(url)),
                     Some("used") => push_event(state, PageEvent::NetworkUsed(url)),
+                    Some("unsupported") => push_event(state, PageEvent::Unsupported(url)),
                     _ => {}
                 }
             }
@@ -719,9 +784,14 @@ fn event_loop(
                     let url = if rest.is_empty() { text } else { rest };
                     push_event(state, PageEvent::OutsideProject(url.to_string()));
                 } else if let Some(url) = csp_refused_url(text) {
-                    // The connection policy refused a request, possibly from
-                    // a worker the shim does not run in.
-                    push_event(state, PageEvent::NetworkBlocked(url));
+                    // Our policy refused a request, possibly from a worker
+                    // the shim does not run in. With the network allowed
+                    // there is no such policy: the page's own refused it.
+                    if !policy.allow {
+                        push_event(state, PageEvent::NetworkBlocked(url));
+                    } else {
+                        push_event(state, PageEvent::Console(text.to_string()));
+                    }
                 } else if text.contains("Refused to connect because it violates") {
                     // The same refusal, as repeated by fetch().
                 } else if !text.contains("ERR_BLOCKED_BY_CLIENT") {
@@ -733,11 +803,8 @@ fn event_loop(
                 state.changed.notify_all();
             }
             "Target.attachedToTarget" => {
-                // A worker of this page (auto-attach): route its events here
-                // and watch its WebSockets.
                 if let Some(child) = params["sessionId"].as_str() {
-                    conn.alias(child, session);
-                    let _ = conn.notify("Network.enable", json!({}), Some(child));
+                    attach_child(conn, session, child, &params["targetInfo"], ctx);
                 }
             }
             "Target.detachedFromTarget" => match params["sessionId"].as_str() {
@@ -753,6 +820,31 @@ fn event_loop(
     // The connection closed or the page was dropped.
     state.lock().gone = true;
     state.changed.notify_all();
+}
+
+/// A target of this page was auto-attached (a worker, or a nested worker of
+/// one): it waits before its first line until resumed. Route its events here,
+/// watch its WebSockets, attach to its own workers, install the virtual
+/// clock in workers, then resume it. Every command is sent without waiting
+/// and the resume is sent whatever happened before it, so a target that
+/// exits at once or refuses a command is never left paused.
+fn attach_child(conn: &Connection, session: &str, child: &str, info: &Value, ctx: &Intercept) {
+    conn.alias(child, session);
+    let _ = conn.notify("Network.enable", json!({}), Some(child));
+    if info["type"] == "worker" {
+        let _ = conn.notify(
+            "Target.setAutoAttach",
+            json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+            Some(child),
+        );
+        let t = f64::from_bits(ctx.time.load(Ordering::SeqCst));
+        let _ = conn.notify(
+            "Runtime.evaluate",
+            json!({"expression": worker_clock(t), "silent": true}),
+            Some(child),
+        );
+    }
+    let _ = conn.notify("Runtime.runIfWaitingForDebugger", json!({}), Some(child));
 }
 
 fn handle_request(
@@ -904,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_policy_names_the_project_and_mapped_urls() {
+    fn content_policy_names_the_project_and_mapped_urls() {
         let mut policy = NetworkPolicy::default();
         policy.map.insert(
             "https://cdn.test/lib.js?v=1;x".into(),
@@ -914,13 +1006,15 @@ mod tests {
             .map
             .insert("https://cdn.test/a b.js".into(), PathBuf::from("/tmp/a.js"));
         assert_eq!(
-            connect_policy(BASE, &policy).unwrap(),
+            content_policy(BASE, &policy).unwrap(),
             format!(
-                "connect-src {BASE} https://cdn.test/a%20b.js https://cdn.test/lib.js data: blob:"
+                "connect-src {BASE} https://cdn.test/a%20b.js https://cdn.test/lib.js data: blob:; \
+                 script-src {BASE} https://cdn.test/a%20b.js https://cdn.test/lib.js data: blob: \
+                 'unsafe-inline' 'unsafe-eval'; worker-src {BASE} blob: data:"
             )
         );
         policy.allow = true;
-        assert_eq!(connect_policy(BASE, &policy), None);
+        assert_eq!(content_policy(BASE, &policy), None);
     }
 
     #[test]
@@ -936,5 +1030,47 @@ mod tests {
     #[test]
     fn shim_has_one_config_slot() {
         assert_eq!(SHIM.matches("__FF_CONFIG__").count(), 1);
+        assert_eq!(SHIM.matches("__FF_CLOCK__").count(), 1);
+        assert!(!CLOCK.contains("__FF_"));
+        let shim = page_shim(&json!({"vars": {}}));
+        assert!(!shim.contains("__FF_CLOCK__") && !shim.contains("__FF_CONFIG__"));
+    }
+
+    #[test]
+    fn worker_clock_starts_at_the_given_time() {
+        assert!(worker_clock(2.5).contains(".set(2.5)"));
+        assert!(worker_clock(0.0).contains(".set(0.0)"));
+        assert!(worker_clock(f64::NAN).contains(".set(0.0)"));
+    }
+
+    #[test]
+    fn csp_refusals_are_parsed() {
+        assert_eq!(
+            csp_refused_url(
+                "Refused to load the script 'http://x.test/a.js' because it violates the \
+                 following Content Security Policy directive: \"script-src ...\"."
+            ),
+            Some("http://x.test/a.js".to_string())
+        );
+        assert_eq!(
+            csp_refused_url(
+                "Connecting to 'ws://x.test/' violates the following Content Security Policy directive"
+            ),
+            Some("ws://x.test/".to_string())
+        );
+        assert_eq!(
+            csp_refused_url(
+                "Loading the script 'http://x.test/b.js' violates the following Content \
+                 Security Policy directive: \"script-src 'self'\". The action has been blocked."
+            ),
+            Some("http://x.test/b.js".to_string())
+        );
+        assert_eq!(
+            csp_refused_url(
+                "Refused to execute inline script because it violates the following Content \
+                 Security Policy directive: \"script-src 'self'\"."
+            ),
+            None
+        );
     }
 }
