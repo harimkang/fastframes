@@ -265,9 +265,10 @@ set aside so those checks still run, which lets a typo fix through and still
 rejects an edit that breaks an anchor behind the typo. When another kind of
 structural error remains after the edit, the later checks cannot run:
 `semantic_checked` is `false` and the edit was verified only structurally.
-When an edit fixes the last such error, the checks that run for the first
-time may find problems the edit did not cause; their codes are listed in
-`revealed_codes` and do not reject the edit.
+When an edit fixes the last structural error, problems that `check` could
+not show before (because the structural error hid them) become visible; the
+edit did not cause them, so their codes are listed in `revealed_codes` and do
+not reject the edit.
 
 A nested `set` path (`box.x`) on a field the node takes from its style
 applies to a copy of the style's value, which is written into the node; the

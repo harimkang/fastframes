@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use crate::bind::{find_node_pointer, BindInputs};
 use crate::diag::{Diagnostic, Report, Severity, Target};
 use crate::model::{Anim, Prop, Time};
-use crate::resolve::{build_staged, Loader, Stage};
+use crate::resolve::{build_staged, Built, Loader, Stage};
 use crate::schema::{child_pointer, error};
 
 /// One edit to a document. Every command names its target by id.
@@ -183,18 +183,19 @@ pub fn apply_edits(
     let all_after = counts(cmp_after, false);
     let new_codes = changed_codes(&all_after, &all_before);
     let resolved_codes = changed_codes(&all_before, &all_after);
-    let revealed_codes = if (before.stage, after.stage) == (Stage::Structure, Stage::Full) {
-        changed_codes(&counts(&after.report, false), &all_after)
-    } else {
-        Vec::new()
-    };
     let changed = edit.changed_pointers();
     let semantic_checked = after.stage == Stage::Full;
-    let report = if after.set_aside {
-        after.structural
-    } else {
-        after.report
-    };
+    // What `check` shows: with unknown fields set aside only the structural
+    // findings are reported.
+    let shown = |b: Built| if b.set_aside { b.structural } else { b.report };
+    let shown_before = shown(before);
+    let report = shown(after);
+    // Codes the user sees now and did not see before the edit, which no
+    // edit introduced: the errors an earlier one hid.
+    let revealed_codes = changed_codes(&counts(&report, false), &counts(&shown_before, false))
+        .into_iter()
+        .filter(|c| !new_codes.contains(c))
+        .collect();
     Ok(EditOutcome {
         document: edit.doc,
         changed,

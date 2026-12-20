@@ -706,7 +706,15 @@ fn a_structural_fix_that_reveals_a_hidden_error_is_accepted() {
     )
     .expect("fixing the typo must be accepted");
     assert!(out.resolved_codes.contains(&"unknown_field".to_string()));
-    assert_eq!(out.revealed_codes, Vec::<String>::new(), "{:?}", out.report);
+    // `check` showed only the unknown field before the edit, so the error it
+    // hid is reported as revealed, not as introduced.
+    assert_eq!(
+        out.revealed_codes,
+        vec!["missing_duration".to_string()],
+        "{:?}",
+        out.report
+    );
+    assert!(out.new_codes.is_empty(), "{:?}", out.new_codes);
     assert!(out.semantic_checked);
     assert!(codes(&out.report).contains(&"missing_duration".to_string()));
 }
