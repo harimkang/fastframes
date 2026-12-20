@@ -196,8 +196,14 @@ pub(crate) fn text_block(
     let prepared = engine.prepared(&node.id)?;
     let local = Ticks(t.0 - node.start.0);
     let (index, _) = shown(node, local)?;
-    if !prepared.dynamic && width == prepared.width {
-        return prepared.blocks.get(index).cloned();
+    if !prepared.dynamic {
+        if width == prepared.width {
+            return prepared.blocks.get(index).cloned();
+        }
+        // Text a stack stretches, measured at its natural width.
+        if let (None, Some(b)) = (width, &prepared.natural) {
+            return Some(b.clone());
+        }
     }
     let size = num(&node.common.anims, Prop::Size, local, props.size);
     let pieces = node_runs(node, &prepared.fonts);

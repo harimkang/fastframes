@@ -104,16 +104,32 @@ drawn as a solid line.
 
 ### `stack_overflow` (layout)
 
-The children of a `stack` with a fixed main size (`box.w` in a row, `box.h`
-in a column) and no `wrap` need more room than it has, so the last ones reach
-past its end.
+The children of a `stack` that does not `wrap` need more room than its main
+size (`box.w` in a row, `box.h` in a column, or the size a stack around it
+gives it) leaves them, so the last ones reach past its end.
 
-- Threshold: at the settled frame, the children's main sizes plus the gaps
-  exceed the stack's inner main size (its box minus padding) by more than
-  0.01 px. Inside a repeat, the first copy that overflows is reported.
+- Threshold: the children's main sizes plus the gaps exceed the stack's
+  inner main size (its size minus padding) by more than 0.01 px at a checked
+  frame: the settled frame, and the first frame at or after every keyframe
+  of a size or `gap` of the stack, of the stacks around it and of what it
+  lays out, and of every start of a child. The first such frame is
+  reported (`at`), once per stack. Inside a repeat, the first copy that
+  overflows is reported.
 - How to fix: set `wrap: true`, enlarge or remove the stack's main-axis box
   size (a stack without one grows with its children), or make the children
   or the `gap` smaller.
+
+### `stack_wrap_needs_size` (layout)
+
+A `stack` has `wrap: true` but nothing gives it a main size, so it grows
+with its children and never starts a second line.
+
+- Threshold: the stack has no `box.w` (row) or `box.h` (column), static or
+  animated, and is not stretched along its main axis by a stack around it
+  (a column with `align: "stretch"` gives a row child its width; a row
+  gives a column child its height).
+- How to fix: give the stack `box.w` (row) or `box.h` (column), or remove
+  `wrap`.
 
 ### `text_overlap` (layout)
 

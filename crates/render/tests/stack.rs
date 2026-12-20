@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use common::{
     assert_golden, doc, font_bytes, layout_json, render_text, renderer, text_doc, text_renderer,
-    MemLoader, NoMedia,
+    text_renderer_err, MemLoader, NoMedia,
 };
 use fastframes_doc::{build_scene, BindInputs, Diagnostic, Severity};
 use fastframes_render::{lint, FrameCache, LintOptions, NodeBox};
@@ -296,6 +296,116 @@ fn children_wider_than_a_fixed_stack_overflow() {
     }
 }
 
+fn lint_codes(json: &str) -> Vec<Diagnostic> {
+    lint(&renderer(json), &LintOptions::default()).diagnostics
+}
+
+#[test]
+fn stack_sized_by_its_parent_overflows() {
+    // The row has no width of its own: the column stretches it to 300 px,
+    // and its children need 600.
+    let json = doc(&stack(
+        r#""box": {"w": 300}, "align": "stretch""#,
+        &[format!(
+            r#"{{"type": "stack", "id": "row", "dur": 2, "direction": "row", "children": [{}, {}]}}"#,
+            rect("a", r#""w": 300, "h": 20"#),
+            rect("b", r#""w": 300, "h": 20"#)
+        )],
+    ));
+    let diags = lint_codes(&json);
+    let d = diags
+        .iter()
+        .find(|d| d.code == "stack_overflow")
+        .unwrap_or_else(|| panic!("{diags:#?}"));
+    assert_eq!(d.target.as_ref().unwrap().id, "row");
+    assert!(d.message.contains("300.0 px"), "{}", d.message);
+    assert!(
+        d.next.iter().any(|n| n.contains("stack \"s\"")),
+        "{:?}",
+        d.next
+    );
+    // A nested row sized by its own content never overflows.
+    let json = doc(&stack(
+        r#""box": {"w": 300}"#,
+        &[format!(
+            r#"{{"type": "stack", "id": "row", "dur": 2, "direction": "row", "children": [{}]}}"#,
+            rect("a", r#""w": 200, "h": 20"#)
+        )],
+    ));
+    assert!(!lint_codes(&json).iter().any(|d| d.code == "stack_overflow"));
+}
+
+#[test]
+fn stack_overflow_mid_animation_is_found() {
+    // A grows to 400 px at 0.5 s and is back to 100 px by 1 s; the stack
+    // settles (at 1.2 s) with room to spare.
+    let json = doc(&stack(
+        r#""direction": "row", "box": {"w": 400}"#,
+        &[
+            r##"{"type": "rect", "id": "a", "dur": 2, "box": {"w": 100, "h": 20}, "fill": "#ffffff",
+                "animate": [{"prop": "box.w", "keyframes": [
+                    {"t": 0, "value": 100}, {"t": 0.5, "value": 400}, {"t": 1, "value": 100}]}]}"##
+                .to_string(),
+            rect("b", r#""w": 100, "h": 20"#),
+        ],
+    ));
+    let diags = lint_codes(&json);
+    let found: Vec<&Diagnostic> = diags
+        .iter()
+        .filter(|d| d.code == "stack_overflow")
+        .collect();
+    assert_eq!(found.len(), 1, "{diags:#?}");
+    assert_eq!(found[0].at, Some(0.5));
+    assert!(
+        found[0].message.contains("100.0 px"),
+        "{}",
+        found[0].message
+    );
+}
+
+#[test]
+fn wrap_without_a_main_size_is_a_warning() {
+    let kids = [
+        rect("a", r#""w": 80, "h": 40"#),
+        rect("b", r#""w": 80, "h": 40"#),
+    ];
+    let json = doc(&stack(r#""direction": "row", "wrap": true"#, &kids));
+    let diags = lint_codes(&json);
+    let d = diags
+        .iter()
+        .find(|d| d.code == "stack_wrap_needs_size")
+        .unwrap_or_else(|| panic!("{diags:#?}"));
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(d.category, fastframes_doc::Category::Layout);
+    assert!(d.next[0].contains("`box.w`"), "{:?}", d.next);
+    let json = doc(&stack(r#""wrap": true"#, &kids));
+    let diags = lint_codes(&json);
+    let d = diags
+        .iter()
+        .find(|d| d.code == "stack_wrap_needs_size")
+        .unwrap();
+    assert!(d.next[0].contains("`box.h`"), "{:?}", d.next);
+    // A box, or a parent that stretches the stack along its main axis, is
+    // enough.
+    for json in [
+        doc(&stack(
+            r#""direction": "row", "wrap": true, "box": {"w": 200}"#,
+            &kids,
+        )),
+        doc(&stack(
+            r#""align": "stretch", "box": {"w": 200}"#,
+            &[format!(
+                r#"{{"type": "stack", "id": "row", "dur": 2, "direction": "row", "wrap": true, "children": [{}]}}"#,
+                kids.join(", ")
+            )],
+        )),
+    ] {
+        assert!(!lint_codes(&json)
+            .iter()
+            .any(|d| d.code == "stack_wrap_needs_size"));
+    }
+}
+
 #[test]
 fn off_canvas_inside_a_stack_has_no_fix() {
     let json = doc(&stack(
@@ -465,6 +575,160 @@ fn stretched_text_wraps_at_the_inner_width() {
     assert!(text.content[0] >= 10.0, "{text:?}");
     // The stack grows to the wrapped height.
     assert_eq!(at(&b, "s").1[1], text.content[3] - text.content[1] + 20.0);
+}
+
+const LONG: &str = "스택이 늘린 글자도 상자에 맞는지 똑같이 검사합니다 긴 문장";
+
+/// A column `s` (`fields`) stretching text `t` (`extra`) and a rect below it.
+fn stretched(fields: &str, extra: &str) -> String {
+    text_doc(
+        30,
+        "#000000",
+        &[&stack(
+            &format!(r#""align": "stretch" {fields}"#),
+            &[text_child("t", LONG, extra), rect("below", r#""h": 20"#)],
+        )],
+    )
+}
+
+/// The same text outside a stack with its own `box` fields.
+fn fixed_text(boxx: &str, extra: &str) -> String {
+    text_doc(
+        30,
+        "#000000",
+        &[&text_child(
+            "t",
+            LONG,
+            &format!(r#", "box": {{{boxx}}} {extra}"#),
+        )],
+    )
+}
+
+fn codes(diags: &[Diagnostic]) -> Vec<(String, Severity)> {
+    diags.iter().map(|d| (d.code.clone(), d.severity)).collect()
+}
+
+#[test]
+fn stretched_text_that_does_not_fit_is_text_overflow() {
+    let report = text_renderer_err(&stretched(
+        r#", "box": {"w": 200}"#,
+        r#", "box": {"h": 40}"#,
+    ));
+    let fixed = text_renderer_err(&fixed_text(r#""w": 200, "h": 40"#, ""));
+    assert_eq!(codes(&report.diagnostics), codes(&fixed.diagnostics));
+    let d = &report.diagnostics[0];
+    assert_eq!(d.code, "text_overflow");
+    assert_eq!(d.path, "/tracks/0/clips/0/children/0");
+    assert!(
+        d.message.contains("200 px wide") || d.message.contains("40 px tall"),
+        "{}",
+        d.message
+    );
+    // In a nested stretching column the width comes from the outer one.
+    let nested = text_doc(
+        30,
+        "#000000",
+        &[&stack(
+            r#""align": "stretch", "box": {"w": 220}, "padding": 10"#,
+            &[format!(
+                r#"{{"type": "stack", "id": "inner", "dur": 2, "align": "stretch", "children": [{}]}}"#,
+                text_child("t", LONG, r#", "box": {"h": 40}"#)
+            )],
+        )],
+    );
+    let report = text_renderer_err(&nested);
+    assert_eq!(codes(&report.diagnostics), codes(&fixed.diagnostics));
+}
+
+#[test]
+fn stretched_text_shrinks_like_text_with_that_width() {
+    let extra = r#", "box": {"h": 40}, "overflow": "shrink", "min_size": 6"#;
+    let (r, report) = text_renderer(&stretched(r#", "box": {"w": 200}"#, extra));
+    let (f, fixed) = text_renderer(&fixed_text(
+        r#""w": 200, "h": 40"#,
+        r#", "overflow": "shrink", "min_size": 6"#,
+    ));
+    assert_eq!(codes(&report.diagnostics), codes(&fixed.diagnostics));
+    assert_eq!(report.diagnostics[0].code, "text_shrunk");
+    let t = r.layout_at(0).into_iter().find(|b| b.id == "t").unwrap();
+    let ft = f.layout_at(0).into_iter().find(|b| b.id == "t").unwrap();
+    let (tt, ftt) = (t.text.unwrap(), ft.text.unwrap());
+    assert!(tt.size < 24.0, "{tt:?}");
+    assert_eq!(tt.size, ftt.size);
+    assert_eq!(tt.lines, ftt.lines);
+    assert!(tt.content[3] - tt.content[1] <= 40.01, "{tt:?}");
+    // A shrinking stretched text needs no `box.w`.
+    assert!(!report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "shrink_needs_width"));
+}
+
+#[test]
+fn stretched_text_with_visible_overflow_reports_it() {
+    let json = stretched(
+        r#", "box": {"w": 200}"#,
+        r#", "box": {"h": 40}, "overflow": "visible""#,
+    );
+    let (r, report) = text_renderer(&json);
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+    let t = r.layout_at(0).into_iter().find(|b| b.id == "t").unwrap();
+    let text = t.text.unwrap();
+    assert!(text.overflow, "{text:?}");
+    assert!(text.lines > 1, "{text:?}");
+}
+
+#[test]
+fn stretched_text_is_checked_while_its_stack_animates() {
+    // The column narrows from 300 to 120 px over a second; the text only
+    // stops fitting its 90 px height on the way.
+    let anim =
+        r#", "box": {"w": 300}, "animate": [{"prop": "box.w", "from": 300, "to": 120, "dur": 1}]"#;
+    let report = text_renderer_err(&stretched(anim, r#", "box": {"h": 90}"#));
+    let fixed = text_renderer_err(&fixed_text(
+        r#""w": 300, "h": 90"#,
+        r#", "animate": [{"prop": "box.w", "from": 300, "to": 120, "dur": 1}]"#,
+    ));
+    assert_eq!(codes(&report.diagnostics), codes(&fixed.diagnostics));
+    let (a, b) = (&report.diagnostics[0], &fixed.diagnostics[0]);
+    assert_eq!(a.code, "text_overflow");
+    assert!(a.at.unwrap_or(0.0) > 0.0, "{a:?}");
+    assert_eq!(a.at, b.at);
+    // At its first width it fits, so a visible overflow draws fine.
+    let (r, report) = text_renderer(&stretched(
+        anim,
+        r#", "box": {"h": 90}, "overflow": "visible""#,
+    ));
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+    let t0 = r.layout_at(0).into_iter().find(|b| b.id == "t").unwrap();
+    let t1 = r.layout_at(30).into_iter().find(|b| b.id == "t").unwrap();
+    assert!(!t0.text.unwrap().overflow);
+    assert!(t1.text.unwrap().overflow);
+}
+
+#[test]
+fn text_stretched_in_a_row_follows_its_valign() {
+    for (valign, expect) in [("top", 0.0), ("middle", 0.5), ("bottom", 1.0)] {
+        let json = text_doc(
+            30,
+            "#000000",
+            &[&stack(
+                r#""direction": "row", "box": {"h": 120}, "align": "stretch""#,
+                &[
+                    rect("bar", r#""w": 10"#),
+                    text_child("t", "가운데", &format!(r#", "valign": "{valign}""#)),
+                ],
+            )],
+        );
+        let b = text_boxes(&json, 0);
+        let t = &b["t"];
+        let text = t.text.as_ref().unwrap();
+        let h = text.content[3] - text.content[1];
+        // The box is the stretched one; the text sits in it by `valign`.
+        assert_eq!(t.bounds[1], 0.0, "{valign}");
+        assert_eq!(t.bounds[3], 120.0, "{valign}");
+        assert_eq!(text.content[1], (120.0 - h) * expect, "{valign}");
+    }
 }
 
 #[test]
@@ -710,6 +974,40 @@ fn deeply_nested_stacks_lay_out_quickly() {
     assert_eq!(at(&b, "leaf").1, [10.0, 10.0]);
     let img = common::render_json(&json, 0);
     assert_eq!(img.width, 270);
+}
+
+/// Seconds per text node to lay out 30 frames of a column stretching `n`
+/// texts (the fastest of three runs).
+fn per_text_cost(n: usize) -> f64 {
+    let kids: Vec<String> = (0..n)
+        .map(|i| text_child(&format!("t{i}"), "늘린 글자 stretched", ""))
+        .collect();
+    let json = text_doc(
+        30,
+        "#000000",
+        &[&stack(r#""align": "stretch", "box": {"w": 200}"#, &kids)],
+    );
+    let (r, _) = text_renderer(&json);
+    (0..3)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            for f in 0..30 {
+                r.layout_at(f);
+            }
+            start.elapsed().as_secs_f64() / n as f64
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+#[test]
+fn many_stretched_texts_cost_the_same_per_text() {
+    // The layout memos are sized from the scene, so 2,000 stretched texts
+    // are not laid out again at every frame.
+    let (few, many) = (per_text_cost(500), per_text_cost(2000));
+    assert!(
+        many <= 2.0 * few,
+        "{many:e} s per text with 2000, {few:e} with 500"
+    );
 }
 
 #[test]

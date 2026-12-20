@@ -32,7 +32,8 @@ struct FramePlan {
     effects: Vec<usize>,
     /// Shapes with dashed strokes: `dash_too_dense`.
     dashes: Vec<usize>,
-    /// Stacks with a fixed main size that do not wrap: `stack_overflow`.
+    /// Stacks that do not wrap: `stack_overflow` when something gives them
+    /// a main size their children do not fit.
     stacks: Vec<usize>,
 }
 
@@ -80,13 +81,12 @@ impl Cx<'_> {
                 }
             }
             if let SKind::Stack(st) = &node.kind {
-                let main = match st.direction {
-                    StackDirection::Row => (node.common.boxx.w, Prop::BoxW),
-                    StackDirection::Column => (node.common.boxx.h, Prop::BoxH),
-                };
-                let animated = node.common.anims.iter().any(|a| a.prop == main.1);
-                if !st.wrap && (main.0.is_some() || animated) {
-                    plan.entry(self.settled(node)).or_default().stacks.push(i);
+                if st.wrap {
+                    self.check_wrap_size(i);
+                } else {
+                    for frame in self.stack_frames(i) {
+                        plan.entry(frame).or_default().stacks.push(i);
+                    }
                 }
             }
             match &node.kind {
@@ -291,10 +291,108 @@ impl Cx<'_> {
         self.push(d);
     }
 
+    /// Frames at which a stack is checked for `stack_overflow`: its settled
+    /// frame, and the frames at which anything that sizes it or its children
+    /// changes: every keyframe of a size or `gap` of the stack, the stacks
+    /// around it and everything it lays out, and every start of a child.
+    fn stack_frames(&self, i: usize) -> BTreeSet<u64> {
+        let node = self.infos[i].node;
+        let (first, last) = (self.first_frame(node), self.last_frame(node));
+        let mut frames = BTreeSet::from([self.settled(node)]);
+        let mut sized: Vec<&fastframes_doc::SNode> = self.infos[i]
+            .ancestors
+            .iter()
+            .copied()
+            .filter(|a| matches!(a.kind, SKind::Stack(_)))
+            .collect();
+        fn tree<'n>(n: &'n fastframes_doc::SNode, out: &mut Vec<&'n fastframes_doc::SNode>) {
+            out.push(n);
+            if let SKind::Stack(st) = &n.kind {
+                for c in &st.children {
+                    tree(c, out);
+                }
+            }
+        }
+        tree(node, &mut sized);
+        for n in sized {
+            if !std::ptr::eq(n, node) && n.start > node.start {
+                frames.insert(self.frame_ceil(n.start.0).clamp(first, last));
+            }
+            for a in &n.common.anims {
+                if matches!(a.prop, Prop::BoxW | Prop::BoxH | Prop::Size | Prop::Gap) {
+                    for k in &a.keys {
+                        let t = n.start.0.saturating_add(k.t.0);
+                        frames.insert(self.frame_ceil(t).clamp(first, last));
+                    }
+                }
+            }
+        }
+        frames
+    }
+
+    /// `stack_wrap_needs_size`: a wrapping stack whose main size comes from
+    /// its children has nowhere to wrap.
+    fn check_wrap_size(&mut self, i: usize) {
+        let node = self.infos[i].node;
+        let SKind::Stack(st) = &node.kind else {
+            return;
+        };
+        let (field, prop) = match st.direction {
+            StackDirection::Row => ("w", Prop::BoxW),
+            StackDirection::Column => ("h", Prop::BoxH),
+        };
+        let own = match st.direction {
+            StackDirection::Row => node.common.boxx.w,
+            StackDirection::Column => node.common.boxx.h,
+        }
+        .is_some()
+            || node.common.anims.iter().any(|a| a.prop == prop);
+        // A stack that stretches it across its own main axis gives it one.
+        let given = self.infos[i].ancestors.last().is_some_and(|p| {
+            matches!(&p.kind, SKind::Stack(ps)
+                if ps.align == fastframes_doc::StackAlign::Stretch && ps.direction != st.direction)
+        });
+        if own || given {
+            return;
+        }
+        let (along, axis) = match st.direction {
+            StackDirection::Row => ("row", "width"),
+            StackDirection::Column => ("column", "height"),
+        };
+        let msg = format!(
+            "Stack \"{}\" has `wrap` but nothing sets its {axis}, so it grows with its children and they never wrap.",
+            node.id
+        );
+        let next = vec![
+            format!(
+                "Give \"{}\" a `box.{field}` to wrap its {along} at.",
+                node.id
+            ),
+            "Or remove `wrap`.".to_string(),
+        ];
+        let frame = self.settled(node);
+        let d = self.diag(
+            "stack_wrap_needs_size",
+            Category::Layout,
+            node,
+            frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
     /// Children that reach past the inner main size of a stack that neither
-    /// grows with them nor wraps.
+    /// grows with them nor wraps; reported once, at the first checked frame.
     fn check_stack_overflow(&mut self, i: usize, frame: u64, view: &FrameView, facts: &[BoxFacts]) {
         let node = self.infos[i].node;
+        let reported = self.out.iter().any(|d| {
+            d.code == "stack_overflow" && d.target.as_ref().is_some_and(|t| t.id == node.id)
+        });
+        if reported {
+            return;
+        }
         let Some((b, over)) = view
             .boxes_of(&node.id)
             .iter()
@@ -316,13 +414,28 @@ impl Cx<'_> {
             over,
             self.seconds(frame)
         );
-        let mut next = vec![
-            format!("Set `wrap` to true on \"{}\" to move children that do not fit to a new line.", node.id),
-            format!(
+        let own = match st.direction {
+            StackDirection::Row => node.common.boxx.w.is_some(),
+            StackDirection::Column => node.common.boxx.h.is_some(),
+        };
+        let parent = self.infos[i]
+            .ancestors
+            .last()
+            .filter(|p| matches!(p.kind, SKind::Stack(_)));
+        let mut next = vec![format!(
+            "Set `wrap` to true on \"{}\" to move children that do not fit to a new line.",
+            node.id
+        )];
+        match parent {
+            Some(p) if !own => next.push(format!(
+                "Or make stack \"{}\", which gives \"{}\" its size, larger, or make the children or `gap` smaller.",
+                p.id, node.id
+            )),
+            _ => next.push(format!(
                 "Or enlarge `box.{field}` of \"{}\", remove it so the stack grows with its children, or make the children or `gap` smaller.",
                 node.id
-            ),
-        ];
+            )),
+        }
         next.dedup();
         let d = self.diag(
             "stack_overflow",

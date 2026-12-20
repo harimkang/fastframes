@@ -1882,3 +1882,69 @@ fn measure_node_in_a_stack_matches_its_layout_width() {
         "{stack_w} vs {width}"
     );
 }
+
+#[test]
+fn measure_node_uses_the_width_its_stack_gives() {
+    let p = Project::new();
+    let long = "스택이 늘린 글자는 스택의 너비에서 줄바꿈됩니다 긴 문장";
+    p.write(
+        "stack.ff.json",
+        &format!(
+            r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": 1080, "height": 1920, "fps": 30}},
+            "assets": {{"fonts": {{"bold": {{"src": "fonts/Pretendard-Bold.otf"}}}}}},
+            "tracks": [{{"id": "t", "clips": [
+                {{"type": "stack", "id": "col", "dur": 2, "box": {{"w": 300}}, "padding": 10,
+                  "align": "stretch", "gap": 8,
+                  "children": [
+                    {{"type": "text", "id": "stretched", "dur": 2, "text": "{long}", "font": "bold", "size": 40}},
+                    {{"type": "stack", "id": "row", "dur": 2, "direction": "row",
+                      "children": [{{"type": "text", "id": "sized", "dur": 2, "text": "{long}",
+                                     "font": "bold", "size": 20}}]}},
+                    {{"type": "stack", "id": "inner", "dur": 2, "padding": 20, "align": "stretch",
+                      "children": [{{"type": "text", "id": "nested", "dur": 2, "text": "{long}",
+                                     "font": "bold", "size": 30}}]}}]}}
+            ]}}]}}"##
+        ),
+    );
+    let layout = p.run(&["inspect", "stack.ff.json", "--json", "--layout"]);
+    assert_eq!(code(&layout), 0, "{}", stderr(&layout));
+    let layout = json(&layout);
+    let text_of = |id: &str| -> Value {
+        layout["layout"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == id)
+            .unwrap_or_else(|| panic!("no box {id}"))["text"]
+            .clone()
+    };
+    for (id, width) in [
+        ("stretched", Some(280.0)),
+        ("sized", None),
+        ("nested", Some(240.0)),
+    ] {
+        let m = p.run(&["measure", "stack.ff.json", "--node", id, "--json"]);
+        assert_eq!(code(&m), 0, "{}", stderr(&m));
+        let m = json(&m);
+        let t = text_of(id);
+        assert_eq!(
+            m["lines"].as_array().unwrap().len() as u64,
+            t["lines"],
+            "{id}: {m} vs {t}"
+        );
+        let content = t["content"].as_array().unwrap();
+        let drawn_h = content[3].as_f64().unwrap() - content[1].as_f64().unwrap();
+        assert!(
+            (m["height"].as_f64().unwrap() - drawn_h).abs() <= 0.01,
+            "{id}: {m} vs {t}"
+        );
+        match width {
+            Some(w) => {
+                assert!(t["lines"].as_u64().unwrap() > 1, "{id}: {t}");
+                assert!(m["width"].as_f64().unwrap() <= w, "{id}: {m}");
+            }
+            None => assert_eq!(t["lines"], 1, "{id}: {t}"),
+        }
+    }
+}

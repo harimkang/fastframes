@@ -20,7 +20,6 @@
 //! comes from step 1, so a child never stretches against itself and the
 //! layout cannot oscillate between frames.
 
-use std::collections::BTreeMap;
 use std::sync::PoisonError;
 
 use fastframes_doc::{
@@ -28,6 +27,7 @@ use fastframes_doc::{
     EFFECT_LIMIT,
 };
 
+use crate::cache::Generations;
 use crate::eval::{explicit_size, value_at};
 use crate::layout::is_active;
 use crate::text_draw::text_block;
@@ -35,9 +35,6 @@ use crate::text_prep::TextEngine;
 
 /// Slack when deciding whether a child still fits on a line, in pixels.
 const FIT_EPS: f32 = 0.01;
-
-/// Most natural sizes kept in [`Naturals`] before it is emptied.
-const MAX_NATURALS: usize = 8192;
 
 /// Where a stack puts one child, in the stack's box space.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,9 +75,21 @@ struct Measured {
 /// A natural size is a pure function of the node and the time, so the
 /// cache never changes a result; it keeps nested stacks from being measured
 /// once per ancestor.
-#[derive(Default)]
 pub(crate) struct Naturals {
-    sizes: BTreeMap<(String, i64), Option<Measured>>,
+    sizes: Generations<(String, i64), Option<Measured>>,
+}
+
+impl Naturals {
+    /// A memo keeping up to `cap` sizes per generation.
+    pub fn new(cap: usize) -> Self {
+        Naturals {
+            sizes: Generations::new(cap),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.sizes.clear();
+    }
 }
 
 fn number(v: AnimValue, fallback: f32) -> f32 {
@@ -120,7 +129,7 @@ fn measure(node: &SNode, t: Ticks, engine: &TextEngine) -> Option<Measured> {
             .unwrap_or_else(PoisonError::into_inner)
     };
     if let Some(m) = lock().sizes.get(&key) {
-        return *m;
+        return m;
     }
     let explicit = explicit_size(node, t);
     let size = match &node.kind {
@@ -142,11 +151,7 @@ fn measure(node: &SNode, t: Ticks, engine: &TextEngine) -> Option<Measured> {
         size: [size[0].max(0.0), size[1].max(0.0)],
         explicit: [explicit[0].is_some(), explicit[1].is_some()],
     });
-    let mut memo = lock();
-    if memo.sizes.len() >= MAX_NATURALS {
-        memo.sizes.clear();
-    }
-    memo.sizes.insert(key, m);
+    lock().sizes.insert(key, m);
     m
 }
 
@@ -426,6 +431,47 @@ mod tests {
         build_scene(&doc, &BindInputs::default(), &NoFiles)
             .0
             .expect("scene builds")
+    }
+
+    #[test]
+    fn layout_memo_stays_bounded_while_widths_animate() {
+        // Two texts stretched by a column whose width changes every frame
+        // for 1,800 frames: every frame lays them out at a new width.
+        let kids: Vec<String> = (0..2)
+            .map(|i| {
+                format!(
+                    r##"{{"type": "text", "id": "t{i}", "dur": 60, "text": "줄 {i} wraps here", "font": "bold", "size": 20}}"##
+                )
+            })
+            .collect();
+        let raw: serde_json::Value = serde_json::from_str(&format!(
+            r##"{{"format": "fastframes", "version": 1,
+                "canvas": {{"width": 400, "height": 400, "fps": 30}},
+                "assets": {{"fonts": {{"bold": {{"src": "bold.otf"}}}}}},
+                "tracks": [{{"id": "t", "clips": [
+                    {{"type": "stack", "id": "s", "dur": 60, "align": "stretch", "box": {{"w": 300}},
+                      "animate": [{{"prop": "box.w", "from": 300, "to": 60, "dur": 60}}],
+                      "children": [{}]}}]}}]}}"##,
+            kids.join(", ")
+        ))
+        .unwrap();
+        let scene = build_scene(&raw, &BindInputs::default(), &NoFiles)
+            .0
+            .expect("scene builds");
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/short-9x16/fonts/Pretendard-Bold.otf");
+        let fonts = vec![(
+            "bold".to_string(),
+            std::sync::Arc::new(std::fs::read(path).unwrap()),
+        )];
+        let engine = crate::text_prep::prepare(&scene, &fonts, &mut Vec::new(), &mut Vec::new());
+        let (_, cap) = engine.relayouts_kept();
+        for f in 0..1800 {
+            let t = crate::layout::frame_time(scene.canvas.fps, f);
+            crate::layout::layout(&scene, &engine, t);
+            let (kept, _) = engine.relayouts_kept();
+            assert!(kept <= 2 * cap, "frame {f}: {kept} layouts kept, cap {cap}");
+        }
     }
 
     #[test]

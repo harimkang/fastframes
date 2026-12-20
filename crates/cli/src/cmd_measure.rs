@@ -37,7 +37,8 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
     let scene = load::structure(&loaded)?;
 
     let mut db = FontDb::new();
-    for (name, bytes) in load::read_fonts(&scene, &loaded.loader)? {
+    let fonts = load::read_fonts(&scene, &loaded.loader)?;
+    for (name, bytes) in fonts.iter().cloned() {
         db.add(&name, bytes).map_err(|e| {
             Failure::document_error(
                 "invalid_font",
@@ -59,7 +60,14 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
             };
             let (runs, para) = runs_of(&db, t)?;
             let content: String = t.spans.iter().map(|s| s.text.as_str()).collect();
-            (content, runs, para, node.common.boxx.w)
+            // In a stack the width comes from the laid-out stack: the one it
+            // stretches the text to, or none for text as wide as its text.
+            let width = if in_stack(&scene, id) {
+                fastframes_render::text_layout_width(&scene, &fonts, id)
+            } else {
+                node.common.boxx.w
+            };
+            (content, runs, para, width)
         }
         (None, Some(content)) => {
             let font = args.font.as_deref().unwrap_or_default();
@@ -196,6 +204,28 @@ fn para_of(props: &STextProps) -> ParaStyle {
             fastframes_doc::TextDirection::Rtl => text::Direction::Rtl,
         },
     }
+}
+
+/// Whether the node `id` is a child of a `stack`.
+fn in_stack(scene: &Scene, id: &str) -> bool {
+    fn walk(nodes: &[SNode], id: &str, stacked: bool) -> bool {
+        nodes.iter().any(|n| {
+            (n.id == id && stacked)
+                || match &n.kind {
+                    SKind::Stack(st) => {
+                        walk(&st.children, id, true)
+                            || n.common
+                                .mask
+                                .as_ref()
+                                .is_some_and(|m| walk(&m.nodes, id, false))
+                    }
+                    _ => n
+                        .sub_nodes()
+                        .any(|sub| walk(std::slice::from_ref(sub), id, false)),
+                }
+        })
+    }
+    scene.tracks.iter().any(|t| walk(&t.nodes, id, false))
 }
 
 fn find_node<'a>(scene: &'a Scene, id: &str) -> Option<&'a SNode> {

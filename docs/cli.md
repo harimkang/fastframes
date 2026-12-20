@@ -193,7 +193,9 @@ fastframes measure <doc> (--node <id> | --text <s> --font <name> --size <n>)
 
 Lays out text with the document's fonts and prints its size. `--node` uses a
 `text` node's text, font, size, line height, letter spacing, break mode and
-`box.w` (before any animation); `--text` measures a string with the font named
+`box.w` (before any animation); for a child of a `stack` it uses the width
+the laid-out stack gives the text when it first appears (the stack's inner
+width for stretched text, none for text as wide as its text); `--text` measures a string with the font named
 by `--font`, which must be declared in the document's `assets.fonts`.
 `--width` wraps at that width and overrides the node's box width.
 `--no-ligatures` (with `--text`) keeps every character a glyph of its own, as

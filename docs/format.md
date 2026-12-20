@@ -1311,8 +1311,22 @@ neighbours.
 has one (animated values included). Otherwise text is as wide as its widest
 line and as tall as its lines, captions are as tall as their current cue,
 and a nested stack is as large as its content. With `align: "stretch"`, a
-child without a cross-axis size takes the stack's inner cross size: text is
-then laid out again in that width (a column) and may get taller. Any other
+child without a cross-axis size takes the stack's inner cross size. Sizes
+are not rounded to whole pixels: two children that meet at a fractional
+position both cover the pixel between them partly, which can show as a
+faint seam. Use whole-pixel sizes and gaps there, or give the stack a
+`fill` that shows through.
+
+**Stretched text.** In a column, text without `box.w` that the stack
+stretches is laid out in the stack's inner width, exactly as if that were
+its `box.w`: it wraps there, `overflow` applies there, and `check` reports
+`text_overflow` and `text_shrunk` for it as for text with that `box.w`
+(so `overflow: "shrink"` needs no `box.w` of its own). When the width
+changes over time (the stack's size animates, or children come and go),
+the text is checked at every keyframe and up to 48 frames between two, as
+for an animated `box.w`. In a row, stretching only makes the text's box
+taller; the text is not laid out again and sits in that box by its
+`valign`. Any other
 child without a size on an axis that is not stretched is the error
 `stack_child_needs_size`: rects, ellipses, paths, images, videos, groups and
 repeats need a `box` size, since they have no size of their own. A repeat in
@@ -1328,20 +1342,37 @@ A stack inside a stack gets its box from the outer stack like any child.
 `box.y` in a column) is ignored (warning `stack_child_offset_ignored`, whose
 `fix` removes it); its cross-axis coordinate is added after alignment, so it
 can nudge a child. `transform` is drawn but never changes the layout, and a
-`motion` path places a child after the stack has sized it. Children that are
-not on screen at a frame take no space then; audio takes none at all.
+`motion` path places a child after the stack has sized it. Audio takes no
+space.
+
+**Children that come and go.** A child takes space only while it is on
+screen. Before its `at` and after its end it takes none, so its siblings
+move (and a stack sized by its content shrinks) when it appears or ends.
+Captions between two cues have nothing to show and take no height either.
+To reserve the space, keep the child on screen for the stack's whole
+duration and animate its `opacity` instead:
+
+```json
+{ "id": "tag", "type": "text", "dur": 3, "text": "NEW", "font": "bold", "size": 28,
+  "animate": [{ "prop": "opacity", "from": 0, "to": 1, "at": 1, "dur": 0.3 }] }
+```
 
 **One pass.** At every frame the stack measures each child once, works out
 its inner size, stretches, sums the main axis again from the stretched sizes
 and places lines and children. In a stack sized by its content, stretching
 uses the largest natural cross size, so a child never stretches against
 itself and nothing changes between frames unless a value animates. When
-wrapping, children are split into lines from their natural sizes and
-stretched to the tallest (or widest) child of their line.
+wrapping, children are split into lines from their natural sizes, and each
+line stretches its children to the tallest (in a row) or widest (in a
+column) child of that line, not of the whole stack. `wrap` needs a main
+size, from the stack's own `box.w` (row) or `box.h` (column) or from a
+stack that stretches it; without one the children stay on a single line
+and the lint warns with `stack_wrap_needs_size`.
 
-Children that need more room than a stack with a fixed main size and no
-`wrap` gets the lint warning `stack_overflow`; they are still drawn, past the
-stack's end. `inspect --layout` and the lint see every child at its computed
+When the children need more room than a stack's main size (its own, or the
+one the stack around it gives it) and it does not `wrap`, the lint warns
+with `stack_overflow` at the first checked time it happens; they are still
+drawn, past the stack's end. `inspect --layout` and the lint see every child at its computed
 box, `off_canvas` offers no `fix` for a node inside a stack (the stack places
 it), and `add_node` with a stack as `parent` inserts into its `children`. A
 stack counts as a group level for `nesting_too_deep`.
@@ -1575,7 +1606,7 @@ Codes by stage:
   (captions), `shrink_needs_width`, `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
   `text_shrunk` (warning), `span_splits_ligature` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
-  `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `text_overlap`, `low_contrast`, `small_text`,
+  `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`, `text_overlap`, `low_contrast`, `small_text`,
   `reading_speed`, `outside_safe_zone`.
 
 ## Determinism

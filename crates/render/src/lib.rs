@@ -73,6 +73,16 @@ impl fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+/// The width text node `id` of `scene` is laid out in when it first
+/// appears: its `box.w`, the width a stack stretches it to (worked out from
+/// the laid-out stacks), or `None` for text as wide as its widest line and
+/// for nodes that cannot be laid out. Every text node is laid out to find
+/// it, even in a document with errors.
+pub fn text_layout_width(scene: &Scene, fonts: &[(String, Arc<Vec<u8>>)], id: &str) -> Option<f32> {
+    let text = text_prep::prepare(scene, fonts, &mut Vec::new(), &mut Vec::new());
+    text.prepared(id).and_then(|p| p.width)
+}
+
 /// Renders frames of one scene.
 pub struct Renderer {
     scene: Scene,

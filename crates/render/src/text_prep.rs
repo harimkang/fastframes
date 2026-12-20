@@ -21,7 +21,10 @@ use serde_json::json;
 use tiny_skia::{Path, PathBuilder};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::cache::Fnv;
+use crate::cache::{Fnv, Generations};
+
+#[path = "stack_fit.rs"]
+mod stack_fit;
 
 /// Slack when comparing laid-out text with its box, in pixels.
 const FIT_EPS: f32 = 0.01;
@@ -45,24 +48,61 @@ pub(crate) struct Prepared {
     pub blocks: Vec<Block>,
     /// `size` or `box.w` is animated: lay out again at each frame.
     pub dynamic: bool,
-    /// The width the blocks are laid out in: `box.w`, or `None` for text
-    /// as wide as its widest line.
+    /// The width the blocks are laid out in: `box.w`, the width a stack
+    /// stretches the text to, or `None` for text as wide as its widest line.
     pub width: Option<f32>,
+    /// For text a stack stretches: the text laid out without a width, its
+    /// natural size in the stack.
+    pub natural: Option<Block>,
 }
 
 /// Layouts made while rendering (animated sizes, text stretched by a stack),
 /// by node id, block index and the bits of size, width and height. Only a
 /// cache: a block is a pure function of its key.
-#[derive(Default)]
-struct Relayouts {
-    blocks: BTreeMap<RelayoutKey, Block>,
-}
+type Relayouts = Generations<RelayoutKey, Block>;
 
 /// Node id, block index and the bits of size, width and height.
 type RelayoutKey = (String, usize, u32, Option<u32>, Option<u32>);
 
-/// Most layouts kept in [`Relayouts`] before it is emptied.
-const MAX_RELAYOUTS: usize = 512;
+/// Fewest layouts kept per generation of [`Relayouts`]; scenes with more
+/// text keep two per text node (see [`layout_cap`]).
+const MIN_RELAYOUTS: usize = 512;
+
+/// Fewest natural sizes kept per generation of the stack memo.
+const MIN_NATURALS: usize = 8192;
+
+/// Text nodes and all nodes of `scene`, counting every copy a repeat draws
+/// (saturating).
+fn expanded_counts(scene: &Scene) -> (usize, usize) {
+    fn walk(n: &SNode, copies: usize, counts: &mut (usize, usize)) {
+        counts.1 = counts.1.saturating_add(copies);
+        if matches!(n.kind, SKind::Text(_) | SKind::Captions(_)) {
+            counts.0 = counts.0.saturating_add(copies);
+        }
+        let inner = match &n.kind {
+            SKind::Repeat(r) => copies.saturating_mul(r.count as usize),
+            _ => copies,
+        };
+        for sub in n.sub_nodes() {
+            walk(sub, inner, counts);
+        }
+    }
+    let mut counts = (0, 0);
+    for track in &scene.tracks {
+        for n in &track.nodes {
+            walk(n, 1, &mut counts);
+        }
+    }
+    counts
+}
+
+/// Entries per generation of the render-time memos: enough for every
+/// layout of one frame (a stretched text may need two: measured by its stack
+/// and drawn), so a frame never evicts what it is still using. The scene's
+/// own size bounds it.
+fn layout_cap(per_frame: usize, floor: usize) -> usize {
+    per_frame.saturating_mul(2).clamp(floor, 1 << 20)
+}
 
 /// Fonts, glyph outlines and the prepared text of every node of a scene.
 pub(crate) struct TextEngine {
@@ -80,6 +120,9 @@ pub(crate) struct TextEngine {
     relayouts: Mutex<Relayouts>,
     /// Natural sizes of stack children, a cache like `relayouts`.
     pub(crate) naturals: Mutex<crate::stack::Naturals>,
+    /// Text that a stack stretches to its width, laid out at its natural
+    /// width until [`fit_stretched`] fits it at the stack's.
+    deferred: std::collections::BTreeSet<String>,
 }
 
 impl TextEngine {
@@ -196,29 +239,33 @@ impl TextEngine {
             w.map(f32::to_bits),
             h.map(f32::to_bits),
         );
-        let memo = |m: &Mutex<Relayouts>| {
-            m.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .blocks
-                .get(&key)
-                .cloned()
-        };
-        if let Some(b) = memo(&self.relayouts) {
+        let found = self
+            .relayouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key);
+        if let Some(b) = found {
             return Some(b);
         }
         let b = match fit_text(self, runs, props, size, w, h) {
             Fitted::Fits(b) | Fitted::Shrunk(b) | Fitted::Overflows(b) => b,
             Fitted::Failed(_) => return None,
         };
-        let mut memo = self
+        self.relayouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, b.clone());
+        Some(b)
+    }
+
+    /// Layouts kept by the render-time memo, and its size per generation.
+    #[cfg(test)]
+    pub(crate) fn relayouts_kept(&self) -> (usize, usize) {
+        let m = self
             .relayouts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if memo.blocks.len() >= MAX_RELAYOUTS {
-            memo.blocks.clear();
-        }
-        memo.blocks.insert(key, b.clone());
-        Some(b)
+        (m.len(), m.cap())
     }
 }
 
@@ -356,6 +403,7 @@ pub(crate) fn prepare(
             }),
         }
     }
+    let (texts, all) = expanded_counts(scene);
     let mut engine = TextEngine {
         db,
         fonts_key: h.finish(),
@@ -364,8 +412,9 @@ pub(crate) fn prepare(
         bitmaps: BTreeMap::new(),
         bitmap_bytes: 0,
         nodes: BTreeMap::new(),
-        relayouts: Mutex::new(Relayouts::default()),
-        naturals: Mutex::new(crate::stack::Naturals::default()),
+        relayouts: Mutex::new(Relayouts::new(layout_cap(texts, MIN_RELAYOUTS))),
+        naturals: Mutex::new(crate::stack::Naturals::new(layout_cap(all, MIN_NATURALS))),
+        deferred: std::collections::BTreeSet::new(),
     };
     let fonts_ok = !diags.iter().any(|d| d.severity == Severity::Error);
     let fps = scene.canvas.fps;
@@ -374,6 +423,7 @@ pub(crate) fn prepare(
             prepare_node(&mut engine, node, fps, fonts_ok, false, diags, skipped);
         }
     }
+    stack_fit::fit_stretched(&mut engine, scene, diags, skipped);
     // Outlines of every glyph the prepared layouts use (with the layers of color
     // glyphs) and the bounds of color glyphs, built once.
     let mut wanted: Vec<(FontId, u16)> = Vec::new();
@@ -452,6 +502,10 @@ fn prepare_node(
         .iter()
         .any(|a| a.prop == Prop::BoxW && !a.keys.is_empty());
     let w = node.common.boxx.w;
+    // Text in a column that stretches it gets its width from the stack: it
+    // is laid out at its natural width here, and fitted and checked at the
+    // stack's width once every node is prepared.
+    let deferred = stretched && w.is_none() && !animated_w && matches!(node.kind, SKind::Text(_));
     if w.is_none() && !animated_w {
         if matches!(node.kind, SKind::Captions(_)) {
             diags.push(d.make(
@@ -543,11 +597,14 @@ fn prepare_node(
         match fit_text(engine, runs, props, props.size, w, h) {
             Fitted::Fits(b) => blocks.push(b),
             Fitted::Shrunk(b) => {
-                shrunk.push((k, b.size));
+                if !deferred {
+                    shrunk.push((k, b.size));
+                }
                 blocks.push(b);
             }
             Fitted::Overflows(b) => {
                 match props.overflow {
+                    _ if deferred => {}
                     Overflow::Visible => {}
                     _ => {
                         failed = true;
@@ -569,43 +626,9 @@ fn prepare_node(
     // Bitmap glyphs are decoded once here; one that cannot be decoded makes its
     // characters missing.
     if !failed {
-        for (k, b) in blocks.iter().enumerate() {
-            let Some((field, runs)) = texts.get(k) else {
-                continue;
-            };
-            let text: String = runs.iter().map(|r| r.text).collect();
-            let mut bad: Vec<char> = Vec::new();
-            for g in &b.layout.glyphs {
-                let ColorKind::Bitmap { strike_ppem } = g.color else {
-                    continue;
-                };
-                if engine.check_bitmap(g.font, g.id, strike_ppem) {
-                    continue;
-                }
-                let cluster = text
-                    .get(g.byte as usize..)
-                    .and_then(|t| t.graphemes(true).next())
-                    .unwrap_or("");
-                for c in cluster.chars() {
-                    let joiner = matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}');
-                    if !joiner && !bad.contains(&c) {
-                        bad.push(c);
-                    }
-                }
-            }
-            if !bad.is_empty() {
-                failed = true;
-                let unusable = bad.iter().map(|c| (*c, ColorProblem::Damaged)).collect();
-                let mut diag = d.text_error(
-                    &TextError::MissingGlyph {
-                        chars: bad,
-                        unusable,
-                    },
-                    field,
-                );
-                diag.at = cue_time(node, k);
-                diags.push(diag);
-            }
+        if let Some(diag) = check_bitmaps(engine, node, &texts, &blocks) {
+            failed = true;
+            diags.push(diag);
         }
     }
     // A ligature across a span boundary draws in the style of the earlier span.
@@ -623,14 +646,16 @@ fn prepare_node(
         .anims
         .iter()
         .any(|a| a.prop == Prop::BoxH && !a.keys.is_empty());
-    let check_frames = match props.overflow {
-        Overflow::Visible => false,
-        Overflow::Error => dynamic || animated_h,
-        Overflow::Shrink => dynamic,
-    };
+    let check_frames = !deferred && checks_frames(props, dynamic, animated_h);
     if check_frames && !failed {
         let samples = dynamic_samples(node, fps);
-        let found = dynamic_overflow(engine, node, props, &texts, w, h, &samples.times, &d);
+        let anims = &node.common.anims;
+        let at: Vec<(Ticks, Option<f32>)> = samples
+            .times
+            .iter()
+            .map(|&t| (t, w.map(|w| anim_num(anims, Prop::BoxW, t, w))))
+            .collect();
+        let found = dynamic_overflow(engine, node, props, &texts, h, &at, &d);
         if let Some(diag) = found {
             failed = true;
             diags.push(diag);
@@ -676,13 +701,76 @@ fn prepare_node(
         engine.nodes.insert(
             node.id.clone(),
             Prepared {
+                natural: deferred.then(|| blocks.first().cloned()).flatten(),
                 fonts,
                 blocks,
                 dynamic,
                 width: w,
             },
         );
+        if deferred {
+            engine.deferred.insert(node.id.clone());
+        }
     }
+}
+
+/// Whether text is checked for overflow frame by frame: its size or width
+/// changes over time (`changing`), or, in the `error` mode, its height.
+fn checks_frames(props: &STextProps, changing: bool, animated_h: bool) -> bool {
+    match props.overflow {
+        Overflow::Visible => false,
+        Overflow::Error => changing || animated_h,
+        Overflow::Shrink => changing,
+    }
+}
+
+/// `missing_glyph` for bitmap glyphs of `blocks` that cannot be decoded,
+/// decoding each once.
+fn check_bitmaps(
+    engine: &mut TextEngine,
+    node: &SNode,
+    texts: &[(String, Vec<RunIn<'_>>)],
+    blocks: &[Block],
+) -> Option<Diagnostic> {
+    let d = Diags { node };
+    for (k, b) in blocks.iter().enumerate() {
+        let Some((field, runs)) = texts.get(k) else {
+            continue;
+        };
+        let text: String = runs.iter().map(|r| r.text).collect();
+        let mut bad: Vec<char> = Vec::new();
+        for g in &b.layout.glyphs {
+            let ColorKind::Bitmap { strike_ppem } = g.color else {
+                continue;
+            };
+            if engine.check_bitmap(g.font, g.id, strike_ppem) {
+                continue;
+            }
+            let cluster = text
+                .get(g.byte as usize..)
+                .and_then(|t| t.graphemes(true).next())
+                .unwrap_or("");
+            for c in cluster.chars() {
+                let joiner = matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}');
+                if !joiner && !bad.contains(&c) {
+                    bad.push(c);
+                }
+            }
+        }
+        if !bad.is_empty() {
+            let unusable = bad.iter().map(|c| (*c, ColorProblem::Damaged)).collect();
+            let mut diag = d.text_error(
+                &TextError::MissingGlyph {
+                    chars: bad,
+                    unusable,
+                },
+                field,
+            );
+            diag.at = cue_time(node, k);
+            return Some(diag);
+        }
+    }
+    None
 }
 
 /// Most frames checked for overflow between two keyframes of `size`,
@@ -774,18 +862,17 @@ fn dynamic_samples(node: &SNode, fps: Fps) -> Samples {
     }
 }
 
-/// For a node whose `size` or `box.w` animates, the overflow at the first
+/// For a node whose `size` or width changes, the overflow at the first
 /// checked frame where the text does not fit (with `shrink`: not even at
-/// `min_size`), as render time would lay it out.
-#[allow(clippy::too_many_arguments)]
+/// `min_size`), as render time would lay it out. `samples` are times
+/// relative to the node's start with the width the text has then.
 fn dynamic_overflow(
     engine: &TextEngine,
     node: &SNode,
     props: &STextProps,
     texts: &[(String, Vec<RunIn<'_>>)],
-    w: Option<f32>,
     h: Option<f32>,
-    samples: &[Ticks],
+    samples: &[(Ticks, Option<f32>)],
     d: &Diags<'_>,
 ) -> Option<Diagnostic> {
     let anims = &node.common.anims;
@@ -793,7 +880,7 @@ fn dynamic_overflow(
         .iter()
         .any(|a| a.prop == Prop::BoxH && !a.keys.is_empty());
     let mut seen = std::collections::BTreeSet::new();
-    for &local in samples {
+    for &(local, w_t) in samples {
         let (k, cue) = match &node.kind {
             SKind::Captions(c) => {
                 // Between cues nothing is shown.
@@ -812,7 +899,6 @@ fn dynamic_overflow(
             continue;
         };
         let size = anim_num(anims, Prop::Size, local, props.size);
-        let w_t = w.map(|w| anim_num(anims, Prop::BoxW, local, w));
         let h_t = if h.is_some() || animated_h {
             Some(anim_num(anims, Prop::BoxH, local, h.unwrap_or(0.0)))
         } else {
