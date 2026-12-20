@@ -17,7 +17,7 @@
 //! load from the network. It never fetches or executes anything. Time and
 //! memory are linear in the input.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -52,7 +52,8 @@ const RAW_TEXT: [&str; 9] = [
 
 enum Token {
     Start(Element),
-    End(String),
+    /// An end tag, and whether it is inside a `<template>` (inert).
+    End(String, bool),
 }
 
 /// The tokens of a text, in order; one pass, no lookbehind.
@@ -104,10 +105,11 @@ impl Iterator for Tokens<'_> {
                 };
                 if i > name_start && b[name_start].is_ascii_alphabetic() {
                     let tag = html[name_start..i].to_ascii_lowercase();
+                    let inert = self.templates > 0;
                     if tag == "template" {
                         self.templates = self.templates.saturating_sub(1);
                     }
-                    return Some(Token::End(tag));
+                    return Some(Token::End(tag, inert));
                 }
                 continue;
             }
@@ -219,7 +221,7 @@ pub fn scan_elements(html: &str) -> Vec<Element> {
     tokens(html)
         .filter_map(|t| match t {
             Token::Start(e) => Some(e),
-            Token::End(_) => None,
+            Token::End(..) => None,
         })
         .collect()
 }
@@ -381,17 +383,23 @@ pub struct Composition {
     /// and a `src`), in document order.
     pub media: Vec<MediaElement>,
     /// Nested compositions inside the root: the `data-composition-src` of an
-    /// external one, `#<id>` for one written inline.
+    /// external one, `#<id>` for one written inline; the first [`MAX_NESTED`].
     pub nested: Vec<String>,
+    /// How many more nested compositions there are.
+    pub nested_more: usize,
     /// `src` of every `<script>` loaded from the network, as the request
     /// Chrome makes for it (see [`network_url`]).
     pub network_scripts: Vec<String>,
     /// Everything the page loads from the network (scripts included), with
-    /// what asks for it, without repeats.
+    /// what asks for it, without repeats: the first [`MAX_NETWORK`].
     pub network: Vec<NetworkRef>,
-    /// What was found but cannot be used, one sentence each (at most
-    /// [`MAX_NOTES`], then one that counts the rest).
+    /// How many more distinct network URLs the page loads.
+    pub network_more: usize,
+    /// What was found but cannot be used, one sentence each: the first
+    /// [`MAX_NOTES`].
     pub notes: Vec<String>,
+    /// How many more notes there were.
+    pub notes_more: usize,
 }
 
 /// A network address the page loads.
@@ -430,8 +438,14 @@ pub struct MediaElement {
 /// The largest `data-volume` (+12 dB); larger values are clamped to it.
 pub const MAX_VOLUME: f64 = 3.98;
 
-/// The most notes kept; the rest are counted in one more note.
+/// The most notes kept; the rest are counted.
 pub const MAX_NOTES: usize = 100;
+
+/// The most network URLs listed; the rest are counted.
+pub const MAX_NETWORK: usize = 100;
+
+/// The most nested compositions listed; the rest are counted.
+pub const MAX_NESTED: usize = 20;
 
 /// Why a composition cannot be read.
 #[derive(Clone, Debug, PartialEq)]
@@ -533,11 +547,13 @@ fn describe(e: &Element) -> String {
 
 /// The URL Chrome requests for `src` when it names another host: absolute
 /// `http(s):` or scheme-relative `//host/...` (read against the page's own
-/// scheme, which is `http:` for html layers). Tabs and line breaks are
-/// removed, the fragment dropped, the scheme and host lowercased, a default
-/// port (`:80`, `:443`) removed, an empty path written `/`, and spaces and
-/// control characters percent-encoded, as a browser does. `None` for
-/// anything else.
+/// scheme, which is `http:` for html layers). It follows the URL parser of
+/// browsers: tabs and line breaks removed, `\\` read as `/`, the fragment
+/// and any user name and password dropped, the scheme and host lowercased (a
+/// non-ASCII host in punycode), a default port (`:80`, `:443`) removed,
+/// `.` and `..` path segments resolved, an empty path written `/`, and the
+/// characters browsers escape in the path and query percent-encoded.
+/// `None` for anything else.
 pub fn network_url(src: &str) -> Option<String> {
     let cleaned: String = src
         .trim_matches(|c: char| c <= ' ')
@@ -545,49 +561,203 @@ pub fn network_url(src: &str) -> Option<String> {
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
         .collect();
     let lower = cleaned.to_ascii_lowercase();
-    let (scheme, rest) = if lower.starts_with("http://") {
-        ("http", &cleaned[7..])
-    } else if lower.starts_with("https://") {
-        ("https", &cleaned[8..])
-    } else if let Some(rest) = cleaned.strip_prefix("//") {
-        ("http", rest)
+    let rest = if lower.starts_with("http:") || lower.starts_with("https:") {
+        let colon = cleaned.find(':')?;
+        &cleaned[colon + 1..]
+    } else if cleaned.starts_with("//") || cleaned.starts_with("\\\\") {
+        &cleaned[..]
     } else {
         return None;
     };
+    let scheme = if lower.starts_with("https:") {
+        "https"
+    } else {
+        "http"
+    };
+    // Special schemes: any run of slashes (either way) starts the host.
+    let rest = rest.trim_start_matches(['/', '\\']);
     let rest = rest.split('#').next().unwrap_or("");
-    let split = rest.find(['/', '?']).unwrap_or(rest.len());
-    let mut host = rest[..split].to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
+    let host_end = rest.find(['/', '\\', '?']).unwrap_or(rest.len());
+    let mut authority = &rest[..host_end];
+    if let Some(at) = authority.rfind('@') {
+        authority = &authority[at + 1..];
     }
+    let mut host = host_name(authority)?;
     let default_port = if scheme == "http" { ":80" } else { ":443" };
     if let Some(h) = host.strip_suffix(default_port) {
         host = h.to_string();
     }
-    let mut path = rest[split..].to_string();
-    if !path.starts_with('/') {
-        path.insert(0, '/');
+    let after = &rest[host_end..];
+    let (path, query) = match after.find('?') {
+        Some(q) => (&after[..q], Some(&after[q + 1..])),
+        None => (after, None),
+    };
+    let mut out = format!("{scheme}://{host}");
+    out.push_str(&normal_path(path));
+    if let Some(q) = query {
+        out.push('?');
+        percent_encode(&mut out, q, b" \"#<>'");
     }
-    let mut encoded = String::with_capacity(path.len());
-    for c in path.chars() {
-        if c == ' ' || c.is_control() {
-            let mut buf = [0u8; 4];
-            for byte in c.encode_utf8(&mut buf).bytes() {
-                encoded.push_str(&format!("%{byte:02X}"));
+    Some(out)
+}
+
+/// The host of `authority` (`host[:port]`): lowercased, non-ASCII labels
+/// in punycode. `None` when empty.
+fn host_name(authority: &str) -> Option<String> {
+    if authority.is_empty() || authority.starts_with(':') {
+        return None;
+    }
+    if authority.is_ascii() {
+        return Some(authority.to_ascii_lowercase());
+    }
+    let (name, port) = match authority.rfind(':') {
+        Some(c) => (&authority[..c], &authority[c..]),
+        None => (authority, ""),
+    };
+    let labels: Vec<String> = name
+        .to_lowercase()
+        .split('.')
+        .map(|label| {
+            if label.is_ascii() {
+                label.to_string()
+            } else {
+                format!("xn--{}", punycode(label))
+            }
+        })
+        .collect();
+    Some(format!("{}{port}", labels.join(".")))
+}
+
+/// The punycode (RFC 3492) of `label`, without the `xn--` prefix.
+fn punycode(label: &str) -> String {
+    const BASE: u32 = 36;
+    const T_MIN: u32 = 1;
+    const T_MAX: u32 = 26;
+    fn digit(d: u32) -> char {
+        (if d < 26 {
+            b'a' + d as u8
+        } else {
+            b'0' + (d - 26) as u8
+        }) as char
+    }
+    fn adapt(mut delta: u32, points: u32, first: bool) -> u32 {
+        delta /= if first { 700 } else { 2 };
+        delta += delta / points;
+        let mut k = 0;
+        while delta > ((BASE - T_MIN) * T_MAX) / 2 {
+            delta /= BASE - T_MIN;
+            k += BASE;
+        }
+        k + (BASE - T_MIN + 1) * delta / (delta + 38)
+    }
+    let input: Vec<u32> = label.chars().map(|c| c as u32).collect();
+    let mut out: String = label.chars().filter(char::is_ascii).collect();
+    let basic = out.len() as u32;
+    if basic > 0 {
+        out.push('-');
+    }
+    let (mut n, mut delta, mut bias, mut h) = (128u32, 0u32, 72u32, basic);
+    while (h as usize) < input.len() {
+        let m = input.iter().copied().filter(|&c| c >= n).min().unwrap_or(n);
+        delta = delta.saturating_add((m - n).saturating_mul(h + 1));
+        n = m;
+        for &c in &input {
+            if c < n {
+                delta = delta.saturating_add(1);
+            }
+            if c == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let t = if k <= bias {
+                        T_MIN
+                    } else if k >= bias + T_MAX {
+                        T_MAX
+                    } else {
+                        k - bias
+                    };
+                    if q < t {
+                        break;
+                    }
+                    out.push(digit(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    k += BASE;
+                }
+                out.push(digit(q));
+                bias = adapt(delta, h + 1, h == basic);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta = delta.saturating_add(1);
+        n += 1;
+    }
+    out
+}
+
+/// A URL path with `\\` as `/`, `.` and `..` segments resolved (also written
+/// `%2e`), and the characters browsers escape in a path percent-encoded.
+fn normal_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let is = |seg: &str, dots: &[&str]| dots.iter().any(|d| seg.eq_ignore_ascii_case(d));
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, seg) in segments.iter().enumerate() {
+        let last = i + 1 == segments.len();
+        if is(seg, &["..", ".%2e", "%2e.", "%2e%2e"]) {
+            kept.pop();
+            if last {
+                kept.push("");
+            }
+        } else if is(seg, &[".", "%2e"]) {
+            if last {
+                kept.push("");
             }
         } else {
-            encoded.push(c);
+            kept.push(seg);
         }
     }
-    Some(format!("{scheme}://{host}{encoded}"))
+    let mut out = String::with_capacity(path.len() + 1);
+    out.push('/');
+    percent_encode(&mut out, &kept.join("/"), b" \"#<>?`{}^|");
+    out
+}
+
+/// Appends `s` to `out`, percent-encoding controls, non-ASCII and `extra`.
+fn percent_encode(out: &mut String, s: &str, extra: &[u8]) {
+    for &byte in s.as_bytes() {
+        if byte <= 0x1f || byte >= 0x7f || extra.contains(&byte) {
+            out.push_str(&format!("%{byte:02X}"));
+        } else {
+            out.push(byte as char);
+        }
+    }
 }
 
 /// The network URLs in CSS text: `url(...)` values and `@import "..."`.
+/// Comments and other strings load nothing and are skipped.
 fn css_urls(css: &str) -> Vec<(String, &'static str)> {
     let b = css.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    // The end of a quoted string that starts at `j` (just after the quote).
+    let string_end = |j: usize| -> usize {
+        let q = b[j];
+        let mut k = j + 1;
+        while k < b.len() && b[k] != q {
+            k += if b[k] == b'\\' { 2 } else { 1 };
+        }
+        k.min(b.len())
+    };
     while i < b.len() {
+        if b[i..].starts_with(b"/*") {
+            i = css[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            i = string_end(i) + 1;
+            continue;
+        }
         let (what, value_start) = if starts_ci(b, i, b"url(") {
             ("url()", i + 4)
         } else if starts_ci(b, i, b"@import") {
@@ -602,16 +772,14 @@ fn css_urls(css: &str) -> Vec<(String, &'static str)> {
         }
         let value = match b.get(j) {
             Some(&q) if q == b'"' || q == b'\'' => {
-                let end = css[j + 1..].find(q as char).map_or(b.len(), |e| j + 1 + e);
-                let v = &css[j + 1..end];
-                i = end;
-                v
+                let end = string_end(j);
+                i = end + 1;
+                &css[j + 1..end]
             }
             _ if what == "url()" => {
                 let end = css[j..].find(')').map_or(b.len(), |e| j + e);
-                let v = &css[j..end];
                 i = end;
-                v.trim()
+                css[j..end].trim()
             }
             _ => {
                 i = j;
@@ -642,8 +810,12 @@ struct Reader {
     template_root: bool,
     media: Vec<MediaElement>,
     nested: Vec<String>,
+    nested_more: usize,
     network_scripts: Vec<String>,
     network: Vec<NetworkRef>,
+    network_more: usize,
+    /// Every network URL seen, to list each once.
+    network_seen: HashSet<String>,
     notes: Vec<String>,
     dropped_notes: usize,
 }
@@ -658,8 +830,21 @@ impl Reader {
     }
 
     fn network(&mut self, url: String, what: String) {
-        if !self.network.iter().any(|n| n.url == url) {
+        if !self.network_seen.insert(url.clone()) {
+            return;
+        }
+        if self.network.len() < MAX_NETWORK {
             self.network.push(NetworkRef { url, what });
+        } else {
+            self.network_more += 1;
+        }
+    }
+
+    fn nested(&mut self, n: String) {
+        if self.nested.len() < MAX_NESTED {
+            self.nested.push(n);
+        } else {
+            self.nested_more += 1;
         }
     }
 
@@ -677,7 +862,10 @@ impl Reader {
         let tag = e.tag.as_str();
         if let Some(src) = e.attr("src") {
             if let Some(url) = network_url(src) {
-                if tag == "script" && !self.network_scripts.contains(&url) {
+                if tag == "script"
+                    && !self.network_seen.contains(&url)
+                    && self.network_scripts.len() < MAX_NETWORK
+                {
                     self.network_scripts.push(url.clone());
                 }
                 if matches!(
@@ -727,9 +915,9 @@ impl Reader {
                 self.root_depth += 1;
             }
             if let Some(src) = e.attr("data-composition-src") {
-                self.nested.push(src.to_string());
+                self.nested(src.to_string());
             } else if let Some(cid) = e.attr("data-composition-id") {
-                self.nested.push(format!("#{cid}"));
+                self.nested(format!("#{cid}"));
             }
             if !is_media {
                 self.clip_timing(&e);
@@ -798,15 +986,20 @@ pub fn scan_composition(html: &str) -> Result<Composition, CompositionError> {
         template_root: false,
         media: Vec::new(),
         nested: Vec::new(),
+        nested_more: 0,
         network_scripts: Vec::new(),
         network: Vec::new(),
+        network_more: 0,
+        network_seen: HashSet::new(),
         notes: Vec::new(),
         dropped_notes: 0,
     };
     for t in tokens(html) {
         match t {
             Token::Start(e) => r.start(html, e),
-            Token::End(tag) => r.end(&tag),
+            // Markup inside a template is inert: its end tags close nothing.
+            Token::End(_, true) => {}
+            Token::End(tag, false) => r.end(&tag),
         }
     }
     let Some(root) = r.root.take() else {
@@ -845,10 +1038,6 @@ pub fn scan_composition(html: &str) -> Result<Composition, CompositionError> {
             ))
         })?),
     };
-    if r.dropped_notes > 0 {
-        r.notes
-            .push(format!("... and {} more like these", r.dropped_notes));
-    }
     Ok(Composition {
         id,
         width,
@@ -856,9 +1045,12 @@ pub fn scan_composition(html: &str) -> Result<Composition, CompositionError> {
         duration,
         media: r.media,
         nested: r.nested,
+        nested_more: r.nested_more,
         network_scripts: r.network_scripts,
         network: r.network,
+        network_more: r.network_more,
         notes: r.notes,
+        notes_more: r.dropped_notes,
     })
 }
 
@@ -1237,10 +1429,9 @@ mod tests {
             "<p data-start=\"x\u{1b}[31m\nred\">".repeat(500)
         );
         let c = read_composition(&html).unwrap();
-        assert_eq!(c.notes.len(), MAX_NOTES + 1);
+        assert_eq!((c.notes.len(), c.notes_more), (MAX_NOTES, 400));
         assert!(c.notes[0].contains("x?[31m?red"), "{}", c.notes[0]);
         assert!(!c.notes.iter().any(|n| n.chars().any(char::is_control)));
-        assert_eq!(c.notes[MAX_NOTES], "... and 400 more like these");
         assert_eq!(printable(&"a".repeat(200)).len(), 123);
     }
 
@@ -1283,5 +1474,116 @@ mod tests {
         assert_eq!(leading_number("0.5x"), Some(0.5));
         assert_eq!(leading_number("loud"), None);
         assert_eq!(leading_number("1e"), Some(1.0));
+    }
+
+    #[test]
+    fn templates_inside_the_root_do_not_close_it() {
+        let html = concat!(
+            "<div data-composition-id=\"m\" data-width=4 data-height=4>",
+            "<template><div>x</div></div></div></template>",
+            "<noscript></div></noscript>",
+            "<div data-composition-id=\"inner\" data-composition-src=\"inner.html\"></div>",
+            "<div data-start=\"soon\"></div></div>",
+            "<div data-composition-id=\"other\" data-width=4 data-height=4></div>"
+        );
+        let c = read_composition(html).unwrap();
+        assert_eq!(c.nested, ["inner.html"]);
+        assert_eq!(c.notes.len(), 2, "{:#?}", c.notes);
+        assert!(c.notes[0].contains("data-start=\"soon\""));
+        assert!(c.notes[1].contains("second root composition \"other\""));
+    }
+
+    #[test]
+    fn network_refs_are_linear_and_bounded() {
+        // 200,000 distinct URLs: deduplicated with a set, listed up to the cap.
+        let n = 200_000;
+        let mut html = String::from("<div data-composition-id=m data-width=4 data-height=4>");
+        for i in 0..n {
+            html.push_str(&format!("<img src=\"https://i.example/{i}.png\">"));
+        }
+        html.push_str("<img src=\"https://i.example/0.png\"></div>");
+        let t = std::time::Instant::now();
+        let c = read_composition(&html).unwrap();
+        assert_eq!(c.network.len(), MAX_NETWORK);
+        assert_eq!(c.network_more, n - MAX_NETWORK);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            t.elapsed()
+        );
+        // Nested compositions are bounded the same way.
+        let mut html = String::from("<div data-composition-id=m data-width=4 data-height=4>");
+        for i in 0..5000 {
+            html.push_str(&format!("<div data-composition-id=n{i}></div>"));
+        }
+        let c = read_composition(&html).unwrap();
+        assert_eq!(c.nested.len(), MAX_NESTED);
+        assert_eq!(c.nested_more, 5000 - MAX_NESTED);
+    }
+
+    #[test]
+    fn css_comments_and_strings_load_nothing() {
+        let css = "/* url(https://a.example/x.png) @import 'https://a.example/i.css'; */ \
+                   .a { content: \"url(https://a.example/s.png)\" } \
+                   .b { background: url(https://a.example/real.png) } /* unterminated url(https://a.example/u.png)";
+        let urls: Vec<String> = css_urls(css).into_iter().map(|(u, _)| u).collect();
+        assert_eq!(urls, ["https://a.example/real.png"]);
+    }
+
+    #[test]
+    fn network_urls_are_encoded_as_chrome_encodes_them() {
+        for (src, want) in [
+            (
+                "http://cdn.example.com/\u{e9}.js",
+                "http://cdn.example.com/%C3%A9.js",
+            ),
+            (
+                "http://cdn.example.com/a b.js?q='x'\"y\"<z>",
+                "http://cdn.example.com/a%20b.js?q=%27x%27%22y%22%3Cz%3E",
+            ),
+            (
+                "http://cdn.example.com/a/../b.js",
+                "http://cdn.example.com/b.js",
+            ),
+            (
+                "http://cdn.example.com/a/./b/..",
+                "http://cdn.example.com/a/",
+            ),
+            (
+                "http://cdn.example.com/a/%2e%2E/b.js",
+                "http://cdn.example.com/b.js",
+            ),
+            (
+                "http://cdn.example.com/../../b.js",
+                "http://cdn.example.com/b.js",
+            ),
+            (
+                "http://cdn.example.com/a|b{c}^d`e.js",
+                "http://cdn.example.com/a%7Cb%7Bc%7D%5Ed%60e.js",
+            ),
+            (
+                "http://cdn.example.com/%7ea%2e.js",
+                "http://cdn.example.com/%7ea%2e.js",
+            ),
+            (
+                "http://cdn.example.com/q.js?\u{e9}=\u{e8}",
+                "http://cdn.example.com/q.js?%C3%A9=%C3%A8",
+            ),
+            (
+                "http://cdn.example.com\\a\\b.js",
+                "http://cdn.example.com/a/b.js",
+            ),
+            (
+                "http://b\u{fc}cher.example/x.js",
+                "http://xn--bcher-kva.example/x.js",
+            ),
+            (
+                "http://B\u{dc}CHER.example/x.js",
+                "http://xn--bcher-kva.example/x.js",
+            ),
+            ("http://cdn.example.com/?", "http://cdn.example.com/?"),
+        ] {
+            assert_eq!(network_url(src).as_deref(), Some(want), "{src}");
+        }
     }
 }

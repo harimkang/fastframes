@@ -556,19 +556,25 @@ carries a `#t=` media fragment (ignored); a muted `<audio>`; a
 `data-playback-rate` other than 1 (played at normal speed); more than 1,000
 media elements with sound (the rest are not imported); a page that calls
 `requestAnimationFrame` (the check with Chrome tells whether it follows the
-frame time). At most 100 notes are listed, then a count of the rest.
+frame time). At most 100 notes are listed, then a count of the rest; nested
+compositions get one warning each for the first 20, then one that counts
+the rest.
 
 Every file the page loads from another host (`<script>`, `<img>`,
 `<source>`, `<video>`, `<audio>`, `<iframe>`, `<embed>` and `<track>`
 `src`, `<link href>` other than `preconnect` and `dns-prefetch`, and
-`url(...)` and `@import` in `<style>` text and `style` attributes) gets a
-ready-to-paste `--map-url` argument naming a file under `vendor/` next to
-the document, with the URL as Chrome requests it (a scheme-relative `//host`
-URL is `http:`, because pages are served over `http:`; scheme and host
-lowercased, the default port and the fragment dropped). Download each file
-there and pass the arguments to `check`, `frame`, `sheet`, `hash` and
-`render`. A URL already given to `import-html` with `--map-url` is not
-listed. Files that those files load in turn (a font named by a remote
+`url(...)` and `@import` in `<style>` text and `style` attributes, outside
+CSS comments and strings) gets a ready-to-paste `--map-url` argument naming
+a file under `vendor/` next to the document, with the URL as Chrome requests
+it: a scheme-relative `//host` URL is `http:`, because pages are served over
+`http:`; `\` reads as `/`; scheme and host are lowercased (a non-ASCII host
+in punycode); the default port, the fragment and any user name are dropped;
+`.` and `..` segments are resolved; and the characters Chrome escapes are
+percent-encoded. Download each file there and pass the arguments to `check`,
+`frame`, `sheet`, `hash` and `render`. A URL already given to `import-html`
+with a `--map-url` is not listed when it is written exactly as listed (the
+match is exact, as when rendering). The first 100 URLs are listed and the
+rest counted. Files that those files load in turn (a font named by a remote
 stylesheet) cannot be seen without fetching them; `check` with Chrome
 reports them as `html_network_blocked`.
 

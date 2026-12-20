@@ -809,7 +809,10 @@ fn printed_map_url_recipe_works_for_scheme_relative_and_uppercase_urls() {
         &w,
         "net",
         "<script src=\"//cdn.example.com/lib.js\"></script>\
-         <script src=\"HTTP://CDN.Example.COM:80/Up.js\"></script>",
+         <script src=\"HTTP://CDN.Example.COM:80/Up.js\"></script>\
+         <script src=\"http://cdn.example.com/a/../\u{e9} b.js?q='x'&quot;<y>|\u{fc}\"></script>\
+         <script src=\"http://cdn.example.com/p!$&()*+,;=@[]^`{|}~.js\"></script>\
+         <script src=\"http://user:pw@B\u{dc}CHER.example\\x\\.\\y.js#f\"></script>",
         "<div id=\"box\" data-start=\"0\" data-duration=\"2\" style=\"width:20px;height:20px;background:#f00\"></div>",
     );
     let o = w.run(&["import-html", "net", "--skip-html", "--json"]);
@@ -825,7 +828,10 @@ fn printed_map_url_recipe_works_for_scheme_relative_and_uppercase_urls() {
         urls,
         [
             "http://cdn.example.com/lib.js",
-            "http://cdn.example.com/Up.js"
+            "http://cdn.example.com/Up.js",
+            "http://cdn.example.com/%C3%A9%20b.js?q=%27x%27%22%3Cy%3E|%C3%BC",
+            "http://cdn.example.com/p!$&()*+,;=@[]%5E%60%7B%7C%7D~.js",
+            "http://xn--bcher-kva.example/x/y.js",
         ]
     );
     // Follow the recipe literally: save each file where it says, pass the line.
@@ -1076,4 +1082,99 @@ fn clip_timing_follows_the_importers_reading() {
     std::fs::write(w.path("clips/fn.ff.json"), d.to_string()).unwrap();
     let early = frame(&w, "clips/fn.ff.json", 0.5, &chrome, &[]);
     assert_eq!(early.get_pixel(240, 80).0, [255, 0, 0, 255]);
+}
+
+// --- fix round 2 ------------------------------------------------------------------
+
+#[test]
+fn a_map_url_covers_only_the_exact_url() {
+    let w = Work::new();
+    page(
+        &w,
+        "exact",
+        "<script src=\"//cdn.example.com/Lib.js\"></script>",
+        "",
+    );
+    std::fs::write(w.path("lib.js"), "1;").unwrap();
+    // The engine matches the requested URL exactly: this spelling does not.
+    let o = w.run(&[
+        "import-html",
+        "exact",
+        "--skip-html",
+        "--json",
+        "--map-url",
+        "HTTP://CDN.example.com/Lib.js=lib.js",
+    ]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(json_of(&o)["map_url"].as_array().unwrap().len(), 1);
+    let o = w.run(&[
+        "import-html",
+        "exact",
+        "--skip-html",
+        "--json",
+        "--force",
+        "--map-url",
+        "http://cdn.example.com/Lib.js=lib.js",
+    ]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(json_of(&o)["map_url"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_template_in_the_root_keeps_it_open() {
+    let w = Work::new();
+    page(
+        &w,
+        "tpl",
+        "",
+        "<template><div>x</div></div></template>\
+         <div data-composition-id=\"inner\" data-composition-src=\"inner.html\"></div>\
+         <div data-start=\"soon\"></div>",
+    );
+    let o = w.run(&["import-html", "tpl", "--skip-html", "--json"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let v = json_of(&o);
+    assert_eq!(
+        diags(&v, "html_nested_composition_unsupported").len(),
+        1,
+        "{v:#}"
+    );
+    let n = notes(&v);
+    assert!(
+        n.iter().any(|x| x.contains("data-start=\"soon\"")),
+        "{n:#?}"
+    );
+    assert!(!n.iter().any(|x| x.contains("second root")), "{n:#?}");
+}
+
+#[test]
+fn output_that_scales_with_the_page_is_bounded() {
+    let w = Work::new();
+    let mut body = String::new();
+    for i in 0..300 {
+        body.push_str(&format!(
+            "<audio src=\"gone{i}.wav\" data-start=\"0\"></audio>"
+        ));
+        body.push_str(&format!("<div data-composition-id=\"n{i}\"></div>"));
+        body.push_str(&format!("<img src=\"https://i.example/{i}.png\">"));
+    }
+    page(&w, "many", "", &body);
+    let o = w.run(&["import-html", "many", "--skip-html", "--json"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let v = json_of(&o);
+    let n = notes(&v);
+    assert_eq!(n.len(), 101, "{n:#?}");
+    assert!(
+        n[100].starts_with("... and ") && n[100].ends_with(" more notes"),
+        "{}",
+        n[100]
+    );
+    assert_eq!(v["map_url"].as_array().unwrap().len(), 100);
+    let nested = diags(&v, "html_nested_composition_unsupported");
+    assert_eq!(nested.len(), 21);
+    assert!(
+        nested[20]["message"].as_str().unwrap().contains("280 more"),
+        "{:#}",
+        nested[20]
+    );
 }

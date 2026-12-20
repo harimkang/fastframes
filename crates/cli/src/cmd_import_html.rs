@@ -15,8 +15,10 @@ use fastframes_doc::{Category, Diagnostic, Report, Severity, Target};
 use fastframes_media::Tools;
 use fastframes_web::scan::{
     network_url, printable, scan_composition, Composition, CompositionError, NetworkRef,
+    MAX_NESTED, MAX_NETWORK, MAX_NOTES,
 };
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 use crate::args::ImportHtmlArgs;
 use crate::html::HtmlOptions;
@@ -121,17 +123,17 @@ pub fn run(args: &ImportHtmlArgs) -> Result<Outcome, Failure> {
     }
 
     let src = join_rel(&comp_rel, &entry_name);
-    let mut notes = comp.notes.clone();
+    let mut notes = Notes {
+        list: comp.notes.clone(),
+        more: comp.notes_more,
+    };
     let audio = audio_clips(&comp, &comp_rel, &out_dir_real, &mut notes);
-    let mapped: Vec<String> = html_opts
-        .map_url
-        .keys()
-        .map(|u| network_url(u).unwrap_or_else(|| u.clone()))
-        .collect();
+    // A URL counts as mapped only when a --map-url names it exactly, as the
+    // page's request filter matches.
     let unmapped: Vec<&NetworkRef> = comp
         .network
         .iter()
-        .filter(|n| !mapped.contains(&n.url))
+        .filter(|n| !html_opts.map_url.contains_key(&n.url))
         .collect();
     if html.contains("requestAnimationFrame") {
         notes.push(
@@ -145,6 +147,13 @@ pub fn run(args: &ImportHtmlArgs) -> Result<Outcome, Failure> {
             map_url.len()
         ));
     }
+    if comp.network_more > 0 {
+        notes.push(format!(
+            "the page loads {} more network file(s) than are listed here ({MAX_NETWORK}); `check` with Chrome reports each one it requests as html_network_blocked",
+            comp.network_more
+        ));
+    }
+    let notes = notes.finish();
 
     let doc = document(args.fps, duration, &comp, &src, audio);
     load::write_json_file(&out, &doc)?;
@@ -152,6 +161,14 @@ pub fn run(args: &ImportHtmlArgs) -> Result<Outcome, Failure> {
     let mut report = Report::default();
     for nested in &comp.nested {
         report.diagnostics.push(nested_diag(nested));
+    }
+    if comp.nested_more > 0 {
+        let mut d = nested_diag("");
+        d.message = format!(
+            "the page has {} more nested compositions than are listed here ({MAX_NESTED}); none of them will play as in HyperFrames",
+            comp.nested_more
+        );
+        report.diagnostics.push(d);
     }
     let loaded = load::open(&out, None, None, None)?;
     let stage = if args.skip_html {
@@ -224,6 +241,29 @@ fn entry_of(path: &Path) -> Result<(PathBuf, String), Failure> {
         _ => PathBuf::from("."),
     };
     Ok((dir, name.to_string()))
+}
+
+/// Notes for the user: the first [`MAX_NOTES`], then a count of the rest.
+struct Notes {
+    list: Vec<String>,
+    more: usize,
+}
+
+impl Notes {
+    fn push(&mut self, n: String) {
+        if self.list.len() < MAX_NOTES {
+            self.list.push(n);
+        } else {
+            self.more += 1;
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if self.more > 0 {
+            self.list.push(format!("... and {} more notes", self.more));
+        }
+        self.list
+    }
 }
 
 /// The text of the HTML file: UTF-8 (a byte order mark is dropped), or
@@ -438,7 +478,7 @@ fn audio_clips(
     comp: &Composition,
     comp_rel: &str,
     out_dir: &Path,
-    notes: &mut Vec<String>,
+    notes: &mut Notes,
 ) -> Vec<Value> {
     let mut used = Vec::new();
     let clips = audio_nodes(comp, comp_rel, out_dir, notes, &mut used);
@@ -450,7 +490,7 @@ fn audio_nodes(
     comp: &Composition,
     comp_rel: &str,
     out_dir: &Path,
-    notes: &mut Vec<String>,
+    notes: &mut Notes,
     ids: &mut Vec<String>,
 ) -> Vec<(Value, f64, Option<f64>)> {
     let tools = Tools::locate(None, None).ok();
@@ -628,7 +668,7 @@ struct MapUrl {
 /// One `--map-url` per network URL, naming a file under `vendor/` next to
 /// the document (the path as seen from the current directory).
 fn map_url_lines(refs: &[&NetworkRef], out_dir: &Path) -> Vec<MapUrl> {
-    let mut names: Vec<String> = Vec::new();
+    let mut names: HashSet<String> = HashSet::new();
     refs.iter()
         .enumerate()
         .map(|(i, r)| {
@@ -645,10 +685,13 @@ fn map_url_lines(refs: &[&NetworkRef], out_dir: &Path) -> Vec<MapUrl> {
             } else {
                 clean
             };
-            if names.contains(&name) {
-                name = format!("{}-{name}", i + 1);
+            let base = name.clone();
+            let mut n = i + 1;
+            while names.contains(&name) {
+                name = format!("{n}-{base}");
+                n += refs.len();
             }
-            names.push(name.clone());
+            names.insert(name.clone());
             let file = if out_dir == Path::new(".") {
                 format!("vendor/{name}")
             } else {
