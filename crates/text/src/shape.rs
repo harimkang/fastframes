@@ -4,6 +4,7 @@ use unicode_script::Script;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::font::FontId;
+use crate::layout::invisible;
 use crate::script;
 
 /// A shaped glyph, still in integer font units.
@@ -41,6 +42,10 @@ pub(crate) struct Pick {
     /// Bidi embedding level.
     pub level: u8,
     pub script: Script,
+    /// The cluster is only invisible format characters (bidi controls, marks and
+    /// zero-width spaces, not joiners): it continues whatever segment it falls in
+    /// and is shaped with that segment's font.
+    pub transparent: bool,
 }
 
 /// Clusters of context the shaper sees on each side of a segment (it keeps at most
@@ -48,7 +53,8 @@ pub(crate) struct Pick {
 const CONTEXT_CHARS: usize = 5;
 
 /// What of a grapheme cluster matters as shaping context: its first character and
-/// any zero-width joiner or non-joiner.
+/// any zero-width joiner or non-joiner. Clusters of invisible format characters are
+/// left out of the context.
 fn context_chars(cluster: &str) -> String {
     cluster
         .chars()
@@ -72,19 +78,31 @@ pub(crate) fn shape_run(
     features: &[rustybuzz::Feature],
 ) -> Vec<Shaped> {
     let mut buf = rustybuzz::UnicodeBuffer::new();
-    buf.push_str(&text[range.clone()]);
+    // The shaper lets isolate controls stop Arabic joining; inside one segment they
+    // change no levels, so they are shaped as word joiners (as long in UTF-8, so
+    // cluster offsets stay), which draw nothing and are transparent to joining.
+    let seg: String = text[range.clone()]
+        .chars()
+        .map(|c| match c {
+            '\u{2066}'..='\u{2069}' => '\u{2060}',
+            c => c,
+        })
+        .collect();
+    buf.push_str(&seg);
     // Context counts clusters, not characters: of each cluster only its base and
     // any joiners are passed, so marks never push a neighbouring letter out of
     // the shaper's few characters of context.
     let pre: Vec<String> = text[..range.start]
         .graphemes(true)
         .rev()
+        .filter(|g| !g.chars().all(invisible))
         .take(CONTEXT_CHARS)
         .map(context_chars)
         .collect();
     buf.set_pre_context(&pre.into_iter().rev().collect::<String>());
     let post: String = text[range.end..]
         .graphemes(true)
+        .filter(|g| !g.chars().all(invisible))
         .take(CONTEXT_CHARS)
         .map(context_chars)
         .collect();
@@ -146,14 +164,21 @@ pub(crate) fn shape(
     let mut out = Vec::new();
     let mut i = 0;
     while i < picks.len() {
-        let p = picks[i];
+        // The segment takes its font, level, script and style from its first
+        // visible cluster; invisible format characters never cut it.
+        let p = picks[i..]
+            .iter()
+            .find(|q| !q.transparent)
+            .copied()
+            .unwrap_or(picks[i]);
         let key = style(p.run);
         let mut j = i;
         while j < picks.len()
-            && picks[j].font == p.font
-            && picks[j].level == p.level
-            && picks[j].script == p.script
-            && style(picks[j].run) == key
+            && (picks[j].transparent
+                || (picks[j].font == p.font
+                    && picks[j].level == p.level
+                    && picks[j].script == p.script
+                    && style(picks[j].run) == key))
         {
             j += 1;
         }
@@ -169,7 +194,8 @@ pub(crate) fn shape(
         };
         let rtl = p.level % 2 == 1;
         if let Some(face) = faces[p.font.0 as usize].as_ref() {
-            let mut glyphs = shape_run(face, text, p.start..end, rtl, p.script, features);
+            let start = picks[i].start;
+            let mut glyphs = shape_run(face, text, start..end, rtl, p.script, features);
             if rtl {
                 glyphs.reverse();
             }

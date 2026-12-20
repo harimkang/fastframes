@@ -721,9 +721,16 @@ pieces read right to left; numbers keep reading left to right inside Arabic or
 Hebrew text. The explicit formatting characters work as defined there: the
 isolates U+2066 to U+2069, the embeddings and overrides U+202A to U+202E and
 the Arabic letter mark U+061C. They draw nothing, take no space and are not
-counted as characters for `stagger`. A tab separates segments: it and the
-spaces before it take the paragraph's direction, so the text on either side of
-a tab is ordered on its own.
+counted as characters for `stagger` or as letters for `text_transform:
+"capitalize"`. They, the marks U+200E and U+200F, the zero-width space U+200B,
+the word joiner U+2060 and U+FEFF do not cut the text into separate shaping
+runs, so letters on both sides of one keep joining, kerning and forming
+ligatures (lam-alef included) as if it were not there; they take no letter
+spacing either. Only where a control changes the direction of the text after
+it (it opens an isolate, an embedding or an override) is the text cut there,
+since the two sides are then laid out apart. A tab separates segments: it and
+the spaces before it take the paragraph's direction, so the text on either side
+of a tab is ordered on its own.
 
 **Lines.** Lines are broken in reading (logical) order, and a line's width
 does not depend on direction, so the same text breaks at the same places in
@@ -743,11 +750,23 @@ signs, a Thai letter with its marks) is one `char` unit.
 **Letter spacing** is not added between two letters of a cursive script
 (Arabic, Syriac, N'Ko, Mandaic, Adlam, Hanifi Rohingya, Manichaean, Psalter
 Pahlavi, Sogdian, Old Uyghur) within one word, whether the font joins that
-particular pair or not, since spacing would pull joined letters apart. It is
+particular pair or not, nor between such a letter and a tatweel (U+0640, the
+Arabic joining stroke), since spacing would pull joined letters apart. It is
 still added around spaces, digits and letters of other scripts. When spacing
 is left out this way, the warning `letter_spacing_in_cursive_script` says so.
-In mixed-direction lines each character's spacing goes on the side that keeps
-the drawn line exactly as wide as the measured one.
+
+Where the spacing goes on a line: every character but the line's last in
+reading order adds its spacing to exactly one gap, so the drawn line is
+exactly as wide as the measured one. Within a stretch of one direction, a gap
+takes the spacing of the character that comes first in reading order (the
+one on its left in left-to-right text, on its right in right-to-left text), as
+in plain text. At a gap where the direction changes, the two characters on
+either side are usually not neighbours in reading order; such a gap takes the
+spacing of the character that ends, in reading order, the stretch on one side:
+the stretch on its left when the stretch holding the line's last character
+lies further right, otherwise the stretch on its right. For example, an Arabic
+word between two English words in a left-to-right line is spaced like any
+other word on both sides, and nothing is added inside it.
 
 **Decorations and highlights** follow the glyphs on screen. A span whose text
 crosses a change of direction can show as two or more pieces on one line, and

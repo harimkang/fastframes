@@ -584,6 +584,9 @@ pub struct SText {
     pub text: String,
     /// One span when the node gives `text`; their texts concatenate to `text`.
     pub spans: Vec<SSpan>,
+    /// Whether the node gave `spans` (so diagnostics point at `/spans/...`) rather
+    /// than `text`.
+    pub has_spans: bool,
     pub props: STextProps,
     pub stagger: Option<SStagger>,
 }

@@ -553,7 +553,7 @@ fn prepare_node(
         let field_of = |run: u32, field: &str, own: &dyn Fn(&fastframes_doc::SSpan) -> bool| {
             match &node.kind {
                 SKind::Text(t) => match t.spans.get(run as usize) {
-                    Some(span) if t.spans.len() > 1 && own(span) => {
+                    Some(span) if t.has_spans && own(span) => {
                         format!("/spans/{run}/{field}")
                     }
                     _ => format!("/{field}"),
@@ -858,11 +858,7 @@ pub(crate) fn node_runs<'a>(
                     ligatures: s.ligatures,
                 })
                 .collect();
-            let field = if t.spans.len() == 1 {
-                "/text"
-            } else {
-                "/spans"
-            };
+            let field = if t.has_spans { "/spans" } else { "/text" };
             vec![(field.to_string(), runs)]
         }
         SKind::Captions(c) => c

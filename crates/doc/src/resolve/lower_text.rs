@@ -175,6 +175,7 @@ impl Lower<'_> {
         SText {
             text: spans.iter().map(|s| s.text.as_str()).collect(),
             spans,
+            has_spans: n.text.is_none(),
             props,
             stagger: n.stagger.as_ref().map(|s| self.stagger(e, s, duration)),
         }
@@ -467,6 +468,10 @@ pub(crate) fn transform_text(s: &str, t: TextTransform, prev: &mut Option<char>)
             let mut out = String::with_capacity(s.len());
             let mut p = *prev;
             for c in s.chars() {
+                if invisible(c) {
+                    out.push(c);
+                    continue;
+                }
                 if p.is_none_or(char::is_whitespace) {
                     out.extend(c.to_uppercase());
                 } else {
@@ -477,10 +482,26 @@ pub(crate) fn transform_text(s: &str, t: TextTransform, prev: &mut Option<char>)
             out
         }
     };
-    if let Some(c) = s.chars().next_back() {
+    if let Some(c) = s.chars().rev().find(|c| !invisible(*c)) {
         *prev = Some(c);
     }
     out
+}
+
+/// Format characters that draw nothing (bidi controls and marks, the zero-width
+/// space, the word joiner, the byte order mark): they neither start nor end a word.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Applies `t` to every whitespace-separated word of `s` on its own, keeping the
@@ -499,4 +520,29 @@ fn transform_words(s: &str, t: TextTransform) -> String {
     }
     out.push_str(&transform_text(&word, t, &mut None));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capitalize_sees_words_through_invisible_controls() {
+        let mut prev = None;
+        let out = transform_text(
+            "\u{2066}hello \u{2067}world\u{2069} foo",
+            TextTransform::Capitalize,
+            &mut prev,
+        );
+        assert_eq!(out, "\u{2066}Hello \u{2067}World\u{2069} Foo");
+        // The control at the end is not the character before the next span.
+        assert_eq!(prev, Some('o'));
+        let mut prev = None;
+        let out = transform_text(
+            "one\u{200E}two \u{200F}three",
+            TextTransform::Capitalize,
+            &mut prev,
+        );
+        assert_eq!(out, "One\u{200E}two \u{200F}Three");
+    }
 }

@@ -239,8 +239,8 @@ broken text.
 
 The text has `letter_spacing` and letters of a cursive script (Arabic, Syriac,
 N'Ko, Mandaic, Adlam, Hanifi Rohingya, Manichaean, Psalter Pahlavi, Sogdian,
-Old Uyghur) next to each other in a word. Spacing is not added between such
-letters, because it would break the joins, so those words look tighter than the
+Old Uyghur) next to each other in a word, or such a letter next to a tatweel
+(U+0640). Spacing is not added between them, because it would break the joins, so those words look tighter than the
 setting suggests. Spacing still applies around spaces and other characters.
 
 - Reported once per script when the text is laid out. The path is the

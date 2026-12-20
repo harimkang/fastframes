@@ -69,8 +69,6 @@ pub(crate) fn is_cursive(script: Script) -> bool {
             | Script::Psalter_Pahlavi
             | Script::Sogdian
             | Script::Old_Uyghur
-            | Script::Mongolian
-            | Script::Phags_Pa
     )
 }
 

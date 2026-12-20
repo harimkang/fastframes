@@ -580,3 +580,58 @@ fn letter_spacing_in_arabic_is_a_warning_pointing_at_the_spacing() {
     let r = report(r#", "letter_spacing": 6"#, r#"[{"text": "fast 2026"}]"#);
     assert!(find(&r).is_none());
 }
+
+#[test]
+fn a_single_explicit_span_is_pointed_at_as_a_span() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let one = |span: &str| {
+        script_doc(
+            "#000000",
+            &[&format!(
+                r##"{{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 40,
+                    "box": {{"x": 10, "y": 10, "w": 250}}, "spans": [{span}]}}"##
+            )],
+        )
+    };
+    let path = |r: &Report, code: &str| {
+        r.diagnostics
+            .iter()
+            .find(|d| d.code == code)
+            .unwrap_or_else(|| panic!("{:#?}", r.diagnostics))
+            .path
+            .clone()
+    };
+    let spaced = one(r#"{"text": "مرحبا", "font": "arabic", "letter_spacing": 6}"#);
+    let (_, r) = build(&spaced, fonts.clone()).unwrap();
+    assert_eq!(
+        path(&r, "letter_spacing_in_cursive_script"),
+        "/tracks/0/clips/0/spans/0/letter_spacing"
+    );
+    // A missing glyph points at the spans, not at a `text` the node does not have.
+    let missing = one(r#"{"text": "مرحبا"}"#);
+    let r = build(&missing, fonts.clone()).err().expect("an error");
+    assert_eq!(path(&r, "missing_glyph"), "/tracks/0/clips/0/spans");
+    for f in &mut fonts {
+        if f.0 == "arabic" {
+            f.1 = without_gsub(&f.1);
+        }
+    }
+    let bare = one(r#"{"text": "مرحبا", "font": "arabic"}"#);
+    let (_, r) = build(&bare, fonts.clone()).unwrap();
+    assert_eq!(
+        path(&r, "font_lacks_script"),
+        "/tracks/0/clips/0/spans/0/font"
+    );
+    // A span that takes the node's font points at the node's.
+    let json = script_doc(
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "font": "arabic", "size": 40,
+              "box": {"x": 10, "y": 10, "w": 250}, "spans": [{"text": "مرحبا"}]}"##,
+        ],
+    );
+    let (_, r) = build(&json, fonts).unwrap();
+    assert_eq!(path(&r, "font_lacks_script"), "/tracks/0/clips/0/font");
+}

@@ -690,3 +690,297 @@ fn arabic_digits_alone_need_no_rules() {
     let l = lay(&db, "2026", &[bare], Direction::Auto, None);
     assert!(l.warnings.is_empty());
 }
+
+// --- letter spacing by level run ---------------------------------------------------
+
+fn arabic_letter(c: char) -> bool {
+    ('\u{0600}'..='\u{06FF}').contains(&c) && (c.is_alphabetic() || c == '\u{0640}')
+}
+
+/// The bidi embedding level of each byte of `text`.
+fn byte_levels(text: &str, dir: Direction) -> Vec<u8> {
+    use unicode_bidi::{BidiInfo, Level};
+    let level = match dir {
+        Direction::Ltr => Some(Level::ltr()),
+        Direction::Rtl => Some(Level::rtl()),
+        _ => None,
+    };
+    BidiInfo::new(text, level)
+        .levels
+        .iter()
+        .map(|l| l.number())
+        .collect()
+}
+
+/// Checks the letter spacing of `l` against `zero`, the same layout with `runs`
+/// (text, spacing) taking away that much spacing: on every line that breaks alike, each
+/// cluster is shifted as a whole, the content stays flush with both ends of the
+/// measured line, and inside a level run two visually adjacent clusters that are
+/// also logically adjacent are pushed apart by the logically earlier one's
+/// spacing, or not at all when both are Arabic letters (joined). Returns the
+/// number of lines checked.
+fn check_spacing(
+    l: &TextLayout,
+    zero: &TextLayout,
+    runs: &[(&str, f32)],
+    dir: Direction,
+    what: &str,
+) -> usize {
+    let text: String = runs.iter().map(|r| r.0).collect();
+    let levels = byte_levels(&text, dir);
+    let mut starts = Vec::new();
+    let mut at = 0;
+    for r in runs {
+        starts.push(at);
+        at += r.0.len();
+    }
+    let spacing_at = |b: u32| runs[starts.partition_point(|s| *s <= b as usize) - 1].1;
+    let mut checked = 0;
+    for (li, ln) in l.lines.iter().enumerate() {
+        let Some(zl) = zero.lines.iter().find(|z| z.byte_range == ln.byte_range) else {
+            continue;
+        };
+        let gs = &l.glyphs[ln.glyphs.start as usize..ln.glyphs.end as usize];
+        let zs = &zero.glyphs[zl.glyphs.start as usize..zl.glyphs.end as usize];
+        let key = |g: &fastframes_text::Glyph| (g.byte, g.id);
+        if !gs.iter().map(key).eq(zs.iter().map(key)) {
+            continue;
+        }
+        checked += 1;
+        let content_end = text[..ln.byte_range.end as usize].trim_end().len() as u32;
+        // (byte, shift) of each content cluster, in visual order.
+        let mut cls: Vec<(u32, f32)> = Vec::new();
+        for (g, z) in gs.iter().zip(zs) {
+            if g.byte >= content_end {
+                continue;
+            }
+            let shift = (g.x - ln.x) - (z.x - zl.x);
+            match cls.iter().find(|c| c.0 == g.byte) {
+                Some(c) => assert!((c.1 - shift).abs() < 0.01, "{what}: cluster split"),
+                None => cls.push((g.byte, shift)),
+            }
+        }
+        let (Some(first), Some(last)) = (cls.first(), cls.last()) else {
+            continue;
+        };
+        assert!(
+            first.1.abs() < 0.01,
+            "{what} line {li}: left edge moved by {}",
+            first.1
+        );
+        let grow = ln.width - zl.width;
+        assert!(
+            (last.1 - grow).abs() < 0.01,
+            "{what} line {li}: right edge moved by {}, line grew by {grow}",
+            last.1
+        );
+        let mut logical: Vec<u32> = cls.iter().map(|c| c.0).collect();
+        logical.sort();
+        for w in cls.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let ia = logical.binary_search(&a.0).unwrap();
+            let ib = logical.binary_search(&b.0).unwrap();
+            if ia.abs_diff(ib) != 1 || levels[a.0 as usize] != levels[b.0 as usize] {
+                continue;
+            }
+            let (e, f) = if ia < ib { (a.0, b.0) } else { (b.0, a.0) };
+            let ce = text[e as usize..].chars().next().unwrap();
+            let cf = text[f as usize..].chars().next().unwrap();
+            let want = if arabic_letter(ce) && arabic_letter(cf) {
+                0.0
+            } else {
+                spacing_at(e)
+            };
+            let gap = b.1 - a.1;
+            assert!(
+                (gap - want).abs() < 0.01,
+                "{what} line {li}: gap {gap} between {ce:?} and {cf:?}, want {want}"
+            );
+        }
+    }
+    checked
+}
+
+/// `text` cut into three runs at char boundaries near its thirds.
+fn thirds(text: &str) -> [&str; 3] {
+    let n = text.chars().count();
+    let at = |k: usize| text.char_indices().nth(k).map_or(text.len(), |(i, _)| i);
+    let (a, b) = (at(n / 3), at(2 * n / 3));
+    [&text[..a], &text[a..b], &text[b..]]
+}
+
+#[test]
+fn letter_spacing_follows_level_runs() {
+    let Some(f) = fonts() else { return };
+    let fonts: &[FontId] = &[f.latin, f.arabic];
+    let texts = [
+        "مرحبا بالعالم",
+        "مرحبا abc بالعالم",
+        "Hello مرحبا world",
+        "abc مرحبا 2026 بالعالم def",
+        "مرحباabc",
+        "abcمرحبا",
+    ];
+    let (mut checked, mut total) = (0, 0);
+    let orders = [
+        [0.0, 20.0, 40.0],
+        [40.0, 20.0, 0.0],
+        [20.0, 20.0, 20.0],
+        [0.0, 20.0, 0.0],
+    ];
+    for text in texts {
+        let parts = thirds(text);
+        for sp in orders {
+            let runs: Vec<(&str, f32)> = parts.iter().copied().zip(sp).collect();
+            let styled: Vec<(&str, &[FontId], f32)> =
+                runs.iter().map(|(t, s)| (*t, fonts, *s)).collect();
+            for dir in [Direction::Auto, Direction::Ltr, Direction::Rtl] {
+                for align in [Align::Left, Align::Right, Align::Center] {
+                    for width in [Some(900.0), Some(170.0)] {
+                        // Spacing `s` against spacing `2 s`: both shape alike (spacing
+                        // turns ligatures off), so they differ by the spacing alone.
+                        let zero = spaced(&f.db, &styled, dir, align, width);
+                        let double: Vec<(&str, &[FontId], f32)> =
+                            styled.iter().map(|(t, f, s)| (*t, *f, 2.0 * s)).collect();
+                        let l = spaced(&f.db, &double, dir, align, width);
+                        let what = format!("{text:?} {sp:?} {dir:?} {align:?} {width:?}");
+                        checked += check_spacing(&l, &zero, &runs, dir, &what);
+                        total += l.lines.len();
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        checked * 2 >= total,
+        "only {checked} of {total} lines compared"
+    );
+}
+
+#[test]
+fn joined_words_keep_their_shape_under_spacing_in_every_direction() {
+    let Some(f) = fonts() else { return };
+    let fonts: &[FontId] = &[f.latin, f.arabic];
+    for text in ["Hello مرحبا world", "مرحبا بالعالم", "abc مرحبا"] {
+        for dir in [Direction::Auto, Direction::Ltr, Direction::Rtl] {
+            let at = |ls: f32| spaced(&f.db, &[(text, fonts, ls)], dir, Align::Left, None);
+            let (tight, wide) = (at(0.0), at(20.0));
+            // Offsets of the glyphs of the first Arabic word from its leftmost glyph.
+            let word = |l: &TextLayout| {
+                let gs: Vec<_> = l
+                    .glyphs
+                    .iter()
+                    .filter(|g| {
+                        let c = text[g.byte as usize..].chars().next().unwrap();
+                        arabic_letter(c)
+                            && text[..g.byte as usize].split(' ').count()
+                                == text
+                                    .split(' ')
+                                    .position(|w| w.chars().any(arabic_letter))
+                                    .unwrap()
+                                    + 1
+                    })
+                    .collect();
+                let left = gs.iter().map(|g| g.x).fold(f32::MAX, f32::min);
+                gs.iter().map(|g| (g.id, g.x - left)).collect::<Vec<_>>()
+            };
+            let (a, b) = (word(&tight), word(&wide));
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(&b) {
+                assert!(
+                    x.0 == y.0 && (x.1 - y.1).abs() < 0.01,
+                    "{text:?} {dir:?}: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_arabic_word_between_latin_words_is_spaced_on_both_sides() {
+    let Some(f) = fonts() else { return };
+    let fonts: &[FontId] = &[f.latin, f.arabic];
+    let text = "Hello مرحبا world";
+    let at = |ls: f32| {
+        spaced(
+            &f.db,
+            &[(text, fonts, ls)],
+            Direction::Ltr,
+            Align::Left,
+            None,
+        )
+    };
+    let (zero, wide) = (at(0.0), at(20.0));
+    let shift = |b: u32| x_of(&wide, b) - x_of(&zero, b);
+    // Hello=0..5, space 5, the word 6..16 (meem first, alef last), space 16.
+    let (meem, alef) = (6, 14);
+    // Five letters and a space before the word, all spaced.
+    assert!((shift(alef) - 120.0).abs() < 0.01);
+    // No spacing inside the joined word.
+    for b in [8, 10, 12] {
+        assert!((shift(b) - shift(alef)).abs() < 0.01, "{b}");
+    }
+    assert!((shift(meem) - shift(alef)).abs() < 0.01);
+    // The word's own spacing, then the space's.
+    assert!((shift(16) - shift(meem) - 20.0).abs() < 0.01);
+    assert!((shift(17) - shift(16) - 20.0).abs() < 0.01);
+}
+
+#[test]
+fn tatweel_joins_for_letter_spacing() {
+    let Some(f) = fonts() else { return };
+    let a: &[FontId] = &[f.arabic];
+    let at = |ls: f32| spaced(&f.db, &[("بـب", a, ls)], Direction::Auto, Align::Left, None);
+    let pos = |l: &TextLayout| l.glyphs.iter().map(|g| (g.id, g.x)).collect::<Vec<_>>();
+    assert_eq!(pos(&at(10.0)), pos(&at(0.0)));
+}
+
+// --- controls inside shaping runs ----------------------------------------------------
+
+#[test]
+fn controls_do_not_cut_shaping_runs() {
+    let Some(f) = fonts() else { return };
+    let visible = |l: &TextLayout, text: &str| {
+        l.glyphs
+            .iter()
+            .filter(|g| {
+                let c = text[g.byte as usize..].chars().next().unwrap();
+                !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+            })
+            .map(|g| (g.id, (g.x * 100.0).round()))
+            .collect::<Vec<_>>()
+    };
+    let fonts = [f.latin, f.arabic];
+    let plain = lay(&f.db, "مرحبا", &fonts, Direction::Auto, None);
+    // Controls that change no level here (unmatched closers, marks, spaces).
+    let controls = [
+        '\u{2069}', '\u{202C}', '\u{200E}', '\u{200F}', '\u{061C}', '\u{200B}', '\u{2060}',
+        '\u{FEFF}',
+    ];
+    for ctl in controls {
+        // Between two letters that join (hah, beh) and between two that do not.
+        let text = format!("مرح{ctl}با");
+        let l = lay(&f.db, &text, &fonts, Direction::Rtl, None);
+        assert_eq!(visible(&l, &text), visible(&plain, "مرحبا"), "{ctl:?}");
+        let text = format!("مر{ctl}حبا");
+        let l = lay(&f.db, &text, &fonts, Direction::Rtl, None);
+        assert_eq!(visible(&l, &text), visible(&plain, "مرحبا"), "{ctl:?}");
+    }
+    let lam_alef = lay(&f.db, "لا", &fonts, Direction::Auto, None);
+    let split = lay(&f.db, "ل\u{2069}ا", &fonts, Direction::Rtl, None);
+    assert_eq!(visible(&split, "ل\u{2069}ا"), visible(&lam_alef, "لا"));
+    // Kerning goes on across an invisible mark.
+    let fonts = [f.latin];
+    let plain = lay(&f.db, "abcd", &fonts, Direction::Ltr, None);
+    let text = "ab\u{200E}cd";
+    let l = lay(&f.db, text, &fonts, Direction::Ltr, None);
+    assert_eq!(visible(&l, text), visible(&plain, "abcd"));
+}

@@ -237,6 +237,9 @@ struct Cluster {
     tab: bool,
     /// The cluster holds only bidi formatting characters.
     control: bool,
+    /// The cluster holds only invisible format characters (see `invisible`): it
+    /// takes no letter spacing and does not separate joined letters.
+    transparent: bool,
     /// Letter spacing of the cluster's run.
     spacing: f32,
     /// Glyphs of this cluster inside `Para::glyphs`.
@@ -292,6 +295,18 @@ fn ignorable(c: char) -> bool {
 /// algorithm sees them.
 fn bidi_control(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Format characters that draw nothing and take no part in shaping: bidi controls,
+/// the left-to-right and right-to-left marks, the zero-width space, the word joiner
+/// and the byte order mark. The joiners (U+200C, U+200D) are not among them: they
+/// change how their neighbours join.
+pub(crate) fn invisible(c: char) -> bool {
+    bidi_control(c)
+        || matches!(
+            c,
+            '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{2060}' | '\u{FEFF}'
+        )
 }
 
 /// Default-ignorable code points (Unicode `Default_Ignorable_Code_Point`): they draw
@@ -576,6 +591,7 @@ pub fn layout_runs(
                 }
                 let level = levels.get(start).copied().unwrap_or(base);
                 let own = script::cluster_script(g);
+                let transparent = g.chars().all(invisible);
                 own_scripts.push(own);
                 picks.push(Pick {
                     start,
@@ -583,6 +599,7 @@ pub fn layout_runs(
                     run: r,
                     level,
                     script: own,
+                    transparent,
                 });
                 clusters.push(Cluster {
                     start,
@@ -595,7 +612,12 @@ pub fn layout_runs(
                     script: own,
                     tab: source.as_bytes()[offset + start] == b'\t',
                     control,
-                    spacing: runs[r].style.letter_spacing,
+                    transparent,
+                    spacing: if transparent {
+                        0.0
+                    } else {
+                        runs[r].style.letter_spacing
+                    },
                     glyphs: 0..0,
                     advance: 0.0,
                 });
@@ -631,18 +653,22 @@ pub fn layout_runs(
                 }
             }
         }
-        // No letter spacing between two letters of a cursive script in one word:
-        // spacing would pull the joined letters apart.
-        for i in 1..clusters.len() {
-            let (a, b) = (&clusters[i - 1], &clusters[i]);
-            let joined = script::is_cursive(a.script)
-                && a.script == b.script
-                && !a.whitespace
-                && !b.whitespace
-                && !a.control
-                && !b.control;
+        // No letter spacing between two letters of a cursive script in one word
+        // (nor next to a tatweel): spacing would pull the joined letters apart.
+        // Invisible format characters between them do not separate them.
+        let mut prev: Option<usize> = None;
+        for i in 0..clusters.len() {
+            if clusters[i].transparent {
+                continue;
+            }
+            let Some(h) = prev.replace(i) else { continue };
+            let (a, b) = (&clusters[h], &clusters[i]);
+            let tatweel = |c: &Cluster| para_text[c.start..c.end].contains('\u{0640}');
+            let joins = |c: &Cluster| !c.whitespace && (script::is_cursive(c.script) || tatweel(c));
+            let joined = joins(a) && joins(b) && (a.script == b.script || tatweel(a) || tatweel(b));
             if joined && a.spacing != 0.0 {
-                let script = a.script.full_name().to_string();
+                let script = if tatweel(a) { b.script } else { a.script };
+                let script = script.full_name().to_string();
                 let known = warnings.iter().any(|w| {
                     matches!(w, TextWarning::SpacingInCursiveScript { script: s, .. } if *s == script)
                 });
@@ -652,7 +678,7 @@ pub fn layout_runs(
                         run: a.run as u32,
                     });
                 }
-                clusters[i - 1].spacing = 0.0;
+                clusters[h].spacing = 0.0;
             }
         }
         let glyphs = if missing.is_empty() {
@@ -882,30 +908,33 @@ pub fn layout_runs(
                 }
             }
         }
-        let mut order = Vec::with_capacity(levels.len());
-        for (r, level) in bidi::visual_runs(&levels, 0..levels.len()) {
-            if level % 2 == 1 {
-                order.extend(r.rev().map(|k| rl.from + k));
-            } else {
-                order.extend(r.map(|k| rl.from + k));
-            }
-        }
-        // Letter spacing: every cluster but the logically last one adds its
-        // spacing to exactly one gap next to it, so the drawn width is the
-        // measured width. Gaps left of the logically last cluster take the
-        // spacing of the cluster on their left, gaps right of it that of the
-        // cluster on their right (left to right text: each cluster's spacing
-        // follows it; right to left: it precedes it).
-        let last = order
+        // Letter spacing: every content cluster but the logically last one adds
+        // its spacing to exactly one gap next to it, so the drawn width is the
+        // measured width. Inside a level run a gap takes the spacing of the
+        // logically earlier cluster of its two (the one on its left in a
+        // left-to-right run, on its right in a right-to-left one). Each run's
+        // logically last cluster gives its spacing to the gap at the edge of its
+        // run that faces the run holding the line's logically last cluster.
+        let vruns = bidi::visual_runs(&levels, 0..levels.len());
+        let home = vruns
             .iter()
-            .position(|&ci| ci + 1 == content_end)
-            .unwrap_or(order.len().saturating_sub(1));
+            .position(|(r, _)| r.contains(&(content_end - rl.from).wrapping_sub(1)))
+            .unwrap_or(0);
         let mut pen = 0.0f32;
-        for (k, &ci) in order.iter().enumerate() {
-            pen = place(&mut out.glyphs, ci, pen);
-            if k + 1 < order.len() {
-                let owner = if k < last { ci } else { order[k + 1] };
-                pen += p.clusters[owner].spacing;
+        for (j, (r, level)) in vruns.iter().enumerate() {
+            let ids: Vec<usize> = if level % 2 == 1 {
+                r.clone().rev().map(|k| rl.from + k).collect()
+            } else {
+                r.clone().map(|k| rl.from + k).collect()
+            };
+            for (k, &ci) in ids.iter().enumerate() {
+                pen = place(&mut out.glyphs, ci, pen);
+                if let Some(&next) = ids.get(k + 1) {
+                    pen += p.clusters[ci.min(next)].spacing;
+                } else if let Some((nr, _)) = vruns.get(j + 1) {
+                    let owner = if j < home { r.end } else { nr.end };
+                    pen += p.clusters[rl.from + owner - 1].spacing;
+                }
             }
         }
         if !rtl {
