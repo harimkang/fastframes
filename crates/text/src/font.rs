@@ -111,14 +111,20 @@ impl FontDb {
         face.outline_glyph(GlyphId(glyph), &mut b).is_some()
     }
 
-    pub(crate) fn data(&self, id: FontId) -> &[u8] {
-        &self.entry(id).data
+    pub(crate) fn contains(&self, id: FontId) -> bool {
+        (id.0 as usize) < self.fonts.len()
     }
 
-    pub(crate) fn has_char(&self, id: FontId, c: char) -> bool {
-        ttf_parser::Face::parse(&self.entry(id).data, 0)
-            .map(|f| f.glyph_index(c).is_some())
-            .unwrap_or(false)
+    pub(crate) fn len(&self) -> usize {
+        self.fonts.len()
+    }
+
+    pub(crate) fn ttf_face(&self, id: FontId) -> Option<ttf_parser::Face<'_>> {
+        ttf_parser::Face::parse(&self.entry(id).data, 0).ok()
+    }
+
+    pub(crate) fn buzz_face(&self, id: FontId) -> Option<rustybuzz::Face<'_>> {
+        rustybuzz::Face::from_slice(&self.entry(id).data, 0)
     }
 
     fn entry(&self, id: FontId) -> &Entry {

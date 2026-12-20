@@ -182,15 +182,186 @@ fn trailing_spaces_do_not_count() {
     assert_eq!(a.width, b.width);
 }
 
+fn latin_only() -> Arc<Vec<u8>> {
+    let path = format!(
+        "{}/tests/fonts/FFTestLatin-Regular.otf",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    Arc::new(std::fs::read(path).expect("latin test font"))
+}
+
 #[test]
 fn fallback_font_is_used_per_cluster() {
-    let (mut db, regular) = db();
-    // A second font with the same coverage: the first font wins when it has the glyphs.
-    let bold = db.add("bold", font_bytes("Pretendard-Bold.otf")).unwrap();
-    let mut s = style(regular, 40.0);
-    s.fonts = vec![regular, bold];
-    let l = layout(&db, "가A", &s, None).unwrap();
-    assert!(l.glyphs.iter().all(|g| g.font == regular));
+    let (mut db, pretendard) = db();
+    let latin = db.add("latin", latin_only()).unwrap();
+    let mut s = style(latin, 40.0);
+    s.fonts = vec![latin, pretendard];
+    let l = layout(&db, "A\u{AC00}B", &s, None).unwrap();
+    assert_eq!(l.glyphs.len(), 3);
+    assert_eq!(l.glyphs[0].font, latin);
+    assert_eq!(l.glyphs[1].font, pretendard);
+    assert_eq!(l.glyphs[2].font, latin);
+    // Latin alone cannot lay out Hangul and reports it.
+    s.fonts = vec![latin];
+    let err = layout(&db, "A\u{AC00}", &s, None).unwrap_err();
+    assert_eq!(
+        err,
+        TextError::MissingGlyph {
+            chars: vec!['\u{AC00}']
+        }
+    );
+}
+
+#[test]
+fn combining_mark_stays_one_cluster() {
+    let (db, id) = db();
+    let l = layout(&db, "e\u{301}x", &style(id, 40.0), None).unwrap();
+    assert_eq!(l.chars, 2);
+    assert!(l.glyphs.iter().any(|g| g.char_index == 0));
+    assert!(l.glyphs.iter().all(|g| g.char_index < 2));
+}
+
+#[test]
+fn emoji_zwj_sequence_is_missing_glyph() {
+    let (db, id) = db();
+    let err = layout(&db, "\u{1F468}\u{200D}\u{1F469}", &style(id, 40.0), None).unwrap_err();
+    assert_eq!(
+        err,
+        TextError::MissingGlyph {
+            chars: vec!['\u{1F468}', '\u{1F469}']
+        }
+    );
+}
+
+#[test]
+fn decomposed_hangul_does_not_panic() {
+    let (db, id) = db();
+    let r = layout(
+        &db,
+        "\u{1112}\u{1161}\u{11AB}",
+        &style(id, 40.0),
+        Some(300.0),
+    );
+    match r {
+        Ok(l) => assert_eq!(l.lines.len(), 1),
+        Err(e) => assert!(matches!(e, TextError::MissingGlyph { .. })),
+    }
+}
+
+#[test]
+fn newline_resets_word_counting() {
+    let (db, id) = db();
+    let l = layout(&db, "ab\ncd", &style(id, 40.0), None).unwrap();
+    assert_eq!(l.words, 2);
+    let words: Vec<u32> = l.glyphs.iter().map(|g| g.word_index).collect();
+    assert_eq!(words, vec![0, 0, 1, 1]);
+}
+
+#[test]
+fn tab_is_a_space() {
+    let (db, id) = db();
+    let tab = layout(&db, "a\tb", &style(id, 40.0), None).unwrap();
+    let space = layout(&db, "a b", &style(id, 40.0), None).unwrap();
+    assert_eq!(tab.width, space.width);
+    assert_eq!(tab.words, 2);
+}
+
+#[test]
+fn invalid_style_is_rejected() {
+    let (db, id) = db();
+    let ok = style(id, 40.0);
+    let bad = |s: TextStyle, w: Option<f32>| {
+        assert!(matches!(
+            layout(&db, "abc", &s, w),
+            Err(TextError::InvalidStyle(_))
+        ));
+    };
+    bad(ok.clone(), Some(-1.0));
+    bad(ok.clone(), Some(f32::NAN));
+    bad(ok.clone(), Some(f32::INFINITY));
+    bad(
+        TextStyle {
+            size: f32::NAN,
+            ..ok.clone()
+        },
+        None,
+    );
+    bad(
+        TextStyle {
+            size: -1.0,
+            ..ok.clone()
+        },
+        None,
+    );
+    bad(
+        TextStyle {
+            line_height: -1.0,
+            ..ok.clone()
+        },
+        None,
+    );
+    bad(
+        TextStyle {
+            line_height: f32::NAN,
+            ..ok.clone()
+        },
+        None,
+    );
+    bad(
+        TextStyle {
+            letter_spacing: f32::INFINITY,
+            ..ok.clone()
+        },
+        None,
+    );
+    bad(
+        TextStyle {
+            fonts: vec![],
+            ..ok.clone()
+        },
+        None,
+    );
+    bad(
+        TextStyle {
+            fonts: vec![FontId(99)],
+            ..ok.clone()
+        },
+        None,
+    );
+}
+
+#[test]
+fn zero_size_and_zero_width_do_not_panic() {
+    let (db, id) = db();
+    let l = layout(&db, "abc def", &style(id, 0.0), Some(100.0)).unwrap();
+    assert_eq!(l.width, 0.0);
+    assert_eq!(l.height, 0.0);
+    assert!(l.glyphs.iter().all(|g| g.advance == 0.0));
+    let l = layout(&db, "abc def", &style(id, 40.0), Some(0.0)).unwrap();
+    // Every cluster that has width gets its own line; spaces trim to nothing.
+    assert!(l.lines.len() >= 6);
+    assert!(l.lines.iter().all(|x| x.width <= 40.0 * 1.0));
+    assert_eq!(l.lines.last().unwrap().byte_range.end, 7);
+}
+
+#[test]
+fn ligatures_are_disabled_with_letter_spacing() {
+    let (db, id) = db();
+    let plain = layout(&db, "ffi", &style(id, 40.0), None).unwrap();
+    let mut s = style(id, 40.0);
+    s.letter_spacing = 1.0;
+    let spaced = layout(&db, "ffi", &s, None).unwrap();
+    assert!(spaced.glyphs.len() >= plain.glyphs.len());
+    assert_eq!(spaced.glyphs.len(), 3);
+}
+
+#[test]
+fn long_text_breaks_into_many_lines() {
+    let (db, id) = db();
+    let text = "word ".repeat(2000);
+    let l = layout(&db, &text, &style(id, 20.0), Some(300.0)).unwrap();
+    assert!(l.lines.len() > 100);
+    assert!(l.lines.iter().all(|x| x.width <= 300.0 + 1e-3));
 }
 
 #[test]

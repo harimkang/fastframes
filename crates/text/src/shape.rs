@@ -1,4 +1,4 @@
-use crate::font::{FontDb, FontId};
+use crate::font::FontId;
 
 /// A shaped glyph, still in integer font units.
 #[derive(Clone, Copy, Debug)]
@@ -15,9 +15,27 @@ pub(crate) struct Shaped {
 /// Shapes a paragraph. `graphemes` holds `(byte_start, font)` per grapheme cluster, in order.
 /// Consecutive clusters with the same font are shaped together with the default features
 /// of their script, so kerning and ligatures apply inside a run.
-pub(crate) fn shape(db: &FontDb, text: &str, graphemes: &[(usize, FontId)]) -> Vec<Shaped> {
+pub(crate) fn shape(
+    faces: &[Option<rustybuzz::Face>],
+    text: &str,
+    graphemes: &[(usize, FontId)],
+    ligatures: bool,
+) -> Vec<Shaped> {
+    let features: Vec<rustybuzz::Feature> = if ligatures {
+        Vec::new()
+    } else {
+        ["liga", "clig"]
+            .iter()
+            .map(|t| {
+                rustybuzz::Feature::new(
+                    rustybuzz::ttf_parser::Tag::from_bytes_lossy(t.as_bytes()),
+                    0,
+                    ..,
+                )
+            })
+            .collect()
+    };
     let mut out = Vec::new();
-    let mut faces: Vec<Option<rustybuzz::Face>> = Vec::new();
     let mut i = 0;
     while i < graphemes.len() {
         let font = graphemes[i].1;
@@ -32,17 +50,11 @@ pub(crate) fn shape(db: &FontDb, text: &str, graphemes: &[(usize, FontId)]) -> V
             text.len()
         };
         let slot = font.0 as usize;
-        if faces.len() <= slot {
-            faces.resize_with(slot + 1, || None);
-        }
-        if faces[slot].is_none() {
-            faces[slot] = rustybuzz::Face::from_slice(db.data(font), 0);
-        }
         if let Some(face) = faces[slot].as_ref() {
             let mut buf = rustybuzz::UnicodeBuffer::new();
             buf.push_str(&text[run_start..run_end]);
             buf.guess_segment_properties();
-            let glyphs = rustybuzz::shape(face, &[], buf);
+            let glyphs = rustybuzz::shape(face, &features, buf);
             for (info, pos) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
                 let byte = run_start + info.cluster as usize;
                 let grapheme = graphemes[i..j].partition_point(|g| g.0 <= byte) + i - 1;

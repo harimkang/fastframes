@@ -88,14 +88,22 @@ pub struct TextLayout {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextError {
     InvalidFont(String),
-    MissingGlyph { chars: Vec<char> },
-    UnsupportedScript { script: String, chars: Vec<char> },
+    /// A numeric style or width argument is out of range, or a font id is unknown.
+    InvalidStyle(String),
+    MissingGlyph {
+        chars: Vec<char>,
+    },
+    UnsupportedScript {
+        script: String,
+        chars: Vec<char>,
+    },
 }
 
 impl fmt::Display for TextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TextError::InvalidFont(m) => write!(f, "invalid font: {m}"),
+            TextError::InvalidStyle(m) => write!(f, "invalid text style: {m}"),
             TextError::MissingGlyph { chars } => {
                 write!(f, "no declared font has glyphs for:")?;
                 for c in chars {
@@ -166,20 +174,58 @@ pub fn layout(
     style: &TextStyle,
     max_width: Option<f32>,
 ) -> Result<TextLayout, TextError> {
+    let invalid = |m: &str| Err(TextError::InvalidStyle(m.to_string()));
     let Some(&primary) = style.fonts.first() else {
-        return Err(TextError::InvalidFont("no fonts supplied".to_string()));
+        return invalid("no fonts supplied");
     };
+    if style.fonts.iter().any(|f| !db.contains(*f)) {
+        return invalid("font id is not registered in this database");
+    }
+    if !style.size.is_finite() || style.size < 0.0 {
+        return invalid("size must be finite and non-negative");
+    }
+    if !style.line_height.is_finite() || style.line_height < 0.0 {
+        return invalid("line_height must be finite and non-negative");
+    }
+    if !style.letter_spacing.is_finite() {
+        return invalid("letter_spacing must be finite");
+    }
+    if let Some(w) = max_width {
+        if !w.is_finite() || w < 0.0 {
+            return invalid("max_width must be finite and non-negative");
+        }
+    }
     if let Some((script, chars)) = script::find_unsupported(text) {
         return Err(TextError::UnsupportedScript { script, chars });
     }
+    // A tab is a space; both are one byte, so byte offsets are unchanged.
+    let text = text.replace('\t', " ");
+    let text = text.as_str();
+
+    // Parse each used face once per call.
+    let mut ttf_faces: Vec<Option<rustybuzz::ttf_parser::Face>> =
+        (0..db.len()).map(|_| None).collect();
+    let mut buzz_faces: Vec<Option<rustybuzz::Face>> = (0..db.len()).map(|_| None).collect();
+    for f in &style.fonts {
+        let i = f.0 as usize;
+        if ttf_faces[i].is_none() {
+            ttf_faces[i] = db.ttf_face(*f);
+            buzz_faces[i] = db.buzz_face(*f);
+        }
+    }
+    let has_char = |f: FontId, c: char| {
+        ttf_faces[f.0 as usize]
+            .as_ref()
+            .is_some_and(|face| face.glyph_index(c).is_some())
+    };
 
     let mut paras: Vec<Para> = Vec::new();
     let mut missing: Vec<char> = Vec::new();
     let (mut words, mut chars_n) = (0u32, 0u32);
-    let mut in_word = false;
     let mut offset = 0usize;
     for raw in text.split('\n') {
         let para_text = raw.strip_suffix('\r').unwrap_or(raw);
+        let mut in_word = false;
         let mut clusters = Vec::new();
         let mut picks: Vec<(usize, FontId)> = Vec::new();
         for (start, g) in para_text.grapheme_indices(true) {
@@ -188,11 +234,11 @@ pub fn layout(
                 .fonts
                 .iter()
                 .copied()
-                .find(|f| required.iter().all(|c| db.has_char(*f, *c)));
+                .find(|f| required.iter().all(|c| has_char(*f, *c)));
             let Some(font) = font else {
                 let mut any = false;
                 for c in &required {
-                    if !style.fonts.iter().any(|f| db.has_char(*f, *c)) {
+                    if !style.fonts.iter().any(|f| has_char(*f, *c)) {
                         any = true;
                         if !missing.contains(c) {
                             missing.push(*c);
@@ -231,7 +277,7 @@ pub fn layout(
             });
         }
         let glyphs = if missing.is_empty() {
-            shape::shape(db, para_text, &picks)
+            shape::shape(&buzz_faces, para_text, &picks, style.letter_spacing == 0.0)
         } else {
             Vec::new()
         };
@@ -410,39 +456,103 @@ fn break_paragraph(
 
     let mut line_start = 0usize;
     let mut last_ok = 0usize;
+    let mut run = Running::new(0);
     for &c in &cands {
         loop {
-            if line_width(p, line_start, c, ls) <= max {
+            run.extend(p, c);
+            if run.width(ls) <= max {
                 last_ok = c;
                 break;
             }
             if last_ok > line_start {
                 push(out, line_start, last_ok);
                 line_start = last_ok;
+                run = Running::new(line_start);
                 continue;
             }
             // The unbreakable segment alone is too wide: split at cluster boundaries.
+            // Every pass emits at least one cluster, so `g` strictly advances.
             let mut g = line_start;
             loop {
-                if line_width(p, g, c, ls) <= max {
+                let mut r = Running::new(g);
+                r.extend(p, g + 1);
+                let mut k = g + 1;
+                while k < c {
+                    let mut t = r.clone();
+                    t.extend(p, k + 1);
+                    if t.width(ls) <= max {
+                        r = t;
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if k == c && r.width(ls) <= max {
                     line_start = g;
+                    run = r;
                     last_ok = c;
                     break;
-                }
-                let mut k = g + 1;
-                while k < c && line_width(p, g, k + 1, ls) <= max {
-                    k += 1;
                 }
                 while k > g + 1 && k < n && p.clusters[k].glyphs.is_empty() {
                     k -= 1;
                 }
                 push(out, g, k);
                 g = k;
+                if g == c {
+                    line_start = c;
+                    run = Running::new(c);
+                    last_ok = c;
+                    break;
+                }
             }
             break;
         }
     }
     if line_start < n || out.len() == first_line {
         push(out, line_start, n);
+    }
+}
+
+/// Incrementally measured line content starting at `start`.
+#[derive(Clone)]
+struct Running {
+    start: usize,
+    /// Next cluster to add.
+    pos: usize,
+    sum_all: f32,
+    sum_trim: f32,
+    /// End (exclusive) of the content without trailing whitespace.
+    trim_end: usize,
+}
+
+impl Running {
+    fn new(start: usize) -> Self {
+        Running {
+            start,
+            pos: start,
+            sum_all: 0.0,
+            sum_trim: 0.0,
+            trim_end: start,
+        }
+    }
+
+    fn extend(&mut self, p: &Para, to: usize) {
+        while self.pos < to {
+            let c = &p.clusters[self.pos];
+            self.sum_all += c.advance;
+            self.pos += 1;
+            if !c.whitespace {
+                self.sum_trim = self.sum_all;
+                self.trim_end = self.pos;
+            }
+        }
+    }
+
+    /// Same value as `line_width(p, start, pos, ..)`.
+    fn width(&self, letter_spacing: f32) -> f32 {
+        if self.trim_end == self.start {
+            return 0.0;
+        }
+        self.sum_trim + letter_spacing * (self.trim_end - self.start - 1) as f32
     }
 }
