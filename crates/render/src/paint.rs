@@ -187,12 +187,17 @@ impl Shape {
             .stroke
             .clone()
             .filter(|st| st.width > 0.0 && st.color[3] > 0);
-        let stroke_path = stroke
-            .as_ref()
-            .and_then(|st| match styled_stroke(&path, st) {
+        let stroke_path = stroke.as_ref().and_then(|st| {
+            // A `path` node's outline never changes: measure it once.
+            let cache = match &node.kind {
+                SKind::Path { d, .. } => Some((&st.measured, d.as_str())),
+                _ => None,
+            };
+            match styled_stroke(&path, st, cache) {
                 (Some(p), style) => Some((p, style)),
                 (None, _) => None,
-            });
+            }
+        });
         // A stroke trimmed or dashed away draws nothing.
         let stroke = stroke.filter(|_| stroke_path.is_some());
         Some(Shape {

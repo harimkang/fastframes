@@ -15,6 +15,4 @@ unicode-segmentation.workspace = true
 serde_json.workspace = true
 resvg.workspace = true
 roxmltree.workspace = true
-
-[dev-dependencies]
 png.workspace = true

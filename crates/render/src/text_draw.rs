@@ -8,7 +8,7 @@ use fastframes_doc::{
     AnimValue, Overflow, Prop, Rgba, SAnim, SBackground, SFill, SKind, SNode, SShadow, SStroke,
     STextProps, StaggerUnit, Ticks, VAlign,
 };
-use fastframes_text::FontId;
+use fastframes_text::{ColorKind, FontId};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Shader, Stroke, Transform};
 
 use crate::blur::{draw_shadow, spread, ShadowSpec};
@@ -17,21 +17,42 @@ use crate::eval::{node_state, value_at, NodeState};
 use crate::layout::{rect_bounds, TextBox};
 use crate::paint::{color, shader, Target};
 use crate::raster::rect_path;
-use crate::text_prep::{Block, TextEngine};
+use crate::text_prep::{node_runs, Block, TextEngine};
 
 /// One glyph ready to paint.
 #[derive(Clone, Debug)]
 struct GlyphDraw {
     font: FontId,
     id: u16,
+    kind: ColorKind,
     /// Font units (y down) to box space.
     ts: Transform,
+    /// The text color; the foreground of color glyphs.
     color: Rgba,
     /// The opacity of the glyph's stagger unit.
     opacity: f32,
     unit: u32,
     /// Font units per pixel of the glyph's font size, for stroke widths.
     units_per_px: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecoKind {
+    Highlight,
+    Underline,
+    Strike,
+}
+
+/// A highlight, underline or strikeout rectangle of a run of glyphs.
+#[derive(Clone, Debug)]
+struct Deco {
+    kind: DecoKind,
+    /// `[x0, y0, x1, y1]` in box space before `place`.
+    rect: [f32; 4],
+    /// The unit (and active-word) transform of its glyphs, in box space.
+    place: Transform,
+    color: Rgba,
+    opacity: f32,
 }
 
 /// A text or captions node evaluated at one frame.
@@ -44,6 +65,9 @@ pub(crate) struct TextFrame {
     shadow: Option<SShadow>,
     background: Option<SBackground>,
     glyphs: Vec<GlyphDraw>,
+    decos: Vec<Deco>,
+    /// The smallest size of a glyph with ink (whitespace does not count).
+    ink_size: Option<f32>,
     /// Box-space bounds of the glyphs (stroke included), if any is visible.
     ink: Option<[f32; 4]>,
     /// Box-space plate rectangles and their corner radius.
@@ -140,8 +164,8 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
     let anims = &node.common.anims;
 
     // The block shown now, and the active word of a cue.
-    let (text, index, active_word) = match &node.kind {
-        SKind::Text(tx) => (tx.text.as_str(), 0, None),
+    let (index, active_word) = match &node.kind {
+        SKind::Text(_) => (0, None),
         SKind::Captions(c) => {
             let k = c
                 .cues
@@ -152,18 +176,53 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
                 .words
                 .iter()
                 .position(|w| w.start <= local && local < w.end);
-            (cue.text.as_str(), k, word)
+            (k, word)
         }
         _ => return None,
     };
     let block = if prepared.dynamic {
         let size = num(anims, Prop::Size, local, props.size);
         let h = if s.auto_h { None } else { Some(s.h) };
-        engine.relayout(text, props, &prepared.fonts, size, s.w, h)?
+        let pieces = node_runs(node, &prepared.fonts);
+        let (_, runs) = pieces.get(index)?;
+        engine.relayout(runs, props, size, s.w, h)?
     } else {
         prepared.blocks.get(index)?.clone()
     };
     let l = &block.layout;
+    // Per run: color, whether it follows the node fill, decorations, and the
+    // primary font.
+    struct RunLook {
+        fill: Rgba,
+        inherits: bool,
+        underline: bool,
+        strike: bool,
+        highlight: Option<Rgba>,
+        font: FontId,
+    }
+    let looks: Vec<RunLook> = match &node.kind {
+        SKind::Text(tx) => tx
+            .spans
+            .iter()
+            .zip(&prepared.fonts)
+            .map(|(sp, f)| RunLook {
+                fill: sp.fill,
+                inherits: sp.inherits_fill,
+                underline: sp.underline,
+                strike: sp.strike,
+                highlight: sp.highlight,
+                font: f[0],
+            })
+            .collect(),
+        _ => vec![RunLook {
+            fill: props.fill,
+            inherits: true,
+            underline: props.underline,
+            strike: props.strike,
+            highlight: props.highlight,
+            font: prepared.fonts[0][0],
+        }],
+    };
 
     let box_h = if s.auto_h { l.height } else { s.h };
     let offset_y = match props.valign {
@@ -199,21 +258,24 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
     struct Base {
         font: FontId,
         id: u16,
+        kind: ColorKind,
+        run: usize,
         ts: Transform,
         ink: Option<[f32; 4]>,
         unit: u32,
         word: u32,
         units_per_px: f32,
+        /// Pixels per font unit.
+        k: f32,
     }
     let mut bases = Vec::with_capacity(l.glyphs.len());
     for (gi, g) in l.glyphs.iter().enumerate() {
         let upem = engine.units_per_em(g.font);
-        let k = block.size / upem;
+        let k = g.size / upem;
         let ts = Transform::from_row(k, 0.0, 0.0, k, g.x, g.y + offset_y);
-        let ink = engine.glyph(g.font, g.id).map(|p| {
-            let b = p.bounds();
-            rect_bounds(&ts, b.left(), b.top(), b.width(), b.height())
-        });
+        let ink = engine
+            .glyph_bounds(g.font, g.id, g.color)
+            .map(|b| rect_bounds(&ts, b[0], b[1], b[2] - b[0], b[3] - b[1]));
         let unit = match stagger.map(|st| st.unit) {
             Some(StaggerUnit::Char) => g.char_index,
             Some(StaggerUnit::Word) => g.word_index,
@@ -223,11 +285,14 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         bases.push(Base {
             font: g.font,
             id: g.id,
+            kind: g.color,
+            run: (g.run as usize).min(looks.len().saturating_sub(1)),
             ts,
             ink,
             unit,
             word: g.word_index,
             units_per_px: if k > 0.0 { 1.0 / k } else { 0.0 },
+            k,
         });
     }
 
@@ -284,49 +349,174 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         .stroke
         .clone()
         .filter(|st| st.width > 0.0 && st.color[3] > 0);
-    let half_stroke = stroke.as_ref().map_or(0.0, |st| st.width / 2.0);
+    // How far the stroke reaches past the outline (miters reach furthest).
+    let reach = stroke.as_ref().map_or(0.0, crate::stroke::reach);
     let mut glyphs = Vec::with_capacity(bases.len());
     let mut ink: Option<[f32; 4]> = None;
-    for b in &bases {
+    let color_of = |b: &Base, is_active: bool| {
+        let look = &looks[b.run];
+        if is_active {
+            active_fill
+        } else if look.inherits {
+            fill
+        } else {
+            look.fill
+        }
+    };
+    let places: Vec<Transform> = bases
+        .iter()
+        .map(|b| {
+            let mut ts = unit_ts[b.unit as usize];
+            if active_word.is_some_and(|k| b.word as usize == k) {
+                if let Some(a) = active_ts {
+                    ts = ts.pre_concat(a);
+                }
+            }
+            ts
+        })
+        .collect();
+    for (b, place) in bases.iter().zip(&places) {
         let is_active = active_word.is_some_and(|k| b.word as usize == k);
         let opacity = unit_op[b.unit as usize];
-        let mut ts = unit_ts[b.unit as usize];
-        if is_active {
-            if let Some(a) = active_ts {
-                ts = ts.pre_concat(a);
-            }
-        }
-        let ts = ts.pre_concat(b.ts);
+        let ts = place.pre_concat(b.ts);
         let scale_ok = ts.sx * ts.sy - ts.kx * ts.ky != 0.0;
         if opacity <= 0.0 || !scale_ok || !crate::layout::is_finite(&ts) {
             continue;
         }
-        let Some(path) = engine.glyph(b.font, b.id) else {
+        let Some(pb) = engine.glyph_bounds(b.font, b.id, b.kind) else {
             continue;
         };
-        let pb = path.bounds();
+        // Color glyphs are not stroked.
+        let reach = if b.kind == ColorKind::Outline {
+            reach
+        } else {
+            0.0
+        };
         let g = grow(
-            rect_bounds(&ts, pb.left(), pb.top(), pb.width(), pb.height()),
+            rect_bounds(&ts, pb[0], pb[1], pb[2] - pb[0], pb[3] - pb[1]),
             // A stroke scales with the unit transform; bound it generously.
-            half_stroke
+            reach
                 * ts.sx
                     .abs()
                     .max(ts.sy.abs())
                     .max(ts.kx.abs())
                     .max(ts.ky.abs())
-                / (block.size / engine.units_per_em(b.font)).max(f32::MIN_POSITIVE),
+                / b.k.max(f32::MIN_POSITIVE),
         );
         ink = union(ink, g);
         glyphs.push(GlyphDraw {
             font: b.font,
             id: b.id,
+            kind: b.kind,
             ts,
-            color: if is_active { active_fill } else { fill },
+            color: color_of(b, is_active),
             opacity,
             unit: b.unit,
             units_per_px: b.units_per_px,
         });
     }
+
+    // Highlights, underlines and strikeouts: per line, one rectangle per
+    // cluster from its x to the next cluster of the same run (or its own end),
+    // merged while the clusters share a transform and opacity.
+    let mut decos: Vec<Deco> = Vec::new();
+    for line in &l.lines {
+        let line_end = line.x + line.width;
+        let range = line.glyphs.start as usize..(line.glyphs.end as usize).min(bases.len());
+        let mut gi = range.start;
+        while gi < range.end {
+            let b = &bases[gi];
+            let g = &l.glyphs[gi];
+            // The cluster: glyphs sharing this source byte.
+            let mut end = gi + 1;
+            while end < range.end && l.glyphs[end].byte == g.byte {
+                end += 1;
+            }
+            let last = &l.glyphs[end - 1];
+            let next_same_run = end < range.end && bases[end].run == b.run;
+            let x0 = g.x;
+            let x1 = if next_same_run {
+                l.glyphs[end].x
+            } else {
+                last.x + last.advance
+            }
+            .min(line_end);
+            let look = &looks[b.run];
+            let opacity = unit_op[b.unit as usize];
+            if x1 > x0
+                && opacity > 0.0
+                && (look.underline || look.strike || look.highlight.is_some())
+            {
+                let is_active = active_word.is_some_and(|k| b.word as usize == k);
+                let color = color_of(b, is_active);
+                let place = places[gi];
+                let k = g.size / engine.units_per_em(look.font);
+                let baseline = line.baseline + offset_y;
+                let mut push = |kind: DecoKind, y0: f32, y1: f32, color: Rgba| {
+                    if let Some(prev) = decos.last_mut() {
+                        if prev.kind == kind
+                            && prev.color == color
+                            && prev.opacity == opacity
+                            && prev.place == place
+                            && prev.rect[2] == x0
+                            && prev.rect[1] == y0
+                            && prev.rect[3] == y1
+                        {
+                            prev.rect[2] = x1;
+                            return;
+                        }
+                    }
+                    decos.push(Deco {
+                        kind,
+                        rect: [x0, y0, x1, y1],
+                        place,
+                        color,
+                        opacity,
+                    });
+                };
+                if let Some(hl) = look.highlight {
+                    let m = engine.db.metrics(look.font);
+                    push(
+                        DecoKind::Highlight,
+                        baseline - m.ascender as f32 * k,
+                        baseline - m.descender as f32 * k,
+                        hl,
+                    );
+                }
+                let d = engine.db.decoration_metrics(look.font);
+                if look.underline {
+                    let y0 = baseline - d.underline_position * k;
+                    push(
+                        DecoKind::Underline,
+                        y0,
+                        y0 + d.underline_thickness * k,
+                        color,
+                    );
+                }
+                if look.strike {
+                    let y0 = baseline - d.strike_position * k;
+                    push(DecoKind::Strike, y0, y0 + d.strike_thickness * k, color);
+                }
+            }
+            gi = end;
+        }
+    }
+    decos.retain(|d| crate::layout::is_finite(&d.place) && d.rect.iter().all(|v| v.is_finite()));
+    for d in &decos {
+        let r = d.rect;
+        ink = union(
+            ink,
+            rect_bounds(&d.place, r[0], r[1], r[2] - r[0], r[3] - r[1]),
+        );
+    }
+
+    let ink_size = l
+        .glyphs
+        .iter()
+        .zip(&bases)
+        .filter(|(_, b)| b.ink.is_some())
+        .map(|(g, _)| g.size)
+        .reduce(f32::min);
 
     // Background plates.
     let mut plates = Vec::new();
@@ -369,6 +559,8 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         shadow: s.shadow.filter(|sh| sh.color[3] > 0),
         background,
         glyphs,
+        decos,
+        ink_size,
         ink,
         plates,
         plate_radius,
@@ -427,7 +619,9 @@ impl TextFrame {
         TextBox {
             lines: self.block.layout.lines.len() as u32,
             size: self.block.size,
-            rendered_size: self.block.size * (m.sx * m.sy - m.kx * m.ky).abs().sqrt(),
+            // The smallest run with visible glyphs decides.
+            rendered_size: self.ink_size.unwrap_or(self.block.size)
+                * (m.sx * m.sy - m.kx * m.ky).abs().sqrt(),
             content: rect_bounds(m, c[0], c[1], c[2] - c[0], c[3] - c[1]),
             plate: self
                 .plate_bounds()
@@ -467,10 +661,21 @@ impl TextFrame {
         for g in &self.glyphs {
             h.u32(g.font.0);
             h.u32(g.id as u32);
+            h.debug(&g.kind);
             h.transform(&g.ts);
             h.bytes(&g.color);
             h.f32(g.opacity);
             h.u32(g.unit);
+        }
+        h.u32(self.decos.len() as u32);
+        for d in &self.decos {
+            h.u8(d.kind as u8);
+            for v in d.rect {
+                h.f32(v);
+            }
+            h.transform(&d.place);
+            h.bytes(&d.color);
+            h.f32(d.opacity);
         }
     }
 
@@ -495,12 +700,33 @@ impl TextFrame {
                 mask: None,
             };
             draw_shadow(leaf, &spec, |pm, to_buf| {
-                self.paint_glyphs(engine, pm, to_buf.pre_concat(mf).pre_concat(offset));
+                let ts = to_buf.pre_concat(mf).pre_concat(offset);
+                self.paint_decos(pm, ts, DecoKind::Underline);
+                self.paint_glyphs(engine, pm, ts);
+                self.paint_decos(pm, ts, DecoKind::Strike);
             });
         }
         let ts = leaf.local(mf);
         self.paint_plates(&mut leaf.pixmap, ts);
+        self.paint_decos(&mut leaf.pixmap, ts, DecoKind::Highlight);
+        self.paint_decos(&mut leaf.pixmap, ts, DecoKind::Underline);
         self.paint_glyphs(engine, &mut leaf.pixmap, ts);
+        self.paint_decos(&mut leaf.pixmap, ts, DecoKind::Strike);
+    }
+
+    fn paint_decos(&self, pm: &mut Pixmap, ts: Transform, kind: DecoKind) {
+        for d in self.decos.iter().filter(|d| d.kind == kind) {
+            let r = d.rect;
+            let Some(rect) = tiny_skia::Rect::from_ltrb(r[0], r[1], r[2], r[3]) else {
+                continue;
+            };
+            let paint = Paint {
+                shader: Shader::SolidColor(color(d.color, d.opacity)),
+                anti_alias: true,
+                ..Paint::default()
+            };
+            pm.fill_rect(rect, &paint, ts.pre_concat(d.place), None);
+        }
     }
 
     fn paint_plates(&self, pm: &mut Pixmap, ts: Transform) {
@@ -539,6 +765,7 @@ impl TextFrame {
     /// their own layer when stroked, so the stroke does not show through the
     /// translucent fill.
     fn paint_glyphs(&self, engine: &TextEngine, pm: &mut Pixmap, ts: Transform) {
+        let rasters = &mut crate::color_glyph::Rasters::default();
         let opaque = |g: &&GlyphDraw| g.opacity >= 1.0;
         if let Some(st) = &self.stroke {
             for g in self.glyphs.iter().filter(opaque) {
@@ -546,7 +773,7 @@ impl TextFrame {
             }
         }
         for g in self.glyphs.iter().filter(opaque) {
-            fill_glyph(engine, pm, ts, g, g.opacity);
+            fill_glyph(engine, pm, ts, g, g.opacity, rasters);
         }
         let faded: Vec<&GlyphDraw> = self.glyphs.iter().filter(|g| g.opacity < 1.0).collect();
         if faded.is_empty() {
@@ -554,7 +781,7 @@ impl TextFrame {
         }
         let Some(st) = &self.stroke else {
             for g in faded {
-                fill_glyph(engine, pm, ts, g, g.opacity);
+                fill_glyph(engine, pm, ts, g, g.opacity, rasters);
             }
             return;
         };
@@ -574,7 +801,7 @@ impl TextFrame {
                 self.stroke_glyph(engine, &mut layer, ts, g, st, 1.0);
             }
             for g in &faded[i..j] {
-                fill_glyph(engine, &mut layer, ts, g, 1.0);
+                fill_glyph(engine, &mut layer, ts, g, 1.0, rasters);
             }
             let paint = PixmapPaint {
                 opacity,
@@ -594,6 +821,9 @@ impl TextFrame {
         st: &SStroke,
         opacity: f32,
     ) {
+        if g.kind != ColorKind::Outline {
+            return;
+        }
         let Some(path) = engine.glyph(g.font, g.id) else {
             return;
         };
@@ -606,13 +836,35 @@ impl TextFrame {
             width: st.width * g.units_per_px,
             line_join: crate::stroke::line_join(st.join),
             line_cap: crate::stroke::line_cap(st.cap),
+            miter_limit: crate::stroke::MITER_LIMIT,
             ..Stroke::default()
         };
         pm.stroke_path(&path, &paint, &stroke, ts.pre_concat(g.ts), None);
     }
 }
 
-fn fill_glyph(engine: &TextEngine, pm: &mut Pixmap, ts: Transform, g: &GlyphDraw, opacity: f32) {
+fn fill_glyph(
+    engine: &TextEngine,
+    pm: &mut Pixmap,
+    ts: Transform,
+    g: &GlyphDraw,
+    opacity: f32,
+    rasters: &mut crate::color_glyph::Rasters,
+) {
+    if g.kind != ColorKind::Outline {
+        crate::color_glyph::draw(
+            engine,
+            pm,
+            g.font,
+            g.id,
+            g.kind,
+            ts.pre_concat(g.ts),
+            g.color,
+            opacity,
+            rasters,
+        );
+        return;
+    }
     let Some(path) = engine.glyph(g.font, g.id) else {
         return;
     };

@@ -121,7 +121,9 @@ fn node_target(raw: &Value, ptr: &str) -> Option<Target> {
 // ---------------------------------------------------------------------------
 
 /// Top-level keys an override may not set: they identify or structure a node.
-const OVERRIDE_FORBIDDEN: [&str; 4] = ["id", "type", "children", "style"];
+/// Node fields an override may not set: identity, and the fields that hold
+/// nodes (whose own fields stay reachable by id).
+const OVERRIDE_FORBIDDEN: [&str; 5] = ["id", "type", "children", "mask", "style"];
 
 fn apply_overrides(
     value: &mut Value,
@@ -617,7 +619,8 @@ fn resolve_binding(
 // ---------------------------------------------------------------------------
 
 /// Keys a style may not set: they identify or structure a node.
-const STYLE_FORBIDDEN: [&str; 4] = ["id", "type", "style", "children"];
+/// Node fields a style may not supply; the same rule as for overrides.
+const STYLE_FORBIDDEN: [&str; 5] = ["id", "type", "style", "children", "mask"];
 
 fn merge_styles(
     value: &mut Value,

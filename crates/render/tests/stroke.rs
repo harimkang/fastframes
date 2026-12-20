@@ -2,7 +2,10 @@
 
 mod common;
 
-use common::{assert_golden, doc, doc_tracks, layout_json, px, render_json, renderer, NoMedia};
+use common::{
+    assert_golden, doc, doc_tracks, layout_json, px, render_json, render_text, renderer, text_doc,
+    NoMedia,
+};
 use fastframes_render::FrameCache;
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -312,4 +315,182 @@ fn cache_on_and_off_agree_for_trim_dash_and_mask() {
             .unwrap();
         assert!(a.rgba == b.rgba, "frame {f} differs with the cache on");
     }
+}
+
+// --- trims across the start of a closed outline ----------------------------------
+
+/// A 100x100 square at (50, 50) with a 20 px white stroke and `trim`.
+fn square(trim: &str, extra: &str) -> String {
+    doc(&format!(
+        r##"{{"type": "rect", "id": "sq", "dur": 2, "box": {{"x": 50, "y": 50, "w": 100, "h": 100}},
+            "stroke": {{"color": "#ffffff", "width": 20{trim}}}{extra}}}"##
+    ))
+}
+
+/// The pixels of the 20x20 block of the square's top-left (start) corner.
+fn corner(img: &fastframes_render::Image) -> Vec<[u8; 4]> {
+    (40..60)
+        .flat_map(|y| (40..60).map(move |x| (x, y)))
+        .map(|(x, y)| px(img, x, y))
+        .collect()
+}
+
+#[test]
+fn a_wrapped_trim_keeps_the_join_at_the_start_corner() {
+    let plain = render_json(&square("", ""), 0);
+    // From the middle of the left side round the top-left corner to the
+    // middle of the right side: the corner is mitered as in the plain stroke.
+    let wrapped = render_json(
+        &square(r#", "trim": {"start": 0, "end": 0.5, "offset": 0.875}"#, ""),
+        0,
+    );
+    assert_eq!(corner(&wrapped), corner(&plain));
+    assert_eq!(px(&wrapped, 42, 42), WHITE);
+    // The bottom side is not drawn.
+    assert_eq!(px(&wrapped, 100, 150), BLACK);
+    // A full span is the whole outline, whatever the offset.
+    let full = render_json(
+        &square(r#", "trim": {"start": 0, "end": 1, "offset": 0.3}"#, ""),
+        0,
+    );
+    assert_eq!(full.rgba, plain.rgba);
+}
+
+#[test]
+fn an_animated_offset_over_a_full_span_never_changes_the_stroke() {
+    let plain = render_json(&square("", ""), 0);
+    let json = square(
+        r#", "trim": {"start": 0, "end": 1}"#,
+        r#", "animate": [{"prop": "stroke.trim.offset", "from": 0, "to": 1, "dur": 2}]"#,
+    );
+    let r = renderer(&json);
+    let mut cache = FrameCache::new(false);
+    for frame in [0, 7, 15, 22, 30, 45, 59] {
+        let img = r.render_frame(frame, &NoMedia, &mut cache).unwrap();
+        assert!(img.rgba == plain.rgba, "frame {frame} differs");
+    }
+}
+
+#[test]
+fn dashes_meeting_at_the_start_of_a_closed_outline_are_one_dash() {
+    let plain = render_json(&square("", ""), 0);
+    // 400 long: on 0..200, off 200..300, on 300..400. The dashes at the end
+    // and at the start meet at the top-left corner, which keeps its miter.
+    let img = render_json(&square(r#", "dash": [200, 100]"#, ""), 0);
+    assert_eq!(px(&img, 42, 42), WHITE);
+    assert_eq!(corner(&img), corner(&plain));
+    // The gap is still there: the bottom side.
+    assert_eq!(px(&img, 100, 150), BLACK);
+}
+
+#[test]
+fn marching_dashes_keep_the_start_corner_while_a_dash_covers_it() {
+    let plain = render_json(&square("", ""), 0);
+    // Period 200 over a 400 outline: the phase at the start point equals
+    // the phase at the end, so whenever the start is inside a dash the
+    // dashes at both ends join. The offset runs 0..200 over 60 frames.
+    let json = square(
+        r#", "dash": [150, 50]"#,
+        r#", "animate": [{"prop": "stroke.dash_offset", "from": 0, "to": 200, "dur": 2}]"#,
+    );
+    let r = renderer(&json);
+    let mut cache = FrameCache::new(false);
+    // Phases 30, 50, 80, 110: at least 20 px of dash on both sides.
+    for frame in [9, 15, 24, 33] {
+        let img = r.render_frame(frame, &NoMedia, &mut cache).unwrap();
+        assert_eq!(px(&img, 42, 42), WHITE, "frame {frame}");
+        assert!(corner(&img) == corner(&plain), "frame {frame}");
+    }
+}
+
+// --- trimmed curves stay curves at any scale ---------------------------------------
+
+#[test]
+fn a_trimmed_curve_scaled_up_stays_round() {
+    // A 20x20 circle scaled 12x: radius 120 around (135, 240); its outline
+    // starts at the rightmost point (255, 240).
+    let circle = |trim: &str| {
+        doc(&format!(
+            r##"{{"type": "ellipse", "id": "c", "dur": 1, "box": {{"x": 125, "y": 230, "w": 20, "h": 20}},
+                "transform": {{"scale": 12}},
+                "stroke": {{"color": "#ffffff", "width": 0.5{trim}}}}}"##
+        ))
+    };
+    let whole = render_json(&circle(""), 0);
+    let trimmed = render_json(&circle(r#", "trim": {"end": 0.9999}"#), 0);
+    // Cut from the real curve, the trimmed stroke matches the whole one
+    // except for anti-aliasing steps (one 16th of coverage) where the
+    // stroker's offset curves round differently; drawn as the measuring
+    // polygon it would be off all round the circle.
+    let mut differing = 0;
+    for y in 0..whole.height {
+        for x in 0..whole.width {
+            let (a, b) = (px(&whole, x, y), px(&trimmed, x, y));
+            let diff = a.iter().zip(&b).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+            if diff > 2 {
+                differing += 1;
+                let (dx, dy) = (x as f32 - 255.0, y as f32 - 240.0);
+                assert!(
+                    diff <= 17 || (dx * dx + dy * dy).sqrt() < 8.0,
+                    "({x}, {y}) differs away from the gap: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+    assert!(differing <= 12, "{differing} pixels differ");
+}
+
+// --- text strokes with miter joins -----------------------------------------------
+
+#[test]
+fn mitered_text_strokes_are_not_cut_off() {
+    let text = |join: &str| {
+        text_doc(
+            30,
+            "#000000",
+            &[&format!(
+                r##"{{"type": "text", "id": "t", "dur": 1, "text": "<>^7", "font": "bold", "size": 90,
+                    "fill": "#ff0000", "box": {{"x": 40, "y": 150, "w": 220}},
+                    "stroke": {{"color": "#ffffff", "width": 24, "join": "{join}"}}}}"##
+            )],
+        )
+    };
+    // The extent of the white stroke: [x0, y0, x1, y1].
+    let extent = |img: &fastframes_render::Image| {
+        let mut e = [u32::MAX, u32::MAX, 0, 0];
+        for y in 0..img.height {
+            for x in 0..img.width {
+                if px(img, x, y)[1] > 128 {
+                    e = [e[0].min(x), e[1].min(y), e[2].max(x), e[3].max(y)];
+                }
+            }
+        }
+        e
+    };
+    let (miter, round) = (text("miter"), text("round"));
+    // Miter tips reach further than round joins somewhere; with the bounds
+    // grown only by half the width they were cut off flat at the round
+    // extent.
+    let (m, r) = (
+        extent(&render_text(&miter, 0)),
+        extent(&render_text(&round, 0)),
+    );
+    let further =
+        (m[0] + 4 <= r[0]) || (m[1] + 4 <= r[1]) || (m[2] >= r[2] + 4) || (m[3] >= r[3] + 4);
+    assert!(further, "miter {m:?} vs round {r:?}");
+    // And the bounds cover it.
+    let text_bounds = |json: &str| {
+        common::text_renderer(json)
+            .0
+            .layout_at(0)
+            .into_iter()
+            .find(|b| b.id == "t")
+            .unwrap()
+            .bounds
+    };
+    let b = text_bounds(&miter);
+    assert!(
+        b[0] <= m[0] as f32 && b[1] <= m[1] as f32 && b[2] > m[2] as f32 && b[3] > m[3] as f32,
+        "bounds {b:?}, stroke {m:?}"
+    );
 }

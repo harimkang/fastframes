@@ -7,6 +7,7 @@
 pub mod assets;
 mod blur;
 mod cache;
+mod color_glyph;
 pub mod ease;
 mod effects;
 pub mod eval;
@@ -215,6 +216,11 @@ impl Renderer {
         let mut seen = std::collections::BTreeSet::new();
         out.retain(|r| seen.insert(r.clone()));
         out
+    }
+
+    /// Whether some text is drawn with color glyphs (COLR or bitmap emoji).
+    pub fn uses_color_glyphs(&self) -> bool {
+        self.text.uses_color_glyphs()
     }
 
     /// Boxes of the nodes active at `frame`, in paint order.

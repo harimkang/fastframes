@@ -798,11 +798,77 @@ pub struct Stagger {
     pub animate: Vec<Anim>,
 }
 
+/// A font name declared in `assets.fonts`, or a list of names: the font followed by
+/// its fallbacks in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FontSpec {
+    One(String),
+    List(Vec<String>),
+}
+
+/// The size of a span: pixels, or a multiple of the node's size written `"<k>x"`
+/// (for example `"1.5x"`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SpanSize {
+    Px(f64),
+    Scale(String),
+}
+
+/// A piece of text with its own style. Unset fields inherit from the node.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Span {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<FontSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<SpanSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<bool>,
+    /// A rectangle behind the span's glyphs on each line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<Color>,
+    /// Pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<f64>,
+    /// Whether the font's standard and contextual ligatures may form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ligatures: Option<bool>,
+}
+
+/// Case mapping applied to the text before layout (locale-independent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextTransform {
+    None,
+    Uppercase,
+    Lowercase,
+    /// Uppercases the first character of the text and every character after whitespace.
+    Capitalize,
+}
+
+/// Paragraph direction of bidirectional text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextDirection {
+    /// From the first strong character; left-to-right when there is none.
+    Auto,
+    Ltr,
+    Rtl,
+}
+
 /// Text styling shared by `text` and `captions`. Flattened into both.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TextProps {
-    /// Name of a font declared in `assets.fonts`.
-    pub font: String,
+    /// Name of a font declared in `assets.fonts`, or a list of names: the font and
+    /// its fallbacks (then `fallback` may not be given).
+    pub font: FontSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Vec<String>>,
     pub size: f64,
@@ -819,6 +885,9 @@ pub struct TextProps {
     /// Pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub letter_spacing: Option<f64>,
+    /// Whether the font's standard and contextual ligatures may form. Default true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ligatures: Option<bool>,
     /// Default `word`.
     #[serde(rename = "break", default, skip_serializing_if = "Option::is_none")]
     pub break_: Option<BreakMode>,
@@ -833,6 +902,21 @@ pub struct TextProps {
     pub shadow: Option<Shadow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
+    /// Default `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    /// Default `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<bool>,
+    /// A rectangle behind the glyphs of each line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<Color>,
+    /// Default `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_transform: Option<TextTransform>,
+    /// Default `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<TextDirection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -840,7 +924,11 @@ pub struct TextProps {
 pub struct TextNode {
     #[serde(flatten)]
     pub common: Common,
-    pub text: String,
+    /// Exactly one of `text` and `spans` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spans: Option<Vec<Span>>,
     #[serde(flatten)]
     pub props: TextProps,
     #[serde(default, skip_serializing_if = "Option::is_none")]

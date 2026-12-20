@@ -189,7 +189,7 @@ $ fastframes sheet doc.ff.json -o s.png --json
 ```
 fastframes measure <doc> (--node <id> | --text <s> --font <name> --size <n>)
                    [--width <w>] [--break word|char] [--line-height 1.2]
-                   [--letter-spacing 0] [--json]
+                   [--letter-spacing 0] [--no-ligatures] [--json]
 ```
 
 Lays out text with the document's fonts and prints its size. `--node` uses a
@@ -197,6 +197,8 @@ Lays out text with the document's fonts and prints its size. `--node` uses a
 `box.w` (before any animation); `--text` measures a string with the font named
 by `--font`, which must be declared in the document's `assets.fonts`.
 `--width` wraps at that width and overrides the node's box width.
+`--no-ligatures` (with `--text`) keeps every character a glyph of its own, as
+`ligatures: false` does on a span; `--node` follows each span's own setting.
 
 ```
 $ fastframes measure doc.ff.json --text "Hello world" --font bold --size 72 --width 300 --json
@@ -229,9 +231,15 @@ Describes the resolved document.
 groups, repeats and components are listed too, with a `parent`. `features` holds the
 node types in use plus `animation`, `transition`, `clip`, `stagger`,
 `component`, `gradient` and `shadow` when used, `svg` when an `image`
-shows an SVG file, `anim_repeat` when an animation has a `repeat`, and
-`wiggle` when one has a wiggle animation (a `repeat` node shows up as the
-node type `repeat`).
+shows an SVG file, `anim_repeat` when an animation has a `repeat`, `wiggle`
+when one has a wiggle animation (a `repeat` node shows up as the node type
+`repeat`), `spans` when a `text` node has more than one span,
+`text_decoration` when text is underlined, struck through or highlighted, and
+`color_glyphs` when some laid-out glyph is drawn from COLR or bitmap color
+data. To decide `color_glyphs`, `inspect` reads the declared fonts and lays
+out the text whenever the document has `text` or `captions` nodes; if the
+fonts cannot be read or the text cannot be laid out, the feature is left out
+and nothing is reported.
 
 `--layout` (default `--at 0`) adds `layout_at`, `layout_frame` and `layout`:
 one entry per node active at that frame, in paint order, with `id`, `type`,

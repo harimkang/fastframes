@@ -1,7 +1,8 @@
 //! `fastframes measure`: text size with the document's fonts.
 
+use fastframes_doc::SText;
 use fastframes_doc::{Align, BreakMode, SKind, SNode, STextProps, Scene};
-use fastframes_text::{self as text, FontDb, TextStyle};
+use fastframes_text::{self as text, FontDb, ParaStyle, Run, RunStyle, TextStyle};
 use serde_json::json;
 
 use crate::args::{BreakArg, MeasureArgs};
@@ -47,7 +48,7 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
         })?;
     }
 
-    let (content, style, width) = match (&args.node, &args.text) {
+    let (content, runs, para, width) = match (&args.node, &args.text) {
         (Some(id), _) => {
             let node = find_node(&scene, id)
                 .ok_or_else(|| Failure::Usage(format!("the document has no node \"{id}\"")))?;
@@ -56,8 +57,9 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
                     "node \"{id}\" is not a text node; measure supports `text` nodes"
                 )));
             };
-            let style = style_of(&db, &t.props)?;
-            (t.text.clone(), style, node.common.boxx.w)
+            let (runs, para) = runs_of(&db, t)?;
+            let content: String = t.spans.iter().map(|s| s.text.as_str()).collect();
+            (content, runs, para, node.common.boxx.w)
         }
         (None, Some(content)) => {
             let font = args.font.as_deref().unwrap_or_default();
@@ -84,14 +86,22 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
                     _ => text::BreakMode::Word,
                 },
             };
-            (content.clone(), style, args.width)
+            let (runs, para) = single(content, style, !args.no_ligatures);
+            (content.clone(), runs, para, args.width)
         }
         (None, None) => return Err(Failure::Usage("give --node or --text".to_string())),
     };
     // An explicit --width wins over the node's own box.
     let width = args.width.or(width);
 
-    let laid = text::layout(&db, &content, &style, width).map_err(|e| {
+    let runs: Vec<Run<'_>> = runs
+        .iter()
+        .map(|(t, style)| Run {
+            text: t,
+            style: style.clone(),
+        })
+        .collect();
+    let laid = text::layout_runs(&db, &runs, &para, width).map_err(|e| {
         Failure::document_error(
             "text_not_measurable",
             "",
@@ -123,21 +133,54 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
     ))
 }
 
-fn style_of(db: &FontDb, props: &STextProps) -> Result<TextStyle, Failure> {
-    let mut fonts = Vec::new();
-    for name in std::iter::once(&props.font).chain(&props.fallback) {
-        let id = db.id(name).ok_or_else(|| {
-            Failure::Usage(format!(
-                "the node uses font \"{name}\", which is not declared"
-            ))
-        })?;
-        fonts.push(id);
+type Runs = Vec<(String, RunStyle)>;
+
+/// One run of `content` in `style`.
+fn single(content: &str, style: TextStyle, ligatures: bool) -> (Runs, ParaStyle) {
+    let para = ParaStyle {
+        line_height: style.line_height,
+        align: style.align,
+        break_mode: style.break_mode,
+        direction: text::Direction::Auto,
+    };
+    let run = RunStyle {
+        fonts: style.fonts,
+        size: style.size,
+        letter_spacing: style.letter_spacing,
+        ligatures,
+    };
+    (vec![(content.to_string(), run)], para)
+}
+
+/// The runs (one per span) and paragraph style of a text node.
+fn runs_of(db: &FontDb, t: &SText) -> Result<(Runs, ParaStyle), Failure> {
+    let mut runs = Vec::new();
+    for span in &t.spans {
+        let mut fonts = Vec::new();
+        for name in &span.fonts {
+            let id = db.id(name).ok_or_else(|| {
+                Failure::Usage(format!(
+                    "the node uses font \"{name}\", which is not declared"
+                ))
+            })?;
+            fonts.push(id);
+        }
+        runs.push((
+            span.text.clone(),
+            RunStyle {
+                fonts,
+                size: span.size,
+                letter_spacing: span.letter_spacing,
+                ligatures: span.ligatures,
+            },
+        ));
     }
-    Ok(TextStyle {
-        fonts,
-        size: props.size,
+    Ok((runs, para_of(&t.props)))
+}
+
+fn para_of(props: &STextProps) -> ParaStyle {
+    ParaStyle {
         line_height: props.line_height,
-        letter_spacing: props.letter_spacing,
         align: match props.align {
             Align::Left => text::Align::Left,
             Align::Center => text::Align::Center,
@@ -147,7 +190,12 @@ fn style_of(db: &FontDb, props: &STextProps) -> Result<TextStyle, Failure> {
             BreakMode::Word => text::BreakMode::Word,
             BreakMode::Char => text::BreakMode::Char,
         },
-    })
+        direction: match props.direction {
+            fastframes_doc::TextDirection::Auto => text::Direction::Auto,
+            fastframes_doc::TextDirection::Ltr => text::Direction::Ltr,
+            fastframes_doc::TextDirection::Rtl => text::Direction::Rtl,
+        },
+    }
 }
 
 fn find_node<'a>(scene: &'a Scene, id: &str) -> Option<&'a SNode> {

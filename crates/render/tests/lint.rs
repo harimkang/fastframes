@@ -920,3 +920,24 @@ fn a_blur_reaching_past_the_effect_bound_is_cut_off() {
         "effects_cut_off"
     ));
 }
+
+// --- dash_too_dense -------------------------------------------------------------
+
+#[test]
+fn a_dash_pattern_drawn_solid_is_reported() {
+    let dense = r##"{"type": "rect", "id": "dots", "dur": 2, "box": {"x": 100, "y": 100, "w": 400, "h": 400},
+        "stroke": {"color": "#ffffff", "width": 4, "dash": [0.01]}}"##;
+    let report = lint_json(&doc(&[dense]));
+    let d = find(&report, "dash_too_dense").expect("dash_too_dense reported");
+    assert_eq!(d.path, "/tracks/0/clips/0");
+    assert!(d.message.contains("\"dots\""), "{}", d.message);
+    assert!(!d.next.is_empty());
+    // Coarser dashes, or a trim that leaves little of the stroke, are fine.
+    let coarse = dense.replace("[0.01]", "[4, 2]");
+    assert!(!has(&lint_json(&doc(&[&coarse])), "dash_too_dense"));
+    let trimmed = dense.replace(
+        r#""dash": [0.01]"#,
+        r#""dash": [0.01], "trim": {"end": 0.01}"#,
+    );
+    assert!(!has(&lint_json(&doc(&[&trimmed])), "dash_too_dense"));
+}

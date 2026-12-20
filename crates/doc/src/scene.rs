@@ -5,13 +5,16 @@
 //! into groups, defaults are filled in, and animations are lowered to keyframe
 //! lists. Nothing in a [`Scene`] needs the original document.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
 
 use crate::model::{
     Align, BackgroundMode, Blend, BreakMode, Direction, Fit, InputDecl, MaskKind, Overflow, Prop,
-    StaggerUnit, StrokeCap, StrokeJoin, TransitionKind, VAlign,
+    StaggerUnit, StrokeCap, StrokeJoin, TextDirection, TextTransform, TransitionKind, VAlign,
 };
 use crate::prop::EffectField;
 use crate::time::{Fps, Ticks};
@@ -101,6 +104,8 @@ pub struct SMotion {
     pub rotate: bool,
     /// Fraction of the path length, `0..=1`.
     pub progress: f32,
+    /// Where the renderer keeps the measured path.
+    pub measured: Derived,
 }
 
 impl SNode {
@@ -313,6 +318,56 @@ pub struct SStroke {
     pub dash: Vec<f32>,
     pub dash_offset: f32,
     pub trim: [f32; 3],
+    /// Where the renderer keeps the measured outline of a `path` node.
+    pub measured: Derived,
+}
+
+/// A slot for something a renderer derives from a scene value, such as a
+/// measured path: computed on first use and shared by every clone, so all
+/// frames and workers reuse it. The slot remembers the source it was derived
+/// from and derives again when asked with another one, so a clone whose
+/// source was changed never reads a stale value. It is not part of the
+/// value: it compares equal to every other slot and prints the same.
+#[derive(Clone, Default)]
+pub struct Derived(Arc<RwLock<Option<Entry>>>);
+
+type Entry = (String, Arc<dyn Any + Send + Sync>);
+
+impl Derived {
+    /// The value derived from `source`, computing it with `init` unless the
+    /// slot already holds a value of type `T` derived from the same source.
+    pub fn get_or_init<T: Any + Send + Sync>(
+        &self,
+        source: &str,
+        init: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        {
+            let held = self.0.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some((key, value)) = held.as_ref() {
+                if key == source {
+                    if let Ok(v) = Arc::clone(value).downcast::<T>() {
+                        return v;
+                    }
+                }
+            }
+        }
+        let value = Arc::new(init());
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) =
+            Some((source.to_string(), value.clone()));
+        value
+    }
+}
+
+impl fmt::Debug for Derived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Derived")
+    }
+}
+
+impl PartialEq for Derived {
+    fn eq(&self, _: &Derived) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -491,7 +546,9 @@ pub struct SRepeat {
 /// Text styling shared by `text` and `captions`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct STextProps {
+    /// The primary font; with an array `font`, its first entry.
     pub font: String,
+    /// `fallback`, or the rest of an array `font`.
     pub fallback: Vec<String>,
     pub size: f32,
     pub fill: Rgba,
@@ -501,12 +558,38 @@ pub struct STextProps {
     pub line_height: f32,
     /// Pixels.
     pub letter_spacing: f32,
+    pub ligatures: bool,
     pub break_mode: BreakMode,
     pub overflow: Overflow,
     pub min_size: Option<f32>,
     pub stroke: Option<SStroke>,
     pub shadow: Option<SShadow>,
     pub background: Option<SBackground>,
+    pub underline: bool,
+    pub strike: bool,
+    pub highlight: Option<Rgba>,
+    /// Already applied to the text of the scene.
+    pub text_transform: TextTransform,
+    pub direction: TextDirection,
+}
+
+/// A styled piece of a text node, every field resolved against the node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SSpan {
+    /// After `text_transform`.
+    pub text: String,
+    pub fill: Rgba,
+    /// The span gives no `fill` of its own, so it follows the node's (animated) fill.
+    pub inherits_fill: bool,
+    /// Primary font first, then fallbacks.
+    pub fonts: Vec<String>,
+    /// Pixels, before any shrinking.
+    pub size: f32,
+    pub underline: bool,
+    pub strike: bool,
+    pub highlight: Option<Rgba>,
+    pub letter_spacing: f32,
+    pub ligatures: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -519,8 +602,11 @@ pub struct SBackground {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SText {
-    /// May be empty, which renders nothing.
+    /// The text of all spans, after `text_transform`. May be empty, which renders
+    /// nothing.
     pub text: String,
+    /// One span when the node gives `text`; their texts concatenate to `text`.
+    pub spans: Vec<SSpan>,
     pub props: STextProps,
     pub stagger: Option<SStagger>,
 }
@@ -588,4 +674,31 @@ pub struct SAudio {
     pub fade_in: Ticks,
     pub fade_out: Ticks,
     pub source_duration: Option<Ticks>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_values_follow_their_source() {
+        let slot = Derived::default();
+        let copy = slot.clone();
+        let mut calls = 0;
+        let mut get = |d: &Derived, source: &str| {
+            *d.get_or_init(source, || {
+                calls += 1;
+                source.len()
+            })
+        };
+        assert_eq!(get(&slot, "abc"), 3);
+        // Shared by clones, and kept for the same source.
+        assert_eq!(get(&copy, "abc"), 3);
+        // Another source derives again instead of reading the old value.
+        assert_eq!(get(&copy, "abcdef"), 6);
+        assert_eq!(get(&slot, "abcdef"), 6);
+        assert_eq!(calls, 2);
+        // A request for another type derives again too.
+        assert_eq!(*slot.get_or_init("abcdef", || "text"), "text");
+    }
 }

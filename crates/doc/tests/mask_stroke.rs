@@ -163,14 +163,58 @@ fn overrides_and_edits_reach_mask_nodes() {
     .unwrap();
     assert_eq!(out.changed, vec!["/tracks/0/clips/0/mask/nodes/0/box/w"]);
     assert!(out.report.ok(), "{:#?}", out.report.diagnostics);
+    // Removing a mask node removes it from the mask.
+    let out = apply_edits(
+        &raw,
+        &[json!({"op": "remove_node", "id": "m1"})],
+        &BindInputs::default(),
+        &MemLoader::default(),
+    )
+    .unwrap();
+    assert_eq!(find_node_pointer(&out.document, "m1"), None);
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/0/mask/nodes"),
+        Some(&json!([]))
+    );
     // Removing the masked node removes what its mask holds too.
     let out = apply_edits(
         &raw,
         &[json!({"op": "remove_node", "id": "r"})],
         &BindInputs::default(),
         &MemLoader::default(),
+    )
+    .unwrap();
+    assert_eq!(find_node_pointer(&out.document, "r"), None);
+    assert_eq!(find_node_pointer(&out.document, "m1"), None);
+}
+
+#[test]
+fn overrides_and_styles_may_not_replace_a_mask() {
+    let raw = doc(vec![masked(
+        json!({"type": "alpha", "nodes": [ellipse("m1")]}),
+    )]);
+    let extra = BindInputs {
+        overrides: vec![Override {
+            id: "r".into(),
+            set: serde_json::from_value(json!({"mask": {"type": "alpha", "nodes": []}})).unwrap(),
+        }],
+        ..BindInputs::default()
+    };
+    let (_, diags) = bind(&raw, &extra);
+    assert!(
+        diags.iter().any(|d| d.code == "override_forbidden_path"),
+        "{diags:?}"
     );
-    assert!(out.is_ok());
+    let mut styled = raw.clone();
+    styled["styles"] = json!({"masked": {"mask": {"type": "alpha", "nodes": []}}});
+    styled["tracks"][0]["clips"][0]["style"] = json!("masked");
+    let (_, diags) = bind(&styled, &BindInputs::default());
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "invalid_value" && d.message.contains("\"mask\"")),
+        "{diags:?}"
+    );
 }
 
 #[test]
@@ -218,6 +262,7 @@ fn stroke_styling_lowers_with_defaults() {
             dash: vec![],
             dash_offset: 0.0,
             trim: [0.0, 1.0, 0.0],
+            measured: Default::default(),
         }
     );
     let s = stroke_of(&ok(&stroked(json!({

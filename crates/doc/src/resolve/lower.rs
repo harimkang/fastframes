@@ -12,8 +12,8 @@ use crate::model::{
 };
 use crate::scene::{
     Rgba, SActive, SAudio, SBackdrop, SBox, SCaptions, SClip, SCommon, SEffect, SFill, SKind,
-    SMask, SMotion, SNode, SRepeat, SShadow, SStop, SStroke, SText, STransform, STransition,
-    SVideo, EFFECT_LIMIT,
+    SMask, SMotion, SNode, SRepeat, SShadow, SStop, SStroke, STransform, STransition, SVideo,
+    EFFECT_LIMIT,
 };
 use crate::syntax::{parse_color, validate_path_data};
 use crate::time::{Fps, Ticks};
@@ -234,6 +234,7 @@ impl Lower<'_> {
             dash,
             dash_offset,
             trim,
+            measured: Default::default(),
         }
     }
 
@@ -291,7 +292,7 @@ impl Lower<'_> {
                 "invalid_path_data",
                 "/motion/path",
                 format!("motion path of \"{}\": {why}", e.id),
-                "Write valid SVG path data, e.g. \"M0 0 L100 0\".",
+                "Write valid SVG path data with at most 10000 segments, e.g. \"M0 0 L100 0\".",
             );
         }
         SMotion {
@@ -300,6 +301,7 @@ impl Lower<'_> {
             progress: m.progress.map_or(0.0, |p| {
                 self.ranged(e, "/motion/progress", p, (0.0, 1.0), "motion progress")
             }),
+            measured: Default::default(),
         }
     }
 
@@ -542,7 +544,7 @@ impl Lower<'_> {
                         "invalid_path_data",
                         "/clip/d",
                         format!("clip path of \"{}\": {why}", e.id),
-                        "Write valid SVG path data.",
+                        "Write valid SVG path data with at most 10000 segments.",
                     );
                 }
                 SClip::Path { d }
@@ -694,7 +696,7 @@ impl Lower<'_> {
                         "invalid_path_data",
                         "/d",
                         format!("path data of \"{}\": {why}", e.id),
-                        "Write valid SVG path data, e.g. \"M0 0 L10 10 Z\".",
+                        "Write valid SVG path data with at most 10000 segments, e.g. \"M0 0 L10 10 Z\".",
                     );
                 }
                 SKind::Path {
@@ -704,14 +706,10 @@ impl Lower<'_> {
                     shadow: self.opt_shadow(e, &n.shadow),
                 }
             }
-            Node::Text(n) => SKind::Text(SText {
-                text: n.text.clone(),
-                props: self.text_props(e, &n.props),
-                stagger: n.stagger.as_ref().map(|s| self.stagger(e, s, duration)),
-            }),
+            Node::Text(n) => SKind::Text(self.text_node(e, n, duration)),
             Node::Captions(n) => {
                 let props = self.text_props(e, &n.props);
-                let cues = self.cues(e, &n.cues, duration);
+                let cues = self.cues(e, &n.cues, duration, props.text_transform);
                 let active = n.active.as_ref().map(|a| SActive {
                     fill: a.fill.as_ref().map(|c| self.color(e, "/active/fill", c)),
                     scale: a

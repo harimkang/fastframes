@@ -12,7 +12,10 @@ use super::{
     MAX_GRAPHEMES_PER_SECOND, MIN_CONTRAST, MIN_SIZE_PER_SIDE, OVERLAP_PX,
 };
 use crate::effects::MAX_EFFECT_SPREAD;
+use crate::eval::node_state;
 use crate::layout::frame_time;
+use crate::raster::{ellipse_path, rect_path, svg_path};
+use crate::stroke::{dash_too_dense, MAX_DASH_PIECES};
 
 /// What to do at one sampled frame.
 #[derive(Default)]
@@ -26,6 +29,8 @@ struct FramePlan {
     sampled: BTreeSet<usize>,
     /// Nodes with effects: `effects_cut_off`.
     effects: Vec<usize>,
+    /// Shapes with dashed strokes: `dash_too_dense`.
+    dashes: Vec<usize>,
 }
 
 /// What a text probe could do at its frame.
@@ -53,6 +58,20 @@ impl Cx<'_> {
             let node = self.infos[i].node;
             if !node.common.effects.is_empty() {
                 plan.entry(self.settled(node)).or_default().effects.push(i);
+            }
+            if let SKind::Rect {
+                stroke: Some(st), ..
+            }
+            | SKind::Ellipse {
+                stroke: Some(st), ..
+            }
+            | SKind::Path {
+                stroke: Some(st), ..
+            } = &node.kind
+            {
+                if !st.dash.is_empty() {
+                    plan.entry(self.settled(node)).or_default().dashes.push(i);
+                }
             }
             match &node.kind {
                 SKind::Audio(_) => {}
@@ -85,6 +104,9 @@ impl Cx<'_> {
             }
             for &i in &fp.effects {
                 self.check_effects_cut_off(i, frame, &view);
+            }
+            for &i in &fp.dashes {
+                self.check_dash_density(i, frame);
             }
             for &(i, cue) in &fp.probes {
                 if self.probe_text(i, cue, frame, &view) == Probe::Hidden {
@@ -226,6 +248,53 @@ impl Cx<'_> {
         )];
         let d = self.diag(
             "effects_cut_off",
+            Category::Layout,
+            node,
+            frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
+    /// A dash pattern so fine over the stroke that it is drawn solid.
+    fn check_dash_density(&mut self, i: usize, frame: u64) {
+        let info = &self.infos[i];
+        let node = info.node;
+        let t = frame_time(self.fps, frame);
+        let (w, h) = self.canvas();
+        let mut size = [w, h];
+        for g in &info.ancestors {
+            let s = node_state(g, t, size, None);
+            size = [s.w, s.h];
+        }
+        let s = node_state(node, t, size, None);
+        let Some(st) = s.stroke.as_ref().filter(|st| st.width > 0.0) else {
+            return;
+        };
+        let path = match &node.kind {
+            SKind::Rect { .. } => rect_path(0.0, 0.0, s.w, s.h, s.radius),
+            SKind::Ellipse { .. } => ellipse_path(0.0, 0.0, s.w, s.h),
+            SKind::Path { d, .. } => svg_path(d),
+            _ => None,
+        };
+        if !path.is_some_and(|p| dash_too_dense(st, &p)) {
+            return;
+        }
+        let msg = format!(
+            "The dash pattern of {} \"{}\" would cut its stroke into more than {} pieces, so the stroke is drawn solid at {:.2}s.",
+            kind_label(node).to_lowercase(),
+            node.id,
+            MAX_DASH_PIECES,
+            self.seconds(frame)
+        );
+        let next = vec![format!(
+            "Lengthen the dashes and gaps in `stroke.dash` of \"{}\", or remove `stroke.dash` for a solid stroke.",
+            node.id
+        )];
+        let d = self.diag(
+            "dash_too_dense",
             Category::Layout,
             node,
             frame,
