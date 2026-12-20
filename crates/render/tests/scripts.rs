@@ -323,6 +323,98 @@ fn captions_mark_the_active_arabic_word() {
     assert!(first > 135.0 && second < 135.0, "{first} {second}");
 }
 
+// --- auto layout -------------------------------------------------------------------
+
+/// Pixels of `img` that are not the black background, as `[x0, y0, x1, y1]`
+/// (exclusive ends), or `None` when there are none.
+fn ink(img: &Image) -> Option<[u32; 4]> {
+    let mut b: Option<[u32; 4]> = None;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if px(img, x, y)[..3] != [0, 0, 0] {
+                let r = b.get_or_insert([x, y, x + 1, y + 1]);
+                *r = [r[0].min(x), r[1].min(y), r[2].max(x + 1), r[3].max(y + 1)];
+            }
+        }
+    }
+    b
+}
+
+#[test]
+fn arabic_in_a_stack_is_measured_as_it_is_drawn() {
+    const WORDS: &str = "مرحبا بالعالم";
+    let long = format!("{WORDS} {WORDS} {WORDS}");
+    // Sized by its content in a row, and stretched by a 160 px column.
+    let content = format!(
+        r##"{{"type": "stack", "id": "row", "dur": 2, "direction": "row", "box": {{"x": 20, "y": 40}},
+            "children": [{{"type": "text", "id": "t", "dur": 2, "text": "{WORDS}", "font": "arabic",
+                          "size": 32, "fill": "#ffffff"}}]}}"##
+    );
+    let stretched = format!(
+        r##"{{"type": "stack", "id": "col", "dur": 2, "align": "stretch", "box": {{"x": 20, "y": 40, "w": 160}},
+            "children": [{{"type": "text", "id": "t", "dur": 2, "text": "{long}", "font": "arabic",
+                          "size": 28, "fill": "#ffffff"}}]}}"##
+    );
+    let fixed = format!(
+        r##"{{"type": "text", "id": "t", "dur": 2, "text": "{long}", "font": "arabic", "size": 28,
+            "fill": "#ffffff", "box": {{"x": 20, "y": 40, "w": 160}}}}"##
+    );
+    let Some(r) = renderer(&script_doc("#000000", &[&content])) else {
+        return;
+    };
+    let t = r.layout_at(0).into_iter().find(|b| b.id == "t").unwrap();
+    let row = r
+        .layout_at(0)
+        .into_iter()
+        .find(|b| b.id == "row")
+        .unwrap()
+        .bounds;
+    // The row is as wide as the laid-out text.
+    let content = t.text.unwrap().content;
+    assert!(
+        (content[2] - content[0] - (row[2] - row[0])).abs() < 0.01,
+        "{content:?} in {row:?}"
+    );
+    // The ink lies across the row (marks may overhang it by a pixel or two)
+    // and spans nearly all of it: the text was measured with the shaping it
+    // is drawn with.
+    let drawn = ink(&render(&r, 0)).expect("text draws");
+    assert!(
+        drawn[0] as f32 >= row[0] - 2.0 && drawn[2] as f32 <= row[2] + 2.0,
+        "{drawn:?} in {row:?}"
+    );
+    assert!(
+        (drawn[2] - drawn[0]) as f32 > 0.85 * (row[2] - row[0]),
+        "{drawn:?} in {row:?}"
+    );
+    // Stretched, it is laid out and drawn exactly like text with that width.
+    let s = renderer(&script_doc("#000000", &[&stretched])).unwrap();
+    let f = renderer(&script_doc("#000000", &[&fixed])).unwrap();
+    let st = s.layout_at(0).into_iter().find(|b| b.id == "t").unwrap();
+    let ft = f.layout_at(0).into_iter().find(|b| b.id == "t").unwrap();
+    assert_eq!(st.bounds, ft.bounds);
+    let (stx, ftx) = (st.text.unwrap(), ft.text.unwrap());
+    assert!(stx.lines > 1, "{stx:?}");
+    assert_eq!(stx.lines, ftx.lines);
+    assert_eq!(stx.content, ftx.content);
+    let (si, fi) = (render(&s, 0), render(&f, 0));
+    assert!(
+        diff(&si, &fi).is_empty(),
+        "stretched and fixed draw differently"
+    );
+    let col = s
+        .layout_at(0)
+        .into_iter()
+        .find(|b| b.id == "col")
+        .unwrap()
+        .bounds;
+    let drawn = ink(&si).expect("text draws");
+    assert!(
+        drawn[0] as f32 >= col[0] - 2.0 && drawn[2] as f32 <= col[2] + 2.0,
+        "{drawn:?} in {col:?}"
+    );
+}
+
 // --- diagnostics ------------------------------------------------------------------
 
 /// `data` with its `GSUB` table renamed (keeping the table directory sorted).

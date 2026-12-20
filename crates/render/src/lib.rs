@@ -21,6 +21,7 @@ mod motion;
 mod paint;
 mod raster;
 mod repeat;
+mod stack;
 mod stroke;
 pub mod svg;
 mod text_draw;
@@ -56,6 +57,9 @@ pub enum RenderError {
     Unsupported { id: String, what: String },
     /// The frame's pixel buffer could not be allocated.
     Canvas { width: u32, height: u32 },
+    /// Text whose color glyphs cannot be drawn at this frame: too complex at
+    /// the size and scale they are drawn at, with no font to fall back to.
+    MissingGlyph { id: String, what: String },
 }
 
 impl fmt::Display for RenderError {
@@ -64,6 +68,9 @@ impl fmt::Display for RenderError {
             RenderError::MissingAsset(src) => write!(f, "asset \"{src}\" is not available"),
             RenderError::Unsupported { id, what } => {
                 write!(f, "node \"{id}\" cannot be rendered: {what}")
+            }
+            RenderError::MissingGlyph { id, what } => {
+                write!(f, "text \"{id}\" cannot be drawn: {what}")
             }
             RenderError::Canvas { width, height } => {
                 write!(f, "cannot allocate a {width}x{height} frame")
@@ -92,6 +99,16 @@ pub struct HtmlNodeInfo {
     /// Absolute scene times of the node.
     pub start: Ticks,
     pub end: Ticks,
+}
+
+/// The width text node `id` of `scene` is laid out in when it first
+/// appears: its `box.w`, the width a stack stretches it to (worked out from
+/// the laid-out stacks), or `None` for text as wide as its widest line and
+/// for nodes that cannot be laid out. Every text node is laid out to find
+/// it, even in a document with errors.
+pub fn text_layout_width(scene: &Scene, fonts: &[(String, Arc<Vec<u8>>)], id: &str) -> Option<f32> {
+    let text = text_prep::prepare(scene, fonts, &mut Vec::new(), &mut Vec::new());
+    text.prepared(id).and_then(|p| p.width)
 }
 
 /// Renders frames of one scene.
@@ -243,11 +260,19 @@ impl Renderer {
             self.scene.canvas.width as f32,
             self.scene.canvas.height as f32,
         ];
+        // The laid-out box size of a node at `t` (stack children get theirs
+        // from the stack).
+        let laid_out = |id: &str, t: Ticks| -> Option<[f32; 2]> {
+            let mut facts = Some(Vec::new());
+            let boxes = layout::layout_with(&self.scene, &self.text, t, &mut facts);
+            let i = boxes.iter().position(|b| b.id == id)?;
+            facts?.get(i).map(|f| f.size)
+        };
         let mut out = Vec::new();
         let mut chain = Vec::new();
         for track in &self.scene.tracks {
             for node in &track.nodes {
-                collect_html(node, canvas, &mut chain, &mut out);
+                collect_html(node, canvas, &mut chain, &mut out, &laid_out);
             }
         }
         out
@@ -294,6 +319,39 @@ impl Renderer {
         let t = frame_time(self.scene.canvas.fps, frame);
         layout::layout(&self.scene, &self.text, t)
     }
+
+    /// How far the children of `stack` can reach past its main size at `t`
+    /// with every size and gap wiggle at its full amplitude (see
+    /// [`stack::Sizes::Worst`]). `given` is the main size a stack around it
+    /// gives it when it has no box of its own on that axis.
+    pub(crate) fn stack_worst_overflow(
+        &self,
+        stack: &fastframes_doc::SNode,
+        t: Ticks,
+        given: Option<f32>,
+    ) -> f32 {
+        let fastframes_doc::SKind::Stack(st) = &stack.kind else {
+            return 0.0;
+        };
+        let m = match st.direction {
+            fastframes_doc::StackDirection::Row => 0,
+            fastframes_doc::StackDirection::Column => 1,
+        };
+        let worst = stack::Sizes::Worst;
+        let mut fixed = stack::box_size(stack, t, worst, [false; 2]);
+        if fixed[m].is_none() {
+            fixed[m] = given;
+        }
+        stack::arrange_with(stack, t, &self.text, fixed, worst).overflow
+    }
+
+    /// [`Renderer::layout_at`] with each box's size and stack overflow.
+    pub(crate) fn layout_facts_at(&self, frame: u64) -> (Vec<NodeBox>, Vec<layout::BoxFacts>) {
+        let t = frame_time(self.scene.canvas.fps, frame);
+        let mut facts = Some(Vec::new());
+        let boxes = layout::layout_with(&self.scene, &self.text, t, &mut facts);
+        (boxes, facts.unwrap_or_default())
+    }
 }
 
 /// Appends the html nodes under `node` to `out`. `chain` holds the ancestors
@@ -304,18 +362,24 @@ fn collect_html<'n>(
     canvas: [f32; 2],
     chain: &mut Vec<&'n SNode>,
     out: &mut Vec<HtmlNodeInfo>,
+    laid_out: &dyn Fn(&str, Ticks) -> Option<[f32; 2]>,
 ) {
     if let SKind::Html(h) = &node.kind {
         let viewport = h.viewport.unwrap_or_else(|| {
-            // The box at the node's start, inside its parents' boxes then.
+            // The box at the node's start: as laid out then, else (a node
+            // the layout does not list, such as a repeat's) inside its
+            // parents' boxes.
             let t = node.start;
-            let mut size = canvas;
-            for a in chain.iter() {
-                let s = eval::node_state(a, t, size, None);
-                size = [s.w, s.h];
-            }
-            let s = eval::node_state(node, t, size, None);
-            html_draw::default_viewport(s.w, s.h)
+            let [w, h] = laid_out(&node.id, t).unwrap_or_else(|| {
+                let mut size = canvas;
+                for a in chain.iter() {
+                    let s = eval::node_state(a, t, size, None, None);
+                    size = [s.w, s.h];
+                }
+                let s = eval::node_state(node, t, size, None, None);
+                [s.w, s.h]
+            });
+            html_draw::default_viewport(w, h)
         });
         out.push(HtmlNodeInfo {
             id: node.id.clone(),
@@ -331,7 +395,7 @@ fn collect_html<'n>(
     }
     chain.push(node);
     for sub in node.sub_nodes() {
-        collect_html(sub, canvas, chain, out);
+        collect_html(sub, canvas, chain, out, laid_out);
     }
     chain.pop();
 }

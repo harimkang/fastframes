@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fastframes_doc::{Category, Prop, SAnim, SKind};
+use fastframes_doc::{Category, Prop, SAnim, SKind, StackDirection};
 use serde_json::{json, Value};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -13,8 +13,9 @@ use super::{
 };
 use crate::effects::MAX_EFFECT_SPREAD;
 use crate::eval::node_state;
-use crate::layout::frame_time;
+use crate::layout::{frame_time, BoxFacts};
 use crate::raster::{ellipse_path, rect_path, svg_path};
+use crate::stack::ChildBox;
 use crate::stroke::{dash_too_dense, MAX_DASH_PIECES};
 
 /// What to do at one sampled frame.
@@ -31,6 +32,9 @@ struct FramePlan {
     effects: Vec<usize>,
     /// Shapes with dashed strokes: `dash_too_dense`.
     dashes: Vec<usize>,
+    /// Stacks that do not wrap: `stack_overflow` when something gives them
+    /// a main size their children do not fit.
+    stacks: Vec<usize>,
 }
 
 /// What a text probe could do at its frame.
@@ -67,10 +71,22 @@ impl Cx<'_> {
             }
             | SKind::Path {
                 stroke: Some(st), ..
-            } = &node.kind
+            }
+            | SKind::Stack(fastframes_doc::SStack {
+                stroke: Some(st), ..
+            }) = &node.kind
             {
                 if !st.dash.is_empty() {
                     plan.entry(self.settled(node)).or_default().dashes.push(i);
+                }
+            }
+            if let SKind::Stack(st) = &node.kind {
+                if st.wrap {
+                    self.check_wrap_size(i);
+                } else {
+                    for frame in self.stack_frames(i) {
+                        plan.entry(frame).or_default().stacks.push(i);
+                    }
                 }
             }
             match &node.kind {
@@ -97,7 +113,7 @@ impl Cx<'_> {
         // One layout at a time, in time order.
         let mut hidden: BTreeSet<(usize, Option<usize>)> = BTreeSet::new();
         for (frame, fp) in plan {
-            let boxes = self.renderer.layout_at(frame);
+            let (boxes, facts) = self.renderer.layout_facts_at(frame);
             let view = FrameView::new(&boxes);
             for &i in &fp.shapes {
                 self.check_shape_off_canvas(i, frame, &view);
@@ -106,7 +122,10 @@ impl Cx<'_> {
                 self.check_effects_cut_off(i, frame, &view);
             }
             for &i in &fp.dashes {
-                self.check_dash_density(i, frame);
+                self.check_dash_density(i, frame, &view, &facts);
+            }
+            for &i in &fp.stacks {
+                self.check_stack_overflow(i, frame, &view, &facts);
             }
             for &(i, cue) in &fp.probes {
                 if self.probe_text(i, cue, frame, &view) == Probe::Hidden {
@@ -140,8 +159,8 @@ impl Cx<'_> {
         let outside = view.boxes_of(&node.id).iter().find(|&&idx| {
             let b = &view.boxes[idx];
             let [x0, y0, x1, y1] = b.bounds;
-            let r = b.wiggle_reach;
-            b.visible && (x1 - r <= 0.0 || x0 + r >= w || y1 - r <= 0.0 || y0 + r >= h)
+            let [rx, ry] = b.wiggle_reach;
+            b.visible && (x1 - rx <= 0.0 || x0 + rx >= w || y1 - ry <= 0.0 || y0 + ry >= h)
         });
         let Some(&idx) = outside else {
             return;
@@ -154,37 +173,48 @@ impl Cx<'_> {
             node.id
         )];
         next.extend(fix_note(&fix));
-        let peaks = if b.wiggle_reach > 0.0 {
-            format!(
-                " at the peaks of its wiggle (which moves it up to {:.0} px)",
-                b.wiggle_reach
-            )
-        } else {
+        // Whose wiggles move it: its own, or other nodes' (a stack it is
+        // in, a group around it).
+        let local = frame_time(self.fps, frame).0 - node.start.0;
+        let running = |n: &fastframes_doc::SNode, local: i64| {
+            n.common
+                .anims
+                .iter()
+                .filter_map(|a| a.wiggle.as_ref())
+                .any(|wg| wg.start.0 <= local && local < wg.start.0 + wg.dur.0)
+        };
+        let reach = b.wiggle_reach[0].max(b.wiggle_reach[1]);
+        let in_stack = self.infos[i]
+            .ancestors
+            .iter()
+            .any(|a| matches!(a.kind, SKind::Stack(_)));
+        let peaks = if reach <= 0.0 {
             String::new()
+        } else if running(node, local) {
+            format!(" at the peaks of its wiggle (which moves it up to {reach:.0} px)")
+        } else if in_stack {
+            format!(" where a wiggle in its stack can move it up to {reach:.0} px")
+        } else {
+            format!(" where a wiggle of a group around it can move it up to {reach:.0} px")
         };
         // Outside only at the wiggle's peaks: no one frame shows it, so
-        // name the span the node's wiggles run in.
+        // name the span the wiggles that move it run in.
         let only_peaks = !(x1 <= 0.0 || x0 >= w || y1 <= 0.0 || y0 >= h);
-        let local = frame_time(self.fps, frame).0 - node.start.0;
-        let window = node
-            .common
-            .anims
-            .iter()
-            .filter_map(|a| a.wiggle.as_ref())
-            .filter(|wg| wg.start.0 <= local && local < wg.start.0 + wg.dur.0)
-            .map(|wg| (wg.start.0, wg.start.0 + wg.dur.0))
-            .reduce(|(a0, z0), (a1, z1)| (a0.min(a1), z0.max(z1)));
-        let secs = |t: i64| (node.start.0 + t) as f64 / fastframes_doc::TICKS_PER_SECOND as f64;
+        let t = frame_time(self.fps, frame);
+        let own = running(node, local);
+        let window = if own {
+            moving_wiggles(node, &[], t)
+        } else {
+            moving_wiggles(node, &self.infos[i].ancestors, t)
+        };
         let when = match window {
-            Some((a, z)) if only_peaks => {
-                format!(
-                    "while it wiggles between {:.2} s and {:.2} s",
-                    secs(a),
-                    secs(z)
-                )
+            Some((a, z)) if only_peaks && own => {
+                format!("while it wiggles between {a:.2} s and {z:.2} s")
             }
+            Some((a, z)) if only_peaks => format!("while it runs between {a:.2} s and {z:.2} s"),
             _ => format!("at {:.2}s", self.seconds(frame)),
         };
+        let peaks_only = only_peaks && window.is_some();
         let msg = format!(
             "{} \"{}\" lies entirely outside the {}x{} canvas{peaks} {when} (x {:.0}..{:.0}, y {:.0}..{:.0}).",
             kind_label(node),
@@ -196,7 +226,7 @@ impl Cx<'_> {
             y0,
             y1
         );
-        let d = self.diag(
+        let mut d = self.diag(
             "off_canvas",
             Category::Layout,
             node,
@@ -205,6 +235,9 @@ impl Cx<'_> {
             next,
             fix.commands,
         );
+        if peaks_only {
+            d.at = None;
+        }
         self.push(d);
     }
 
@@ -259,22 +292,26 @@ impl Cx<'_> {
     }
 
     /// A dash pattern so fine over the stroke that it is drawn solid.
-    fn check_dash_density(&mut self, i: usize, frame: u64) {
-        let info = &self.infos[i];
-        let node = info.node;
+    fn check_dash_density(&mut self, i: usize, frame: u64, view: &FrameView, facts: &[BoxFacts]) {
+        let node = self.infos[i].node;
         let t = frame_time(self.fps, frame);
-        let (w, h) = self.canvas();
-        let mut size = [w, h];
-        for g in &info.ancestors {
-            let s = node_state(g, t, size, None);
-            size = [s.w, s.h];
-        }
-        let s = node_state(node, t, size, None);
+        // The node's size as laid out (by its stack, if it is in one).
+        let Some(f) = view.boxes_of(&node.id).first().and_then(|&b| facts.get(b)) else {
+            return;
+        };
+        let sized = ChildBox {
+            x: 0.0,
+            y: 0.0,
+            w: f.size[0],
+            h: f.size[1],
+            text_width: None,
+        };
+        let s = node_state(node, t, f.size, Some(&sized), None);
         let Some(st) = s.stroke.as_ref().filter(|st| st.width > 0.0) else {
             return;
         };
         let path = match &node.kind {
-            SKind::Rect { .. } => rect_path(0.0, 0.0, s.w, s.h, s.radius),
+            SKind::Rect { .. } | SKind::Stack(_) => rect_path(0.0, 0.0, s.w, s.h, s.radius),
             SKind::Ellipse { .. } => ellipse_path(0.0, 0.0, s.w, s.h),
             SKind::Path { d, .. } => svg_path(d),
             _ => None,
@@ -305,6 +342,213 @@ impl Cx<'_> {
         self.push(d);
     }
 
+    /// Frames at which a stack is checked for `stack_overflow`: its settled
+    /// frame, and the frames at which anything that sizes it or its children
+    /// changes: every keyframe of a size or `gap` of the stack, the stacks
+    /// around it and everything it lays out, and every start of a child.
+    fn stack_frames(&self, i: usize) -> BTreeSet<u64> {
+        let node = self.infos[i].node;
+        let (first, last) = (self.first_frame(node), self.last_frame(node));
+        let mut frames = BTreeSet::from([self.settled(node)]);
+        let mut sized: Vec<&fastframes_doc::SNode> = self.infos[i]
+            .ancestors
+            .iter()
+            .copied()
+            .filter(|a| matches!(a.kind, SKind::Stack(_)))
+            .collect();
+        fn tree<'n>(n: &'n fastframes_doc::SNode, out: &mut Vec<&'n fastframes_doc::SNode>) {
+            out.push(n);
+            if let SKind::Stack(st) = &n.kind {
+                for c in &st.children {
+                    tree(c, out);
+                }
+            }
+        }
+        tree(node, &mut sized);
+        for n in sized {
+            if !std::ptr::eq(n, node) && n.start > node.start {
+                frames.insert(self.frame_ceil(n.start.0).clamp(first, last));
+            }
+            for a in &n.common.anims {
+                if matches!(a.prop, Prop::BoxW | Prop::BoxH | Prop::Size | Prop::Gap) {
+                    let wiggle = a.wiggle.iter().map(|w| w.start.0);
+                    for t in a.keys.iter().map(|k| k.t.0).chain(wiggle) {
+                        let t = n.start.0.saturating_add(t);
+                        frames.insert(self.frame_ceil(t).clamp(first, last));
+                    }
+                }
+            }
+        }
+        frames
+    }
+
+    /// `stack_wrap_needs_size`: a wrapping stack whose main size comes from
+    /// its children has nowhere to wrap.
+    fn check_wrap_size(&mut self, i: usize) {
+        let node = self.infos[i].node;
+        let SKind::Stack(st) = &node.kind else {
+            return;
+        };
+        let field = match st.direction {
+            StackDirection::Row => "w",
+            StackDirection::Column => "h",
+        };
+        if definite(node, &self.infos[i].ancestors, main_axis(st)) {
+            return;
+        }
+        let (along, axis) = match st.direction {
+            StackDirection::Row => ("row", "width"),
+            StackDirection::Column => ("column", "height"),
+        };
+        let msg = format!(
+            "Stack \"{}\" has `wrap` but nothing sets its {axis}, so it grows with its children and they never wrap.",
+            node.id
+        );
+        let next = vec![
+            format!(
+                "Give \"{}\" a `box.{field}` to wrap its {along} at.",
+                node.id
+            ),
+            "Or remove `wrap`.".to_string(),
+        ];
+        let frame = self.settled(node);
+        let d = self.diag(
+            "stack_wrap_needs_size",
+            Category::Layout,
+            node,
+            frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
+    /// Children that reach past the inner main size of a stack that neither
+    /// grows with them nor wraps; reported once, at the first checked frame.
+    fn check_stack_overflow(&mut self, i: usize, frame: u64, view: &FrameView, facts: &[BoxFacts]) {
+        let node = self.infos[i].node;
+        let reported = self.out.iter().any(|d| {
+            d.code == "stack_overflow" && d.target.as_ref().is_some_and(|t| t.id == node.id)
+        });
+        if reported {
+            return;
+        }
+        let SKind::Stack(st) = &node.kind else {
+            return;
+        };
+        let (axis, field) = match st.direction {
+            StackDirection::Row => ("wide", "w"),
+            StackDirection::Column => ("tall", "h"),
+        };
+        let exact = view
+            .boxes_of(&node.id)
+            .iter()
+            .filter_map(|&b| facts.get(b).map(|f| (b, f.overflow)))
+            .find(|(_, o)| *o > 0.0);
+        let (msg, wiggling) = match exact {
+            Some((b, over)) => (
+                format!(
+                    "The children of stack \"{}\" are {:.1} px too {axis} for it at {:.2}s, so the last ones reach past its edge.",
+                    view.boxes[b].id,
+                    over,
+                    self.seconds(frame)
+                ),
+                false,
+            ),
+            None => {
+                // Wiggles can make the children longer, the gaps wider or
+                // the stack shorter between the checked frames: take them
+                // at their full amplitude. Copies of a repeat run at times
+                // of their own, so a stack inside one is checked only at
+                // the exact frames.
+                let t = frame_time(self.fps, frame);
+                let ancestors = &self.infos[i].ancestors;
+                let window = [size_wiggles(node, t), chain_wiggles(ancestors, t)]
+                    .into_iter()
+                    .flatten()
+                    .reduce(|(a0, z0), (a1, z1)| (a0.min(a1), z0.max(z1)));
+                let Some((a, z)) = window else {
+                    return;
+                };
+                let in_repeat = ancestors
+                    .iter()
+                    .any(|a| matches!(a.kind, SKind::Repeat(_)));
+                if in_repeat {
+                    self.skip(
+                        "stack_overflow",
+                        &node.id,
+                        format!(
+                            "stack \"{}\" is inside a repeat, whose copies run at times of their own, so it is checked only at the sampled frames, not at the peaks of the size wiggles in it; an overflow at a peak may be missed",
+                            node.id
+                        ),
+                    );
+                    return;
+                }
+                let m = main_axis(st);
+                let own = node_has_box(node, m);
+                // The size the stacks around it give it, with their own
+                // size wiggles at their peaks.
+                let given = if own {
+                    None
+                } else {
+                    worst_given(ancestors, m, t)
+                };
+                if !own && given.is_none() {
+                    return;
+                }
+                let over = self.renderer.stack_worst_overflow(node, t, given);
+                if over <= 0.0 {
+                    return;
+                }
+                (
+                    format!(
+                        "The children of stack \"{}\" can be {over:.1} px too {axis} for it while sizes wiggle between {a:.2} s and {z:.2} s, so the last ones reach past its edge.",
+                        node.id
+                    ),
+                    true,
+                )
+            }
+        };
+        let own = match st.direction {
+            StackDirection::Row => node.common.boxx.w.is_some(),
+            StackDirection::Column => node.common.boxx.h.is_some(),
+        };
+        let parent = self.infos[i]
+            .ancestors
+            .last()
+            .filter(|p| matches!(p.kind, SKind::Stack(_)));
+        let mut next = vec![format!(
+            "Set `wrap` to true on \"{}\" to move children that do not fit to a new line.",
+            node.id
+        )];
+        match parent {
+            Some(p) if !own => next.push(format!(
+                "Or make stack \"{}\", which gives \"{}\" its size, larger, or make the children or `gap` smaller.",
+                p.id, node.id
+            )),
+            _ => next.push(format!(
+                "Or enlarge `box.{field}` of \"{}\", remove it so the stack grows with its children, or make the children or `gap` smaller.",
+                node.id
+            )),
+        }
+        next.dedup();
+        let mut d = self.diag(
+            "stack_overflow",
+            Category::Layout,
+            node,
+            frame,
+            msg,
+            next,
+            None,
+        );
+        if wiggling {
+            // No single frame shows it.
+            d.at = None;
+        }
+        self.push(d);
+    }
+
     /// `set box.x` / `set box.y` commands that move a node with canvas-space
     /// `bounds` to the nearest fully-inside position. They are only offered
     /// when applying them makes the node fully inside on both axes and the
@@ -319,13 +563,13 @@ impl Cx<'_> {
         let too_large = bounds[2] - bounds[0] > w || bounds[3] - bounds[1] > h;
         // A motion path places the node, so `box.x`/`box.y` would not move it.
         // Inside a repeat, one `box` places every copy, so moving it cannot
-        // be told to fix just one.
+        // be told to fix just one; inside a stack, the stack places it.
         let movable = !node.id.contains('/')
             && !moves(&node.common.anims)
             && node.common.motion.is_none()
             && !info.ancestors.iter().any(|g| {
                 let t = &g.common.transform;
-                matches!(g.kind, SKind::Repeat(_))
+                matches!(g.kind, SKind::Repeat(_) | SKind::Stack(_))
                     || t.translate != [0.0, 0.0]
                     || t.scale != [1.0, 1.0]
                     || t.rotate != 0.0
@@ -474,12 +718,12 @@ impl Cx<'_> {
         let agg = &mut self.aggs[i];
 
         // A wiggle may carry the text that much further at its peaks.
-        let r = nb.wiggle_reach;
+        let [rx, ry] = nb.wiggle_reach;
         let over = [
-            r - nb.bounds[0],
-            r - nb.bounds[1],
-            nb.bounds[2] + r - cw,
-            nb.bounds[3] + r - ch,
+            rx - nb.bounds[0],
+            ry - nb.bounds[1],
+            nb.bounds[2] + rx - cw,
+            nb.bounds[3] + ry - ch,
         ];
         let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
         if worst_over > EDGE_PX {
@@ -506,10 +750,10 @@ impl Cx<'_> {
         if let Some(m) = zone {
             let c = tb.content;
             let over = [
-                m.top * ch - c[1] + r,
-                c[3] + r - (ch - m.bottom * ch),
-                m.left * cw - c[0] + r,
-                c[2] + r - (cw - m.right * cw),
+                m.top * ch - c[1] + ry,
+                c[3] + ry - (ch - m.bottom * ch),
+                m.left * cw - c[0] + rx,
+                c[2] + rx - (cw - m.right * cw),
             ];
             let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
             if worst_over > 0.01 {
@@ -889,4 +1133,179 @@ fn graphemes(text: &str) -> usize {
     text.graphemes(true)
         .filter(|g| !g.chars().all(char::is_whitespace))
         .count()
+}
+
+/// The main axis of a stack: 0 (width) in a row, 1 (height) in a column.
+fn main_axis(st: &fastframes_doc::SStack) -> usize {
+    match st.direction {
+        StackDirection::Row => 0,
+        StackDirection::Column => 1,
+    }
+}
+
+/// Whether the node's own box gives it a size on `axis`, static or animated.
+fn node_has_box(node: &fastframes_doc::SNode, axis: usize) -> bool {
+    let (v, prop) = if axis == 0 {
+        (node.common.boxx.w, Prop::BoxW)
+    } else {
+        (node.common.boxx.h, Prop::BoxH)
+    };
+    v.is_some()
+        || node
+            .common
+            .anims
+            .iter()
+            .any(|a| a.prop == prop && a.animates())
+}
+
+/// Whether something other than its children decides the size of `node` on
+/// `axis`: its own box, or a stack around it that stretches it along that
+/// axis and whose own size there is decided the same way. A stack sized by
+/// its content decides nothing.
+fn definite(
+    node: &fastframes_doc::SNode,
+    ancestors: &[&fastframes_doc::SNode],
+    axis: usize,
+) -> bool {
+    if node_has_box(node, axis) {
+        return true;
+    }
+    let Some((parent, rest)) = ancestors.split_last() else {
+        return false;
+    };
+    let SKind::Stack(ps) = &parent.kind else {
+        return false;
+    };
+    let cross = 1 - main_axis(ps);
+    ps.align == fastframes_doc::StackAlign::Stretch && cross == axis && definite(parent, rest, axis)
+}
+
+/// Scene seconds from the earliest start to the latest end of the size and
+/// gap wiggles running at `t` in `stack` and what it lays out.
+fn size_wiggles(stack: &fastframes_doc::SNode, t: fastframes_doc::Ticks) -> Option<(f64, f64)> {
+    fn walk(n: &fastframes_doc::SNode, t: i64, out: &mut Vec<(i64, i64)>) {
+        for a in &n.common.anims {
+            if matches!(a.prop, Prop::BoxW | Prop::BoxH | Prop::Size | Prop::Gap) {
+                if let Some(w) = &a.wiggle {
+                    let from = n.start.0.saturating_add(w.start.0);
+                    let to = from.saturating_add(w.dur.0);
+                    if from <= t && t < to {
+                        out.push((from, to));
+                    }
+                }
+            }
+        }
+        if let SKind::Stack(st) = &n.kind {
+            for c in &st.children {
+                walk(c, t, out);
+            }
+        }
+    }
+    let mut spans = Vec::new();
+    walk(stack, t.0, &mut spans);
+    let secs = |v: i64| v as f64 / fastframes_doc::TICKS_PER_SECOND as f64;
+    spans
+        .into_iter()
+        .map(|(a, z)| (secs(a), secs(z)))
+        .reduce(|(a0, z0), (a1, z1)| (a0.min(a1), z0.max(z1)))
+}
+
+/// The size on `axis` the stacks `ancestors` give a node at `t` when each
+/// one's own `box.w` or `box.h` wiggle is at the peak that makes it
+/// smallest: the inner size (minus padding) of a parent that stretches it
+/// along `axis`, whose own size there is its box or, in turn, given by its
+/// parent. `None` when no such chain gives it a size (see [`definite`]).
+fn worst_given(
+    ancestors: &[&fastframes_doc::SNode],
+    axis: usize,
+    t: fastframes_doc::Ticks,
+) -> Option<f32> {
+    let (parent, rest) = ancestors.split_last()?;
+    let SKind::Stack(ps) = &parent.kind else {
+        return None;
+    };
+    if ps.align != fastframes_doc::StackAlign::Stretch || 1 - main_axis(ps) != axis {
+        return None;
+    }
+    let size = if node_has_box(parent, axis) {
+        crate::stack::box_size(parent, t, crate::stack::Sizes::Worst, [false; 2])[axis]?
+    } else {
+        worst_given(rest, axis, t)?
+    };
+    let [top, right, bottom, left] = ps.padding;
+    let pad = if axis == 0 {
+        left + right
+    } else {
+        top + bottom
+    };
+    Some((size - pad).max(0.0))
+}
+
+/// Scene seconds from the earliest start to the latest end of the `box.w`
+/// and `box.h` wiggles of `ancestors` running at `t`.
+fn chain_wiggles(
+    ancestors: &[&fastframes_doc::SNode],
+    t: fastframes_doc::Ticks,
+) -> Option<(f64, f64)> {
+    let secs = |v: i64| v as f64 / fastframes_doc::TICKS_PER_SECOND as f64;
+    ancestors
+        .iter()
+        .flat_map(|n| {
+            n.common
+                .anims
+                .iter()
+                .filter(|a| matches!(a.prop, Prop::BoxW | Prop::BoxH))
+                .filter_map(|a| a.wiggle.as_ref())
+                .map(move |w| {
+                    let from = n.start.0.saturating_add(w.start.0);
+                    (from, from.saturating_add(w.dur.0))
+                })
+        })
+        .filter(|&(a, z)| a <= t.0 && t.0 < z)
+        .map(|(a, z)| (secs(a), secs(z)))
+        .reduce(|(a0, z0), (a1, z1)| (a0.min(a1), z0.max(z1)))
+}
+
+/// Scene seconds from the earliest start to the latest end of the wiggles
+/// running at `t` that can move `node`: its own, those of its `ancestors`,
+/// and the size wiggles of everything a stack among them lays out.
+fn moving_wiggles(
+    node: &fastframes_doc::SNode,
+    ancestors: &[&fastframes_doc::SNode],
+    t: fastframes_doc::Ticks,
+) -> Option<(f64, f64)> {
+    fn spans(n: &fastframes_doc::SNode, sizes_only: bool, out: &mut Vec<(i64, i64)>) {
+        for a in &n.common.anims {
+            let size = matches!(a.prop, Prop::BoxW | Prop::BoxH | Prop::Size | Prop::Gap);
+            if let Some(w) = &a.wiggle {
+                if size || !sizes_only {
+                    let from = n.start.0.saturating_add(w.start.0);
+                    out.push((from, from.saturating_add(w.dur.0)));
+                }
+            }
+        }
+    }
+    fn tree(n: &fastframes_doc::SNode, out: &mut Vec<(i64, i64)>) {
+        spans(n, true, out);
+        if let SKind::Stack(st) = &n.kind {
+            for c in &st.children {
+                tree(c, out);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    spans(node, false, &mut all);
+    for a in ancestors {
+        spans(a, false, &mut all);
+        if let SKind::Stack(st) = &a.kind {
+            for c in &st.children {
+                tree(c, &mut all);
+            }
+        }
+    }
+    let secs = |v: i64| v as f64 / fastframes_doc::TICKS_PER_SECOND as f64;
+    all.into_iter()
+        .filter(|&(a, z)| a <= t.0 && t.0 < z)
+        .map(|(a, z)| (secs(a), secs(z)))
+        .reduce(|(a0, z0), (a1, z1)| (a0.min(a1), z0.max(z1)))
 }

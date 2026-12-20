@@ -5,8 +5,9 @@ mod common;
 use std::sync::Arc;
 
 use fastframes_text::{
-    layout_runs, Align, BreakMode, ColorKind, ColorProblem, ColrComposite, ColrPaint, ColrSink,
-    Direction, FontDb, FontId, ParaStyle, Run, RunStyle, TextError, TextLayout,
+    layout_runs, layout_runs_with, Align, BreakMode, ColorKind, ColorProblem, ColrComposite,
+    ColrPaint, ColrSink, Direction, FontDb, FontId, ParaStyle, Run, RunStyle, TextError,
+    TextLayout,
 };
 
 fn para() -> ParaStyle {
@@ -294,8 +295,9 @@ fn oversized_bitmap_is_not_drawable() {
     assert_eq!(l.glyphs[0].font, good);
 }
 
-/// Glyphs just under the operation budget (994 operations of layers and glyphs;
-/// 70 composites counted at 10 operations each, 981 in all) are drawn.
+/// Glyphs within the operation budget (994 operations of layers and glyphs;
+/// 70 composites counted at 10 operations each, 981 in all) are laid out in
+/// color (the renderer bounds their drawing work separately).
 #[test]
 fn glyphs_just_under_the_budget_are_drawable() {
     for name in ["COLRv1Heavy", "COLRv1HeavyComposite", "COLRv1NestedClip"] {
@@ -307,4 +309,190 @@ fn glyphs_just_under_the_budget_are_drawable() {
         let l = lay(&db, vec![font], "\u{1F600}", 40.0).unwrap();
         assert_eq!(l.glyphs[0].color, ColorKind::Colr1, "{name}");
     }
+}
+
+/// Regional indicators pair from the start of their run; a flag ligature of the
+/// font never joins letters of two different pairs.
+#[test]
+fn flag_ligatures_stay_inside_their_pair() {
+    let Some(data) = common::emoji_font("Flags") else {
+        return;
+    };
+    let mut db = FontDb::new();
+    let f = db.add("flags", data).unwrap();
+    let ri = |s: &str| -> String {
+        s.chars()
+            .map(|c| char::from_u32(0x1F1E6 + (c as u32 - 'A' as u32)).unwrap())
+            .collect()
+    };
+    let flag_bc = |l: &TextLayout| l.glyphs.iter().filter(|g| g.advance > 60.0).count();
+    // B+C as a pair is the flag.
+    let l = lay(&db, vec![f], &ri("BC"), 40.0).unwrap();
+    assert_eq!((l.glyphs.len(), flag_bc(&l)), (1, 1));
+    // In "AB CD" and "DB CA" the B and C belong to different pairs.
+    for text in ["ABCD", "DBCA"] {
+        let l = lay(&db, vec![f], &ri(text), 40.0).unwrap();
+        assert_eq!((l.glyphs.len(), flag_bc(&l)), (4, 0), "{text}");
+        // Two glyphs per pair cluster.
+        let bytes: Vec<u32> = l.glyphs.iter().map(|g| g.byte).collect();
+        assert_eq!(bytes, vec![0, 0, 8, 8], "{text}");
+    }
+    // "A BC D" pairs as AB, CD too; "BC" after a pair is a flag again.
+    let l = lay(&db, vec![f], &ri("ADBC"), 40.0).unwrap();
+    assert_eq!((l.glyphs.len(), flag_bc(&l)), (3, 1));
+}
+
+/// Regional indicators pair up over the whole paragraph, whatever the spans:
+/// with spans "B" and "CA", B and C still make a pair (the flag, drawn in the
+/// first span's style) and A stands alone.
+#[test]
+fn flag_pairs_cross_span_boundaries() {
+    let Some(data) = common::emoji_font("Flags") else {
+        return;
+    };
+    let mut db = FontDb::new();
+    let f = db.add("flags", data).unwrap();
+    let ri = |s: &str| -> String {
+        s.chars()
+            .map(|c| char::from_u32(0x1F1E6 + (c as u32 - 'A' as u32)).unwrap())
+            .collect()
+    };
+    let run = |text: &str| Run {
+        text: Box::leak(text.to_string().into_boxed_str()),
+        style: RunStyle {
+            fonts: vec![f],
+            size: 40.0,
+            letter_spacing: 0.0,
+            ligatures: true,
+        },
+    };
+    let l = layout_runs(&db, &[run(&ri("B")), run(&ri("CA"))], &para(), None).unwrap();
+    let flags: Vec<(u32, u32)> = l
+        .glyphs
+        .iter()
+        .filter(|g| g.advance > 60.0)
+        .map(|g| (g.byte, g.run))
+        .collect();
+    assert_eq!(flags, vec![(0, 0)], "{:?}", l.glyphs);
+    assert_eq!(l.glyphs.len(), 2);
+    // The pair after a full pair in the first span is not pulled across.
+    let l = layout_runs(&db, &[run(&ri("AD")), run(&ri("BC"))], &para(), None).unwrap();
+    assert_eq!(l.glyphs.iter().filter(|g| g.advance > 60.0).count(), 1);
+    let bytes: Vec<u32> = l.glyphs.iter().map(|g| g.byte).collect();
+    assert_eq!(bytes, vec![0, 0, 8]);
+}
+
+/// Regional indicators pair across spans inside a right-to-left paragraph too,
+/// and a bidi control before them does not change the pairing: in "שלום ",
+/// RLM, "B" | "CA", B and C make the flag (in the first span's run) and A
+/// stands alone.
+#[test]
+fn flag_pairs_cross_span_boundaries_in_rtl_text() {
+    let (Some(flags), Some(hebrew)) = (common::emoji_font("Flags"), common::script_font("Hebrew"))
+    else {
+        return;
+    };
+    let mut db = FontDb::new();
+    let f = db.add("flags", flags).unwrap();
+    let h = db.add("hebrew", hebrew).unwrap();
+    let ri = |s: &str| -> String {
+        s.chars()
+            .map(|c| char::from_u32(0x1F1E6 + (c as u32 - 'A' as u32)).unwrap())
+            .collect()
+    };
+    let run = |text: String| Run {
+        text: Box::leak(text.into_boxed_str()),
+        style: RunStyle {
+            fonts: vec![h, f],
+            size: 40.0,
+            letter_spacing: 0.0,
+            ligatures: true,
+        },
+    };
+    let lead = "\u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{200F}";
+    let para = ParaStyle {
+        direction: Direction::Rtl,
+        ..para()
+    };
+    let runs = [run(format!("{lead}{}", ri("B"))), run(ri("CA"))];
+    let l = layout_runs(&db, &runs, &para, None).unwrap();
+    let first = lead.len() as u32;
+    let flags: Vec<(u32, u32)> = l
+        .glyphs
+        .iter()
+        .filter(|g| g.font == f && g.advance > 60.0)
+        .map(|g| (g.byte, g.run))
+        .collect();
+    assert_eq!(flags, vec![(first, 0)], "{:?}", l.glyphs);
+    let singles: Vec<u32> = l
+        .glyphs
+        .iter()
+        .filter(|g| g.font == f && g.advance <= 60.0)
+        .map(|g| g.byte)
+        .collect();
+    assert_eq!(singles, vec![first + 8], "{:?}", l.glyphs);
+}
+
+/// A color glyph the caller refuses sends its cluster to the next font of
+/// the run; with no other font the character is missing, with the reason.
+#[test]
+fn refused_color_glyphs_fall_back_to_the_next_font() {
+    let (Some(colr), Some(sbix)) = (common::emoji_font("COLRv1"), common::emoji_font("sbix"))
+    else {
+        return;
+    };
+    let mut db = FontDb::new();
+    let latin = db.add("latin", common::latin()).unwrap();
+    let colr = db.add("colr", colr).unwrap();
+    let sbix = db.add("sbix", sbix).unwrap();
+    let run = |text: &'static str, fonts: Vec<FontId>, size: f32| Run {
+        text,
+        style: RunStyle {
+            fonts,
+            size,
+            letter_spacing: 0.0,
+            ligatures: true,
+        },
+    };
+    // COLR glyphs are refused above 100 px.
+    let refuse = |f: FontId, _: u16, k: ColorKind, size: f32| {
+        (f == colr && k == ColorKind::Colr1 && size > 100.0).then_some(ColorProblem::TooMuchWork {
+            px: size.ceil() as u32,
+        })
+    };
+    let fonts = vec![latin, colr, sbix];
+    let small = layout_runs_with(
+        &db,
+        &[run("A\u{1F600}", fonts.clone(), 40.0)],
+        &para(),
+        None,
+        &refuse,
+    )
+    .unwrap();
+    assert_eq!(small.glyphs[1].font, colr);
+    let big = layout_runs_with(
+        &db,
+        &[run("A\u{1F600}", fonts, 200.0)],
+        &para(),
+        None,
+        &refuse,
+    )
+    .unwrap();
+    assert_eq!((big.glyphs[0].font, big.glyphs[1].font), (latin, sbix));
+    assert!(matches!(big.glyphs[1].color, ColorKind::Bitmap { .. }));
+    let err = layout_runs_with(
+        &db,
+        &[run("A\u{1F600}", vec![latin, colr], 200.0)],
+        &para(),
+        None,
+        &refuse,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        TextError::MissingGlyph {
+            chars: vec!['\u{1F600}'],
+            unusable: vec![('\u{1F600}', ColorProblem::TooMuchWork { px: 200 })],
+        }
+    );
 }

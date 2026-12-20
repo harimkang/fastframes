@@ -255,6 +255,77 @@ fn fill_is_the_default_fit() {
 }
 
 #[test]
+fn html_in_a_stack_is_drawn_where_it_is_laid_out() {
+    // A row: a 40x30 rect, gap 10, then the page; padding 20, align center,
+    // and the page's height stretched by nothing (it has its own box size).
+    let pages = Pages::default().with("page", image(4, 4, |_, _| RED));
+    let json = doc(
+        r##"{"type": "stack", "id": "s", "dur": 1, "box": {"x": 30, "y": 40},
+            "direction": "row", "gap": 10, "padding": 20, "align": "center",
+            "children": [
+              {"type": "rect", "id": "r", "dur": 1, "box": {"w": 40, "h": 30}, "fill": "#0000ff"},
+              {"type": "html", "id": "page", "src": "page.html", "dur": 1,
+               "box": {"w": 60, "h": 80}}
+            ]}"##,
+    );
+    let r = renderer(&json);
+    let b = r
+        .layout_at(0)
+        .into_iter()
+        .find(|b| b.id == "page")
+        .expect("the page is laid out");
+    // After the padding, the rect and the gap.
+    assert_eq!(b.bounds, [100.0, 60.0, 160.0, 140.0]);
+    // The page is captured at its laid-out size.
+    assert_eq!(r.html_nodes()[0].viewport, [60, 80]);
+    let img = r
+        .render_frame(0, &pages, &mut FrameCache::new(false))
+        .unwrap();
+    let [x0, y0, x1, y1] = b.bounds.map(|v| v as u32);
+    for (x, y) in [
+        (x0 + 1, y0 + 1),
+        (x1 - 2, y1 - 2),
+        ((x0 + x1) / 2, (y0 + y1) / 2),
+    ] {
+        assert_eq!(px(&img, x, y), RED, "inside at {x},{y}");
+    }
+    for (x, y) in [
+        (x0 - 2, y0 + 5),
+        (x1 + 1, y0 + 5),
+        (x0 + 5, y0 - 2),
+        (x0 + 5, y1 + 1),
+    ] {
+        assert_ne!(px(&img, x, y), RED, "outside at {x},{y}");
+    }
+    // The rect is beside it, centred on the row.
+    assert_eq!(px(&img, 70, 100), BLUE);
+}
+
+#[test]
+fn html_in_a_stretching_stack_takes_the_stack_size() {
+    // A column that stretches its children across: the page has no width
+    // of its own and is captured at the stack's inner width.
+    let json = doc(
+        r##"{"type": "stack", "id": "s", "dur": 1, "box": {"x": 0, "y": 0, "w": 200},
+            "padding": 10, "align": "stretch",
+            "children": [
+              {"type": "html", "id": "page", "src": "page.html", "dur": 1, "box": {"h": 50}}
+            ]}"##,
+    );
+    let r = renderer(&json);
+    let b = r.layout_at(0).into_iter().find(|b| b.id == "page").unwrap();
+    assert_eq!(b.bounds, [10.0, 10.0, 190.0, 60.0]);
+    assert_eq!(r.html_nodes()[0].viewport, [180, 50]);
+    let pages = Pages::default().with("page", image(4, 4, |_, _| RED));
+    let img = r
+        .render_frame(0, &pages, &mut FrameCache::new(false))
+        .unwrap();
+    assert_eq!(px(&img, 12, 12), RED);
+    assert_eq!(px(&img, 187, 57), RED);
+    assert_ne!(px(&img, 192, 30), RED);
+}
+
+#[test]
 fn cover_and_contain_fit_like_media() {
     let pages = Pages::default().with("page", red_blue());
     let json = doc(&html_node(

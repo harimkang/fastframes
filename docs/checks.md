@@ -57,12 +57,22 @@ from outside the canvas is fine as long as it has arrived by then.
 A wiggle can peak between the sampled frames, so for `off_canvas` and
 `outside_safe_zone` the bounds are grown by how far the wiggles of
 `box.*`, `transform.*` and `size` running at the sampled frame can move the
-node (and its groups) at their full amplitude: the amplitude of a position or
-size wiggle in canvas pixels, for rotation and scale the change their
-amplitude makes over the distance from the transform origin to the farthest
-corner of the node's bounds, and for a text or captions `size` the change it
-makes over the node's diagonal (text grows from where it is aligned, not
-from the origin). This is a conservative estimate,
+node (and its groups) at their full amplitude, separately along x and y: a
+position or size wiggle by its amplitude in canvas pixels along its own axis
+(`box.x`, `box.w` and `transform.translate.x` along x; the others along y);
+rotation and scale by the change their amplitude makes over the distance
+from the transform origin to the farthest corner of the node's bounds, and
+a text or captions `size` by the change it makes over the node's diagonal
+(text grows from where it is aligned, not from the origin), along both. A
+child of a `stack` is also moved along the stack's main axis by how much
+longer the wiggles of other children can make them (their own size
+wiggles, a text `size` wiggle, and wiggles inside a nested stack) and how
+much wider the `gap` wiggle can make the gaps: with `justify: "start"`, of
+the children placed before it; with any other `justify`, of every other
+child and of the stack's own main size. Across the main axis, unless
+`align` is `"start"`, it is moved by the stack's own cross size wiggle and,
+in a stack sized by its content, by how much larger another child can grow
+across it. This is a conservative estimate,
 not the exact peak, so a node that shakes close to an edge can be reported
 although it never quite crosses it.
 
@@ -88,14 +98,17 @@ other node lies entirely outside the canvas.
   canvas on that axis. A fix is only offered when applying it makes the node
   fully inside on both axes; a node that is larger than the canvas gets none, and
   `next` says so. No fix is offered for nodes inside component instances
-  (ids containing `/`), inside repeats (one `box` places every copy), or
-  inside groups that move, scale or rotate their children.
+  (ids containing `/`), inside repeats (one `box` places every copy), inside
+  stacks (the stack places its children), or inside groups that move, scale
+  or rotate their children.
 - Inside a repeat every copy is checked; the first copy that is outside is
   reported, named with its copy suffix (`dot#3`) in the message.
 - A node with a wiggle counts as outside when the wiggle can carry it there at
-  its peaks (see [Sampled frames](#sampled-frames)); the message says so,
-  and when only the peaks carry it out, it names the span the node's wiggles
-  run in rather than the sampled time. A
+  its peaks (see [Sampled frames](#sampled-frames)); the message says so
+  ("its wiggle" for the node's own, "a wiggle in its stack" or "a wiggle of a
+  group around it" for other nodes'), and when only the peaks carry it out,
+  it names the span those wiggles run in rather than a time, and `at` is
+  left out. A
   wiggle of the position counts as an animation, so no fix is offered.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
 
@@ -117,13 +130,59 @@ carry onto the canvas is left out and the blur may end in a hard edge.
 
 ### `dash_too_dense` (layout)
 
-A `rect`, `ellipse` or `path` has a stroke `dash` pattern so fine that it is
+A `rect`, `ellipse`, `path` or `stack` has a stroke `dash` pattern so fine that it is
 drawn as a solid line.
 
 - Threshold: at the settled frame, the dashes and gaps would cut what the
   trim leaves of the stroke into more than 100,000 pieces.
 - How to fix: lengthen the dashes and gaps in `stroke.dash`, or remove
   `stroke.dash` for a solid stroke.
+
+### `stack_overflow` (layout)
+
+The children of a `stack` that does not `wrap` need more room than its main
+size (`box.w` in a row, `box.h` in a column, or the size a stack around it
+gives it) leaves them, so the last ones reach past its end.
+
+- Threshold: the children's main sizes plus the gaps exceed the stack's
+  inner main size (its size minus padding) by more than 0.01 px at a checked
+  frame: the settled frame, and the first frame at or after every keyframe
+  of a size or `gap` of the stack, of the stacks around it and of what it
+  lays out, and of every start of a child. The earliest checked frame that
+  overflows is reported (`at`), once per stack; the overflow can start
+  between checked frames, so it is a frame that overflows, not necessarily
+  the first. Inside a repeat, the first copy that overflows is reported.
+- Wiggles of `box.w`, `box.h`, `size` or `gap` can peak between checked
+  frames, so at each checked frame where one runs the stack is also laid
+  out with each wiggle at its full amplitude in the direction that fits
+  worse: every child longer along the main axis by its own wiggle (text
+  laid out at the peak of its `size` wiggle), every gap wider by the `gap`
+  wiggle, and the stack's own box (or text it stretches) smaller by its size
+  wiggle, in the stacks inside it too. A stack sized by the stacks around
+  it is checked against the size they give it with their own `box.w` or
+  `box.h` wiggles at the peak that makes them smallest (minus padding). When
+  only this worst case overflows, the message names the span the wiggles
+  run in instead of a time, and `at` is left out. Drawing, `inspect
+  --layout` and the other checks use the exact sizes. A stack inside a
+  `repeat` is checked at the exact sizes only, and gets a `skipped` note
+  saying so when size wiggles run in it.
+- How to fix: set `wrap: true`, enlarge or remove the stack's main-axis box
+  size (a stack without one grows with its children), or make the children
+  or the `gap` smaller.
+
+### `stack_wrap_needs_size` (layout)
+
+A `stack` has `wrap: true` but nothing gives it a main size, so it grows
+with its children and never starts a second line.
+
+- Threshold: the stack has no `box.w` (row) or `box.h` (column), static or
+  animated, and is not stretched along its main axis by a stack around it
+  that has a size on that axis itself (a column with `align: "stretch"`
+  gives a row child its width when the column's own width is set by its
+  `box.w` or, in turn, by a stack that stretches it; a column sized by its
+  content gives none).
+- How to fix: give the stack `box.w` (row) or `box.h` (column), or remove
+  `wrap`.
 
 ### `text_overlap` (layout)
 

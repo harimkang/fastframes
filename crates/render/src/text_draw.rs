@@ -13,11 +13,13 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Shader, Strok
 
 use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
-use crate::eval::{node_state, value_at, NodeState};
+use crate::eval::{explicit_size, node_state, value_at, NodeState};
 use crate::layout::{rect_bounds, TextBox};
-use crate::paint::{color, shader, Target};
+use crate::paint::{color, shader, IRect, Target};
 use crate::raster::rect_path;
+use crate::stack::ChildBox;
 use crate::text_prep::{node_runs, Block, TextEngine};
+use crate::RenderError;
 
 /// Largest gap or overlap, in pixels, between two decoration rectangles that are
 /// still drawn as one.
@@ -38,6 +40,8 @@ struct GlyphDraw {
     unit: u32,
     /// Font units per pixel of the glyph's font size, for stroke widths.
     units_per_px: f32,
+    /// Start of the glyph's cluster in the text.
+    byte: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +83,11 @@ pub(crate) struct TextFrame {
     plate_radius: f32,
     /// The content exceeds the box (only in `visible` mode).
     overflow: bool,
+    /// The block shown (0 for `text`, the cue for `captions`).
+    index: usize,
+    /// Why the text cannot be drawn at this frame: laid out again at an
+    /// animated size, some of it has no font that can draw it.
+    failure: Option<String>,
 }
 
 fn grow(b: [f32; 4], r: f32) -> [f32; 4] {
@@ -140,36 +149,35 @@ fn props_of(node: &SNode) -> Option<&STextProps> {
 }
 
 /// Evaluates a text or captions node at scene time `t` inside a parent of
-/// `parent` size. The state's height is the text block's height when the box
-/// has none. The frame is `None` when nothing is shown (no active cue, or no
-/// prepared layout).
+/// `parent` size. A box side the node does not give is as long as the laid
+/// out text. Inside a stack, `over` is the box the stack gives it. The frame
+/// is `None` when nothing is shown (no active cue, or no prepared layout).
 pub(crate) fn text_state(
     engine: &TextEngine,
     node: &SNode,
     t: Ticks,
     parent: [f32; 2],
+    over: Option<&ChildBox>,
 ) -> (NodeState, Option<TextFrame>) {
-    let s0 = node_state(node, t, parent, None);
-    let Some(frame) = frame(engine, node, t, &s0) else {
+    let s0 = node_state(node, t, parent, over, None);
+    let width = over.and_then(|o| o.text_width);
+    let Some(frame) = frame(engine, node, t, &s0, width) else {
         return (s0, None);
     };
-    let s = if s0.auto_h {
-        node_state(node, t, parent, Some(frame.block.layout.height))
+    let l = &frame.block.layout;
+    let s = if over.is_none() {
+        node_state(node, t, parent, None, Some([l.width, l.height]))
     } else {
         s0
     };
     (s, Some(frame))
 }
 
-fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<TextFrame> {
-    let props = props_of(node)?;
-    let prepared = engine.prepared(&node.id)?;
-    let local = Ticks(t.0 - node.start.0);
-    let anims = &node.common.anims;
-
-    // The block shown now, and the active word of a cue.
-    let (index, active_word) = match &node.kind {
-        SKind::Text(_) => (0, None),
+/// The index of the block shown at `local` (the cue of captions) and the
+/// active word of a cue; `None` between cues.
+fn shown(node: &SNode, local: Ticks) -> Option<(usize, Option<usize>)> {
+    match &node.kind {
+        SKind::Text(_) => Some((0, None)),
         SKind::Captions(c) => {
             let k = c
                 .cues
@@ -180,19 +188,108 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
                 .words
                 .iter()
                 .position(|w| w.start <= local && local < w.end);
-            (k, word)
+            Some((k, word))
         }
-        _ => return None,
-    };
-    let block = if prepared.dynamic {
-        let size = num(anims, Prop::Size, local, props.size);
-        let h = if s.auto_h { None } else { Some(s.h) };
-        let pieces = node_runs(node, &prepared.fonts);
-        let (_, runs) = pieces.get(index)?;
-        engine.relayout(runs, props, size, s.w, h)?
-    } else {
-        prepared.blocks.get(index)?.clone()
-    };
+        _ => None,
+    }
+}
+
+/// The laid-out block a text or captions node shows at scene time `t`,
+/// laid out in `width` (`None`: as wide as its widest line) and fitted to
+/// `height` when given. `None` when nothing is shown.
+pub(crate) fn text_block(
+    engine: &TextEngine,
+    node: &SNode,
+    t: Ticks,
+    width: Option<f32>,
+    height: Option<f32>,
+    size: Option<f32>,
+) -> Option<Block> {
+    laid_block(engine, node, t, width, height, size).map(|(b, _)| b)
+}
+
+/// [`text_block`], and why it is empty when the text cannot be laid out at
+/// this frame's size (then the block is empty). `size` replaces the font
+/// size the node has at `t` (checks lay text out at its wiggle's peak).
+fn laid_block(
+    engine: &TextEngine,
+    node: &SNode,
+    t: Ticks,
+    width: Option<f32>,
+    height: Option<f32>,
+    size: Option<f32>,
+) -> Option<(Block, Option<String>)> {
+    let props = props_of(node)?;
+    let prepared = engine.prepared(&node.id)?;
+    let local = Ticks(t.0 - node.start.0);
+    let (index, _) = shown(node, local)?;
+    if !prepared.dynamic && size.is_none() {
+        if width == prepared.width {
+            return Some((prepared.blocks.get(index)?.clone(), None));
+        }
+        // Text a stack stretches, measured at its natural width.
+        if let (None, Some(b)) = (width, &prepared.natural) {
+            return Some((b.clone(), None));
+        }
+    }
+    let size = size.unwrap_or_else(|| num(&node.common.anims, Prop::Size, local, props.size));
+    let pieces = node_runs(node, &prepared.fonts);
+    let (_, runs) = pieces.get(index)?;
+    Some(
+        match engine.relayout(&node.id, index, runs, props, size, width, height) {
+            Ok(b) => (b, None),
+            Err(e) => (
+                Block {
+                    layout: std::sync::Arc::new(fastframes_text::TextLayout {
+                        width: 0.0,
+                        height: 0.0,
+                        lines: Vec::new(),
+                        glyphs: Vec::new(),
+                        words: 0,
+                        chars: 0,
+                        warnings: Vec::new(),
+                    }),
+                    size,
+                    key: 0,
+                },
+                Some(format!(
+                    "at {} px, {}",
+                    crate::text_prep::size_px(size),
+                    crate::text_prep::missing_reason(&e)
+                )),
+            ),
+        },
+    )
+}
+
+/// The width text is laid out in at `t`: the stack's when it stretches the
+/// text, else the node's own `box.w`, else none.
+pub(crate) fn layout_width(node: &SNode, t: Ticks, stretched: Option<f32>) -> Option<f32> {
+    stretched.or(explicit_size(node, t)[0])
+}
+
+fn frame(
+    engine: &TextEngine,
+    node: &SNode,
+    t: Ticks,
+    s: &NodeState,
+    stretched: Option<f32>,
+) -> Option<TextFrame> {
+    let props = props_of(node)?;
+    let prepared = engine.prepared(&node.id)?;
+    let local = Ticks(t.0 - node.start.0);
+
+    // The block shown now, and the active word of a cue.
+    let (index, active_word) = shown(node, local)?;
+    let height = explicit_size(node, t)[1];
+    let (block, failure) = laid_block(
+        engine,
+        node,
+        t,
+        layout_width(node, t, stretched),
+        height,
+        None,
+    )?;
     let l = &block.layout;
     // Per run: color, whether it follows the node fill, decorations, and the
     // primary font.
@@ -268,6 +365,7 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         ink: Option<[f32; 4]>,
         unit: u32,
         word: u32,
+        byte: u32,
         units_per_px: f32,
         /// Pixels per font unit.
         k: f32,
@@ -295,6 +393,7 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
             ink,
             unit,
             word: g.word_index,
+            byte: g.byte,
             units_per_px: if k > 0.0 { 1.0 / k } else { 0.0 },
             k,
         });
@@ -417,6 +516,7 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
             opacity,
             unit: b.unit,
             units_per_px: b.units_per_px,
+            byte: b.byte,
         });
     }
 
@@ -593,6 +693,8 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         plates,
         plate_radius,
         overflow,
+        index,
+        failure,
     })
 }
 
@@ -658,16 +760,28 @@ impl TextFrame {
         }
     }
 
-    /// Draws the text placed by the canvas transform `m` into `target` with
-    /// `opacity`, through the leaf cache.
+    /// Draws the text of `node` placed by the canvas transform `m` into
+    /// `target` with `opacity`, through the leaf cache. Text that cannot be
+    /// drawn at this frame (see [`TextFrame::check_colors`]) is an error.
     pub fn draw(
         &self,
         engine: &TextEngine,
+        node: &SNode,
         cache: &RefCell<FrameCache>,
         target: &mut Target,
         m: Transform,
         opacity: f32,
-    ) {
+    ) -> Result<(), RenderError> {
+        let problem = match &self.failure {
+            Some(f) => Some(f.clone()),
+            None => self.check_colors(engine, node, &m, target.rect()).err(),
+        };
+        if let Some(what) = problem {
+            return Err(RenderError::MissingGlyph {
+                id: node.id.clone(),
+                what,
+            });
+        }
         draw_leaf(
             cache,
             target,
@@ -677,6 +791,104 @@ impl TextFrame {
             |h| self.key(h),
             |leaf, mf| self.paint_leaf(engine, leaf, mf),
         );
+        Ok(())
+    }
+
+    /// Checks the color glyphs drawn under `m` into a target covering `t`
+    /// (canvas pixels) against the budgets of [`crate::color_glyph`]: each
+    /// raster on its own, and all distinct rasters together (a raster is
+    /// reused for the same glyph, color and transform up to whole pixels, as
+    /// drawing does). The text's own size is checked while preparing; this
+    /// catches what scaling (the node's, its parents', stagger units', the
+    /// active word's) adds.
+    fn check_colors(
+        &self,
+        engine: &TextEngine,
+        node: &SNode,
+        m: &Transform,
+        t: IRect,
+    ) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut kept = 0.0;
+        let mut total = 0.0;
+        for g in self.glyphs.iter().filter(|g| g.kind != ColorKind::Outline) {
+            let dev = m.pre_concat(g.ts);
+            let Some(b) = engine.glyph_bounds(g.font, g.id, g.kind) else {
+                continue;
+            };
+            let r = rect_bounds(&dev, b[0], b[1], b[2] - b[0], b[3] - b[1]);
+            if !r.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let full = [
+                r[0].floor() - 1.0,
+                r[1].floor() - 1.0,
+                r[2].ceil() + 1.0,
+                r[3].ceil() + 1.0,
+            ];
+            let (tx0, ty0) = (t.x as f32, t.y as f32);
+            let (tx1, ty1) = (tx0 + t.w as f32, ty0 + t.h as f32);
+            let w = (full[2].min(tx1) - full[0].max(tx0)) as f64;
+            let h = (full[3].min(ty1) - full[1].max(ty0)) as f64;
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            let inside = full[0] >= tx0 && full[1] >= ty0 && full[2] <= tx1 && full[3] <= ty1;
+            let fraction = |v: f32| (v - v.floor()).to_bits();
+            let key = (
+                g.font.0,
+                g.id,
+                g.kind,
+                g.color,
+                [dev.sx, dev.kx, dev.ky, dev.sy].map(f32::to_bits),
+                fraction(dev.tx),
+                fraction(dev.ty),
+            );
+            if inside && seen.contains(&key) {
+                continue;
+            }
+            let info = engine.color_info(g.font, g.id, g.kind);
+            let e = info.estimate(&dev.pre_concat(crate::color_glyph::flip()), w, h);
+            if info.refused || !e.fits() {
+                // Device pixels per em.
+                let scale = (dev.sx * dev.sy - dev.kx * dev.ky).abs().sqrt();
+                let px = crate::text_prep::size_px(scale * engine.units_per_em(g.font));
+                return Err(format!(
+                    "the color glyph for {} is too complex to draw at {px} px",
+                    self.describe_char(engine, node, g.byte)
+                ));
+            }
+            // Drawing keeps rasters for reuse up to a byte budget.
+            if inside && kept + 4.0 * w * h <= crate::color_glyph::RASTER_BYTES as f64 {
+                kept += 4.0 * w * h;
+                seen.insert(key);
+            }
+            total += e.cost;
+        }
+        if self.shadow.is_some() {
+            total *= 2.0;
+        }
+        if total > crate::color_glyph::NODE_BUDGET {
+            return Err(
+                "its color glyphs are too complex to draw together at this size and scale"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The character at `byte` of the text this frame shows, described.
+    fn describe_char(&self, engine: &TextEngine, node: &SNode, byte: u32) -> String {
+        let c = engine.prepared(&node.id).and_then(|p| {
+            let pieces = node_runs(node, &p.fonts);
+            let (_, runs) = pieces.get(self.index)?;
+            let text: String = runs.iter().map(|r| r.text).collect();
+            text.get(byte as usize..)?.chars().next()
+        });
+        match c {
+            Some(c) => format!("'{c}' U+{:04X}", c as u32),
+            None => "a character".to_string(),
+        }
     }
 
     fn key(&self, h: &mut Fnv) {

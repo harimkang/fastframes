@@ -136,6 +136,7 @@ fn common_mut(node: &mut Node) -> &mut Common {
         Node::Html(n) => &mut n.common,
         Node::Group(n) => &mut n.common,
         Node::Repeat(n) => &mut n.common,
+        Node::Stack(n) => &mut n.common,
         Node::Component(n) => &mut n.common,
         Node::External(n) => &mut n.common,
     }
@@ -276,6 +277,7 @@ pub(crate) fn flatten(
         let mut kid_copies = w.copies;
         match &mut entry.node {
             Node::Group(g) => kids = std::mem::take(&mut g.children),
+            Node::Stack(g) => kids = std::mem::take(&mut g.children),
             Node::Repeat(r) => {
                 kids = std::mem::take(&mut r.children);
                 // An out-of-range count is reported when the node is
@@ -332,7 +334,7 @@ pub(crate) fn flatten(
 
         let is_group = matches!(
             entry.node,
-            Node::Group(_) | Node::Repeat(_) | Node::Component(_)
+            Node::Group(_) | Node::Repeat(_) | Node::Stack(_) | Node::Component(_)
         );
         if is_group && w.depth + 1 > MAX_GROUP_DEPTH {
             diags.push(entry.error(

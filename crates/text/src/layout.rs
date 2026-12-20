@@ -359,6 +359,45 @@ pub fn layout(
     layout_runs(db, std::slice::from_ref(&run), &para, max_width)
 }
 
+fn regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+/// Grapheme clusters `(start, end, run)` of the paragraph `text[from..to]`,
+/// relative to `from`. A cluster never crosses a run boundary (the text on
+/// each side is segmented on its own), except a pair of regional indicators:
+/// they pair up over the whole paragraph, and a pair split by a boundary
+/// belongs to the run of its first letter.
+fn segment(
+    text: &str,
+    from: usize,
+    to: usize,
+    run_at: &dyn Fn(usize) -> usize,
+    run_end: &dyn Fn(usize) -> usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for (i, g) in text[from..to].grapheme_indices(true) {
+        let (a, b) = (from + i, from + i + g.len());
+        let r = run_at(a);
+        if b <= run_end(r) || g.chars().all(regional_indicator) {
+            out.push((a - from, b - from, r));
+            continue;
+        }
+        let (mut p, mut rr) = (a, r);
+        while p < b {
+            while run_end(rr) <= p {
+                rr += 1;
+            }
+            let e = run_end(rr).min(b);
+            for (j, h) in text[p..e].grapheme_indices(true) {
+                out.push((p - from + j, p - from + j + h.len(), rr));
+            }
+            p = e;
+        }
+    }
+    out
+}
+
 /// Vertical metrics of one run, in pixels.
 struct RunMetrics {
     line_h: f32,
@@ -404,6 +443,25 @@ pub fn layout_runs(
     runs: &[Run<'_>],
     para: &ParaStyle,
     max_width: Option<f32>,
+) -> Result<TextLayout, TextError> {
+    layout_runs_with(db, runs, para, max_width, &|_, _, _, _| None)
+}
+
+/// What a caller says about drawing a color glyph: `refuse(font, glyph, kind,
+/// size)` gives the reason a glyph shaped from `font` at `size` pixels cannot
+/// be drawn, or `None` when it can.
+pub type Refuse<'a> = &'a dyn Fn(FontId, u16, ColorKind, f32) -> Option<ColorProblem>;
+
+/// [`layout_runs`], where `refuse` may turn down color glyphs the layout would
+/// use. A refused glyph is treated like one whose color data cannot be drawn:
+/// its grapheme cluster takes the next font of its run that can draw it, and
+/// when none can, its characters are missing with the first reason given.
+pub fn layout_runs_with(
+    db: &FontDb,
+    runs: &[Run<'_>],
+    para: &ParaStyle,
+    max_width: Option<f32>,
+    refuse: Refuse<'_>,
 ) -> Result<TextLayout, TextError> {
     let invalid = |m: &str| Err(TextError::InvalidStyle(m.to_string()));
     for run in runs {
@@ -529,47 +587,51 @@ pub fn layout_runs(
     for raw in text.split('\n') {
         let para_text = raw.strip_suffix('\r').unwrap_or(raw);
         let para_end = offset + para_text.len();
-        let mut in_word = false;
-        let mut clusters = Vec::new();
-        let mut picks: Vec<Pick> = Vec::new();
-        // The script of each picked cluster's own characters.
-        let mut own_scripts = Vec::new();
+        let segments = segment(text, offset, para_end, &run_at, &run_end);
         let source_para = &source[offset..para_end];
         let base = bidi::paragraph_level(source_para, para.direction);
         let levels = bidi::levels(source_para, base);
-        // Grapheme clusters never cross a run boundary.
-        let mut r = run_at(offset);
-        let mut pos = offset;
-        while pos < para_end {
-            while run_end(r) <= pos {
-                r += 1;
-            }
-            let piece_end = run_end(r).min(para_end);
-            let fonts = &runs[r].style.fonts;
-            let ppem = color::ppem_of(runs[r].style.size);
-            for (i, g) in text[pos..piece_end].grapheme_indices(true) {
-                let start = pos - offset + i;
+        // Fonts a cluster may not use (by cluster start) because the glyph
+        // they shape it to cannot be drawn, and the first such reason.
+        let mut banned: Vec<(usize, u32)> = Vec::new();
+        let mut refused: std::collections::BTreeMap<usize, ColorProblem> = Default::default();
+        let (words0, chars0, warnings0) = (words, chars_n, warnings.len());
+        let (clusters, glyphs, kinds) = loop {
+            (words, chars_n) = (words0, chars0);
+            warnings.truncate(warnings0);
+            let mut in_word = false;
+            let mut clusters = Vec::new();
+            let mut picks: Vec<Pick> = Vec::new();
+            // The script of each picked cluster's own characters.
+            let mut own_scripts = Vec::new();
+            let mut lost = false;
+            for &(start, end, r) in &segments {
+                let fonts = &runs[r].style.fonts;
+                let ppem = color::ppem_of(runs[r].style.size);
+                let g = &para_text[start..end];
                 let required: Vec<char> = g.chars().filter(|c| !ignorable(*c)).collect();
-                let font = fonts
-                    .iter()
-                    .copied()
-                    .find(|f| required.iter().all(|c| has_char(*f, *c, ppem)));
+                let font = fonts.iter().copied().find(|f| {
+                    !banned.contains(&(start, f.0))
+                        && required.iter().all(|c| has_char(*f, *c, ppem))
+                });
                 let Some(font) = font else {
-                    let mut any = false;
+                    lost = true;
                     let mut found: Vec<char> = Vec::new();
-                    for c in &required {
-                        if !fonts.iter().any(|f| has_char(*f, *c, ppem)) {
-                            any = true;
-                            found.push(*c);
+                    let why = refused.get(&start).copied();
+                    if why.is_none() {
+                        for c in &required {
+                            if !fonts.iter().any(|f| has_char(*f, *c, ppem)) {
+                                found.push(*c);
+                            }
                         }
                     }
-                    if !any {
+                    if found.is_empty() {
                         found = required;
                     }
                     for c in found {
                         if !missing.contains(&c) {
                             missing.push(c);
-                            if let Some(p) = problem_of(fonts, c, ppem) {
+                            if let Some(p) = why.or_else(|| problem_of(fonts, c, ppem)) {
                                 unusable.push((c, p));
                             }
                         }
@@ -603,7 +665,7 @@ pub fn layout_runs(
                 });
                 clusters.push(Cluster {
                     start,
-                    end: start + g.len(),
+                    end,
                     whitespace,
                     char_index,
                     word_index: words.saturating_sub(1),
@@ -622,67 +684,69 @@ pub fn layout_runs(
                     advance: 0.0,
                 });
             }
-            pos = piece_end;
-        }
-        for (p, s) in picks
-            .iter_mut()
-            .zip(script::itemize(own_scripts.iter().copied()))
-        {
-            p.script = s;
-        }
-        for ((p, own), c) in picks.iter().zip(&own_scripts).zip(&clusters) {
-            // Only letters and marks need the font's rules; digits and
-            // punctuation of the script do not.
-            let letters = para_text[c.start..c.end].chars().any(char::is_alphabetic);
-            let lacks = letters
-                && ttf_faces[p.font.0 as usize]
-                    .as_ref()
-                    .is_some_and(|face| script::lacks_script(face, *own));
-            if lacks {
-                let script = own.full_name().to_string();
-                let known = warnings.iter().any(|w| {
-                    matches!(w, TextWarning::FontLacksScript { font, script: s, .. }
-                        if *font == p.font && *s == script)
-                });
-                if !known {
-                    warnings.push(TextWarning::FontLacksScript {
-                        font: p.font,
-                        script,
-                        run: p.run as u32,
+            for (p, s) in picks
+                .iter_mut()
+                .zip(script::itemize(own_scripts.iter().copied()))
+            {
+                p.script = s;
+            }
+            for ((p, own), c) in picks.iter().zip(&own_scripts).zip(&clusters) {
+                // Only letters and marks need the font's rules; digits and
+                // punctuation of the script do not.
+                let letters = para_text[c.start..c.end].chars().any(char::is_alphabetic);
+                let lacks = letters
+                    && ttf_faces[p.font.0 as usize]
+                        .as_ref()
+                        .is_some_and(|face| script::lacks_script(face, *own));
+                if lacks {
+                    let script = own.full_name().to_string();
+                    let known = warnings.iter().any(|w| {
+                        matches!(w, TextWarning::FontLacksScript { font, script: s, .. }
+                            if *font == p.font && *s == script)
                     });
+                    if !known {
+                        warnings.push(TextWarning::FontLacksScript {
+                            font: p.font,
+                            script,
+                            run: p.run as u32,
+                        });
+                    }
                 }
             }
-        }
-        // No letter spacing between two letters of a cursive script in one word
-        // (nor next to a tatweel): spacing would pull the joined letters apart.
-        // Invisible format characters between them do not separate them.
-        let mut prev: Option<usize> = None;
-        for i in 0..clusters.len() {
-            if clusters[i].transparent {
-                continue;
-            }
-            let Some(h) = prev.replace(i) else { continue };
-            let (a, b) = (&clusters[h], &clusters[i]);
-            let tatweel = |c: &Cluster| para_text[c.start..c.end].contains('\u{0640}');
-            let joins = |c: &Cluster| !c.whitespace && (script::is_cursive(c.script) || tatweel(c));
-            let joined = joins(a) && joins(b) && (a.script == b.script || tatweel(a) || tatweel(b));
-            if joined && a.spacing != 0.0 {
-                let script = if tatweel(a) { b.script } else { a.script };
-                let script = script.full_name().to_string();
-                let known = warnings.iter().any(|w| {
-                    matches!(w, TextWarning::SpacingInCursiveScript { script: s, .. } if *s == script)
-                });
-                if !known {
-                    warnings.push(TextWarning::SpacingInCursiveScript {
-                        script,
-                        run: a.run as u32,
-                    });
+            // No letter spacing between two letters of a cursive script in one word
+            // (nor next to a tatweel): spacing would pull the joined letters apart.
+            // Invisible format characters between them do not separate them.
+            let mut prev: Option<usize> = None;
+            for i in 0..clusters.len() {
+                if clusters[i].transparent {
+                    continue;
                 }
-                clusters[h].spacing = 0.0;
+                let Some(h) = prev.replace(i) else { continue };
+                let (a, b) = (&clusters[h], &clusters[i]);
+                let tatweel = |c: &Cluster| para_text[c.start..c.end].contains('\u{0640}');
+                let joins =
+                    |c: &Cluster| !c.whitespace && (script::is_cursive(c.script) || tatweel(c));
+                let joined =
+                    joins(a) && joins(b) && (a.script == b.script || tatweel(a) || tatweel(b));
+                if joined && a.spacing != 0.0 {
+                    let script = if tatweel(a) { b.script } else { a.script };
+                    let script = script.full_name().to_string();
+                    let known = warnings.iter().any(|w| {
+                        matches!(w, TextWarning::SpacingInCursiveScript { script: s, .. } if *s == script)
+                    });
+                    if !known {
+                        warnings.push(TextWarning::SpacingInCursiveScript {
+                            script,
+                            run: a.run as u32,
+                        });
+                    }
+                    clusters[h].spacing = 0.0;
+                }
             }
-        }
-        let glyphs = if missing.is_empty() {
-            shape::shape(&buzz_faces, para_text, &picks, |r| {
+            if lost || !missing.is_empty() {
+                break (clusters, Vec::new(), Vec::new());
+            }
+            let glyphs = shape::shape(&buzz_faces, para_text, &picks, |r| {
                 let s = &runs[r].style;
                 let joining = if !s.ligatures {
                     shape::Joining::None
@@ -692,36 +756,45 @@ pub fn layout_runs(
                     shape::Joining::All
                 };
                 (s.size.to_bits(), joining)
-            })
-        } else {
-            Vec::new()
-        };
-        // How each glyph is drawn; a glyph with color data that cannot be drawn
-        // makes the characters of its cluster missing.
-        let mut kinds = Vec::with_capacity(glyphs.len());
-        for g in &glyphs {
-            let c = &clusters[g.grapheme];
-            let ppem = color::ppem_of(runs[c.run].style.size);
-            let state = *states.entry((g.font.0, g.id, ppem)).or_insert_with(|| {
-                ttf_faces[g.font.0 as usize]
-                    .as_ref()
-                    .map_or(Ok(ColorKind::Outline), |face| {
-                        color::glyph_state(face, g.id, ppem)
-                    })
             });
-            match state {
-                Ok(k) => kinds.push(k),
-                Err(p) => {
-                    kinds.push(ColorKind::Outline);
-                    for ch in para_text[c.start..c.end].chars().filter(|c| !ignorable(*c)) {
-                        if !missing.contains(&ch) {
-                            missing.push(ch);
-                            unusable.push((ch, p));
+            // How each glyph is drawn. A glyph with color data that cannot be
+            // drawn sends its cluster to the next font of its run.
+            let mut kinds = Vec::with_capacity(glyphs.len());
+            let mut bans = Vec::new();
+            for g in &glyphs {
+                let c = &clusters[g.grapheme];
+                let size = runs[c.run].style.size;
+                let ppem = color::ppem_of(size);
+                let state = *states.entry((g.font.0, g.id, ppem)).or_insert_with(|| {
+                    ttf_faces[g.font.0 as usize]
+                        .as_ref()
+                        .map_or(Ok(ColorKind::Outline), |face| {
+                            color::glyph_state(face, g.id, ppem)
+                        })
+                });
+                let state = match state {
+                    Ok(k) if k != ColorKind::Outline => match refuse(g.font, g.id, k, size) {
+                        Some(p) => Err(p),
+                        None => Ok(k),
+                    },
+                    s => s,
+                };
+                match state {
+                    Ok(k) => kinds.push(k),
+                    Err(p) => {
+                        kinds.push(ColorKind::Outline);
+                        refused.entry(c.start).or_insert(p);
+                        if !bans.contains(&(c.start, g.font.0)) {
+                            bans.push((c.start, g.font.0));
                         }
                     }
                 }
             }
-        }
+            if bans.is_empty() {
+                break (clusters, glyphs, kinds);
+            }
+            banned.extend(bans);
+        };
         let first = clusters.first().map_or(0.0, |c: &Cluster| c.spacing);
         let uniform = clusters
             .iter()

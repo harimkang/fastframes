@@ -137,7 +137,8 @@ pub(crate) fn shape_run(
 /// ligatures it may form. Consecutive clusters with the same font, shaping style, bidi
 /// level and script are shaped together, so kerning and ligatures continue across runs
 /// that differ only in paint (fill, decorations); a glyph belongs to the cluster of its
-/// first character.
+/// first character. A cluster that starts with a regional indicator starts a new
+/// segment.
 ///
 /// The result is in logical order: glyphs of cluster `i` come before those of cluster
 /// `i + 1`. Inside a right-to-left cluster the glyphs are in reverse visual order, so
@@ -161,6 +162,15 @@ pub(crate) fn shape(
     };
     let spaced = off(&["liga", "clig"]);
     let none = off(&["liga", "clig", "dlig", "calt"]);
+    // Regional indicators pair up from the start of a run of them, and each
+    // pair is a cluster; shaping stops before every such cluster so a font's
+    // flag ligature cannot join the second letter of one pair with the first
+    // of the next.
+    let flag_start = |k: usize| {
+        text.get(picks[k].start..)
+            .and_then(|t| t.chars().next())
+            .is_some_and(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c))
+    };
     let mut out = Vec::new();
     let mut i = 0;
     while i < picks.len() {
@@ -178,7 +188,8 @@ pub(crate) fn shape(
                 || (picks[j].font == p.font
                     && picks[j].level == p.level
                     && picks[j].script == p.script
-                    && style(picks[j].run) == key))
+                    && style(picks[j].run) == key
+                    && (j == i || !flag_start(j))))
         {
             j += 1;
         }

@@ -289,9 +289,82 @@ pub(crate) fn draw_leaf(
     );
 }
 
+/// A bounded memo that keeps what was used lately: entries go into the
+/// current generation; when it holds `cap` entries it becomes the previous
+/// generation and the one before is dropped. A hit in the previous
+/// generation moves the entry back into the current one, so a working set of
+/// up to `cap` entries that is used again and again (the layouts of one
+/// frame) is never evicted, and at most `2 * cap` entries are kept.
+pub(crate) struct Generations<K, V> {
+    current: std::collections::BTreeMap<K, V>,
+    previous: std::collections::BTreeMap<K, V>,
+    cap: usize,
+}
+
+impl<K: Ord, V: Clone> Generations<K, V> {
+    pub fn new(cap: usize) -> Self {
+        Generations {
+            current: std::collections::BTreeMap::new(),
+            previous: std::collections::BTreeMap::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<V> {
+        if let Some(v) = self.current.get(key) {
+            return Some(v.clone());
+        }
+        let (k, v) = self.previous.remove_entry(key)?;
+        self.insert(k, v.clone());
+        Some(v)
+    }
+
+    pub fn insert(&mut self, key: K, value: V) {
+        if self.current.len() >= self.cap {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(key, value);
+    }
+
+    pub fn clear(&mut self) {
+        self.current.clear();
+        self.previous.clear();
+    }
+
+    /// Entries kept, in both generations.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+
+    #[cfg(test)]
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generations_keep_the_working_set() {
+        let mut g: Generations<u32, u32> = Generations::new(4);
+        for round in 0..10 {
+            // A working set of 3 used every round stays; one new key per
+            // round pushes old ones out.
+            for k in 0..3 {
+                if round > 0 {
+                    assert_eq!(g.get(&k), Some(k), "round {round}");
+                } else {
+                    g.insert(k, k);
+                }
+            }
+            g.insert(100 + round, 0);
+            assert!(g.len() <= 8);
+        }
+        assert_eq!(g.get(&100), None);
+    }
 
     fn pm(w: u32) -> Arc<Pixmap> {
         Arc::new(Pixmap::new(w, 1).unwrap())

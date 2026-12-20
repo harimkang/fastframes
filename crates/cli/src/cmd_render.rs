@@ -362,7 +362,8 @@ fn plan_media(
         let (src, sound) = match &node.kind {
             // Sound plays once: copies of a repeat are only drawn again.
             SKind::Group { children, .. }
-            | SKind::Repeat(fastframes_doc::SRepeat { children, .. }) => {
+            | SKind::Repeat(fastframes_doc::SRepeat { children, .. })
+            | SKind::Stack(fastframes_doc::SStack { children, .. }) => {
                 stack.extend(children.iter().rev());
                 continue;
             }

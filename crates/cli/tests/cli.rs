@@ -1851,6 +1851,146 @@ fn inspect_reports_repeats_loops_and_wiggle() {
 }
 
 #[test]
+fn inspect_layout_prints_stack_child_boxes() {
+    let p = Project::new();
+    p.write(
+        "stack.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "stack", "id": "s", "dur": 2, "direction": "row", "gap": 10, "padding": 20,
+                 "align": "center", "fill": "#222222", "radius": 8,
+                 "children": [
+                     {"type": "rect", "id": "a", "dur": 2, "fill": "#fff", "box": {"w": 100, "h": 50}},
+                     {"type": "rect", "id": "b", "dur": 2, "fill": "#fff", "box": {"w": 60, "h": 80}}]}
+            ]}]}"##,
+    );
+    let o = p.run(&["inspect", "stack.ff.json", "--json", "--layout"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let features: Vec<&str> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    assert!(features.contains(&"stack"), "{features:?}");
+    let boxes: Vec<(&str, Vec<f64>)> = v["layout"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let r = b["bounds"].as_array().unwrap();
+            (
+                b["id"].as_str().unwrap(),
+                r.iter().map(|x| x.as_f64().unwrap()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(boxes[0], ("s", vec![0.0, 0.0, 210.0, 120.0]));
+    assert_eq!(boxes[1], ("a", vec![20.0, 35.0, 120.0, 85.0]));
+    assert_eq!(boxes[2], ("b", vec![130.0, 20.0, 190.0, 100.0]));
+    let o = p.run(&["inspect", "stack.ff.json", "--layout"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("  a rect [20, 35, 120, 85]"), "{text}");
+}
+
+#[test]
+fn measure_node_in_a_stack_matches_its_layout_width() {
+    let p = Project::new();
+    p.write(
+        "stack.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 1080, "height": 1920, "fps": 30},
+            "assets": {"fonts": {"bold": {"src": "fonts/Pretendard-Bold.otf"}}},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "stack", "id": "s", "dur": 2, "padding": 10,
+                 "children": [{"type": "text", "id": "label", "dur": 2, "text": "스택 안의 글자",
+                               "font": "bold", "size": 40}]}
+            ]}]}"##,
+    );
+    let m = p.run(&["measure", "stack.ff.json", "--node", "label", "--json"]);
+    assert_eq!(code(&m), 0, "{}", stderr(&m));
+    let width = json(&m)["width"].as_f64().unwrap();
+    let o = p.run(&["inspect", "stack.ff.json", "--json", "--layout"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let stack_w = v["layout"][0]["bounds"][2].as_f64().unwrap();
+    // `measure` rounds to 0.01 px.
+    assert!(
+        (stack_w - 20.0 - width).abs() <= 0.01,
+        "{stack_w} vs {width}"
+    );
+}
+
+#[test]
+fn measure_node_uses_the_width_its_stack_gives() {
+    let p = Project::new();
+    let long = "스택이 늘린 글자는 스택의 너비에서 줄바꿈됩니다 긴 문장";
+    p.write(
+        "stack.ff.json",
+        &format!(
+            r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": 1080, "height": 1920, "fps": 30}},
+            "assets": {{"fonts": {{"bold": {{"src": "fonts/Pretendard-Bold.otf"}}}}}},
+            "tracks": [{{"id": "t", "clips": [
+                {{"type": "stack", "id": "col", "dur": 2, "box": {{"w": 300}}, "padding": 10,
+                  "align": "stretch", "gap": 8,
+                  "children": [
+                    {{"type": "text", "id": "stretched", "dur": 2, "text": "{long}", "font": "bold", "size": 40}},
+                    {{"type": "stack", "id": "row", "dur": 2, "direction": "row",
+                      "children": [{{"type": "text", "id": "sized", "dur": 2, "text": "{long}",
+                                     "font": "bold", "size": 20}}]}},
+                    {{"type": "stack", "id": "inner", "dur": 2, "padding": 20, "align": "stretch",
+                      "children": [{{"type": "text", "id": "nested", "dur": 2, "text": "{long}",
+                                     "font": "bold", "size": 30}}]}}]}}
+            ]}}]}}"##
+        ),
+    );
+    let layout = p.run(&["inspect", "stack.ff.json", "--json", "--layout"]);
+    assert_eq!(code(&layout), 0, "{}", stderr(&layout));
+    let layout = json(&layout);
+    let text_of = |id: &str| -> Value {
+        layout["layout"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == id)
+            .unwrap_or_else(|| panic!("no box {id}"))["text"]
+            .clone()
+    };
+    for (id, width) in [
+        ("stretched", Some(280.0)),
+        ("sized", None),
+        ("nested", Some(240.0)),
+    ] {
+        let m = p.run(&["measure", "stack.ff.json", "--node", id, "--json"]);
+        assert_eq!(code(&m), 0, "{}", stderr(&m));
+        let m = json(&m);
+        let t = text_of(id);
+        assert_eq!(
+            m["lines"].as_array().unwrap().len() as u64,
+            t["lines"],
+            "{id}: {m} vs {t}"
+        );
+        let content = t["content"].as_array().unwrap();
+        let drawn_h = content[3].as_f64().unwrap() - content[1].as_f64().unwrap();
+        assert!(
+            (m["height"].as_f64().unwrap() - drawn_h).abs() <= 0.01,
+            "{id}: {m} vs {t}"
+        );
+        match width {
+            Some(w) => {
+                assert!(t["lines"].as_u64().unwrap() > 1, "{id}: {t}");
+                assert!(m["width"].as_f64().unwrap() <= w, "{id}: {m}");
+            }
+            None => assert_eq!(t["lines"], 1, "{id}: {t}"),
+        }
+    }
+}
+
+#[test]
 fn wiggles_hash_the_same_with_and_without_the_cache() {
     let p = Project::new();
     p.write(

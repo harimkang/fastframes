@@ -20,6 +20,7 @@ use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
 use crate::media_draw::{draw_media, video_request};
 use crate::raster::{clip_path, ellipse_path, rect_path, svg_path};
 use crate::repeat::{copy_shows, copy_time, copy_transform};
+use crate::stack::{arrange, fixed_size, Arranged, ChildBox};
 use crate::stroke::styled_stroke;
 use crate::text_draw::{text_state, TextFrame};
 use crate::text_prep::TextEngine;
@@ -189,6 +190,16 @@ impl Shape {
     fn of(node: &SNode, s: &NodeState) -> Option<Shape> {
         let path = match &node.kind {
             SKind::Rect { .. } => rect_path(0.0, 0.0, s.w, s.h, s.radius),
+            // A stack draws a rounded rectangle behind its children when it
+            // has anything to paint there.
+            SKind::Stack(_)
+                if s.fill.is_some()
+                    || s.stroke.is_some()
+                    || s.shadow.is_some()
+                    || s.backdrop.is_some() =>
+            {
+                rect_path(0.0, 0.0, s.w, s.h, s.radius)
+            }
             SKind::Ellipse { .. } => ellipse_path(0.0, 0.0, s.w, s.h),
             SKind::Path { d, .. } => svg_path(d),
             _ => return None,
@@ -374,14 +385,19 @@ pub(crate) struct Placed<'n> {
     clip: Option<Path>,
     shape: Option<Shape>,
     text: Option<TextFrame>,
+    /// Where a stack puts its children at this frame.
+    arranged: Option<Arranged>,
 }
 
 impl Painter<'_> {
+    /// Places `node` inside a parent with transform `parent` and size
+    /// `psize`; a stack child gets its box from the stack through `over`.
     fn place<'n>(
         &self,
         node: &'n SNode,
         parent: &Transform,
         psize: [f32; 2],
+        over: Option<&ChildBox>,
     ) -> Option<Placed<'n>> {
         if !is_active(node, self.t) {
             return None;
@@ -389,13 +405,20 @@ impl Painter<'_> {
         if matches!(node.kind, SKind::Audio(_) | SKind::External { .. }) {
             return None;
         }
+        let mut arranged = None;
         let (s, text) = match node.kind {
             SKind::Text(_) | SKind::Captions(_) => {
-                let (s, frame) = text_state(self.text, node, self.t, psize);
+                let (s, frame) = text_state(self.text, node, self.t, psize, over);
                 // No active cue or nothing laid out: nothing to draw.
                 (s, Some(frame?))
             }
-            _ => (node_state(node, self.t, psize, None), None),
+            SKind::Stack(_) => {
+                let a = arrange(node, self.t, self.text, fixed_size(node, self.t, over));
+                let s = node_state(node, self.t, psize, over, Some(a.size));
+                arranged = Some(a);
+                (s, None)
+            }
+            _ => (node_state(node, self.t, psize, over, None), None),
         };
         if s.is_degenerate() {
             return None;
@@ -423,7 +446,26 @@ impl Painter<'_> {
             clip,
             shape,
             text,
+            arranged,
         })
+    }
+
+    /// The children of stack `p` with the boxes it gives them, skipping
+    /// those that are not active.
+    fn stack_children<'p, 'n>(
+        p: &'p Placed<'n>,
+    ) -> impl Iterator<Item = (&'n SNode, &'p ChildBox)> + 'p
+    where
+        'n: 'p,
+    {
+        let kids: &'n [SNode] = match &p.node.kind {
+            SKind::Stack(st) => &st.children,
+            _ => &[],
+        };
+        let boxes: &'p [Option<ChildBox>] = p.arranged.as_ref().map_or(&[], |a| &a.children);
+        kids.iter()
+            .zip(boxes)
+            .filter_map(|(k, b)| b.as_ref().map(|b| (k, b)))
     }
 
     /// Canvas-space bounds of everything `p` draws, or `None` when it draws
@@ -433,7 +475,18 @@ impl Painter<'_> {
             SKind::Group { children, .. } => {
                 let mut acc: Option<[f32; 4]> = None;
                 for child in children {
-                    if let Some(cp) = self.place(child, &p.m, [p.s.w, p.s.h]) {
+                    if let Some(cp) = self.place(child, &p.m, [p.s.w, p.s.h], None) {
+                        if let Some(cb) = self.bounds(&cp) {
+                            acc = Some(acc.map_or(cb, |a| union(a, cb)));
+                        }
+                    }
+                }
+                acc?
+            }
+            SKind::Stack(_) => {
+                let mut acc: Option<[f32; 4]> = p.shape.as_ref().map(|sh| sh.bounds(&p.m));
+                for (child, over) in Self::stack_children(p) {
+                    if let Some(cp) = self.place(child, &p.m, [p.s.w, p.s.h], Some(over)) {
                         if let Some(cb) = self.bounds(&cp) {
                             acc = Some(acc.map_or(cb, |a| union(a, cb)));
                         }
@@ -478,11 +531,15 @@ impl Painter<'_> {
         parent: &Transform,
         psize: [f32; 2],
         rect: &IRect,
+        over: Option<&ChildBox>,
     ) -> Option<Plan<'n>> {
-        let p = self.place(node, parent, psize)?;
+        let p = self.place(node, parent, psize, over)?;
         let bounds = self.bounds(&p).and_then(IRect::round_out)?;
         let area = bounds.intersect(rect)?;
-        let is_group = matches!(p.node.kind, SKind::Group { .. } | SKind::Repeat(_));
+        let is_group = matches!(
+            p.node.kind,
+            SKind::Group { .. } | SKind::Repeat(_) | SKind::Stack(_)
+        );
         let ops = p.shape.as_ref().map_or(1, Shape::draw_ops);
         let effects = !p.s.effects.is_empty();
         let layered = (p.s.opacity < 1.0 && (is_group || ops > 1))
@@ -520,7 +577,21 @@ impl Painter<'_> {
         rect: &IRect,
         target: &mut Target,
     ) -> Result<(), RenderError> {
-        match self.plan(node, parent, psize, rect) {
+        self.draw_in(node, parent, psize, rect, target, None)
+    }
+
+    /// [`Painter::draw`] for a node that may sit in a stack, which gives it
+    /// its box through `over`.
+    fn draw_in(
+        &self,
+        node: &SNode,
+        parent: &Transform,
+        psize: [f32; 2],
+        rect: &IRect,
+        target: &mut Target,
+        over: Option<&ChildBox>,
+    ) -> Result<(), RenderError> {
+        match self.plan(node, parent, psize, rect, over) {
             Some(plan) => self.draw_plan(plan, target, 1.0),
             None => Ok(()),
         }
@@ -604,6 +675,16 @@ impl Painter<'_> {
                     copy.draw(&r.children, [p.s.w, p.s.h], area, target)?;
                 }
             }
+            SKind::Stack(_) => {
+                // The background goes under the children, at full opacity
+                // like a group's content.
+                if let Some(shape) = &p.shape {
+                    shape.draw(target, p.m, opacity, self.cache);
+                }
+                for (child, over) in Self::stack_children(p) {
+                    self.draw_in(child, &p.m, [p.s.w, p.s.h], area, target, Some(over))?;
+                }
+            }
             SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. } => {
                 if let Some(shape) = &p.shape {
                     shape.draw(target, p.m, opacity, self.cache);
@@ -611,7 +692,7 @@ impl Painter<'_> {
             }
             SKind::Text(_) | SKind::Captions(_) => {
                 if let Some(text) = &p.text {
-                    text.draw(self.text, self.cache, target, p.m, opacity);
+                    text.draw(self.text, p.node, self.cache, target, p.m, opacity)?;
                 }
             }
             SKind::Image { .. } | SKind::Video(_) => {
@@ -645,12 +726,24 @@ impl Painter<'_> {
         rect: &IRect,
         out: &mut Vec<Need>,
     ) {
+        self.needs_in(node, parent, psize, rect, out, None);
+    }
+
+    fn needs_in(
+        &self,
+        node: &SNode,
+        parent: &Transform,
+        psize: [f32; 2],
+        rect: &IRect,
+        out: &mut Vec<Need>,
+        over: Option<&ChildBox>,
+    ) {
         let Some(Plan {
             p,
             area,
             layer,
             layered,
-        }) = self.plan(node, parent, psize, rect)
+        }) = self.plan(node, parent, psize, rect, over)
         else {
             return;
         };
@@ -669,6 +762,11 @@ impl Painter<'_> {
                         copy.painter
                             .needs(child, &copy.m, [p.s.w, p.s.h], &area, out);
                     }
+                }
+            }
+            SKind::Stack(_) => {
+                for (child, over) in Self::stack_children(&p) {
+                    self.needs_in(child, &p.m, [p.s.w, p.s.h], &area, out, Some(over));
                 }
             }
             SKind::Video(_) => {
@@ -745,7 +843,7 @@ impl RepeatCopy<'_> {
     fn bounds(&self, children: &[SNode], size: [f32; 2]) -> Option<[f32; 4]> {
         let mut acc: Option<[f32; 4]> = None;
         for child in children {
-            if let Some(cp) = self.painter.place(child, &self.m, size) {
+            if let Some(cp) = self.painter.place(child, &self.m, size, None) {
                 if let Some(cb) = self.painter.bounds(&cp) {
                     acc = Some(acc.map_or(cb, |a| union(a, cb)));
                 }
@@ -772,7 +870,7 @@ impl RepeatCopy<'_> {
             return Ok(());
         }
         if let [child] = children {
-            let Some(plan) = self.painter.plan(child, &self.m, size, area) else {
+            let Some(plan) = self.painter.plan(child, &self.m, size, area, None) else {
                 return Ok(());
             };
             if plan.fades() {
@@ -862,7 +960,8 @@ pub(crate) fn find_external(nodes: &[SNode], t: Ticks) -> Option<RenderError> {
                     what: format!("external node with provider \"{provider}\""),
                 })
             }
-            SKind::Group { children, .. } => {
+            SKind::Group { children, .. }
+            | SKind::Stack(fastframes_doc::SStack { children, .. }) => {
                 if let Some(e) = find_external(children, t) {
                     return Some(e);
                 }

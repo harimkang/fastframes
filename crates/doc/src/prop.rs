@@ -97,12 +97,13 @@ pub enum Prop {
     OffsetRotate,
     OffsetScale,
     OffsetOpacity,
+    Gap,
     /// Field of the effect at an index below [`MAX_EFFECTS`].
     Effect(u8, EffectField),
 }
 
 /// Every property without an index, with its name, in documentation order.
-const NAMED: [(Prop, &str); 38] = [
+const NAMED: [(Prop, &str); 39] = [
     (Prop::Opacity, "opacity"),
     (Prop::BoxX, "box.x"),
     (Prop::BoxY, "box.y"),
@@ -141,6 +142,7 @@ const NAMED: [(Prop, &str); 38] = [
     (Prop::OffsetRotate, "offset.rotate"),
     (Prop::OffsetScale, "offset.scale"),
     (Prop::OffsetOpacity, "offset.opacity"),
+    (Prop::Gap, "gap"),
 ];
 
 impl Prop {

@@ -50,6 +50,7 @@ and are checked by the test suite. They expect the two Pretendard fonts in a
 - [Motion paths](#motion-paths)
 - [Repeaters](#repeaters)
 - [HTML layers](#html-layers)
+- [Auto layout](#auto-layout)
 - [Inputs, tokens, styles and overrides](#inputs-tokens-styles-and-overrides)
 - [Jobs](#jobs)
 - [Edit commands](#edit-commands)
@@ -195,15 +196,17 @@ Every node has an `id` and a `type`. These fields are common to all types:
 | `transition` | object | none | How the clip enters over the previous one. See [Transitions](#transitions). |
 | `effects` | array | none | Up to 8 filter effects, applied in order. See [Effects](#effects-blend-and-backdrop). |
 | `blend` | string | `"normal"` | How the node combines with what is below it. |
-| `backdrop` | object | none | Blurs what is behind a shape. `rect`, `ellipse` and `path` only. |
+| `backdrop` | object | none | Blurs what is behind a shape. `rect`, `ellipse`, `path` and `stack` only. |
 | `mask` | object | none | Nodes whose alpha or luminance decides where the node shows. See [Masks](#masks). |
 | `motion` | object | none | Places the node along a path. See [Motion paths](#motion-paths). |
 
 **Box.** `x` and `y` default to 0 and are relative to the parent's box (the
 canvas for clips on a track). `w` and `h` default to the parent's size, except
-that a component instance defaults to the component's `size`, and text and
-captions **must** have a `w` (`missing_box_width`) and are as tall as their text
-when `h` is omitted.
+that a component instance defaults to the component's `size`, text without
+`w` is as wide as its widest line, text and captions without `h` are as tall
+as their text, captions **must** have a `w` (`missing_box_width`), and a
+`stack` without `w` or `h` takes the size of its content. Inside a stack the
+stack decides a child's box; see [Auto layout](#auto-layout).
 
 **Transform.** The transform is applied around `origin`, a fraction of the box
 (default `{"x": 0.5, "y": 0.5}`, the center): the box is scaled, then rotated
@@ -241,6 +244,7 @@ transparent fill casts no shadow.
 | `html` | `src`, `vars?`, `viewport?`, `transparent?`, `seek?`, `fit?`: a web page captured by headless Chrome; see [HTML layers](#html-layers) |
 | `group` | `children` (nodes) |
 | `repeat` | `count`, `offset?`, `delay?`, `children`: draws its children several times; see [Repeaters](#repeaters) |
+| `stack` | `direction?`, `gap?`, `padding?`, `align?`, `justify?`, `wrap?`, `fill?`, `stroke?`, `radius?`, `shadow?`, `children`: lays its children out in a row or column; see [Auto layout](#auto-layout) |
 | `component` | `use` (an alias from `components`), `vars?` (object) |
 | `external` | `provider`, `params?`: reserved; rejected in version 1 (`unsupported_node`) |
 
@@ -397,20 +401,21 @@ A **wiggle** shakes a numeric property around its value (see
 | `opacity`, `box.x`, `box.y`, `box.w`, `box.h` | all |
 | `transform.translate.x`, `transform.translate.y`, `transform.rotate` | all |
 | `transform.scale`, `transform.scale.x`, `transform.scale.y` | all |
-| `fill` | `rect`, `ellipse`, `path` with a solid (or no) fill; `text`, `captions` |
+| `fill` | `rect`, `ellipse`, `path`, `stack` with a solid (or no) fill; `text`, `captions` |
 | `size` | `text`, `captions` |
-| `radius` | `rect`, `image` |
+| `radius` | `rect`, `image`, `stack` |
 | `clip.x`, `clip.y`, `clip.w`, `clip.h` | nodes with a `rect` or `ellipse` clip |
 | `clip.radius` | nodes with a `rect` clip |
 | `shadow.dx`, `shadow.dy`, `shadow.blur`, `shadow.color` | nodes with a `shadow` |
 | `backdrop.blur`, `backdrop.brightness`, `backdrop.saturate` | nodes with a `backdrop` |
 | `effects.<i>.<field>` | nodes whose effect `i` (0 to 7) has that field: `radius`, `amount`, `deg`, `dx`, `dy`, `blur` or `color` |
-| `stroke.width`, `stroke.color` | nodes with a `stroke` (shapes, text, captions) |
-| `stroke.dash_offset`, `stroke.trim.start`, `stroke.trim.end`, `stroke.trim.offset` | `rect`, `ellipse` and `path` with a `stroke` |
+| `stroke.width`, `stroke.color` | nodes with a `stroke` (shapes, stacks, text, captions) |
+| `stroke.dash_offset`, `stroke.trim.start`, `stroke.trim.end`, `stroke.trim.offset` | `rect`, `ellipse`, `path` and `stack` with a `stroke` |
 | `motion.progress` | nodes with a `motion` |
 | `offset.x`, `offset.y`, `offset.rotate`, `offset.scale`, `offset.opacity` | `repeat` |
+| `gap` | `stack` |
 
-Effect, backdrop, trim, motion and repeat offset values must stay in the
+Effect, backdrop, trim, motion, repeat offset and gap values must stay in the
 field's range in `from`, `to` and keyframes (`invalid_value`); a spring or
 `back` easing that overshoots the range is clamped to it while rendering. An animated stroke
 width below zero draws as zero.
@@ -592,7 +597,12 @@ A clip on a track may enter over the clip before it:
 | `background` | object | none | A plate behind the text: `fill` (a fill), `padding` (px, default 0), `radius` (px, default 0), `mode` (`block` or `line`, default `block`). |
 | `stagger` | object | none | Per-character, word or line entrance animation (text only). |
 
-**Layout.** Text wraps inside `box.w`. With `break: "word"` a line may only
+**Layout.** Text wraps inside `box.w`. Without `box.w` it does not wrap
+(only `\n` starts a new line) and its box is as wide as its widest line;
+`align` then places shorter lines within that width. Such text cannot shrink
+to fit, so `overflow: "shrink"` without `box.w` is the error
+`shrink_needs_width`, unless a column stack with `align: "stretch"` gives the
+text its width (see [Auto layout](#auto-layout)). With `break: "word"` a line may only
 break after whitespace or a hyphen, so runs of Hangul, Kana or Han stay
 together; `break: "char"` may break between any two characters where Unicode
 allows it. A single word wider than the box is split between characters.
@@ -856,20 +866,54 @@ is the text color of the span. Sweep gradients are approximated with 64
 solid wedges. A bitmap glyph uses the smallest strike at least as large as the
 glyph's size on screen, or the largest one, and is scaled with bilinear
 filtering. Color glyphs are not stroked; their shadow follows their alpha.
-A glyph that a font maps but cannot draw is `missing_glyph`, or comes from the
-next font that can draw it. That covers a glyph with no outline, color layers
-or bitmap, and color data that is refused:
+A glyph that a font maps but cannot draw comes from the next font of the list
+that can draw it; when no font can, the character is `missing_glyph`. That
+covers a glyph with no outline, color layers or bitmap, and color data that is
+refused:
 
-- a `COLR` paint graph that expands to 1,000 paint operations or more (paints
+- a `COLR` paint graph that expands to 16,384 paint operations or more (paints
   shared by several layers count at every use; a composite counts 10 because
   it paints through two offscreen layers, and so does a sweep gradient, which
   is drawn into a layer of its own), nests deeper than 64 levels, loops, or
-  cannot be read. Real emoji glyphs use tens of operations;
+  cannot be read. Most emoji glyphs use tens of operations, the most detailed
+  flags of a full emoji font about 6,700;
+- a `COLR` glyph that fills or clips with an outline of more than 36,000
+  points (the largest outline of a full emoji font has about 14,700);
+- a color glyph that would take too long to draw, or too much memory, at the
+  size it is drawn at. The drawing cost is estimated from the paint graph: for
+  every outline filled, and again for every clip mask built from it, its
+  points, the rows of pixels its edges cross, how often its edges may cross
+  each other, and the pixels it covers, weighted by the paint (a linear
+  gradient 3 times a solid color, a radial or sweep gradient 6 times); and
+  the pixels of every offscreen layer and clip mask. One glyph may cost about
+  a second of drawing on a desktop computer and hold 256 MB at once; every
+  glyph of a full emoji font fits at 2,000 px with room to spare, but a very
+  large or very elaborate emoji may be refused. The cost grows with the size,
+  so a glyph refused at one size may be drawn smaller; a glyph whose cost
+  alone, without its pixels, is over the limit is refused at any size;
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
   pixels on a side.
 
-The `missing_glyph` hints say which of these applies to each character: too
-complex, too large, or damaged.
+The `missing_glyph` message says which of these applies to each character:
+too complex at any size, too complex at a given size, too large, or damaged.
+
+The color glyphs of one text node (or caption cue) are also bounded together:
+every distinct raster it draws in a frame (a glyph at one size and sub-pixel
+position is drawn once) adds to the node's cost, which may reach about three
+times that of one glyph (twice as much with a shadow, which draws the glyphs
+again). A node over it is `missing_glyph` with the size it was checked at.
+
+The text's own size is checked when the document is checked: the laid-out
+size after `shrink`, and for an animated `size` the largest it reaches at its
+keyframes and the frames checked for overflow. A glyph drawn larger than that
+(a node or parent `transform` scaling it up, stagger units or the active word
+of captions growing) is checked again with the scale it is drawn at, and a
+frame where it is over a limit fails with `missing_glyph`.
+
+Regional indicator letters pair up from the start of a run of them in the
+paragraph, also across spans (a pair split by a span boundary is drawn in the
+style of the earlier span), and each pair is drawn on its own: a font's flag
+for two letters is used only when the two form one pair.
 
 While a `COLR` glyph is drawn, at most 16 offscreen layers and 16 clips are
 open at once; each layer is only as large as what it paints (within its
@@ -1183,7 +1227,8 @@ drawn, what is already drawn under its outline (rounded corners included) is
 blurred, adjusted (brightness first, then saturation) and put back, clipped
 to the outline, the node's `clip` and scaled by its opacity. The shape's own
 fill then goes on top, so a translucent `fill` gives frosted glass. Only
-`rect`, `ellipse` and `path` take a backdrop (`backdrop_needs_shape`). Inside
+`rect`, `ellipse`, `path` and `stack` (under its background) take a backdrop
+(`backdrop_needs_shape`). Inside
 a group that is drawn as one layer (because of its opacity, effects or blend),
 the backdrop sees only what that group has drawn so far. The blur uses only
 the pixels inside the shape's bounding box on the canvas and repeats the edge
@@ -1265,8 +1310,8 @@ coverage instead of reaching the canvas:
 
 ## Stroke styling
 
-Strokes on `rect`, `ellipse` and `path` take these optional fields besides
-`color` and `width`:
+Strokes on `rect`, `ellipse`, `path` and `stack` take these optional fields
+besides `color` and `width`:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -1587,6 +1632,116 @@ under `skipped` like the others. The load and frame limits are multiplied by
 the environment variable `FASTFRAMES_HTML_TIMEOUT_SCALE` (default 1; see
 [cli.md](cli.md#environment)).
 
+## Auto layout
+
+A `stack` places its `children` one after another along a row or a column,
+spaced by `gap` and inset by `padding`, and is as large as what it holds
+unless its `box` says otherwise. It is laid out again at every frame from
+the values its children have then, so an animated child size moves its
+neighbours.
+
+```json
+{
+  "id": "badge", "type": "stack", "dur": 3, "box": { "x": 40, "y": 200 },
+  "direction": "row", "align": "center", "gap": 10,
+  "padding": { "top": 12, "right": 20, "bottom": 12, "left": 14 },
+  "fill": "#ffcc00", "radius": 24, "stroke": { "color": "#ffffff", "width": 3 },
+  "children": [
+    { "id": "dot", "type": "ellipse", "dur": 3, "box": { "w": 22, "h": 22 }, "fill": "#d62828" },
+    { "id": "label", "type": "text", "dur": 3, "text": "LIVE", "font": "bold", "size": 28, "fill": "#1d1d1d" }
+  ]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `direction` | `"column"` | The main axis: `row` (left to right) or `column` (top to bottom). The other axis is the cross axis. |
+| `gap` | `0` | Pixels between neighbouring children, and between lines when wrapping (0 or more; animatable). |
+| `padding` | `0` | Pixels between the stack's edges and its children: one number for every side, or `{"top", "right", "bottom", "left"}` with missing sides 0. |
+| `align` | `"start"` | Cross-axis placement: `start`, `center`, `end` or `stretch` (children without a cross-axis size take the stack's inner cross size). |
+| `justify` | `"start"` | Main-axis placement when the stack is longer than its children: `start`, `center`, `end` or `space-between` (the free space goes evenly between the children; with one child it is `start`). |
+| `wrap` | `false` | Start a new line when the next child would pass the end of the main axis. Needs a main-axis size (`box.w` in a row, `box.h` in a column); without one there is a single line. |
+| `fill`, `stroke`, `radius`, `shadow` | none | A background drawn like a `rect` of the stack's size, under the children. The stroke takes `dash` and `trim` like shapes. |
+
+**Sizes.** On each axis a child is as large as its `box.w` / `box.h` when it
+has one (animated values included). Otherwise text is as wide as its widest
+line and as tall as its lines, captions are as tall as their current cue,
+and a nested stack is as large as its content. With `align: "stretch"`, a
+child without a cross-axis size takes the stack's inner cross size. Sizes
+are not rounded to whole pixels: two children that meet at a fractional
+position both cover the pixel between them partly, which can show as a
+faint seam. Use whole-pixel sizes and gaps there, or give the stack a
+`fill` that shows through.
+
+**Stretched text.** In a column, text without `box.w` that the stack
+stretches is laid out in the stack's inner width, exactly as if that were
+its `box.w`: it wraps there, `overflow` applies there, and `check` reports
+`text_overflow` and `text_shrunk` for it as for text with that `box.w`
+(so `overflow: "shrink"` needs no `box.w` of its own). When the width
+changes over time (the stack's size animates, or children come and go),
+the text is checked at every keyframe and up to 48 frames between two, as
+for an animated `box.w`. A stack checks at most 480 times and its stretched
+text at most 8,192 widths in all (each text an even share, at least 16),
+spread evenly; when that leaves frames out, the text gets a `skipped` note
+saying how many frames it was checked at. While a `box.w`, `box.h`, `size`
+or `gap` in the stack wiggles, the text is checked at the narrowest width
+the wiggles can give it at their full amplitude, and reported like text
+whose own `box.w` wiggles ("while it wiggles between ...", without a time). In a row, stretching only makes the text's box
+taller; the text is not laid out again and sits in that box by its
+`valign`. Any other
+child without a size on an axis that is not stretched is the error
+`stack_child_needs_size`: rects, ellipses, paths, images, videos, html pages, groups and
+repeats need a `box` size, since they have no size of their own. A repeat in
+a stack is one child with the box it gives itself; its copies are drawn in
+that box as usual.
+
+**The stack's size.** `box.w` and `box.h` when given; otherwise the padding
+plus the children and gaps along the main axis, and the padding plus the
+largest child across it. A stack never takes its parent's size by default.
+A stack inside a stack gets its box from the outer stack like any child.
+
+**Positions.** Each child's main-axis `box` coordinate (`box.x` in a row,
+`box.y` in a column) is ignored (warning `stack_child_offset_ignored`, whose
+`fix` removes it); its cross-axis coordinate is added after alignment, so it
+can nudge a child. `transform` is drawn but never changes the layout, and a
+`motion` path places a child after the stack has sized it. Audio takes no
+space.
+
+**Children that come and go.** A child takes space only while it is on
+screen. Before its `at` and after its end it takes none, so its siblings
+move (and a stack sized by its content shrinks) when it appears or ends.
+Captions between two cues have nothing to show and take no height either.
+To reserve the space, keep the child on screen for the stack's whole
+duration and animate its `opacity` instead:
+
+```json
+{ "id": "tag", "type": "text", "dur": 3, "text": "NEW", "font": "bold", "size": 28,
+  "animate": [{ "prop": "opacity", "from": 0, "to": 1, "at": 1, "dur": 0.3 }] }
+```
+
+**One pass.** At every frame the stack measures each child once, works out
+its inner size, stretches, sums the main axis again from the stretched sizes
+and places lines and children. In a stack sized by its content, stretching
+uses the largest natural cross size, so a child never stretches against
+itself and nothing changes between frames unless a value animates. When
+wrapping, children are split into lines from their natural sizes, and each
+line stretches its children to the tallest (in a row) or widest (in a
+column) child of that line, not of the whole stack. `wrap` needs a main
+size, from the stack's own `box.w` (row) or `box.h` (column) or from a
+stack that stretches it and has that size itself (from its own box or,
+in turn, from a stack around it); without one the children stay on a single
+line and the lint warns with `stack_wrap_needs_size`.
+
+When the children need more room than a stack's main size (its own, or the
+one the stack around it gives it) and it does not `wrap`, the lint warns
+with `stack_overflow` at a checked time it happens, or, when only wiggles
+at their peaks make the children too long, naming the span the wiggles run
+in; they are still
+drawn, past the stack's end. `inspect --layout` and the lint see every child at its computed
+box, `off_canvas` offers no `fix` for a node inside a stack (the stack places
+it), and `add_node` with a stack as `parent` inserts into its `children`. A
+stack counts as a group level for `nesting_too_deep`.
+
 ## Inputs, tokens, styles and overrides
 
 These are applied to the document before anything else, in this order:
@@ -1712,7 +1867,7 @@ id:
 | `op` | Fields | Effect |
 | --- | --- | --- |
 | `set` | `id`, `path`, `value` | Sets a field by dotted path; `null` removes it. `id`, `type` and `children` cannot be set. |
-| `add_node` | `track` or `parent`, `index?`, `node` | Inserts a node into a track, a group or a repeat, at `index` or at the end. |
+| `add_node` | `track` or `parent`, `index?`, `node` | Inserts a node into a track, a group, a repeat or a stack, at `index` or at the end. |
 | `remove_node` | `id` | Removes a node and everything in it. |
 | `move_node` | `id`, `track?` or `parent?`, `index?` | Moves a node to another container, or to another index in its own. |
 | `set_timing` | `id`, `at?`, `dur?`, `end?` | Sets timing; giving `dur` removes `end` and the other way round. |
@@ -1803,6 +1958,8 @@ Codes by stage:
   `invalid_mask_node`, `mask_depth`, `invalid_dash`, `unsupported_text_stroke`,
   `unknown_font`, `text_and_spans`, `font_fallback_conflict`, `invalid_cues`, `cues_not_found`, `caption_words_mismatch`,
   `cue_outside_node` (warning).
+- **Stacks** (category `layout`): `stack_child_needs_size`,
+  `stack_child_offset_ignored` (warning).
 - **Files and media:** `path_outside_project`, `asset_not_found`,
   `invalid_media`, `no_video_stream`, `unsupported_media_format`,
   `svg_invalid`, `svg_script_ignored` (warning), `svg_animation_ignored`
@@ -1810,19 +1967,20 @@ Codes by stage:
   (warning), `svg_text_unsupported` (warning),
   `trim_out_of_range`, `video_too_short`, `audio_shorter_than_clip` (warning),
   `unsupported_node`.
-- **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,
-  `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
-  `text_shrunk` (warning), `span_splits_ligature` (warning),
-  `font_lacks_script` (warning, legibility),
-  `letter_spacing_in_cursive_script` (warning).
+- **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`
+  (captions), `shrink_needs_width`, `missing_glyph`, `control_character`,
+  `unsupported_script`, `text_overflow`, `text_shrunk` (warning),
+  `span_splits_ligature` (warning), `font_lacks_script` (warning,
+  legibility), `letter_spacing_in_cursive_script` (warning).
 - **HTML layers** (see [HTML layers](#html-layers)): `html_load_timeout`,
   `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
   `html_network_blocked` (warning), `html_script_error` (warning),
   `html_no_seek_target` (warning), `html_unregistered_tweens` (warning),
   `html_cache_disabled` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
-  `effects_cut_off`, `dash_too_dense`, `text_overlap`, `low_contrast`,
-  `small_text`, `reading_speed`, `outside_safe_zone`, `wiggle_aliases`.
+  `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`,
+  `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
+  `outside_safe_zone`, `wiggle_aliases`.
 
 ## Determinism
 

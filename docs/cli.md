@@ -176,7 +176,10 @@ as an error.
 `fixed` and `job_sha256_updated` are only present with `--fix`. A document with
 an `external` node is an error (`unsupported_node`): external layers are not
 supported by this version, so a clean `check` with nothing skipped means the
-document renders. Exit 0 when there are no errors
+document renders, with one exception: color glyphs are checked at the text's
+own size, and a frame where transforms scale one past the drawing limits
+fails while rendering with `missing_glyph` (see the color glyph limits in
+[format.md](format.md)). Exit 0 when there are no errors
 (warnings do not fail), 2 otherwise.
 
 ## frame
@@ -229,7 +232,9 @@ fastframes measure <doc> (--node <id> | --text <s> --font <name> --size <n>)
 
 Lays out text with the document's fonts and prints its size. `--node` uses a
 `text` node's text, font, size, line height, letter spacing, break mode and
-`box.w` (before any animation); `--text` measures a string with the font named
+`box.w` (before any animation); for a child of a `stack` it uses the width
+the laid-out stack gives the text when it first appears (the stack's inner
+width for stretched text, none for text as wide as its text); `--text` measures a string with the font named
 by `--font`, which must be declared in the document's `assets.fonts`.
 `--width` wraps at that width and overrides the node's box width.
 `--no-ligatures` (with `--text`) keeps every character a glyph of its own, as
@@ -263,12 +268,12 @@ Describes the resolved document.
 ```
 
 `canvas.fps` is a number, or `{"num", "den"}` for fractional rates. Nodes of
-groups, repeats and components are listed too, with a `parent`. `features` holds the
+groups, repeats, stacks and components are listed too, with a `parent`. `features` holds the
 node types in use plus `animation`, `transition`, `clip`, `stagger`,
 `component`, `gradient` and `shadow` when used, `svg` when an `image`
 shows an SVG file, `anim_repeat` when an animation has a `repeat`, `wiggle`
 when one has a wiggle animation (a `repeat` node shows up as the node type
-`repeat`), `spans` when a `text` node has more than one span,
+`repeat`, and a `stack` as `stack`), `spans` when a `text` node has more than one span,
 `text_decoration` when text is underlined, struck through or highlighted, and
 `color_glyphs` when some laid-out glyph is drawn from COLR or bitmap color
 data. To decide `color_glyphs`, `inspect` reads the declared fonts and lays
@@ -281,7 +286,8 @@ one entry per node active at that frame, in paint order, with `id`, `type`,
 `track`, `visible`, `opacity`, `bounds` (`[x0, y0, x1, y1]` in canvas pixels)
 and, for text, a `text` object (`lines`, `size`, `rendered_size`, `content`,
 `overflow`). Inside a repeat there is one entry per copy, with `#<copy>`
-appended to the id (`dot#0`, `dot#1`, ...).
+appended to the id (`dot#0`, `dot#1`, ...). Children of a `stack` are
+reported at the boxes the stack computed for them at that frame.
 
 ## edit
 
@@ -399,7 +405,9 @@ What happens, in order:
 2. The document is loaded and fully checked, exactly like `check` (structure,
    assets, text layout, design lint). Any error stops the render with exit 2
    and nothing is written; warnings are printed on stderr and the render goes
-   on. `external` nodes are `unsupported_node` errors.
+   on. `external` nodes are `unsupported_node` errors. A frame whose color
+   glyphs are scaled past the drawing limits stops the render with exit 2
+   (`missing_glyph`).
 3. Every video and audio file is probed once. Lengths are those of the
    stream a node uses, not of the file: a file whose video ends before its
    sound has a shorter video than the file. A clip samples its source once

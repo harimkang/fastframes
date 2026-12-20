@@ -163,6 +163,7 @@ pub enum Node {
     Html(HtmlNode),
     Group(GroupNode),
     Repeat(RepeatNode),
+    Stack(StackNode),
     Component(ComponentNode),
     External(ExternalNode),
 }
@@ -181,6 +182,7 @@ impl Node {
             Node::Html(n) => &n.common,
             Node::Group(n) => &n.common,
             Node::Repeat(n) => &n.common,
+            Node::Stack(n) => &n.common,
             Node::Component(n) => &n.common,
             Node::External(n) => &n.common,
         }
@@ -1147,6 +1149,98 @@ pub struct RepeatNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay: Option<f64>,
     pub children: Vec<Node>,
+}
+
+/// Lays its children out in a row or a column, sizing itself to them unless
+/// its box gives a size, and can draw a rounded background behind them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StackNode {
+    #[serde(flatten)]
+    pub common: Common,
+    /// The main axis; default `column`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<StackDirection>,
+    /// Pixels between neighbouring children (and between wrapped lines);
+    /// default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<f64>,
+    /// Space between the stack's edges and its children; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<Padding>,
+    /// Placement of the children on the cross axis; default `start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<StackAlign>,
+    /// Distribution of the children on the main axis; default `start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justify: Option<StackJustify>,
+    /// Start a new line when the next child does not fit; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Fill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Stroke>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Shadow>,
+    pub children: Vec<Node>,
+}
+
+/// The main axis of a stack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StackDirection {
+    Row,
+    #[default]
+    Column,
+}
+
+/// Where a stack places its children across its main axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StackAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+    /// Children without a size on the cross axis take the stack's inner
+    /// cross size.
+    Stretch,
+}
+
+/// How a stack distributes free space along its main axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum StackJustify {
+    #[default]
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+}
+
+/// The padding of a stack: one number for every side, or each side.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Padding {
+    All(f64),
+    Sides(PaddingSides),
+}
+
+/// Padding per side, in pixels; a missing side is 0.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PaddingSides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<f64>,
 }
 
 /// The step between consecutive copies of a repeat, applied about the

@@ -6,6 +6,7 @@ use fastframes_doc::{
 };
 
 use crate::ease::{ease, wiggle_noise};
+use crate::stack::ChildBox;
 
 /// The value of `prop` at `local` ticks from the node start.
 ///
@@ -257,31 +258,77 @@ impl NodeState {
     }
 }
 
+/// The node's own box size at `t` on each axis where its box gives one
+/// (statically or by an animation); `None` where it does not.
+pub(crate) fn explicit_size(node: &SNode, t: Ticks) -> [Option<f32>; 2] {
+    let local = Ticks(t.0 - node.start.0);
+    let c = &node.common;
+    let anims = &c.anims;
+    let axis = |v: Option<f32>, prop: Prop| {
+        if v.is_none() && !has_anim(anims, prop) {
+            return None;
+        }
+        let v0 = v.unwrap_or(0.0);
+        Some(number(
+            value_at(anims, prop, local, AnimValue::Number(v0)),
+            v0,
+        ))
+    };
+    [axis(c.boxx.w, Prop::BoxW), axis(c.boxx.h, Prop::BoxH)]
+}
+
+/// Whether the node sizes itself to its content on each axis that its box
+/// leaves open: text (width and height), captions (height) and stacks.
+fn content_axes(node: &SNode) -> [bool; 2] {
+    match node.kind {
+        SKind::Text(_) | SKind::Stack(_) => [true, true],
+        SKind::Captions(_) => [false, true],
+        _ => [false, false],
+    }
+}
+
 /// Evaluates `node` at absolute scene time `t` inside a parent of size
-/// `parent`. Text nodes without a height get `text_h`, the height of their
-/// laid-out text, or 0 when it is not known yet.
+/// `parent`.
+///
+/// A node that sizes itself to its content (text, stacks) takes `content`,
+/// its content size `[w, h]`, on each axis its box leaves open, or 0 when
+/// it is not known yet. A stack child gets its box from the stack instead:
+/// `over` replaces its `box` (position and size); a motion path still
+/// moves it.
 pub(crate) fn node_state(
     node: &SNode,
     t: Ticks,
     parent: [f32; 2],
-    text_h: Option<f32>,
+    over: Option<&ChildBox>,
+    content: Option<[f32; 2]>,
 ) -> NodeState {
     let local = Ticks(t.0 - node.start.0);
     let c: &SCommon = &node.common;
     let anims = &c.anims;
     let num = |prop: Prop, v: f32| number(value_at(anims, prop, local, AnimValue::Number(v)), v);
 
-    let auto_h = matches!(node.kind, SKind::Text(_) | SKind::Captions(_))
-        && c.boxx.h.is_none()
-        && !has_anim(anims, Prop::BoxH);
-    let w0 = c.boxx.w.unwrap_or(parent[0]);
-    let h0 = c.boxx.h.unwrap_or(if auto_h {
-        text_h.unwrap_or(0.0)
-    } else {
-        parent[1]
-    });
-    let w = num(Prop::BoxW, w0);
-    let h = num(Prop::BoxH, h0);
+    let open = content_axes(node);
+    let auto = [
+        open[0] && c.boxx.w.is_none() && !has_anim(anims, Prop::BoxW),
+        open[1] && c.boxx.h.is_none() && !has_anim(anims, Prop::BoxH),
+    ];
+    // Text: the height comes from the laid-out text.
+    let auto_h =
+        over.is_none() && auto[1] && matches!(node.kind, SKind::Text(_) | SKind::Captions(_));
+    let fallback = |axis: usize| {
+        if auto[axis] {
+            content.map_or(0.0, |s| s[axis])
+        } else {
+            parent[axis]
+        }
+    };
+    let (w, h) = match over {
+        Some(b) => (b.w, b.h),
+        None => (
+            num(Prop::BoxW, c.boxx.w.unwrap_or_else(|| fallback(0))),
+            num(Prop::BoxH, c.boxx.h.unwrap_or_else(|| fallback(1))),
+        ),
+    };
 
     let sx = num(Prop::TransformScale, c.transform.scale[0]);
     let sy = num(Prop::TransformScale, c.transform.scale[1]);
@@ -330,6 +377,11 @@ pub(crate) fn node_state(
             shape_shadow(anims, local, shadow),
         ),
         SKind::Image { radius, .. } => (None, num(Prop::Radius, *radius), None),
+        SKind::Stack(st) => (
+            shape_fill(anims, local, &st.fill),
+            num(Prop::Radius, st.radius),
+            shape_shadow(anims, local, &st.shadow),
+        ),
         // Text: the fill is always a solid color.
         SKind::Text(fastframes_doc::SText { props, .. })
         | SKind::Captions(fastframes_doc::SCaptions { props, .. }) => (
@@ -343,8 +395,10 @@ pub(crate) fn node_state(
         _ => (None, 0.0, None),
     };
 
-    let mut x = num(Prop::BoxX, c.boxx.x);
-    let mut y = num(Prop::BoxY, c.boxx.y);
+    let (mut x, mut y) = match over {
+        Some(b) => (b.x, b.y),
+        None => (num(Prop::BoxX, c.boxx.x), num(Prop::BoxY, c.boxx.y)),
+    };
     let mut rotate = num(Prop::TransformRotate, c.transform.rotate);
     let origin = c.transform.origin;
     if let Some(m) = &c.motion {
@@ -420,6 +474,7 @@ fn stroke_of(kind: &SKind) -> Option<&SStroke> {
         SKind::Rect { stroke, .. } | SKind::Ellipse { stroke, .. } | SKind::Path { stroke, .. } => {
             stroke.as_ref()
         }
+        SKind::Stack(st) => st.stroke.as_ref(),
         SKind::Text(t) => t.props.stroke.as_ref(),
         SKind::Captions(c) => c.props.stroke.as_ref(),
         _ => None,
@@ -516,8 +571,8 @@ fn backdrop_at(anims: &[SAnim], local: Ticks, b: SBackdrop) -> SBackdrop {
     }
 }
 
-fn has_anim(anims: &[SAnim], prop: Prop) -> bool {
-    anims.iter().any(|a| a.prop == prop && !a.keys.is_empty())
+pub(crate) fn has_anim(anims: &[SAnim], prop: Prop) -> bool {
+    anims.iter().any(|a| a.prop == prop && a.animates())
 }
 
 fn shape_fill(anims: &[SAnim], local: Ticks, fill: &Option<SFill>) -> Option<SFill> {

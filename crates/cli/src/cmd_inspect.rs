@@ -278,20 +278,7 @@ impl Walk {
             } => {
                 self.paint(fill.as_ref(), shadow.is_some());
                 if let Some(st) = stroke {
-                    if !st.dash.is_empty() {
-                        self.features.insert("stroke_dash");
-                    }
-                    let trim_anim = n.common.anims.iter().any(|a| {
-                        matches!(
-                            a.prop,
-                            fastframes_doc::Prop::StrokeTrimStart
-                                | fastframes_doc::Prop::StrokeTrimEnd
-                                | fastframes_doc::Prop::StrokeTrimOffset
-                        )
-                    });
-                    if st.trim != [0.0, 1.0, 0.0] || trim_anim {
-                        self.features.insert("stroke_trim");
-                    }
+                    self.stroke(n, st);
                 }
             }
             SKind::Text(t) => {
@@ -354,6 +341,15 @@ impl Walk {
                     self.node(child, track, Some(&n.id), depth + 1);
                 }
             }
+            SKind::Stack(st) => {
+                self.paint(st.fill.as_ref(), st.shadow.is_some());
+                if let Some(stroke) = &st.stroke {
+                    self.stroke(n, stroke);
+                }
+                for child in &st.children {
+                    self.node(child, track, Some(&n.id), depth + 1);
+                }
+            }
             SKind::External { .. } => {}
         }
         if let Some(mask) = &n.common.mask {
@@ -373,6 +369,24 @@ impl Walk {
             if a.wiggle.is_some() {
                 self.features.insert("wiggle");
             }
+        }
+    }
+
+    /// `stroke_dash` and `stroke_trim` for a dashed or trimmed stroke.
+    fn stroke(&mut self, n: &SNode, st: &fastframes_doc::SStroke) {
+        if !st.dash.is_empty() {
+            self.features.insert("stroke_dash");
+        }
+        let trim_anim = n.common.anims.iter().any(|a| {
+            matches!(
+                a.prop,
+                fastframes_doc::Prop::StrokeTrimStart
+                    | fastframes_doc::Prop::StrokeTrimEnd
+                    | fastframes_doc::Prop::StrokeTrimOffset
+            )
+        });
+        if st.trim != [0.0, 1.0, 0.0] || trim_anim {
+            self.features.insert("stroke_trim");
         }
     }
 

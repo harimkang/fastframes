@@ -314,6 +314,16 @@ fn unknown_field_is_reported_on_every_object() {
             "/tracks/0/clips/0/offset/extra",
         ),
         (
+            "stack node",
+            json!({"type": "stack", "id": "s", "dur": 1, "children": [], "extra": 1}),
+            "/tracks/0/clips/0/extra",
+        ),
+        (
+            "stack padding",
+            json!({"type": "stack", "id": "s", "dur": 1, "children": [], "padding": {"top": 1, "extra": 1}}),
+            "/tracks/0/clips/0/padding/extra",
+        ),
+        (
             "repeat child",
             json!({"type": "repeat", "id": "r", "dur": 1, "count": 2, "children": [{"type": "rect", "id": "a", "dur": 1, "extra": 1}]}),
             "/tracks/0/clips/0/children/0/extra",
@@ -743,7 +753,8 @@ fn prop_schema_lists_every_name() {
         .pointer("/$defs/Prop/enum")
         .and_then(Value::as_array)
         .expect("Prop enum");
-    assert_eq!(names.len(), 94);
+    assert_eq!(names.len(), 95);
+    assert!(names.contains(&json!("gap")));
     assert!(names.contains(&json!("offset.opacity")));
     assert!(names.contains(&json!("effects.7.color")));
     assert!(names.contains(&json!("stroke.trim.offset")));
@@ -823,6 +834,57 @@ fn repeats_and_loops_validate_structurally() {
             json!({"type": "rect", "id": "a", "dur": 1, "animate": [
                 {"prop": "opacity", "to": 1, "dur": 1, "ease": {"type": "wiggle", "freq": 2, "seed": 1}}]}),
             "/tracks/0/clips/0/animate/0/ease",
+        ),
+    ] {
+        let diags = validate_structure(SchemaKind::Document, &doc_with_clip(clip));
+        assert!(
+            diags.iter().any(|d| d.path.starts_with(ptr)),
+            "expected a problem at {ptr}: {diags:#?}"
+        );
+    }
+}
+
+#[test]
+fn stacks_validate_structurally() {
+    let ok = doc_with_clip(json!({
+        "type": "stack", "id": "s", "dur": 2, "direction": "row", "gap": 8,
+        "padding": {"top": 4, "left": 6}, "align": "stretch", "justify": "space-between",
+        "wrap": true, "fill": "#ffffff", "radius": 12,
+        "stroke": {"color": "#000000", "width": 2, "dash": [4, 2]},
+        "shadow": {"dx": 0, "dy": 4, "blur": 8, "color": "#00000080"},
+        "backdrop": {"blur": 10},
+        "animate": [{"prop": "gap", "from": 8, "to": 16, "dur": 1}],
+        "children": [{"type": "text", "id": "t", "dur": 2, "text": "hi", "font": "f", "size": 20}]
+    }));
+    let diags = validate_structure(SchemaKind::Document, &ok);
+    assert!(diags.is_empty(), "{diags:#?}");
+    let ok =
+        doc_with_clip(json!({"type": "stack", "id": "s", "dur": 2, "padding": 3, "children": []}));
+    assert!(validate_structure(SchemaKind::Document, &ok).is_empty());
+    for (clip, ptr) in [
+        (
+            json!({"type": "stack", "id": "s", "dur": 1}),
+            "/tracks/0/clips/0",
+        ),
+        (
+            json!({"type": "stack", "id": "s", "dur": 1, "children": [], "direction": "diagonal"}),
+            "/tracks/0/clips/0/direction",
+        ),
+        (
+            json!({"type": "stack", "id": "s", "dur": 1, "children": [], "align": "baseline"}),
+            "/tracks/0/clips/0/align",
+        ),
+        (
+            json!({"type": "stack", "id": "s", "dur": 1, "children": [], "justify": "space_between"}),
+            "/tracks/0/clips/0/justify",
+        ),
+        (
+            json!({"type": "stack", "id": "s", "dur": 1, "children": [], "padding": "4px"}),
+            "/tracks/0/clips/0/padding",
+        ),
+        (
+            json!({"type": "stack", "id": "s", "dur": 1, "children": [], "wrap": "yes"}),
+            "/tracks/0/clips/0/wrap",
         ),
     ] {
         let diags = validate_structure(SchemaKind::Document, &doc_with_clip(clip));

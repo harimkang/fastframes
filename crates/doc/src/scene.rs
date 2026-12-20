@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::model::{
     Align, BackgroundMode, Blend, BreakMode, Direction, Fit, HtmlSeek, InputDecl, MaskKind,
-    Overflow, Prop, StaggerUnit, StrokeCap, StrokeJoin, TextDirection, TextTransform,
-    TransitionKind, VAlign,
+    Overflow, Prop, StackAlign, StackDirection, StackJustify, StaggerUnit, StrokeCap, StrokeJoin,
+    TextDirection, TextTransform, TransitionKind, VAlign,
 };
 use crate::prop::EffectField;
 use crate::time::{Fps, Ticks};
@@ -115,6 +115,7 @@ impl SNode {
         let children: &[SNode] = match &self.kind {
             SKind::Group { children, .. } => children,
             SKind::Repeat(r) => &r.children,
+            SKind::Stack(st) => &st.children,
             _ => &[],
         };
         let mask: &[SNode] = self.common.mask.as_ref().map_or(&[], |m| &m.nodes);
@@ -526,6 +527,7 @@ pub enum SKind {
         component: Option<String>,
     },
     Repeat(SRepeat),
+    Stack(SStack),
     External {
         provider: String,
         /// `null` when the document gives none.
@@ -542,6 +544,24 @@ pub struct SRepeat {
     pub offset: [f32; 5],
     /// How much later each copy's children run than the copy before.
     pub delay: Ticks,
+    pub children: Vec<SNode>,
+}
+
+/// A stack: children laid out in a row or a column at every frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SStack {
+    pub direction: StackDirection,
+    /// Static gap between children; `gap` animations apply on top.
+    pub gap: f32,
+    /// `[top, right, bottom, left]`.
+    pub padding: [f32; 4],
+    pub align: StackAlign,
+    pub justify: StackJustify,
+    pub wrap: bool,
+    pub fill: Option<SFill>,
+    pub stroke: Option<SStroke>,
+    pub radius: f32,
+    pub shadow: Option<SShadow>,
     pub children: Vec<SNode>,
 }
 

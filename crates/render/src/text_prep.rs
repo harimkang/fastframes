@@ -6,22 +6,25 @@
 //! reports.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fastframes_doc::{
-    Align as DocAlign, BreakMode as DocBreak, Category, Diagnostic, Fps, Overflow, Prop, SAnim,
-    SKind, SNode, STextProps, Scene, Severity, Skipped, Target as DiagTarget, Ticks,
+    Align as DocAlign, AnimValue, BreakMode as DocBreak, Category, Diagnostic, Fps, Overflow, Prop,
+    SAnim, SKind, SNode, STextProps, Scene, Severity, Skipped, Target as DiagTarget, Ticks,
     TICKS_PER_SECOND,
 };
 use fastframes_text::{
-    layout_runs, Align, BreakMode, ColorKind, ColorProblem, Direction, FontDb, FontId, OutlineSink,
-    ParaStyle, Run, RunStyle, TextError, TextLayout, TextWarning,
+    layout_runs_with, Align, BreakMode, ColorKind, ColorProblem, Direction, FontDb, FontId,
+    OutlineSink, ParaStyle, Run, RunStyle, TextError, TextLayout, TextWarning,
 };
 use serde_json::json;
 use tiny_skia::{Path, PathBuilder};
-use unicode_segmentation::UnicodeSegmentation;
 
-use crate::cache::Fnv;
+use crate::cache::{Fnv, Generations};
+use crate::color_glyph::{Bitmap, ColorInfo};
+
+#[path = "stack_fit.rs"]
+mod stack_fit;
 
 /// Slack when comparing laid-out text with its box, in pixels.
 const FIT_EPS: f32 = 0.01;
@@ -45,6 +48,87 @@ pub(crate) struct Prepared {
     pub blocks: Vec<Block>,
     /// `size` or `box.w` is animated: lay out again at each frame.
     pub dynamic: bool,
+    /// The width the blocks are laid out in: `box.w`, the width a stack
+    /// stretches the text to, or `None` for text as wide as its widest line.
+    pub width: Option<f32>,
+    /// For text a stack stretches: the text laid out without a width, its
+    /// natural size in the stack.
+    pub natural: Option<Block>,
+}
+
+/// Layouts made while rendering (animated sizes, text stretched by a stack),
+/// by node id, block index and the bits of size, width and height. Only a
+/// cache: a block is a pure function of its key.
+type Relayouts = Generations<RelayoutKey, Block>;
+
+/// Node id, block index and the bits of size, width and height.
+type RelayoutKey = (String, usize, u32, Option<u32>, Option<u32>);
+
+/// Fewest layouts kept per generation of [`Relayouts`]; scenes with more
+/// text keep two per text node (see [`layout_cap`]).
+const MIN_RELAYOUTS: usize = 512;
+
+/// Fewest natural sizes kept per generation of the stack memo.
+const MIN_NATURALS: usize = 8192;
+
+/// Bytes the two generations of each render-time memo may hold together.
+/// A memo holds at most twice its per-generation cap (see
+/// [`crate::cache::Generations`]), so each generation gets half.
+const MEMO_BYTES: usize = 64 << 20;
+
+/// Rough bytes of one memo entry besides its glyphs: the key, the block's
+/// lines and sizes and the map's own nodes.
+const ENTRY_BYTES: usize = 512;
+
+/// Rough bytes of one laid-out glyph and its share of the line data.
+const GLYPH_BYTES: usize = 64;
+
+/// Rough bytes of one natural size in the stack memo: the key (an id of up
+/// to a few dozen bytes), the size and the map's own nodes.
+const NATURAL_BYTES: usize = 160;
+
+/// Text nodes and all nodes of `scene`, counting every copy a repeat draws
+/// (saturating), and the length in bytes of the longest text or cue.
+fn expanded_counts(scene: &Scene) -> (usize, usize, usize) {
+    fn walk(n: &SNode, copies: usize, counts: &mut (usize, usize, usize)) {
+        counts.1 = counts.1.saturating_add(copies);
+        if matches!(n.kind, SKind::Text(_) | SKind::Captions(_)) {
+            counts.0 = counts.0.saturating_add(copies);
+        }
+        let longest = match &n.kind {
+            SKind::Text(t) => t.text.len(),
+            SKind::Captions(c) => c.cues.iter().map(|q| q.text.len()).max().unwrap_or(0),
+            _ => 0,
+        };
+        counts.2 = counts.2.max(longest);
+        let inner = match &n.kind {
+            SKind::Repeat(r) => copies.saturating_mul(r.count as usize),
+            _ => copies,
+        };
+        for sub in n.sub_nodes() {
+            walk(sub, inner, counts);
+        }
+    }
+    let mut counts = (0, 0, 0);
+    for track in &scene.tracks {
+        for n in &track.nodes {
+            walk(n, 1, &mut counts);
+        }
+    }
+    counts
+}
+
+/// Entries per generation of a render-time memo: enough for every layout
+/// of one frame (a stretched text may need two: measured by its stack and
+/// drawn), so a frame never evicts what it is still using, and at least
+/// `floor`; but no more than keeps both generations within [`MEMO_BYTES`]
+/// at about `entry` bytes per entry, and at least 8. A scene whose frame
+/// needs more than that lays some text out again each frame instead of
+/// growing the memo. So a memo holds at most [`MEMO_BYTES`], or 16 entries
+/// when one entry is larger than a 16th of it.
+fn layout_cap(per_frame: usize, floor: usize, entry: usize) -> usize {
+    let fits = MEMO_BYTES / 2 / entry.max(1);
+    per_frame.saturating_mul(2).max(floor).min(fits).max(8)
 }
 
 /// Fonts, glyph outlines and the prepared text of every node of a scene.
@@ -54,12 +138,29 @@ pub(crate) struct TextEngine {
     pub fonts_key: u128,
     /// Glyph outlines in font units, y down; `None` for glyphs without one.
     glyphs: BTreeMap<(u32, u16), Option<Path>>,
-    /// Bounds `[x0, y0, x1, y1]` (font units, y down) of color glyphs.
-    color_bounds: BTreeMap<(u32, u16, ColorKind), crate::color_glyph::ColorInfo>,
-    /// Checked bitmap glyphs by (font, glyph, strike).
-    bitmaps: BTreeMap<(u32, u16, u16), BitmapState>,
-    bitmap_bytes: usize,
+    /// Color glyphs measured so far (bounds, layers and drawing plan). Layouts
+    /// made while rendering may add to it.
+    colors: Mutex<BTreeMap<(u32, u16, ColorKind), Arc<ColorInfo>>>,
+    /// Bitmap glyphs checked so far, by (font, glyph, strike).
+    bitmaps: Mutex<Bitmaps>,
     nodes: BTreeMap<String, Prepared>,
+    relayouts: Mutex<Relayouts>,
+    /// Natural sizes of stack children, a cache like `relayouts`.
+    pub(crate) naturals: Mutex<crate::stack::Naturals>,
+    /// Text that a stack stretches to its width, laid out at its natural
+    /// width until [`fit_stretched`] fits it at the stack's.
+    deferred: std::collections::BTreeSet<String>,
+    /// Layouts made by [`TextEngine::relayout`] (memo misses), for tests.
+    #[cfg(test)]
+    pub fits: std::sync::atomic::AtomicUsize,
+    /// Canvas width and height: no color glyph raster is larger.
+    canvas: (f64, f64),
+}
+
+#[derive(Default)]
+struct Bitmaps {
+    states: BTreeMap<(u32, u16, u16), BitmapState>,
+    bytes: usize,
 }
 
 impl TextEngine {
@@ -81,40 +182,100 @@ impl TextEngine {
         self.db.units_per_em(font) as f32
     }
 
-    /// The decoded bitmap of `glyph` from strike `strike`, when it was decoded
-    /// while preparing.
-    pub fn bitmap(
-        &self,
-        font: FontId,
-        glyph: u16,
-        strike: u16,
-    ) -> Option<&crate::color_glyph::Bitmap> {
-        match self.bitmaps.get(&(font.0, glyph, strike))? {
-            BitmapState::Cached(b) => Some(b),
+    /// The decoded bitmap of `glyph` from strike `strike`, when it is kept.
+    pub fn bitmap(&self, font: FontId, glyph: u16, strike: u16) -> Option<Arc<Bitmap>> {
+        let b = self.bitmaps.lock().unwrap_or_else(|e| e.into_inner());
+        match b.states.get(&(font.0, glyph, strike))? {
+            BitmapState::Cached(b) => Some(b.clone()),
             _ => None,
         }
     }
 
     /// Decodes the bitmap of `glyph` from strike `strike` once; whether it can
     /// be drawn.
-    fn check_bitmap(&mut self, font: FontId, glyph: u16, strike: u16) -> bool {
+    fn check_bitmap(&self, font: FontId, glyph: u16, strike: u16) -> bool {
         let key = (font.0, glyph, strike);
-        if let Some(b) = self.bitmaps.get(&key) {
-            return !matches!(b, BitmapState::Invalid);
+        let mut b = self.bitmaps.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = b.states.get(&key) {
+            return !matches!(s, BitmapState::Invalid);
         }
-        let Some(b) = crate::color_glyph::load_bitmap(&self.db, font, glyph, strike) else {
-            self.bitmaps.insert(key, BitmapState::Invalid);
+        let Some(bm) = crate::color_glyph::load_bitmap(&self.db, font, glyph, strike) else {
+            b.states.insert(key, BitmapState::Invalid);
             return false;
         };
-        let bytes = b.image.data().len();
-        let state = if self.bitmap_bytes + bytes <= BITMAP_CACHE_BYTES {
-            self.bitmap_bytes += bytes;
-            BitmapState::Cached(Arc::new(b))
+        let bytes = bm.image.data().len();
+        let state = if b.bytes + bytes <= BITMAP_CACHE_BYTES {
+            b.bytes += bytes;
+            BitmapState::Cached(Arc::new(bm))
         } else {
             BitmapState::Valid
         };
-        self.bitmaps.insert(key, state);
+        b.states.insert(key, state);
         true
+    }
+
+    /// What measuring the color glyph `glyph` drawn as `kind` finds, measured
+    /// once.
+    pub fn color_info(&self, font: FontId, glyph: u16, kind: ColorKind) -> Arc<ColorInfo> {
+        let key = (font.0, glyph, kind);
+        let mut colors = self.colors.lock().unwrap_or_else(|e| e.into_inner());
+        colors
+            .entry(key)
+            .or_insert_with(|| Arc::new(crate::color_glyph::measure(&self.db, font, glyph, kind)))
+            .clone()
+    }
+
+    /// Why the color glyph `glyph` of `font`, drawn as `kind` at `size`
+    /// pixels per em, cannot be drawn, if it cannot: its bitmap does not
+    /// decode, its paint graph uses too large an outline, or the estimated
+    /// cost or memory of drawing it once is over the budget. The raster is
+    /// taken as large as the glyph or the canvas, whichever is smaller.
+    pub fn refusal(
+        &self,
+        font: FontId,
+        glyph: u16,
+        kind: ColorKind,
+        size: f32,
+    ) -> Option<ColorProblem> {
+        match kind {
+            ColorKind::Outline => return None,
+            ColorKind::Bitmap { strike_ppem } => {
+                if !self.check_bitmap(font, glyph, strike_ppem) {
+                    return Some(ColorProblem::Damaged);
+                }
+            }
+            ColorKind::Colr0 | ColorKind::Colr1 => {}
+        }
+        let info = self.color_info(font, glyph, kind);
+        if info.refused {
+            return Some(ColorProblem::TooComplex);
+        }
+        let k = size / self.units_per_em(font);
+        let base = tiny_skia::Transform::from_scale(k, k);
+        let (w, h) = self.raster_size(&info, k);
+        let e = info.estimate(&base, w, h);
+        (!e.fits()).then_some(ColorProblem::TooMuchWork { px: size_px(size) })
+    }
+
+    /// The raster of a glyph drawn at `k` pixels per font unit: as large as
+    /// its bounds or the canvas, whichever is smaller.
+    fn raster_size(&self, info: &ColorInfo, k: f32) -> (f64, f64) {
+        let Some(b) = info.bounds else {
+            return (0.0, 0.0);
+        };
+        let w = ((b[2] - b[0]) * k) as f64 + 3.0;
+        let h = ((b[3] - b[1]) * k) as f64 + 3.0;
+        (w.clamp(0.0, self.canvas.0), h.clamp(0.0, self.canvas.1))
+    }
+
+    /// The estimated cost of drawing the color glyph `glyph` once at `k`
+    /// pixels per font unit, with a raster as large as the glyph or the
+    /// canvas.
+    pub fn color_cost(&self, font: FontId, glyph: u16, kind: ColorKind, k: f32) -> f64 {
+        let info = self.color_info(font, glyph, kind);
+        let (w, h) = self.raster_size(&info, k);
+        info.estimate(&tiny_skia::Transform::from_scale(k, k), w, h)
+            .cost
     }
 
     /// Whether any prepared layout has a glyph drawn in color.
@@ -138,37 +299,67 @@ impl TextEngine {
                 [b.left(), b.top(), b.right(), b.bottom()]
             });
         }
-        match self.color_bounds.get(&(font.0, glyph, kind)) {
-            Some(info) => info.bounds,
-            None => crate::color_glyph::measure(&self.db, font, glyph, kind).bounds,
-        }
+        self.color_info(font, glyph, kind).bounds
     }
 
-    /// What each COLR layer of `glyph` covers, when it was measured while preparing.
-    pub fn colr_layers(
-        &self,
-        font: FontId,
-        glyph: u16,
-        kind: ColorKind,
-    ) -> Option<&[Option<[f32; 4]>]> {
-        self.color_bounds
-            .get(&(font.0, glyph, kind))
-            .map(|i| i.layers.as_slice())
-    }
-
-    /// Lays out `runs` for a frame of a node whose size or width is animated.
+    /// Lays out `runs`, block `index` of node `id`, for a frame where its
+    /// size or width differs from the prepared layout.
+    #[allow(clippy::too_many_arguments)]
     pub fn relayout(
         &self,
+        id: &str,
+        index: usize,
         runs: &[RunIn<'_>],
         props: &STextProps,
         size: f32,
-        w: f32,
+        w: Option<f32>,
         h: Option<f32>,
-    ) -> Option<Block> {
-        match fit_text(self, runs, props, size, w, h) {
-            Fitted::Fits(b) | Fitted::Shrunk(b) | Fitted::Overflows(b) => Some(b),
-            Fitted::Failed(_) => None,
+    ) -> Result<Block, TextError> {
+        let key = (
+            id.to_string(),
+            index,
+            size.to_bits(),
+            w.map(f32::to_bits),
+            h.map(f32::to_bits),
+        );
+        let found = self
+            .relayouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key);
+        if let Some(b) = found {
+            return Ok(b);
         }
+        #[cfg(test)]
+        self.fits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let b = match fit_text(self, runs, props, size, w, h) {
+            Fitted::Fits(b) | Fitted::Shrunk(b) | Fitted::Overflows(b) => b,
+            Fitted::Failed(e) => return Err(e),
+        };
+        self.relayouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, b.clone());
+        Ok(b)
+    }
+
+    /// Layouts kept by the render-time memo, and its size per generation.
+    #[cfg(test)]
+    pub(crate) fn relayouts_kept(&self) -> (usize, usize) {
+        let m = self
+            .relayouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (m.len(), m.cap())
+    }
+}
+
+/// A font size in whole pixels, rounded up.
+pub(crate) fn size_px(size: f32) -> u32 {
+    if size.is_finite() && size > 0.0 {
+        size.ceil().min(u32::MAX as f32) as u32
+    } else {
+        0
     }
 }
 
@@ -312,22 +503,39 @@ pub(crate) fn prepare(
             }),
         }
     }
+    let (texts, all, longest) = expanded_counts(scene);
+    // A block holds about one glyph per byte of text at most.
+    let block_bytes = ENTRY_BYTES.saturating_add(longest.saturating_mul(GLYPH_BYTES));
     let mut engine = TextEngine {
         db,
         fonts_key: h.finish(),
         glyphs: BTreeMap::new(),
-        color_bounds: BTreeMap::new(),
-        bitmaps: BTreeMap::new(),
-        bitmap_bytes: 0,
+        colors: Mutex::new(BTreeMap::new()),
+        bitmaps: Mutex::new(Bitmaps::default()),
         nodes: BTreeMap::new(),
+        relayouts: Mutex::new(Relayouts::new(layout_cap(
+            texts,
+            MIN_RELAYOUTS,
+            block_bytes,
+        ))),
+        naturals: Mutex::new(crate::stack::Naturals::new(layout_cap(
+            all,
+            MIN_NATURALS,
+            NATURAL_BYTES,
+        ))),
+        #[cfg(test)]
+        fits: std::sync::atomic::AtomicUsize::new(0),
+        deferred: std::collections::BTreeSet::new(),
+        canvas: (scene.canvas.width as f64, scene.canvas.height as f64),
     };
     let fonts_ok = !diags.iter().any(|d| d.severity == Severity::Error);
     let fps = scene.canvas.fps;
     for track in &scene.tracks {
         for node in &track.nodes {
-            prepare_node(&mut engine, node, fps, fonts_ok, diags, skipped);
+            prepare_node(&mut engine, node, fps, fonts_ok, false, diags, skipped);
         }
     }
+    stack_fit::fit_stretched(&mut engine, scene, diags, skipped);
     // Outlines of every glyph the prepared layouts use (with the layers of color
     // glyphs) and the bounds of color glyphs, built once.
     let mut wanted: Vec<(FontId, u16)> = Vec::new();
@@ -342,14 +550,11 @@ pub(crate) fn prepare(
             }
         }
     }
+    colored.sort();
+    colored.dedup();
     for (font, id, kind) in colored {
-        if let std::collections::btree_map::Entry::Vacant(e) =
-            engine.color_bounds.entry((font.0, id, kind))
-        {
-            let info = crate::color_glyph::measure(&engine.db, font, id, kind);
-            wanted.extend(info.outlines.iter().map(|l| (font, *l)));
-            e.insert(info);
-        }
+        let info = engine.color_info(font, id, kind);
+        wanted.extend(info.outlines.iter().map(|l| (font, *l)));
     }
     for (font, id) in wanted {
         if let std::collections::btree_map::Entry::Vacant(e) = engine.glyphs.entry((font.0, id)) {
@@ -363,23 +568,35 @@ fn pointer_escape(s: &str) -> String {
     s.replace('~', "~0").replace('/', "~1")
 }
 
+/// Prepares the text of `node` and everything inside it. `stretched` says
+/// that a stack gives the node its width (a column stack with
+/// `align: "stretch"`).
 fn prepare_node(
     engine: &mut TextEngine,
     node: &SNode,
     fps: Fps,
     fonts_ok: bool,
+    stretched: bool,
     diags: &mut Vec<Diagnostic>,
     skipped: &mut Vec<Skipped>,
 ) {
     if let Some(mask) = &node.common.mask {
         for m in &mask.nodes {
-            prepare_node(engine, m, fps, fonts_ok, diags, skipped);
+            prepare_node(engine, m, fps, fonts_ok, false, diags, skipped);
         }
     }
     let props = match &node.kind {
         SKind::Group { children, .. } | SKind::Repeat(fastframes_doc::SRepeat { children, .. }) => {
             for child in children {
-                prepare_node(engine, child, fps, fonts_ok, diags, skipped);
+                prepare_node(engine, child, fps, fonts_ok, false, diags, skipped);
+            }
+            return;
+        }
+        SKind::Stack(st) => {
+            let gives_width = st.direction == fastframes_doc::StackDirection::Column
+                && st.align == fastframes_doc::StackAlign::Stretch;
+            for child in &st.children {
+                prepare_node(engine, child, fps, fonts_ok, gives_width, diags, skipped);
             }
             return;
         }
@@ -388,19 +605,60 @@ fn prepare_node(
         _ => return,
     };
     let d = Diags { node };
-    let Some(w) = node.common.boxx.w else {
-        diags.push(d.make(
-            "missing_box_width",
-            Severity::Error,
-            "/box",
-            format!(
-                "{} \"{}\" has no `box.w`; text needs a width to wrap in",
-                kind_word(node),
-                node.id
-            ),
-            vec!["Give the node a `box.w`.".into()],
-        ));
-        return;
+    let animated_w = node
+        .common
+        .anims
+        .iter()
+        .any(|a| a.prop == Prop::BoxW && a.animates());
+    let w = node.common.boxx.w;
+    // Text in a column that stretches it gets its width from the stack: it
+    // is laid out at its natural width here, and fitted and checked at the
+    // stack's width once every node is prepared.
+    let deferred = stretched && w.is_none() && !animated_w && matches!(node.kind, SKind::Text(_));
+    if w.is_none() && !animated_w {
+        if matches!(node.kind, SKind::Captions(_)) {
+            diags.push(d.make(
+                "missing_box_width",
+                Severity::Error,
+                "/box",
+                format!(
+                    "captions \"{}\" have no `box.w`; captions need a width to wrap in",
+                    node.id
+                ),
+                vec!["Give the node a `box.w`.".into()],
+            ));
+            return;
+        }
+        if props.overflow == Overflow::Shrink && !stretched {
+            let mut diag = d.make(
+                "shrink_needs_width",
+                Severity::Error,
+                "/overflow",
+                format!(
+                    "text \"{}\" has `overflow: \"shrink\"` but no width to shrink into: without `box.w` it is as wide as its text",
+                    node.id
+                ),
+                vec![
+                    "Give the node a `box.w` to shrink the text into.".into(),
+                    "Or remove `overflow` so the text keeps its size.".into(),
+                ],
+            );
+            if !d.in_component() {
+                diag.fix = Some(vec![json!({
+                    "op": "set", "id": node.id, "path": "overflow", "value": null
+                })]);
+            }
+            diags.push(diag);
+            return;
+        }
+    }
+    // An animated width without a static one starts from its first value.
+    let w = match (w, animated_w) {
+        (Some(w), _) => Some(w),
+        (None, true) => {
+            Some(crate::eval::wiggle_span(&node.common.anims, Prop::BoxW, Ticks(0), 0.0).0)
+        }
+        (None, false) => None,
     };
     if !fonts_ok {
         // The font problems are already reported; laying out would only
@@ -450,11 +708,14 @@ fn prepare_node(
         match fit_text(engine, runs, props, props.size, w, h) {
             Fitted::Fits(b) => blocks.push(b),
             Fitted::Shrunk(b) => {
-                shrunk.push((k, b.size));
+                if !deferred {
+                    shrunk.push((k, b.size));
+                }
                 blocks.push(b);
             }
             Fitted::Overflows(b) => {
                 match props.overflow {
+                    _ if deferred => {}
                     Overflow::Visible => {}
                     _ => {
                         failed = true;
@@ -473,47 +734,16 @@ fn prepare_node(
             }
         }
     }
-    // Bitmap glyphs are decoded once here; one that cannot be decoded makes its
-    // characters missing.
-    if !failed {
-        for (k, b) in blocks.iter().enumerate() {
-            let Some((field, runs)) = texts.get(k) else {
-                continue;
-            };
-            let text: String = runs.iter().map(|r| r.text).collect();
-            let mut bad: Vec<char> = Vec::new();
-            for g in &b.layout.glyphs {
-                let ColorKind::Bitmap { strike_ppem } = g.color else {
-                    continue;
-                };
-                if engine.check_bitmap(g.font, g.id, strike_ppem) {
-                    continue;
-                }
-                let cluster = text
-                    .get(g.byte as usize..)
-                    .and_then(|t| t.graphemes(true).next())
-                    .unwrap_or("");
-                for c in cluster.chars() {
-                    let joiner = matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}');
-                    if !joiner && !bad.contains(&c) {
-                        bad.push(c);
-                    }
-                }
-            }
-            if !bad.is_empty() {
-                failed = true;
-                let unusable = bad.iter().map(|c| (*c, ColorProblem::Damaged)).collect();
-                let mut diag = d.text_error(
-                    &TextError::MissingGlyph {
-                        chars: bad,
-                        unusable,
-                    },
-                    field,
-                );
-                diag.at = cue_time(node, k);
-                diags.push(diag);
-            }
-        }
+    // Every color glyph a layout uses can be drawn once at its size: the
+    // layout gave the others to the next font. Together, the distinct color
+    // glyph rasters of a node must stay within the node budget, also at the
+    // largest size an animated `size` reaches.
+    if !failed
+        && check_colors(
+            engine, &d, node, props, &texts, &blocks, dynamic, w, h, fps, diags,
+        )
+    {
+        failed = true;
     }
     // A ligature across a span boundary draws in the style of the earlier span.
     if let (SKind::Text(t), Some(b)) = (&node.kind, blocks.first()) {
@@ -611,14 +841,23 @@ fn prepare_node(
         .anims
         .iter()
         .any(|a| a.prop == Prop::BoxH && a.animates());
-    let check_frames = match props.overflow {
-        Overflow::Visible => false,
-        Overflow::Error => dynamic || animated_h,
-        Overflow::Shrink => dynamic,
-    };
+    let check_frames = !deferred && checks_frames(props, dynamic, animated_h);
     if check_frames && !failed {
         let samples = dynamic_samples(node, fps);
-        let found = dynamic_overflow(engine, node, props, &texts, w, h, &samples.times, &d);
+        let anims = &node.common.anims;
+        let at: Vec<Sample> = samples
+            .times
+            .iter()
+            .map(|&t| Sample {
+                local: t,
+                width: w.map(|w| {
+                    let base = crate::eval::wiggle_span(anims, Prop::BoxW, t, w).0;
+                    (worst(anims, Prop::BoxW, t, w, -1.0), base)
+                }),
+                window: None,
+            })
+            .collect();
+        let found = dynamic_overflow(engine, node, props, &texts, h, &at, &d);
         if let Some(diag) = found {
             failed = true;
             diags.push(diag);
@@ -664,12 +903,164 @@ fn prepare_node(
         engine.nodes.insert(
             node.id.clone(),
             Prepared {
+                natural: deferred.then(|| blocks.first().cloned()).flatten(),
                 fonts,
                 blocks,
                 dynamic,
+                width: w,
             },
         );
+        if deferred {
+            engine.deferred.insert(node.id.clone());
+        }
     }
+}
+
+/// Whether text is checked for overflow frame by frame: its size or width
+/// changes over time (`changing`), or, in the `error` mode, its height.
+fn checks_frames(props: &STextProps, changing: bool, animated_h: bool) -> bool {
+    match props.overflow {
+        Overflow::Visible => false,
+        Overflow::Error => changing || animated_h,
+        Overflow::Shrink => changing,
+    }
+}
+
+/// `missing_glyph` when the distinct color glyph rasters of a block of
+/// `blocks` are over the node budget, also at the largest size an animated
+/// `size` reaches (laid out in `w` and `h`). Whether one was reported.
+#[allow(clippy::too_many_arguments)]
+fn check_colors(
+    engine: &TextEngine,
+    d: &Diags<'_>,
+    node: &SNode,
+    props: &STextProps,
+    texts: &[(String, Vec<RunIn<'_>>)],
+    blocks: &[Block],
+    dynamic: bool,
+    w: Option<f32>,
+    h: Option<f32>,
+    fps: Fps,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    let mut failed = false;
+    let largest = if dynamic {
+        largest_size(node, props, fps)
+    } else {
+        props.size
+    };
+    for (k, b) in blocks.iter().enumerate() {
+        let Some((field, runs)) = texts.get(k) else {
+            continue;
+        };
+        let grown;
+        let block = if largest > b.size && dynamic {
+            match fit_text(engine, runs, props, largest, w, h) {
+                Fitted::Fits(b) | Fitted::Shrunk(b) | Fitted::Overflows(b) => {
+                    grown = b;
+                    &grown
+                }
+                Fitted::Failed(e) => {
+                    failed = true;
+                    let mut diag = d.text_error(&e, field);
+                    diag.at = cue_time(node, k);
+                    diags.push(diag);
+                    continue;
+                }
+            }
+        } else {
+            b
+        };
+        let text: String = runs.iter().map(|r| r.text).collect();
+        let (cost, chars) = color_load(engine, &block.layout, &text, props.shadow.is_some());
+        if cost > crate::color_glyph::NODE_BUDGET {
+            failed = true;
+            let mut diag = d.make(
+                "missing_glyph",
+                Severity::Error,
+                field,
+                format!(
+                    "{} \"{}\" has more color glyphs than can be drawn together at {} px: {}",
+                    kind_word(node),
+                    node.id,
+                    size_px(block.size),
+                    describe_chars(&chars)
+                ),
+                vec![
+                    "Use a smaller size or fewer different color glyphs in this node.".into(),
+                    "Or list a font that draws some of them without color first.".into(),
+                ],
+            );
+            diag.at = cue_time(node, k);
+            diags.push(diag);
+        }
+    }
+    failed
+}
+
+/// The estimated cost of the distinct color glyph rasters `layout` draws (a
+/// glyph at one size and sub-pixel position is rasterized once), doubled for
+/// a shadow, and the characters drawn in color.
+pub(crate) fn color_load(
+    engine: &TextEngine,
+    layout: &TextLayout,
+    text: &str,
+    shadow: bool,
+) -> (f64, Vec<char>) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cost = 0.0;
+    let mut chars: Vec<char> = Vec::new();
+    for g in layout
+        .glyphs
+        .iter()
+        .filter(|g| g.color != ColorKind::Outline)
+    {
+        let fraction = |v: f32| (v - v.floor()).to_bits();
+        let key = (
+            g.font.0,
+            g.id,
+            g.color,
+            g.size.to_bits(),
+            fraction(g.x),
+            fraction(g.y),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        let k = g.size / engine.units_per_em(g.font);
+        cost += engine.color_cost(g.font, g.id, g.color, k);
+        if let Some(c) = text.get(g.byte as usize..).and_then(|t| t.chars().next()) {
+            if !chars.contains(&c) {
+                chars.push(c);
+            }
+        }
+    }
+    (if shadow { 2.0 * cost } else { cost }, chars)
+}
+
+/// The largest `size` an animated text node reaches: its largest key plus
+/// the amplitudes of all its `size` wiggles, and at least what the frames
+/// checked for overflow give.
+fn largest_size(node: &SNode, props: &STextProps, fps: Fps) -> f32 {
+    let mut largest = props.size;
+    let mut shake = 0.0f64;
+    for a in node.common.anims.iter().filter(|a| a.prop == Prop::Size) {
+        for k in &a.keys {
+            if let AnimValue::Number(n) = k.value {
+                if n.is_finite() {
+                    largest = largest.max(n);
+                }
+            }
+        }
+        shake += a.wiggle.map_or(0.0, |w| w.amp);
+    }
+    if shake.is_finite() {
+        largest = (largest as f64 + shake).min(f32::MAX as f64) as f32;
+    }
+    for t in dynamic_samples(node, fps).times {
+        largest = largest.max(worst(&node.common.anims, Prop::Size, t, props.size, 1.0));
+    }
+    largest
 }
 
 /// Most frames checked for overflow between two keyframes of `size`,
@@ -772,24 +1163,37 @@ fn dynamic_samples(node: &SNode, fps: Fps) -> Samples {
     }
 }
 
-/// For a node whose `size` or `box.w` animates, the overflow at the first
+/// A time at which [`dynamic_overflow`] checks text.
+pub(crate) struct Sample {
+    /// Relative to the node's start.
+    pub local: Ticks,
+    /// The narrowest width wiggles can give the text then, and its width
+    /// without them; `None` for text as wide as its widest line.
+    pub width: Option<(f32, f32)>,
+    /// Scene seconds in which wiggles of the stack that sizes the text run
+    /// then, besides the text's own.
+    pub window: Option<(f64, f64)>,
+}
+
+/// For a node whose `size` or width changes, the overflow at the first
 /// checked frame where the text does not fit (with `shrink`: not even at
-/// `min_size`), as render time would lay it out.
-#[allow(clippy::too_many_arguments)]
+/// `min_size`), as render time would lay it out. `samples` are times
+/// relative to the node's start with the width the text has then: the
+/// narrowest its wiggles can make it, and the width without them.
 fn dynamic_overflow(
     engine: &TextEngine,
     node: &SNode,
     props: &STextProps,
     texts: &[(String, Vec<RunIn<'_>>)],
-    w: f32,
     h: Option<f32>,
-    samples: &[Ticks],
+    samples: &[Sample],
     d: &Diags<'_>,
 ) -> Option<Diagnostic> {
     let anims = &node.common.anims;
     let animated_h = anims.iter().any(|a| a.prop == Prop::BoxH && a.animates());
     let mut seen = std::collections::BTreeSet::new();
-    for &local in samples {
+    for sample in samples {
+        let (local, width) = (sample.local, sample.width);
         let (k, cue) = match &node.kind {
             SKind::Captions(c) => {
                 // Between cues nothing is shown.
@@ -811,13 +1215,18 @@ fn dynamic_overflow(
         // its full amplitude in the direction that fits worse: the text as
         // large and its box as small as the wiggles can make them.
         let size = worst(anims, Prop::Size, local, props.size, 1.0);
-        let w_t = worst(anims, Prop::BoxW, local, w, -1.0);
+        let w_t = width.map(|w| w.0);
         let h_t = if h.is_some() || animated_h {
             Some(worst(anims, Prop::BoxH, local, h.unwrap_or(0.0), -1.0))
         } else {
             None
         };
-        if !seen.insert((k, size.to_bits(), w_t.to_bits(), h_t.map(f32::to_bits))) {
+        if !seen.insert((
+            k,
+            size.to_bits(),
+            w_t.map(f32::to_bits),
+            h_t.map(f32::to_bits),
+        )) {
             continue;
         }
         let at = Some((node.start.0 + local.0) as f64 / TICKS_PER_SECOND as f64);
@@ -828,12 +1237,16 @@ fn dynamic_overflow(
                 diag.at = at;
                 // When the text fits without its wiggles, no single checked
                 // time shows the overflow: name the span the wiggles run in.
-                if let Some((a, z)) = wiggle_window(node, local) {
+                let window = match (wiggle_window(node, local), sample.window) {
+                    (Some((a0, z0)), Some((a1, z1))) => Some((a0.min(a1), z0.max(z1))),
+                    (own, stack) => own.or(stack),
+                };
+                if let Some((a, z)) = window {
                     let base =
                         |prop: Prop, v: f32| crate::eval::wiggle_span(anims, prop, local, v).0;
                     let h_b = h_t.map(|_| base(Prop::BoxH, h.unwrap_or(0.0)));
                     let size_b = base(Prop::Size, props.size);
-                    let w_b = base(Prop::BoxW, w);
+                    let w_b = width.map(|w| w.1);
                     if matches!(
                         fit_text(engine, runs, props, size_b, w_b, h_b),
                         Fitted::Fits(_) | Fitted::Shrunk(_)
@@ -990,7 +1403,7 @@ impl Diags<'_> {
         &self,
         props: &STextProps,
         b: &Block,
-        w: f32,
+        w: Option<f32>,
         h: Option<f32>,
         cue: Option<usize>,
     ) -> Diagnostic {
@@ -1001,7 +1414,7 @@ impl Diags<'_> {
         };
         let widest = l.lines.iter().fold(0.0f32, |m, ln| m.max(ln.width));
         let mut why = Vec::new();
-        if widest > w + FIT_EPS {
+        if let Some(w) = w.filter(|w| widest > w + FIT_EPS) {
             why.push(format!(
                 "a line is {widest:.1} px wide but the box is {w} px wide"
             ));
@@ -1052,50 +1465,23 @@ impl Diags<'_> {
                     "Remove the characters, or declare a font that has them and list it in `fallback`."
                         .to_string(),
                 ];
-                for (problem, why) in [
-                    (
-                        ColorProblem::TooComplex,
-                        format!(
-                            "is too complex to draw ({} paint operations or more)",
-                            fastframes_text::COLR_MAX_OPERATIONS
-                        ),
-                    ),
-                    (
-                        ColorProblem::TooLarge,
-                        format!(
-                            "is a bitmap larger than {} px on a side",
-                            fastframes_text::MAX_BITMAP_SIDE
-                        ),
-                    ),
-                    (
-                        ColorProblem::Damaged,
-                        "is damaged and cannot be decoded".to_string(),
-                    ),
-                ] {
-                    let these: Vec<char> = unusable
-                        .iter()
-                        .filter(|(_, p)| *p == problem)
-                        .map(|(c, _)| *c)
-                        .collect();
-                    if !these.is_empty() {
-                        next.push(format!(
-                            "The font's color glyph for {} {why}, so it counts as missing; use another color font for it.",
-                            describe_chars(&these)
-                        ));
-                    }
+                let mut reasons = Vec::new();
+                for (these, why, hint) in color_reasons(unusable) {
+                    reasons.push(format!("the color glyph for {these} {why}"));
+                    next.push(format!(
+                        "The font's color glyph for {these} {why}, and no later font draws it; {hint}."
+                    ));
                 }
-                self.make(
-                    "missing_glyph",
-                    Severity::Error,
-                    field,
-                    format!(
-                        "{} \"{}\" has characters no declared font can draw: {}",
-                        kind_word(self.node),
-                        self.node.id,
-                        describe_chars(chars)
-                    ),
-                    next,
-                )
+                let mut message = format!(
+                    "{} \"{}\" has characters no declared font can draw: {}",
+                    kind_word(self.node),
+                    self.node.id,
+                    describe_chars(chars)
+                );
+                if !reasons.is_empty() {
+                    message.push_str(&format!(" ({})", reasons.join("; ")));
+                }
+                self.make("missing_glyph", Severity::Error, field, message, next)
             }
             TextError::UnsupportedScript { script, chars } => self.make(
                 "unsupported_script",
@@ -1146,6 +1532,68 @@ fn describe_controls(chars: &[char]) -> String {
 }
 
 /// `'😀' U+1F600, 'x' U+0078`.
+/// The characters a font has color data for that cannot be drawn, grouped
+/// by why: (the characters, why, what to do).
+fn color_reasons(unusable: &[(char, ColorProblem)]) -> Vec<(String, String, &'static str)> {
+    let mut problems: Vec<ColorProblem> = unusable.iter().map(|u| u.1).collect();
+    problems.sort();
+    problems.dedup();
+    problems
+        .into_iter()
+        .map(|problem| {
+            let these: Vec<char> = unusable
+                .iter()
+                .filter(|(_, p)| *p == problem)
+                .map(|(c, _)| *c)
+                .collect();
+            let (why, hint) = match problem {
+                ColorProblem::TooComplex => (
+                    format!(
+                        "is too complex to draw at any size ({} paint operations or more, or an outline of more than {} points)",
+                        fastframes_text::COLR_MAX_OPERATIONS,
+                        crate::color_glyph::MAX_PATH_POINTS
+                    ),
+                    "use another color font for it",
+                ),
+                ColorProblem::TooMuchWork { px } => (
+                    format!("is too complex to draw at {px} px"),
+                    "use a smaller size, or another color font for it",
+                ),
+                ColorProblem::TooLarge => (
+                    format!(
+                        "is a bitmap larger than {} px on a side",
+                        fastframes_text::MAX_BITMAP_SIDE
+                    ),
+                    "use another color font for it",
+                ),
+                ColorProblem::Damaged => (
+                    "is damaged and cannot be decoded".to_string(),
+                    "use another color font for it",
+                ),
+            };
+            (describe_chars(&these), why, hint)
+        })
+        .collect()
+}
+
+/// Why a layout made while rendering failed, for a render error.
+pub(crate) fn missing_reason(e: &TextError) -> String {
+    match e {
+        TextError::MissingGlyph { chars, unusable } => {
+            let mut m = format!("no declared font can draw {}", describe_chars(chars));
+            let reasons: Vec<String> = color_reasons(unusable)
+                .into_iter()
+                .map(|(these, why, _)| format!("the color glyph for {these} {why}"))
+                .collect();
+            if !reasons.is_empty() {
+                m.push_str(&format!(" ({})", reasons.join("; ")));
+            }
+            m
+        }
+        e => e.to_string(),
+    }
+}
+
 fn describe_chars(chars: &[char]) -> String {
     chars
         .iter()
@@ -1162,8 +1610,9 @@ pub(crate) enum Fitted {
     Failed(TextError),
 }
 
-fn fits(l: &TextLayout, w: f32, h: Option<f32>) -> bool {
-    l.lines.iter().all(|ln| ln.width <= w + FIT_EPS) && h.is_none_or(|h| l.height <= h + FIT_EPS)
+fn fits(l: &TextLayout, w: Option<f32>, h: Option<f32>) -> bool {
+    w.is_none_or(|w| l.lines.iter().all(|ln| ln.width <= w + FIT_EPS))
+        && h.is_none_or(|h| l.height <= h + FIT_EPS)
 }
 
 /// Lays out `text` at `size` in width `w` and applies the overflow mode:
@@ -1174,7 +1623,7 @@ pub(crate) fn fit_text(
     runs: &[RunIn<'_>],
     props: &STextProps,
     size: f32,
-    w: f32,
+    w: Option<f32>,
     h: Option<f32>,
 ) -> Fitted {
     let para = ParaStyle {
@@ -1221,7 +1670,8 @@ pub(crate) fn fit_text(
                 },
             })
             .collect();
-        let l = layout_runs(&engine.db, &styled, &para, Some(w))?;
+        let refuse = |f: FontId, g: u16, k: ColorKind, s: f32| engine.refusal(f, g, k, s);
+        let l = layout_runs_with(&engine.db, &styled, &para, w, &refuse)?;
         let mut k = Fnv::new();
         k.u128(engine.fonts_key);
         for (r, s) in runs.iter().zip(&sizes) {
@@ -1234,9 +1684,11 @@ pub(crate) fn fit_text(
             k.f32(r.letter_spacing);
             k.u8(r.ligatures as u8);
         }
-        for v in [size, props.line_height, w] {
+        for v in [size, props.line_height] {
             k.f32(v);
         }
+        // A missing width hashes as NaN, which no real width is.
+        k.f32(w.unwrap_or(f32::NAN));
         k.u8(para.align as u8);
         k.u8(para.break_mode as u8);
         k.u8(para.direction as u8);
@@ -1306,7 +1758,7 @@ impl OutlineSink for Flip {
     }
 }
 
-fn outline(db: &FontDb, font: FontId, glyph: u16) -> Option<Path> {
+pub(crate) fn outline(db: &FontDb, font: FontId, glyph: u16) -> Option<Path> {
     let mut sink = Flip(PathBuilder::new());
     if !db.outline(font, glyph, &mut sink) {
         return None;
