@@ -345,6 +345,10 @@ impl Setup<'_> {
             (None, Some(end)) => self.time_rule(i, &end.clone(), "/end"),
             (None, None) => {
                 if let Some(m) = media_spec(&self.entries[i].node) {
+                    if source == Some(Ticks(0)) {
+                        // reported once, with the media itself
+                        return Rule::Failed;
+                    }
                     if m.trim_out.is_none() && source.is_none() {
                         self.entry_error(
                             i,
@@ -360,6 +364,19 @@ impl Setup<'_> {
                     }
                     let out = m.trim_out.or(source.map(Ticks::seconds)).unwrap_or(0.0);
                     let len = (out - m.trim_in) / m.speed;
+                    if !len.is_finite() {
+                        self.entry_error(
+                            i,
+                            "invalid_value",
+                            "/speed",
+                            format!(
+                                "speed {} makes \"{}\" last longer than any representable time",
+                                m.speed, self.entries[i].id
+                            ),
+                            "Use a speed that gives a sensible clip length.".into(),
+                        );
+                        return Rule::Failed;
+                    }
                     // Bad trims and speeds are reported with the node's properties.
                     if !(len.is_finite() && len > 0.0 && m.speed > 0.0) {
                         return Rule::Failed;
@@ -479,11 +496,21 @@ pub(crate) fn resolve_times(
         .map(|e| {
             media_spec(&e.node)
                 .and_then(|m| loader.media_duration(m.src))
-                .filter(|s| s.is_finite() && *s > 0.0)
+                .filter(|s| s.is_finite() && *s >= 0.0)
                 .map(super::ticks)
         })
         .collect();
 
+    for (i, e) in entries.iter().enumerate() {
+        if source[i] == Some(Ticks(0)) {
+            diags.push(e.error(
+                "invalid_value",
+                "/src",
+                format!("the media file of \"{}\" has zero length", e.id),
+                "Use a media file that has content.",
+            ));
+        }
+    }
     let mut setup = Setup {
         entries,
         ids,

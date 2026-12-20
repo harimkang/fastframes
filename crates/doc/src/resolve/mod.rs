@@ -60,7 +60,7 @@ pub fn build_scene(
     diags.extend(validate_structure(SchemaKind::Document, &bound.value));
     annotate_origins(&mut diags, &bound.origins);
     if has_errors(&diags) {
-        return finish(None, diags, &bound.value);
+        return finish(None, diags, &bound.value, &bound.origins);
     }
     let mut doc: Document = match serde_json::from_value(bound.value.clone()) {
         Ok(d) => d,
@@ -71,7 +71,7 @@ pub fn build_scene(
                 format!("the document could not be read: {e}"),
                 vec!["Check the document against the schema.".to_string()],
             ));
-            return finish(None, diags, &bound.value);
+            return finish(None, diags, &bound.value, &bound.origins);
         }
     };
 
@@ -151,6 +151,16 @@ pub fn build_scene(
         d.severity = Severity::Warning;
         diags.push(d);
     }
+    if !has_errors(&diags)
+        && (times.start.iter().any(Option::is_none) || times.end.iter().any(Option::is_none))
+    {
+        diags.push(error(
+            "internal_unresolved_time",
+            "",
+            "a node time was left unresolved without a diagnostic; this is a bug in the resolver",
+            vec!["Report this document as a bug.".to_string()],
+        ));
+    }
     let scene = Scene {
         canvas,
         duration,
@@ -159,7 +169,7 @@ pub fn build_scene(
         tracks,
         inputs,
     };
-    finish(Some(scene), diags, &bound.value)
+    finish(Some(scene), diags, &bound.value, &bound.origins)
 }
 
 fn has_errors(diags: &[Diagnostic]) -> bool {
@@ -170,7 +180,13 @@ fn finish(
     scene: Option<Scene>,
     mut diags: Vec<Diagnostic>,
     root: &Value,
+    origins: &BTreeMap<String, String>,
 ) -> (Option<Scene>, Report) {
+    for d in &mut diags {
+        if !d.message.contains(" (from ") {
+            annotate_origins(std::slice::from_mut(d), origins);
+        }
+    }
     ensure_targets(&mut diags, root);
     let mut seen = std::collections::BTreeSet::new();
     diags.retain(|d| seen.insert((d.code.clone(), d.path.clone(), d.message.clone())));
@@ -290,15 +306,13 @@ fn lower_canvas(doc: &Document, diags: &mut Vec<Diagnostic>) -> (SceneCanvas, Fp
         },
         FpsSpec::Number(f) => fps_from_number(*f),
     };
-    // Whole rates and the /1001 broadcast rates only: other ratios are legal
-    // for the tick grid (7/3 divides it) but are not video frame rates.
-    let standard_den = fps.den == 1 || fps.den == 1001;
-    if fps.frame_ticks().is_none() || !standard_den {
+    // Any rate whose frame is a whole number of ticks is accepted.
+    if fps.frame_ticks().is_none() {
         diags.push(error(
             "fps_not_supported",
             "/canvas/fps",
             format!(
-                "{}/{} fps is not supported: the rate must be a whole number of frames per second, or a /1001 rate, that divides the {} ticks per second",
+                "{}/{} fps is not supported: a frame must be a whole number of the {} ticks per second",
                 fps.num,
                 fps.den,
                 crate::time::TICKS_PER_SECOND
@@ -330,8 +344,7 @@ fn lower_canvas(doc: &Document, diags: &mut Vec<Diagnostic>) -> (SceneCanvas, Fp
 }
 
 /// A frame rate written as a number: whole rates, the NTSC rates by their
-/// usual decimals, and other values with up to three decimals (which are then
-/// rejected unless they are whole).
+/// usual decimals, and other values with up to three decimals.
 fn fps_from_number(f: f64) -> Fps {
     let degenerate = Fps { num: 0, den: 1 };
     if !(f.is_finite() && f > 0.0 && f <= 1000.0) {

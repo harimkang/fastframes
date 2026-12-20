@@ -539,3 +539,33 @@ fn job_inputs_flow_into_component_vars() {
     };
     assert_eq!(t.text, "Grace");
 }
+
+#[test]
+fn fan_out_of_nested_components_is_capped() {
+    // each level holds 10 instances of the next: 10^6 leaves without the cap
+    let mut loader = MemLoader::default();
+    let mut aliases = serde_json::Map::new();
+    for i in 0..6 {
+        let nodes: Vec<Value> = (0..10)
+            .map(|k| {
+                if i < 5 {
+                    json!({"type": "component", "id": format!("n{k}"), "end": "self.end", "use": format!("c{}", i + 1)})
+                } else {
+                    json!({"type": "rect", "id": format!("n{k}"), "end": "self.end", "fill": "#fff"})
+                }
+            })
+            .collect();
+        loader = loader.with_file(
+            &format!("components/c{i}@1.ffc.json"),
+            &component(&format!("c{i}"), 1, json!({}), json!(nodes)),
+        );
+        aliases.insert(format!("c{i}"), json!({"ref": format!("c{i}@1")}));
+    }
+    let mut raw = doc(vec![
+        json!({"type": "component", "id": "top", "dur": 2, "use": "c0"}),
+    ]);
+    raw["components"] = Value::Object(aliases);
+    let (scene, report) = build_with(&raw, &loader);
+    assert!(scene.is_none());
+    diag(&report, "scene_too_large");
+}

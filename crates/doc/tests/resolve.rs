@@ -315,8 +315,6 @@ fn trim_and_clip_length_are_checked_against_the_media() {
 #[test]
 fn unsupported_frame_rates_are_errors() {
     let mut raw = doc(vec![rect("a", json!(0), 1.0)]);
-    raw["canvas"]["fps"] = json!({"num": 7, "den": 3});
-    fails(&raw, "fps_not_supported");
     raw["canvas"]["fps"] = json!({"num": 0, "den": 1});
     fails(&raw, "fps_not_supported");
     raw["canvas"]["fps"] = json!(29.97);
@@ -328,11 +326,15 @@ fn unsupported_frame_rates_are_errors() {
             den: 1001
         }
     );
-    raw["canvas"]["fps"] = json!(11);
-    fails(&raw, "fps_not_supported");
-    // 25/2 divides the tick grid, but it is not a whole or /1001 rate
+    for bad in [json!(11), json!(13), json!({"num": 11, "den": 2})] {
+        raw["canvas"]["fps"] = bad;
+        fails(&raw, "fps_not_supported");
+    }
+    // 25/2 and 7/3 divide the tick grid exactly, so they are accepted
     raw["canvas"]["fps"] = json!(12.5);
-    fails(&raw, "fps_not_supported");
+    assert_eq!(ok(&raw).canvas.fps, Fps { num: 25, den: 2 });
+    raw["canvas"]["fps"] = json!({"num": 7, "den": 3});
+    assert_eq!(ok(&raw).canvas.fps, Fps { num: 7, den: 3 });
     raw["canvas"]["fps"] = json!({"num": 60000, "den": 1001});
     assert_eq!(
         ok(&raw).canvas.fps,
@@ -1031,4 +1033,48 @@ fn absurd_numbers_are_errors_not_panics() {
     raw["tracks"] = json!([{"id": "t", "clips": clips}]);
     let (scene, _) = build(&raw);
     assert!(scene.is_some());
+}
+
+#[test]
+fn unresolvable_media_speeds_and_lengths_are_reported() {
+    let d = fails(
+        &doc(vec![
+            json!({"type": "video", "id": "v", "src": "a.mp4", "speed": 1e-320, "trim": {"out": 5}}),
+        ]),
+        "invalid_value",
+    );
+    assert!(d.path.ends_with("/speed"), "{}", d.path);
+    let loader = MemLoader::default().with_media("z.mp4", 0.0);
+    let d = fails_with(
+        &doc(vec![json!({"type": "video", "id": "v", "src": "z.mp4"})]),
+        "invalid_value",
+        &loader,
+    );
+    assert!(d.message.contains("zero length"), "{}", d.message);
+    assert!(d.path.ends_with("/src"));
+    let (_, report) = build_with(
+        &doc(vec![json!({"type": "video", "id": "v", "src": "z.mp4"})]),
+        &loader,
+    );
+    assert!(!code_list(&report).contains(&"missing_duration"));
+}
+
+#[test]
+fn keyframe_errors_name_the_node() {
+    let raw = doc(vec![
+        json!({"type": "rect", "id": "boxy", "dur": 1, "fill": "#fff",
+        "animate": [{"prop": "opacity", "keyframes": []}]}),
+    ]);
+    assert!(fails(&raw, "invalid_keyframes").message.contains("boxy"));
+}
+
+#[test]
+fn style_filled_fields_are_annotated_in_late_diagnostics() {
+    let mut raw = doc(vec![
+        json!({"type": "rect", "id": "a", "dur": 1, "style": "s"}),
+    ]);
+    raw["styles"] = json!({"s": {"fill": "$tokens.c"}});
+    raw["tokens"] = json!({"c": "nope"});
+    let d = fails(&raw, "invalid_color");
+    assert!(d.message.contains("(from $tokens.c)"), "{}", d.message);
 }

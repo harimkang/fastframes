@@ -292,6 +292,11 @@ impl Lowering<'_> {
         message: String,
         next: &str,
     ) {
+        let message = if code == "invalid_keyframes" {
+            format!("animation of \"{}\": {message}", self.entry.id)
+        } else {
+            message
+        };
         diags.push(self.entry.error(code, &field, message, next));
     }
 

@@ -18,6 +18,9 @@ use super::Loader;
 /// The deepest allowed group nesting (a component instance counts as a group).
 pub(crate) const MAX_GROUP_DEPTH: usize = 32;
 
+/// The most nodes a document may expand to, counting component contents.
+pub(crate) const MAX_NODES: usize = 100_000;
+
 pub(crate) struct Entry {
     /// Full id: `<instance id>/<node id>` inside components.
     pub id: String,
@@ -166,6 +169,15 @@ pub(crate) fn flatten(
     stack.extend(initial.into_iter().rev());
 
     while let Some(mut w) = stack.pop() {
+        if entries.len() >= MAX_NODES {
+            diags.push(error(
+                "scene_too_large",
+                w.ptr.clone(),
+                format!("the document expands to more than {MAX_NODES} nodes"),
+                vec!["Reduce nesting of components or the number of clips.".to_string()],
+            ));
+            break;
+        }
         let idx = entries.len();
         let local_id = w.node.id().to_string();
         let id = format!("{}{}", w.id_prefix, local_id);
