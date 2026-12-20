@@ -1,0 +1,172 @@
+{
+  "0": [
+    {
+      "id": "title",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        15.0,
+        13.0,
+        255.0,
+        127.00801086425781
+      ],
+      "text": {
+        "lines": 3,
+        "size": 27.780000686645508,
+        "rendered_size": 27.780000686645508,
+        "content": [
+          37.532623291015625,
+          20.0,
+          232.46737670898438,
+          120.00801086425781
+        ],
+        "plate": [
+          31.532623291015625,
+          14.0,
+          238.46737670898438,
+          126.00801086425781
+        ],
+        "overflow": false
+      }
+    },
+    {
+      "id": "body",
+      "kind": "text",
+      "track": 1,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        19.98046875,
+        140.0,
+        250.66796875,
+        263.25
+      ],
+      "text": {
+        "lines": 5,
+        "size": 17.0,
+        "rendered_size": 17.0,
+        "content": [
+          20.2666015625,
+          140.0,
+          250.0,
+          263.25
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "chars",
+      "kind": "text",
+      "track": 2,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        19.150390625,
+        290.0,
+        140.0,
+        465.0
+      ],
+      "text": {
+        "lines": 6,
+        "size": 22.0,
+        "rendered_size": 22.0,
+        "content": [
+          20.0,
+          306.5999755859375,
+          138.421875,
+          465.0
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    }
+  ],
+  "30": [
+    {
+      "id": "title",
+      "kind": "text",
+      "track": 0,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        15.0,
+        13.0,
+        255.0,
+        127.00801086425781
+      ],
+      "text": {
+        "lines": 3,
+        "size": 27.780000686645508,
+        "rendered_size": 27.780000686645508,
+        "content": [
+          37.532623291015625,
+          20.0,
+          232.46737670898438,
+          120.00801086425781
+        ],
+        "plate": [
+          31.532623291015625,
+          14.0,
+          238.46737670898438,
+          126.00801086425781
+        ],
+        "overflow": false
+      }
+    },
+    {
+      "id": "body",
+      "kind": "text",
+      "track": 1,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        19.98046875,
+        140.0,
+        250.66796875,
+        263.25
+      ],
+      "text": {
+        "lines": 5,
+        "size": 17.0,
+        "rendered_size": 17.0,
+        "content": [
+          20.2666015625,
+          140.0,
+          250.0,
+          263.25
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    },
+    {
+      "id": "chars",
+      "kind": "text",
+      "track": 2,
+      "visible": true,
+      "opacity": 1.0,
+      "bounds": [
+        19.150390625,
+        290.0,
+        140.0,
+        465.0
+      ],
+      "text": {
+        "lines": 6,
+        "size": 22.0,
+        "rendered_size": 22.0,
+        "content": [
+          20.0,
+          306.5999755859375,
+          138.421875,
+          465.0
+        ],
+        "plate": null,
+        "overflow": false
+      }
+    }
+  ]
+}

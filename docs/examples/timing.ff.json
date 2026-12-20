@@ -1,0 +1,53 @@
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": { "width": 1080, "height": 1920, "fps": 30 },
+  "assets": {
+    "fonts": { "bold": { "src": "fonts/Pretendard-Bold.otf" } }
+  },
+  "markers": { "reveal": 2.5 },
+  "tracks": [
+    {
+      "id": "scenes",
+      "clips": [
+        { "id": "intro", "type": "rect", "dur": 3, "fill": "#1e3a8a" },
+        {
+          "id": "outro", "type": "rect", "at": "intro.end - 0.5", "dur": 3, "fill": "#7c2d12",
+          "transition": { "type": "slide", "dur": 0.5, "direction": "left" }
+        }
+      ]
+    },
+    {
+      "id": "cards",
+      "clips": [
+        {
+          "id": "card", "type": "group", "at": "@reveal", "end": "outro.end",
+          "box": { "x": 140, "y": 760, "w": 800, "h": 400 },
+          "animate": [
+            {
+              "prop": "transform.rotate",
+              "keyframes": [
+                { "t": 0, "value": -4 },
+                { "t": 0.5, "value": 2, "ease": "out-quad" },
+                { "t": 0.9, "value": 0, "ease": "in-out-sine" }
+              ]
+            }
+          ],
+          "children": [
+            {
+              "id": "card-bg", "type": "rect", "end": "card.end",
+              "fill": "#ffffff", "radius": 32,
+              "shadow": { "dx": 0, "dy": 16, "blur": 40, "color": "#00000066" }
+            },
+            {
+              "id": "card-text", "type": "text", "at": 0.2, "end": "card.end",
+              "box": { "x": 40, "y": 0, "w": 720, "h": 400 },
+              "text": "Anchored to a marker", "font": "bold", "size": 64,
+              "fill": "#101418", "align": "center", "valign": "middle"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -6,7 +6,7 @@ use fastframes_text::{
 
 fn font_bytes(file: &str) -> Arc<Vec<u8>> {
     let path = format!(
-        "{}/../../examples/assets/fonts/{file}",
+        "{}/../../examples/short-9x16/fonts/{file}",
         env!("CARGO_MANIFEST_DIR")
     );
     Arc::new(std::fs::read(path).expect("font file"))

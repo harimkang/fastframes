@@ -22,7 +22,7 @@ impl Project {
             std::env::temp_dir().join(format!("fastframes-cli-test-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("fonts")).unwrap();
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/assets/fonts");
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/short-9x16/fonts");
         for f in ["Pretendard-Bold.otf", "Pretendard-Regular.otf"] {
             std::fs::copy(src.join(f), dir.join("fonts").join(f)).unwrap();
         }
@@ -1145,7 +1145,7 @@ fn symlinked_image_and_font_sources_are_refused() {
     std::fs::create_dir_all(&outside).unwrap();
     write_png(&outside.join("secret.png"), 4, 4, [1, 2, 3, 255]);
     std::os::unix::fs::symlink(outside.join("secret.png"), p.path("pic.png")).unwrap();
-    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/assets/fonts");
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/short-9x16/fonts");
     std::fs::copy(fonts.join("Pretendard-Bold.otf"), outside.join("Out.otf")).unwrap();
     std::os::unix::fs::symlink(outside.join("Out.otf"), p.path("fonts/Link.otf")).unwrap();
     let doc = r##"{"format": "fastframes", "version": 1,

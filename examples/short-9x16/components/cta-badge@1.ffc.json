@@ -1,0 +1,27 @@
+{
+  "format": "fastframes-component",
+  "version": 1,
+  "name": "cta-badge",
+  "revision": 1,
+  "params": {
+    "label": { "type": "text", "label": "Badge text" },
+    "color": { "type": "color", "default": "#ffd23f", "label": "Badge color" },
+    "ink": { "type": "color", "default": "#101418", "label": "Text color" },
+    "font": { "type": "text", "label": "Font name declared in assets.fonts" }
+  },
+  "size": { "w": 560, "h": 124 },
+  "nodes": [
+    {
+      "type": "rect", "id": "pill", "end": "self.end",
+      "box": { "x": 0, "y": 0, "w": 560, "h": 124 },
+      "fill": "$color", "radius": 62,
+      "shadow": { "dx": 0, "dy": 10, "blur": 24, "color": "#00000080" }
+    },
+    {
+      "type": "text", "id": "label", "end": "self.end",
+      "box": { "x": 32, "y": 0, "w": 496, "h": 124 },
+      "text": "$label", "font": "$font", "size": 46, "fill": "$ink",
+      "align": "center", "valign": "middle", "overflow": "shrink", "min_size": 34
+    }
+  ]
+}

@@ -23,7 +23,7 @@ impl Project {
             std::env::temp_dir().join(format!("fastframes-render-test-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("fonts")).unwrap();
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/assets/fonts");
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/short-9x16/fonts");
         std::fs::copy(
             src.join("Pretendard-Bold.otf"),
             dir.join("fonts/Pretendard-Bold.otf"),

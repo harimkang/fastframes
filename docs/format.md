@@ -1,0 +1,935 @@
+# Document format reference (version 1)
+
+fastframes reads three kinds of JSON files:
+
+| File | `format` | Purpose |
+| --- | --- | --- |
+| `*.ff.json` | `"fastframes"` | A **document**: the canvas, tracks of nodes, and everything they use. |
+| `*.ffc.json` | `"fastframes-component"` | A **component**: a reusable group of nodes with parameters. |
+| `*.job.json` | `"fastframes-job"` | A **job**: one document plus the input values, tokens and overrides for one render. |
+
+Every file has `"version": 1`. The file kind is decided by `format`, not by
+the file name.
+
+The format is strict. Unknown fields, values out of range, unresolved
+references and wrongly typed values are errors; nothing is silently ignored,
+clamped or replaced by a default you did not ask for. `fastframes schema`
+prints the JSON Schema of each file kind, and `fastframes check` reports every
+problem it finds at once (see [Diagnostics](#diagnostics)).
+
+All field names are `snake_case`. Lengths are pixels, times and durations are
+seconds, angles are degrees, and colors are strings.
+
+The complete documents on this page live under [`docs/examples/`](examples)
+and are checked by the test suite. They expect the two Pretendard fonts in a
+`fonts/` folder next to them, as in [`examples/short-9x16`](../examples/short-9x16).
+
+## Contents
+
+- [A first document](#a-first-document)
+- [Documents](#documents)
+- [Nodes](#nodes)
+- [Time](#time)
+- [Animation](#animation)
+- [Transitions](#transitions)
+- [Text](#text)
+- [Captions](#captions)
+- [Images, video and audio](#images-video-and-audio)
+- [Groups and components](#groups-and-components)
+- [Inputs, tokens, styles and overrides](#inputs-tokens-styles-and-overrides)
+- [Jobs](#jobs)
+- [Edit commands](#edit-commands)
+- [Diagnostics](#diagnostics)
+- [Determinism](#determinism)
+- [Limitations](#limitations)
+
+## A first document
+
+```json title="docs/examples/hello.ff.json"
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": { "width": 1080, "height": 1920, "fps": 30, "background": "#101418" },
+  "assets": {
+    "fonts": { "bold": { "src": "fonts/Pretendard-Bold.otf" } }
+  },
+  "tracks": [
+    {
+      "id": "main",
+      "clips": [
+        {
+          "id": "title", "type": "text", "dur": 3,
+          "box": { "x": 90, "y": 860, "w": 900 },
+          "text": "Hello, fastframes", "font": "bold", "size": 96,
+          "align": "center",
+          "animate": [
+            { "prop": "opacity", "from": 0, "to": 1, "dur": 0.4, "ease": "out-cubic" },
+            { "prop": "transform.translate.y", "from": 60, "to": 0, "dur": 0.8, "ease": "spring" }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+The video is as long as its last clip ends: here 3 seconds, 90 frames.
+
+## Documents
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `format` | `"fastframes"` | yes | |
+| `version` | `1` | yes | Any other version is `unsupported_version`. |
+| `canvas` | object | yes | Size, frame rate and background. |
+| `assets` | object | no | `{"fonts": {<name>: {"src": <path>}}}`: the fonts text may use. |
+| `inputs` | object | no | Named values a job can fill in. See [Inputs](#inputs). |
+| `tokens` | object | no | Named constants (colors, sizes, ...). See [Tokens](#tokens). |
+| `styles` | object | no | Named bundles of node fields. See [Styles](#styles). |
+| `markers` | object | no | Named points in time. See [Time](#time). |
+| `components` | object | no | Aliases for components: `{<alias>: {"ref": "<name>@<revision>"}}`. |
+| `tracks` | array | yes | `[{"id", "clips": [Node, ...]}]`, drawn first to last. |
+
+### Canvas
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `width`, `height` | integer | 1 to 16384 pixels. `render` additionally needs both to be even (`canvas_not_encodable`). |
+| `fps` | number or `{"num", "den"}` | Frames per second. |
+| `background` | color | Default `#000000`. |
+
+The frame rate is exact. A number may have up to three decimals; `23.976`,
+`29.97` and `59.94` mean `24000/1001`, `30000/1001` and `60000/1001`. Internally
+time is counted in ticks, 705,600,000 per second, and **any rate whose frame is a
+whole number of ticks is accepted**: 24, 25, 30, 48, 50, 60, 120 and the 1001
+rates all are. A rate that is not is `fps_not_supported`.
+
+### Colors
+
+A color is `#rgb`, `#rrggbb` or `#rrggbbaa` (straight alpha), for example
+`"#ffd23f"` or `"#00000080"`. Anything else is `invalid_color`.
+
+### Fills
+
+Shapes and text plates take a `fill`: a color, or a gradient whose coordinates
+are fractions of the node's box (`[0, 0]` is the top-left corner, `[1, 1]` the
+bottom-right):
+
+```json
+{
+  "fill": {
+    "type": "linear", "from": [0, 0], "to": [0, 1],
+    "stops": [
+      { "offset": 0, "color": "#00000000" },
+      { "offset": 1, "color": "#000000d0" }
+    ]
+  }
+}
+```
+
+```json
+{
+  "fill": {
+    "type": "radial", "center": [0.5, 0.5], "radius": 0.5,
+    "stops": [{ "offset": 0, "color": "#ffffff" }, { "offset": 1, "color": "#1e293b" }]
+  }
+}
+```
+
+A gradient needs at least one stop; offsets are within 0..1 and do not
+decrease.
+
+### Tracks and paint order
+
+Tracks are drawn in order: the first track is at the bottom, the last one on
+top. Within a track, clips must not overlap in time, except through a
+[transition](#transitions). Put things that must be visible at the same time on
+different tracks, or inside a [group](#groups-and-components).
+
+Track ids and node ids are unique across the document. Node ids match
+`[A-Za-z_][A-Za-z0-9_-]*` (`invalid_id` otherwise), because time expressions
+name them.
+
+### Paths
+
+Every path in a document (fonts, images, video, audio, cue files,
+components) is relative to the document's directory and must stay inside it:
+absolute paths and paths that leave the directory, with `..` or through a
+symbolic link, are `path_outside_project`. A missing file is `asset_not_found`.
+A [job's](#jobs) `document.src` is not confined.
+
+## Nodes
+
+Every node has an `id` and a `type`. These fields are common to all types:
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `id` | string | | Unique id. |
+| `type` | string | | One of the types below. |
+| `at` | time | `0` | Start. |
+| `dur` | seconds | | Length. Give exactly one of `dur` and `end` (`duration_conflict`, `missing_duration`). |
+| `end` | time | | End. Video and audio may omit both `dur` and `end`; see [media](#images-video-and-audio). |
+| `box` | `{x, y, w, h}` | see below | Position and size in the parent's coordinates. |
+| `transform` | object | none | `translate {x, y}`, `scale` (number or `{x, y}`), `rotate` (degrees, clockwise), `origin {x, y}`. |
+| `opacity` | number | `1` | 0 to 1. |
+| `clip` | object | none | A shape the node and its children are clipped to. |
+| `style` | string | none | Name of a [style](#styles). |
+| `animate` | array | none | [Animations](#animation). |
+| `transition` | object | none | How the clip enters over the previous one. See [Transitions](#transitions). |
+
+**Box.** `x` and `y` default to 0 and are relative to the parent's box (the
+canvas for clips on a track). `w` and `h` default to the parent's size, except
+that a component instance defaults to the component's `size`, and text and
+captions **must** have a `w` (`missing_box_width`) and are as tall as their text
+when `h` is omitted.
+
+**Transform.** The transform is applied around `origin`, a fraction of the box
+(default `{"x": 0.5, "y": 0.5}`, the center): the box is scaled, then rotated
+about the origin, then moved by `translate`. A transform does not change
+layout; text wraps in the untransformed box. Transforms of groups apply to
+their children.
+
+**Clip.** `{"type": "rect", "x", "y", "w", "h", "radius"}`,
+`{"type": "ellipse", "x", "y", "w", "h"}` or `{"type": "path", "d"}`, in
+pixels relative to the node's box. `x` and `y` default to 0 and `w`, `h` to the
+box size. `d` is SVG path data and only valid for path clips.
+
+**Shadow.** Shapes and text take
+`{"dx": <px>, "dy": <px>, "blur": <px>, "color": <color>}`. The blur is a
+Gaussian whose standard deviation is half of `blur`. Shadows scale with the
+node's transform (a node scaled to 2x casts a shadow with twice the offset and
+blur). A shadow is cast by what the node actually paints, so a fully
+transparent fill casts no shadow.
+
+**Stroke.** `{"color": <color>, "width": <px>}`.
+
+### Node types
+
+| Type | Own fields |
+| --- | --- |
+| `rect` | `fill?`, `stroke?`, `radius?` (corner radius), `shadow?` |
+| `ellipse` | `fill?`, `stroke?`, `shadow?`; the ellipse fills the box |
+| `path` | `d` (SVG path data, box-relative pixels), `fill?`, `stroke?`, `shadow?` |
+| `text` | see [Text](#text) |
+| `captions` | see [Captions](#captions) |
+| `image` | `src`, `fit?`, `radius?` |
+| `video` | `src`, `fit?`, `trim?`, `speed?`, `volume?`, `muted?` |
+| `audio` | `src`, `trim?`, `speed?`, `volume?`, `fade_in?`, `fade_out?` |
+| `group` | `children` (nodes) |
+| `component` | `use` (an alias from `components`), `vars?` (object) |
+| `external` | `provider`, `params?`: reserved; rejected in version 1 (`unsupported_node`) |
+
+A shape without `fill` and `stroke` draws nothing. Path data that does not
+parse is `invalid_path_data`.
+
+## Time
+
+A time field (`at`, `end`, a marker) is either a number of seconds or a
+**time expression** string:
+
+| Expression | Meaning |
+| --- | --- |
+| `"2.5"` | 2.5 seconds, like the number `2.5`. |
+| `"intro.start"`, `"intro.end"` | Where the node `intro` starts or ends. |
+| `"intro.at(75%)"` | 75 % of the way through `intro`. |
+| `"@reveal"` | The marker `reveal`. |
+| `"cap.word(\"shorter\").start"` | When the word `shorter` of the captions node `cap` starts (or `.end`). `cap.word("it", 2).start` picks the second occurrence. |
+
+Any expression may end in ` + <seconds>` or ` - <seconds>`, with spaces around
+the sign: `"intro.end - 0.5"`, `"@reveal + 0.2"`.
+
+`dur` is always a plain number of seconds and above zero
+(`non_positive_duration`); use `end` for anything anchored.
+
+**Absolute and relative.** A plain number is relative to the parent: clips on
+a track count from the start of the video, children of a group or component
+from the start of that group. An expression names an absolute point of the
+video, whatever the node's parent. Children must lie within their parent's
+time (`child_outside_parent`).
+
+**Markers** are named times declared in `markers`. A marker may itself be an
+expression, as long as the anchors do not form a loop (`anchor_cycle`):
+
+```json
+{ "markers": { "cta": "cap.word(\"subscribe\").start - 0.3", "outro": 7.5 } }
+```
+
+Errors: `unresolved_anchor` (no such node), `unknown_marker`, `word_not_found`,
+`ambiguous_word` (the word occurs more than once and no occurrence was given),
+`invalid_time` (a malformed expression, or a time below 0 or above 1,000,000
+seconds).
+
+**Frames.** Every start, end and marker is snapped to the nearest frame
+boundary (exact halves round up). A node is visible on the frames whose time
+`t` satisfies `start <= t < end`, so a node must last at least one frame.
+Animation times inside a node are not snapped.
+
+### Example
+
+Two full-screen scenes joined by a slide, and a card that appears at a marker
+and wobbles into place:
+
+```json title="docs/examples/timing.ff.json"
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": { "width": 1080, "height": 1920, "fps": 30 },
+  "assets": {
+    "fonts": { "bold": { "src": "fonts/Pretendard-Bold.otf" } }
+  },
+  "markers": { "reveal": 2.5 },
+  "tracks": [
+    {
+      "id": "scenes",
+      "clips": [
+        { "id": "intro", "type": "rect", "dur": 3, "fill": "#1e3a8a" },
+        {
+          "id": "outro", "type": "rect", "at": "intro.end - 0.5", "dur": 3, "fill": "#7c2d12",
+          "transition": { "type": "slide", "dur": 0.5, "direction": "left" }
+        }
+      ]
+    },
+    {
+      "id": "cards",
+      "clips": [
+        {
+          "id": "card", "type": "group", "at": "@reveal", "end": "outro.end",
+          "box": { "x": 140, "y": 760, "w": 800, "h": 400 },
+          "animate": [
+            {
+              "prop": "transform.rotate",
+              "keyframes": [
+                { "t": 0, "value": -4 },
+                { "t": 0.5, "value": 2, "ease": "out-quad" },
+                { "t": 0.9, "value": 0, "ease": "in-out-sine" }
+              ]
+            }
+          ],
+          "children": [
+            {
+              "id": "card-bg", "type": "rect", "end": "card.end",
+              "fill": "#ffffff", "radius": 32,
+              "shadow": { "dx": 0, "dy": 16, "blur": 40, "color": "#00000066" }
+            },
+            {
+              "id": "card-text", "type": "text", "at": 0.2, "end": "card.end",
+              "box": { "x": 40, "y": 0, "w": 720, "h": 400 },
+              "text": "Anchored to a marker", "font": "bold", "size": 64,
+              "fill": "#101418", "align": "center", "valign": "middle"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+`outro` starts at 2.5 s and ends at 5.5 s; the card's children run from the
+card's start (`"at": 0.2` means 0.2 s after the card starts) to its end.
+
+## Animation
+
+`animate` is a list of animations. A **tween** goes from one value to another:
+
+```json
+{ "prop": "opacity", "from": 0, "to": 1, "at": 0.2, "dur": 0.4, "ease": "out-cubic" }
+```
+
+- `from` is optional and defaults to the property's static value.
+- `at` is when the tween starts, relative to the node: seconds from the start
+  (`0.2`), `"start + 0.2"`, or `"end - 0.5"` (half a second before the node
+  ends). Default 0.
+- `dur` is above zero; the tween must fit inside the node (half a frame of
+  slack is allowed at the end, for nodes whose end was snapped).
+
+A **keyframe** animation lists values at times from the node start:
+
+```json
+{
+  "prop": "transform.scale",
+  "keyframes": [
+    { "t": 0, "value": 0.8 },
+    { "t": 0.3, "value": 1.05, "ease": "out-quad" },
+    { "t": 0.5, "value": 1, "ease": "in-out-sine" }
+  ]
+}
+```
+
+A keyframe's `ease` shapes the segment that arrives at it. Times must not go
+backwards (`invalid_keyframes`).
+
+**Animatable properties** (a closed list; anything else is a schema error):
+
+| `prop` | Nodes |
+| --- | --- |
+| `opacity`, `box.x`, `box.y`, `box.w`, `box.h` | all |
+| `transform.translate.x`, `transform.translate.y`, `transform.rotate` | all |
+| `transform.scale`, `transform.scale.x`, `transform.scale.y` | all |
+| `fill` | `rect`, `ellipse`, `path` with a solid (or no) fill; `text`, `captions` |
+| `size` | `text`, `captions` |
+| `radius` | `rect`, `image` |
+| `clip.x`, `clip.y`, `clip.w`, `clip.h` | nodes with a `rect` or `ellipse` clip |
+| `clip.radius` | nodes with a `rect` clip |
+| `shadow.dx`, `shadow.dy`, `shadow.blur`, `shadow.color` | nodes with a `shadow` |
+
+Animating a property the node does not have is `invalid_anim_prop`. Colors
+interpolate per channel in sRGB.
+
+**Several animations of one property.** The value comes from the last
+animation in the list that has started; before any has started, it is the
+first animation's first value. An animated property replaces the static value.
+After its last key an animation holds its final value.
+
+### Easing
+
+`ease` is one of:
+
+- `linear` (the default);
+- `in-`, `out-` or `in-out-` followed by `quad`, `cubic`, `quart`, `quint`,
+  `sine`, `expo`, `circ` or `back` (for example `out-cubic`, `in-out-back`);
+  the `back` curves overshoot slightly;
+- `cubic-bezier(x1, y1, x2, y2)`, as in CSS, with `x1` and `x2` within 0..1;
+- `steps(n)`, `n` from 1 to 10,000: jumps at the end of each of `n` equal steps;
+- `spring`, or `{"type": "spring", "stiffness": 170, "damping": 26, "mass": 1}`
+  (those are the defaults; all three must be above zero).
+
+**The spring** describes a weight on a spring, released at the start value and
+pulled toward the end value. Depending on the parameters it either glides in
+(high damping) or overshoots and settles with a few decaying wobbles (low
+damping). fastframes computes that motion up to the moment the wobble stays
+within 0.1 % of the end value for good, and stretches exactly that span over
+the animation's `dur`. So a spring animation always lasts `dur` and ends
+exactly on its `to` value; the parameters change the shape of the motion, not
+its length.
+
+## Transitions
+
+A clip on a track may enter over the clip before it:
+
+```json
+{ "id": "b", "type": "video", "src": "b.mp4", "at": "a.end - 0.5", "dur": 4,
+  "transition": { "type": "crossfade", "dur": 0.5 } }
+```
+
+- The transition belongs to the **incoming** clip.
+- The incoming clip must start before the previous clip on the track ends, and
+  the overlap must equal `dur` exactly (after snapping to frames);
+  otherwise `transition_overlap_mismatch`. Overlapping clips without a
+  transition are `clip_overlap`.
+- Only clips directly on a track can have a transition
+  (`transition_not_top_level`).
+- `type` is `crossfade`, `slide` or `wipe`. Progress follows `in-out-cubic`.
+- `direction` (`left`, `right`, `up`, `down`) is the **direction of motion**:
+  a `slide` to the `left` moves the old clip out to the left while the new one
+  comes in from the right; a `wipe` to the `right` reveals the new clip from
+  the left edge toward the right. Defaults: `slide` goes `left`, `wipe` goes
+  `right`. A crossfade has no direction.
+
+## Text
+
+```json
+{
+  "id": "title", "type": "text", "dur": 3,
+  "box": { "x": 64, "y": 300, "w": 720 },
+  "text": "한강에서 보내는 여름 밤", "font": "bold", "size": 100,
+  "fill": "#ffffff", "line_height": 1.18,
+  "background": { "fill": "#101418", "padding": 20, "radius": 16, "mode": "line" }
+}
+```
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `text` | string | | The text; `\n` starts a new line. |
+| `font` | string | | A name from `assets.fonts` (`unknown_font` otherwise). |
+| `fallback` | array of names | `[]` | More declared fonts, tried in order for characters the first font lacks. |
+| `size` | px | | Font size, above zero. |
+| `fill` | color | `#ffffff` | Text color (solid colors only). |
+| `align` | `left`, `center`, `right` | `left` | Horizontal alignment of each line in the box. |
+| `valign` | `top`, `middle`, `bottom` | `top` | Vertical placement in the box when `box.h` is given. |
+| `line_height` | multiplier | `1.2` | Line spacing as a multiple of `size`. |
+| `letter_spacing` | px | `0` | Extra space after each character. |
+| `break` | `word`, `char` | `word` | Where lines may break. |
+| `overflow` | `error`, `shrink`, `visible` | `error` | What happens when the text does not fit. |
+| `min_size` | px | `size / 2` | The smallest size `shrink` may use. |
+| `stroke` | stroke | none | An outline. |
+| `shadow` | shadow | none | A drop shadow. |
+| `background` | object | none | A plate behind the text: `fill` (a fill), `padding` (px, default 0), `radius` (px, default 0), `mode` (`block` or `line`, default `block`). |
+| `stagger` | object | none | Per-character, word or line entrance animation (text only). |
+
+**Layout.** Text wraps inside `box.w`. With `break: "word"` a line may only
+break after whitespace or a hyphen, so runs of Hangul, Kana or Han stay
+together; `break: "char"` may break between any two characters where Unicode
+allows it. A single word wider than the box is split between characters.
+When the text still does not fit (taller than `box.h`, or a character wider
+than the box), `overflow` decides:
+
+- `error`: the error `text_overflow`, with a `fix` that sets `overflow` to `shrink`;
+- `shrink`: the largest size from `min_size` to `size` (in 0.01 px steps) that
+  fits is used and the warning `text_shrunk` says so; if even `min_size` does
+  not fit, `text_overflow`;
+- `visible`: the text is drawn past the box.
+
+**Fonts.** Fonts are OpenType or TrueType files declared in `assets.fonts`.
+Nothing else is used: there are no system fonts and no implicit fallback. Each
+character cluster uses the first font of `font` then `fallback` that has all
+of its glyphs; a character no declared font has is `missing_glyph`, naming the
+code points. Emoji therefore only work with a declared font that has them.
+
+**Scripts.** Text is laid out left to right without complex shaping. That
+covers Latin, Greek, Cyrillic, Hangul, Kana, Han and similar scripts. Scripts
+that need right-to-left layout or complex shaping (Arabic, Hebrew, the Indic
+scripts, Thai, Khmer, Myanmar, Tibetan, Mongolian and others) are rejected
+with `unsupported_script` rather than drawn wrong.
+
+**Plates.** `background` with `mode: "block"` draws one rectangle around all
+lines; `mode: "line"` draws one per line, each as wide as its line. `padding`
+grows the plates on every side.
+
+**Paint order.** A text node paints its shadow, then its plates, then the
+stroke, then the fill. The stroke is centred on the glyph outline and drawn
+under the fill, so only its outer half shows.
+
+**Stagger.** `stagger` animates units of the text one after another:
+
+```json
+{
+  "stagger": {
+    "unit": "char", "each": 0.04,
+    "animate": [
+      { "prop": "opacity", "from": 0, "to": 1, "dur": 0.3 },
+      { "prop": "transform.translate.y", "from": 36, "to": 0, "dur": 0.45, "ease": "out-cubic" }
+    ]
+  }
+}
+```
+
+`unit` is `char` (a visible character), `word` (whitespace-separated) or
+`line`. Unit `k` runs the animations `k * each` seconds after the node
+starts, around its own center. Only `opacity` and `transform.*` may be
+animated here; an omitted `from` is the neutral value (opacity 1, scale 1,
+translate and rotate 0). Plates do not stagger.
+
+## Captions
+
+A `captions` node shows timed cues with the text fields of `text` (all of
+them except `text` and `stagger`), plus `cues` and `active`. Cue and word
+times are seconds **from the captions node's start**. A cue is visible while
+`start <= t < end`; cues are in order and must not overlap (`invalid_cues`).
+A cue that ends after the node gets the warning `cue_outside_node`.
+
+`words` is optional. When given, its entries must be the whitespace-separated
+words of the cue's `text`, in order and spelled the same, including
+punctuation (`caption_words_mismatch`); each word lies inside its cue and
+words do not overlap. `active` styles the word being spoken: `fill` (a
+color) and `scale` (above zero; the word is scaled around its center, without
+moving its neighbours). `cues` may also be `{"src": "<file>.json"}`, a file
+holding the same array.
+
+Words can be [anchors](#time) for other nodes. Here the headline appears on
+the word "then":
+
+```json title="docs/examples/captions.ff.json"
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": { "width": 1080, "height": 1920, "fps": 30, "background": "#0b1020" },
+  "assets": {
+    "fonts": { "bold": { "src": "fonts/Pretendard-Bold.otf" } }
+  },
+  "inputs": {
+    "headline": { "type": "text", "default": "Edit less, say more" },
+    "accent": { "type": "color", "default": "#ffd23f", "brand": true }
+  },
+  "tokens": { "ink": "#0b1020", "paper": "#ffffff" },
+  "styles": {
+    "caption": { "font": "bold", "size": 64, "fill": "$tokens.paper", "align": "center" }
+  },
+  "tracks": [
+    {
+      "id": "subtitles",
+      "clips": [
+        {
+          "id": "cap", "type": "captions", "style": "caption", "dur": 4,
+          "box": { "x": 90, "y": 1300, "w": 900 },
+          "active": { "fill": "$accent" },
+          "cues": [
+            {
+              "text": "Make it short", "start": 0, "end": 1.6,
+              "words": [
+                { "text": "Make", "start": 0, "end": 0.4 },
+                { "text": "it", "start": 0.4, "end": 0.7 },
+                { "text": "short", "start": 0.7, "end": 1.6 }
+              ]
+            },
+            {
+              "text": "then make it shorter", "start": 1.8, "end": 3.8,
+              "words": [
+                { "text": "then", "start": 1.8, "end": 2.2 },
+                { "text": "make", "start": 2.2, "end": 2.6 },
+                { "text": "it", "start": 2.6, "end": 2.9 },
+                { "text": "shorter", "start": 2.9, "end": 3.8 }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "headline",
+      "clips": [
+        {
+          "id": "headline", "type": "text",
+          "at": "cap.word(\"then\").start", "end": "cap.end",
+          "box": { "x": 90, "y": 700, "w": 900 },
+          "text": "$headline", "font": "bold", "size": 88, "fill": "$tokens.ink",
+          "align": "center",
+          "background": { "fill": "$accent", "padding": 24, "radius": 16 }
+        }
+      ]
+    }
+  ]
+}
+```
+
+Word matching in anchors is exact: `cap.word("Make")` and `cap.word("make")`
+are different words.
+
+## Images, video and audio
+
+**Images** (`image`): PNG, JPEG or WebP. `fit` places the image in the box:
+`cover` (default; fills the box, cropping), `contain` (fits inside,
+letterboxed) or `fill` (stretched). `radius` rounds the corners.
+
+**Video** (`video`) shows the frames of a video file and, unless `muted`, mixes
+in its sound. **Audio** (`audio`) only plays sound.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `trim` | whole file | `{"in": <s>, "out": <s>}`: the part of the source to use, in source seconds. |
+| `speed` | `1` | Playback speed, from 0.01 to 100. |
+| `volume` | `1` | Gain, zero or more. |
+| `muted` | `false` | Video only: drop the clip's sound. |
+| `fade_in`, `fade_out` | `0` | Audio only: fade lengths in seconds; together at most the clip length. |
+| `fit` | `cover` | Video only: as for images. |
+
+At scene time `t` a clip shows the source at `trim.in + (t - start) * speed`.
+Without `dur` and `end`, a clip lasts `(trim.out - trim.in) / speed`, where
+`trim.out` defaults to the length of the stream; the length is read with
+ffprobe (`missing_duration` when it cannot be known). `trim` outside the source
+is `trim_out_of_range`. A video clip that needs more source than there is is
+`video_too_short`; an audio clip that does gets the warning
+`audio_shorter_than_clip` and is silent for the rest. The lengths are those of
+the stream the node uses: a file whose picture ends before its sound has a
+shorter video than audio.
+
+Video is decoded with FFmpeg. Images and video frames are scaled with a
+bilinear filter.
+
+## Groups and components
+
+A `group` holds `children`. Children are positioned in the group's box and
+timed from the group's start, and inherit its transform, opacity and clip. A
+group with an opacity below 1 is composited as one layer, so overlapping
+children do not show through each other. Groups nest up to 32 levels
+(`nesting_too_deep`).
+
+A **component** is a group stored in its own file and used through an alias:
+
+```json
+{
+  "components": { "badge": { "ref": "cta-badge@1" } },
+  "tracks": [
+    {
+      "id": "graphics",
+      "clips": [
+        {
+          "id": "cta", "type": "component", "use": "badge", "at": 5, "dur": 3,
+          "box": { "x": 260, "y": 1050 },
+          "vars": { "label": "Subscribe", "font": "bold" }
+        }
+      ]
+    }
+  ]
+}
+```
+
+The reference `<name>@<revision>` is loaded from
+`components/<name>@<revision>.ffc.json` next to the document; names starting
+with `std/` come from the components built into fastframes. A missing file is
+`component_not_found`, an alias that is not declared `unknown_component`.
+
+A component file:
+
+| Field | Meaning |
+| --- | --- |
+| `format`, `version` | `"fastframes-component"`, `1`. |
+| `name`, `revision` | Must match the reference. |
+| `params` | Parameter declarations, written like [inputs](#inputs). |
+| `size` | `{"w", "h"}`: the default box size of an instance. |
+| `nodes` | The nodes, in the instance's coordinates and time. |
+
+See [`examples/short-9x16/components/cta-badge@1.ffc.json`](../examples/short-9x16/components/cta-badge@1.ffc.json)
+for a complete one.
+
+- An instance's `vars` supply the params, checked against their declarations
+  (`unknown_param`, `missing_param`, `invalid_param`). Inside the component,
+  `"$<param>"` binds a param exactly as `"$<input>"` binds an input, and
+  `"$tokens.<name>"` reads the document's tokens.
+- The nodes of an instance get the ids `<instance id>/<node id>` (for example
+  `cta/label`); those are the ids diagnostics and `inspect` show.
+- Inside a component, time expressions name the component's own nodes by their
+  short ids, and `self.start` / `self.end` refer to the instance. A typical
+  component node lasts as long as its instance: `"end": "self.end"`.
+- Components may contain components, up to 15 levels; a component that
+  contains itself is `component_cycle`.
+- Styles do not reach into components.
+
+**Built-in: `std/lower-third@1`.** A 960 x 220 name plate: a translucent dark
+plate with an accent bar, a title and a subtitle, sliding in.
+
+| Param | Type | Default |
+| --- | --- | --- |
+| `title` | text | required |
+| `subtitle` | text | `""` |
+| `accent` | color | `#ffcc00` |
+| `font` | text (a font name from `assets.fonts`) | required |
+
+## Inputs, tokens, styles and overrides
+
+These are applied to the document before anything else, in this order:
+overrides, then tokens, then input and token bindings, then styles.
+
+### Inputs
+
+`inputs` declares values that a job (or `--inputs`) can supply:
+
+```json
+{
+  "inputs": {
+    "title": { "type": "text", "default": "Untitled", "label": "Title" },
+    "count": { "type": "number", "default": 3, "min": 1, "max": 9 },
+    "theme": { "type": "enum", "options": ["light", "dark"], "default": "dark" }
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `type` | `text`, `number`, `color`, `enum`, `bool`, `image`, `video`, `audio`, `duration` or `cues`. |
+| `default` | Used when no value is supplied. |
+| `label`, `description` | For people and tools. |
+| `brand` | Marks a brand value (for tools; it does not change rendering). |
+| `min`, `max` | `number` and `duration` only. |
+| `options` | `enum` only: the allowed strings. |
+
+`image`, `video` and `audio` values are paths (strings), `duration` is a
+non-negative number of seconds, and `cues` is a cue array or `{"src": path}`.
+A value of the wrong type is `invalid_input`, a value for an undeclared input
+`unknown_input`, and an input with neither a value nor a default that is used
+`missing_input`.
+
+### Bindings
+
+A string that is **exactly** `"$<input>"` is replaced by the input's value, and
+`"$tokens.<name>"` by the token's. The value keeps its type, so `"$count"` can
+stand where a number is expected. Bindings are whole strings only: there is no
+interpolation, so `"Hello $name"` is just text. Unknown names are
+`unknown_binding`; `"$tokens"` on its own is reserved.
+
+### Tokens
+
+`tokens` holds named constants, typically a palette and sizes. A job's tokens
+replace the document's of the same name, key by key.
+
+### Styles
+
+`styles` holds named objects of node fields. A node with `"style": "<name>"`
+gets every field of the style it does not set itself; the merge is shallow, so
+a node's own `box` replaces the style's `box` as a whole. A style may not set
+`id`, `type`, `style` or `children`. An unknown name is `unknown_style`.
+
+### Overrides
+
+Overrides set fields of nodes by id, with dotted paths, from a job (or
+`--overrides`):
+
+```json
+{ "overrides": [{ "id": "title", "set": { "size": 80, "box.y": 320, "fill": "#ffd23f" } }] }
+```
+
+Missing objects along the path are created; an array index is a number
+segment (`"animate.0.dur"`). An override may not set `id`, `type`, `children`
+or `style` (`override_forbidden_path`), and cannot reach inside component
+instances (`override_component_internal`): set the instance's `vars` instead,
+for example `{"id": "cta", "set": {"vars.label": "Follow"}}`. A path the node
+type does not have is `override_invalid_path`, an unknown id
+`override_unknown_id`.
+
+## Jobs
+
+A job names one document and the values to render it with:
+
+```json
+{
+  "format": "fastframes-job",
+  "version": 1,
+  "document": { "src": "short.ff.json", "sha256": "<64 lowercase hex digits>" },
+  "inputs": { "title": "한강에서 보내는 여름 밤" },
+  "tokens": { "accent": "#7dd3fc" },
+  "overrides": [{ "id": "kicker", "set": { "text": "EP.13" } }]
+}
+```
+
+`document.src` is relative to the job file and, unlike paths inside a
+document, not confined to any directory. `sha256` is optional; when present the
+document must hash to it (`document_hash_mismatch`). Every command that takes a
+document also takes a job. See [cli.md](cli.md) for the `--inputs`,
+`--tokens` and `--overrides` flags, which are merged over the job.
+
+## Edit commands
+
+`fastframes edit` (and `fix` suggestions in diagnostics) change a document
+with typed commands instead of text edits. Each command names its target by
+id:
+
+| `op` | Fields | Effect |
+| --- | --- | --- |
+| `set` | `id`, `path`, `value` | Sets a field by dotted path; `null` removes it. `id`, `type` and `children` cannot be set. |
+| `add_node` | `track` or `parent`, `index?`, `node` | Inserts a node into a track or a group, at `index` or at the end. |
+| `remove_node` | `id` | Removes a node and everything in it. |
+| `move_node` | `id`, `track?` or `parent?`, `index?` | Moves a node to another container, or to another index in its own. |
+| `set_timing` | `id`, `at?`, `dur?`, `end?` | Sets timing; giving `dur` removes `end` and the other way round. |
+| `set_keyframes` | `id`, `prop`, `animate` | Replaces every animation of `prop` with `animate` (`null` removes them). |
+| `add_track` | `id`, `index?` | Adds an empty track. |
+| `remove_track` | `id` | Removes a track and its clips. |
+| `set_marker` | `name`, `time`, `ripple?` | Creates or moves a marker; with `ripple`, markers at later (numeric) times move by the same amount. |
+
+```json
+[
+  { "op": "set", "id": "title", "path": "size", "value": 84 },
+  { "op": "set_timing", "id": "cta", "at": "@cta", "end": "v2.end" },
+  { "op": "set_marker", "name": "cta", "time": 5.2 }
+]
+```
+
+A batch is atomic: it is applied as a whole or not at all. It is refused when a
+command is malformed or cannot apply (`edit_invalid_command`,
+`edit_unknown_id`, `edit_unknown_track`, `edit_duplicate_id`,
+`edit_index_out_of_range`, `edit_forbidden_path`, `edit_component_internal`),
+and when the result has an error the original did not have. Edits work on the
+document as written, so bindings such as `"$title"` stay in place. `edit
+--plan` shows what would change and which diagnostics would appear or go away,
+without writing anything. `fastframes schema edit` prints the schema of the
+command union.
+
+## Diagnostics
+
+`check` (and every command that loads a document) reports problems as
+diagnostics:
+
+```json
+{
+  "code": "text_overflow",
+  "severity": "error",
+  "category": "layout",
+  "path": "/tracks/0/clips/0",
+  "target": { "kind": "node", "id": "title" },
+  "message": "text of \"title\" does not fit its box: the text is 432.0 px tall but the box is 150 px tall",
+  "next": [
+    "Set `overflow` to \"shrink\" to scale the text down to fit.",
+    "Shorten the text, or enlarge `box.w` / `box.h`."
+  ],
+  "fix": [{ "op": "set", "id": "title", "path": "overflow", "value": "shrink" }]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `code` | A stable identifier to branch on. |
+| `severity` | `error` (the document is not rendered) or `warning` (it is). |
+| `category` | `structure`, `layout`, `legibility` or `safe_zone`. |
+| `path` | JSON pointer into the document (or the job) where the problem is. For nodes that come from a component it is the instance's pointer. |
+| `target` | What it is about: `{"kind", "id"}`, where `kind` is `node`, `track`, `marker`, `input`, `component` or `document`. |
+| `message` | What is wrong, with the values involved. |
+| `next` | Plain-language next steps, most likely first. |
+| `fix` | Optional. Edit commands that fix the problem, offered only when the change is unambiguous. `check --fix` applies them. |
+| `at` | Optional. The scene time, in seconds, the finding is about. |
+
+A report wraps them: `{"ok", "errors", "warnings", "diagnostics", "skipped"}`.
+`ok` is true when there are no errors. `skipped` lists checks that could not
+be decided, each with a `reason` (for example, contrast over video).
+
+The idea is that a program, or a model, can act on a report without parsing
+messages: branch on `code`, go to `path`, apply `fix` when there is one, and
+otherwise follow `next`.
+
+Codes by stage:
+
+- **Reading and schema:** `invalid_json`, `invalid_job`, `unsupported_version`,
+  `unknown_field`, `missing_field`, `wrong_type`, `invalid_value`,
+  `unknown_node_type`, `invalid_document`, `document_hash_mismatch`.
+- **Binding:** `unknown_binding`, `missing_input`, `invalid_input`,
+  `unknown_input`, `unknown_style`, `override_unknown_id`,
+  `override_forbidden_path`, `override_invalid_path`,
+  `override_component_internal`.
+- **Components:** `unknown_component`, `component_not_found`,
+  `invalid_component`, `component_cycle`, `unknown_param`, `missing_param`,
+  `invalid_param`, `nesting_too_deep`, `scene_too_large`.
+- **Ids and time:** `invalid_id`, `duplicate_id`, `invalid_time`,
+  `duration_conflict`, `missing_duration`, `non_positive_duration`,
+  `unresolved_anchor`, `unknown_marker`, `word_not_found`, `ambiguous_word`,
+  `anchor_cycle`, `child_outside_parent`, `clip_overlap`,
+  `transition_overlap_mismatch`, `transition_not_top_level`, `fps_not_supported`,
+  `empty_scene` (warning).
+- **Values:** `invalid_color`, `invalid_path_data`, `invalid_anim_prop`,
+  `invalid_keyframes`, `unknown_font`, `invalid_cues`, `cues_not_found`,
+  `caption_words_mismatch`, `cue_outside_node` (warning).
+- **Files and media:** `path_outside_project`, `asset_not_found`,
+  `trim_out_of_range`, `video_too_short`, `audio_shorter_than_clip` (warning),
+  `unsupported_node`.
+- **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,
+  `missing_glyph`, `unsupported_script`, `text_overflow`, `text_shrunk`
+  (warning).
+- **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
+  `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
+  `outside_safe_zone`.
+
+## Determinism
+
+A frame is a pure function of the resolved scene, the frame index and the
+asset files. Rendering does not read clocks, does not depend on thread count
+(`--workers`) or on the frame cache, and uses no platform math library for
+curves and transforms. On one platform, the same inputs give the same pixels
+every time; `fastframes hash` prints per-frame hashes to check that.
+
+Text layout (line breaks, glyph positions, sizes after shrinking, every box
+the lint and `inspect --layout` report) is identical across platforms; the
+test suite compares it exactly on Linux and macOS. Pixel-exact output is only
+promised on one platform: rasterization may round differently on another CPU
+architecture.
+
+Video frames are decoded by FFmpeg, so the pixels of video layers depend on the
+FFmpeg build. Everything else in a frame does not.
+
+## Limitations
+
+Version 1 deliberately leaves these out:
+
+- **Bindings are whole strings.** A literal string that starts with `$`
+  followed by a name (such as `"$5off"` or `"$name"`) is always read as a
+  binding; there is no way to escape it in version 1.
+- **Scripts.** Only horizontal left-to-right text without complex shaping;
+  see [Text](#text). No vertical text, no bidirectional text.
+- **Emoji** need a declared font that contains them; there is no color emoji
+  font built in.
+- **Overrides** cannot change ids, types, children or styles, and cannot reach
+  inside component instances.
+- **Images and video** are scaled bilinearly without mipmaps, so a large
+  downscale (more than about 2x) can alias. HDR sources are not tone-mapped.
+- **`external` nodes** are reserved for later versions and rejected.
+- **No expressions.** There is no scripting and no arithmetic beyond
+  `anchor + n` / `anchor - n` in times.
+- **Text color** is solid; gradients apply to shapes and text plates only.
+- **Audio** is mixed at 48 kHz stereo; there are no audio effects besides
+  volume and fades.

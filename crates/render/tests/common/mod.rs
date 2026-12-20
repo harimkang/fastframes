@@ -69,10 +69,10 @@ pub fn layout_json(json: &str, frame: u64) -> Vec<NodeBox> {
     renderer(json).layout_at(frame)
 }
 
-/// The bytes of a font file under `examples/assets/fonts`.
+/// The bytes of a font file under `examples/short-9x16/fonts`.
 pub fn font_bytes(file: &str) -> Arc<Vec<u8>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/assets/fonts")
+        .join("../../examples/short-9x16/fonts")
         .join(file);
     Arc::new(std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())))
 }

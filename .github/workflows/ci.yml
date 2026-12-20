@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pinned toolchain
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: FFmpeg version
+        run: ffmpeg -version | head -n 1
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Layout goldens (exact, cross-platform)
+        run: cargo test -p fastframes-render --test layout_golden
+
+      - name: WebAssembly build of the core crates
+        run: |
+          cargo build --target wasm32-unknown-unknown -p fastframes-doc
+          cargo build --target wasm32-unknown-unknown -p fastframes-text
+          cargo build --target wasm32-unknown-unknown -p fastframes-render
+
+      - name: Release build
+        run: cargo build --release
+
+      - name: Binary size (at most 10 MB)
+        shell: bash
+        run: |
+          size=$(wc -c < target/release/fastframes | tr -d ' ')
+          echo "target/release/fastframes is $size bytes"
+          limit=$((10 * 1024 * 1024))
+          if [ "$size" -gt "$limit" ]; then
+            echo "::error::the release binary is $size bytes, above the $limit byte limit"
+            exit 1
+          fi

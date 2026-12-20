@@ -1,0 +1,197 @@
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": { "width": 1080, "height": 1920, "fps": 30, "background": "#000000" },
+  "assets": {
+    "fonts": {
+      "bold": { "src": "fonts/Pretendard-Bold.otf" },
+      "regular": { "src": "fonts/Pretendard-Regular.otf" }
+    }
+  },
+  "inputs": {
+    "title": { "type": "text", "default": "제목을 입력하세요", "label": "Title" },
+    "cta_label": { "type": "text", "default": "구독하기", "label": "Call to action" }
+  },
+  "tokens": {
+    "accent": "#ffd23f",
+    "ink": "#101418",
+    "paper": "#ffffff"
+  },
+  "styles": {
+    "headline": {
+      "font": "bold",
+      "align": "left",
+      "valign": "top",
+      "line_height": 1.18
+    }
+  },
+  "markers": {
+    "cta": "cap.word(\"구독도\").start - 0.3"
+  },
+  "components": {
+    "lower": { "ref": "std/lower-third@1" },
+    "badge": { "ref": "cta-badge@1" }
+  },
+  "tracks": [
+    {
+      "id": "video",
+      "clips": [
+        {
+          "id": "v1", "type": "video", "src": "assets/clip-a.mp4",
+          "dur": 4.5, "trim": { "in": 0.5 }, "volume": 0.3
+        },
+        {
+          "id": "v2", "type": "video", "src": "assets/clip-b.mp4",
+          "at": "v1.end - 0.5", "dur": 4.0, "volume": 0.3,
+          "transition": { "type": "crossfade", "dur": 0.5 }
+        }
+      ]
+    },
+    {
+      "id": "shade",
+      "clips": [
+        {
+          "id": "shades", "type": "group", "end": "v2.end",
+          "children": [
+            {
+              "id": "shade-top", "type": "rect", "end": "shades.end",
+              "box": { "x": 0, "y": 0, "w": 1080, "h": 720 },
+              "fill": {
+                "type": "linear", "from": [0, 0], "to": [0, 1],
+                "stops": [
+                  { "offset": 0, "color": "#000000c0" },
+                  { "offset": 1, "color": "#00000000" }
+                ]
+              }
+            },
+            {
+              "id": "shade-bottom", "type": "rect", "end": "shades.end",
+              "box": { "x": 0, "y": 1000, "w": 1080, "h": 920 },
+              "fill": {
+                "type": "linear", "from": [0, 0], "to": [0, 1],
+                "stops": [
+                  { "offset": 0, "color": "#00000000" },
+                  { "offset": 0.55, "color": "#000000a0" },
+                  { "offset": 1, "color": "#000000d0" }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "headline",
+      "clips": [
+        {
+          "id": "head", "type": "group", "end": "v2.end",
+          "children": [
+            {
+              "id": "kicker", "type": "text", "style": "headline",
+              "end": "head.end",
+              "box": { "x": 64, "y": 216, "w": 800 },
+              "text": "서울 산책 · EP.12", "size": 40, "fill": "$tokens.ink",
+              "background": { "fill": "$tokens.accent", "padding": 14, "radius": 10, "mode": "line" },
+              "animate": [
+                { "prop": "opacity", "from": 0, "to": 1, "dur": 0.3, "ease": "out-quad" }
+              ]
+            },
+            {
+              "id": "title", "type": "text", "style": "headline",
+              "at": 0.2, "end": "head.end",
+              "box": { "x": 64, "y": 306, "w": 720 },
+              "text": "$title", "size": 100, "fill": "$tokens.paper",
+              "background": { "fill": "$tokens.ink", "padding": 20, "radius": 16, "mode": "line" },
+              "stagger": {
+                "unit": "char", "each": 0.04,
+                "animate": [
+                  { "prop": "opacity", "from": 0, "to": 1, "dur": 0.3, "ease": "out-quad" },
+                  { "prop": "transform.translate.y", "from": 36, "to": 0, "dur": 0.45, "ease": "out-cubic" }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "graphics",
+      "clips": [
+        {
+          "id": "guide", "type": "component", "use": "lower",
+          "at": 1.2, "end": "v1.end - 0.3",
+          "box": { "x": 64, "y": 960 },
+          "vars": {
+            "title": "한서윤",
+            "subtitle": "야경 사진가 · 산책 가이드",
+            "accent": "$tokens.accent",
+            "font": "bold"
+          }
+        },
+        {
+          "id": "cta", "type": "component", "use": "badge",
+          "at": "@cta", "end": "v2.end",
+          "box": { "x": 260, "y": 1050 },
+          "vars": { "label": "$cta_label", "font": "bold" },
+          "animate": [
+            { "prop": "opacity", "from": 0, "to": 1, "dur": 0.2 },
+            { "prop": "transform.scale", "from": 0.6, "to": 1, "dur": 0.6, "ease": "spring" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "subtitles",
+      "clips": [
+        {
+          "id": "cap", "type": "captions", "end": "v2.end",
+          "box": { "x": 90, "y": 1290, "w": 820, "h": 220 },
+          "font": "bold", "size": 58, "fill": "$tokens.paper",
+          "align": "center", "valign": "bottom", "line_height": 1.3,
+          "background": { "fill": "$tokens.ink", "padding": 14, "radius": 12, "mode": "line" },
+          "active": { "fill": "$tokens.accent" },
+          "cues": [
+            {
+              "text": "오늘 밤 한강으로 산책 가요", "start": 0.4, "end": 2.4,
+              "words": [
+                { "text": "오늘", "start": 0.4, "end": 0.75 },
+                { "text": "밤", "start": 0.75, "end": 1.05 },
+                { "text": "한강으로", "start": 1.05, "end": 1.65 },
+                { "text": "산책", "start": 1.65, "end": 2.0 },
+                { "text": "가요", "start": 2.0, "end": 2.4 }
+              ]
+            },
+            {
+              "text": "바람도 시원하고 불빛도 예뻐요", "start": 2.6, "end": 4.8,
+              "words": [
+                { "text": "바람도", "start": 2.6, "end": 3.1 },
+                { "text": "시원하고", "start": 3.1, "end": 3.7 },
+                { "text": "불빛도", "start": 3.7, "end": 4.2 },
+                { "text": "예뻐요", "start": 4.2, "end": 4.8 }
+              ]
+            },
+            {
+              "text": "끝까지 보고 구독도 눌러 주세요", "start": 5.0, "end": 7.6,
+              "words": [
+                { "text": "끝까지", "start": 5.0, "end": 5.5 },
+                { "text": "보고", "start": 5.5, "end": 5.9 },
+                { "text": "구독도", "start": 5.9, "end": 6.5 },
+                { "text": "눌러", "start": 6.5, "end": 6.9 },
+                { "text": "주세요", "start": 6.9, "end": 7.6 }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "music",
+      "clips": [
+        {
+          "id": "bed", "type": "audio", "src": "assets/music.m4a",
+          "end": "v2.end", "volume": 0.25, "fade_in": 0.5, "fade_out": 1.0
+        }
+      ]
+    }
+  ]
+}

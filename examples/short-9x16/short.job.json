@@ -1,0 +1,9 @@
+{
+  "format": "fastframes-job",
+  "version": 1,
+  "document": { "src": "short.ff.json" },
+  "inputs": {
+    "title": "한강에서 보내는 여름 밤",
+    "cta_label": "구독하고 다음 편 보기"
+  }
+}

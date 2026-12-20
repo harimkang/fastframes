@@ -1,0 +1,25 @@
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": { "width": 1080, "height": 1920, "fps": 30, "background": "#101418" },
+  "assets": {
+    "fonts": { "bold": { "src": "fonts/Pretendard-Bold.otf" } }
+  },
+  "tracks": [
+    {
+      "id": "main",
+      "clips": [
+        {
+          "id": "title", "type": "text", "dur": 3,
+          "box": { "x": 90, "y": 860, "w": 900 },
+          "text": "Hello, fastframes", "font": "bold", "size": 96,
+          "align": "center",
+          "animate": [
+            { "prop": "opacity", "from": 0, "to": 1, "dur": 0.4, "ease": "out-cubic" },
+            { "prop": "transform.translate.y", "from": 60, "to": 0, "dur": 0.8, "ease": "spring" }
+          ]
+        }
+      ]
+    }
+  ]
+}
