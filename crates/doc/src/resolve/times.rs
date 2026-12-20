@@ -90,8 +90,14 @@ fn spec(t: &Time) -> Result<Spec, String> {
         if s.is_finite() && (0.0..=super::MAX_SECONDS).contains(&s) {
             Ok(Spec::Local(s))
         } else {
+            // `{:e}` keeps huge values short (1e308, not 309 digits).
+            let shown = if s.abs() >= 1.0e9 {
+                format!("{s:e}")
+            } else {
+                format!("{s}")
+            };
             Err(format!(
-                "{s} is not a valid time; times are between 0 and {} seconds",
+                "{shown} is not a valid time; times are between 0 and {} seconds",
                 super::MAX_SECONDS
             ))
         }

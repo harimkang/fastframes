@@ -39,6 +39,17 @@ pub fn run(args: &EditArgs) -> Result<Outcome, Failure> {
     for c in &outcome.resolved_codes {
         human.push_str(&format!("  resolved: {c}\n"));
     }
+    for c in &outcome.revealed_codes {
+        human.push_str(&format!(
+            "  revealed: {c} (a check that structural errors had kept from running)\n"
+        ));
+    }
+    if !outcome.semantic_checked {
+        human.push_str(
+            "  note: structural errors remain, so timing, anchor and value checks did not run \
+             and could not verify this edit\n",
+        );
+    }
     if job_updated {
         human.push_str("updated the job's document sha256\n");
     }
@@ -55,6 +66,8 @@ pub fn run(args: &EditArgs) -> Result<Outcome, Failure> {
             "changed": outcome.changed,
             "new_codes": outcome.new_codes,
             "resolved_codes": outcome.resolved_codes,
+            "revealed_codes": outcome.revealed_codes,
+            "semantic_checked": outcome.semantic_checked,
             "report": outcome.report.to_json(),
         }),
         human,

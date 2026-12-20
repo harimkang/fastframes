@@ -569,3 +569,71 @@ fn fan_out_of_nested_components_is_capped() {
     assert!(scene.is_none());
     diag(&report, "scene_too_large");
 }
+
+fn with_job_tokens(raw: &Value, loader: &MemLoader, tokens: Value) -> fastframes_doc::Report {
+    let extra = BindInputs {
+        tokens: serde_json::from_value(tokens).unwrap(),
+        ..BindInputs::default()
+    };
+    fastframes_doc::build_scene(raw, &extra, loader).1
+}
+
+#[test]
+fn a_job_token_nothing_declares_or_uses_is_unknown_token() {
+    let (mut raw, loader) = with_card(instance(json!({"label": "Hi"})));
+    raw["tokens"] = json!({"accent": "#ff0000"});
+    let report = with_job_tokens(&raw, &loader, json!({"acent": "#00ff00"}));
+    assert_eq!(code_list(&report), vec!["unknown_token"]);
+    let d = diag(&report, "unknown_token");
+    assert_eq!(d.path, "/tokens/acent");
+    assert_eq!(d.target.as_ref().unwrap().kind, "token");
+    assert!(d.message.contains("acent"), "{}", d.message);
+}
+
+#[test]
+fn job_tokens_that_are_declared_or_used_anywhere_are_accepted() {
+    // Declared by the document.
+    let (mut raw, loader) = with_card(instance(json!({"label": "Hi"})));
+    raw["tokens"] = json!({"accent": "#ff0000"});
+    assert!(with_job_tokens(&raw, &loader, json!({"accent": "#00ff00"})).ok());
+
+    // Not declared, but read by a component the document uses.
+    let card = component(
+        "card",
+        1,
+        json!({"label": {"type": "text"}}),
+        json!([{"type": "rect", "id": "bg", "at": 0, "end": "self.end", "fill": "$tokens.brand"}]),
+    );
+    let mut raw = doc(vec![instance(json!({"label": "Hi"}))]);
+    raw["components"] = json!({"card": {"ref": "card@1"}});
+    let loader = MemLoader::default().with_file("components/card@1.ffc.json", &card);
+    let report = with_job_tokens(&raw, &loader, json!({"brand": "#123456"}));
+    assert!(report.ok(), "{report:?}");
+}
+
+#[test]
+fn a_component_file_may_not_have_a_tokens_section() {
+    let mut card = label_card();
+    card["tokens"] = json!({"x": 1});
+    let mut raw = doc(vec![instance(json!({"label": "Hi"}))]);
+    raw["components"] = json!({"card": {"ref": "card@1"}});
+    let loader = MemLoader::default().with_file("components/card@1.ffc.json", &card);
+    let (_, report) = build_with(&raw, &loader);
+    assert!(code_list(&report).contains(&"unknown_field"), "{report:?}");
+}
+
+#[test]
+fn an_unknown_binding_in_a_component_points_at_params() {
+    let card = component(
+        "card",
+        1,
+        json!({}),
+        json!([{"type": "rect", "id": "bg", "at": 0, "end": "self.end", "fill": "$nope"}]),
+    );
+    let mut raw = doc(vec![instance(json!({}))]);
+    raw["components"] = json!({"card": {"ref": "card@1"}});
+    let loader = MemLoader::default().with_file("components/card@1.ffc.json", &card);
+    let (_, report) = build_with(&raw, &loader);
+    let d = diag(&report, "unknown_binding");
+    assert!(d.next[0].contains("`params`"), "{:?}", d.next);
+}

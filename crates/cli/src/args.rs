@@ -227,7 +227,9 @@ pub enum SchemaArg {
 
 #[derive(Args, Debug)]
 pub struct SchemaArgs {
-    /// Which schema to print
+    /// Which schema to print. Document and component schemas describe files
+    /// as written: bindings are allowed anywhere and a node with a `style`
+    /// needs only `type` and `id`; `check` validates the bound document.
     #[arg(value_enum, default_value_t = SchemaArg::Document)]
     pub kind: SchemaArg,
     /// Wrap the schema as {"ok": true, "kind", "schema"}

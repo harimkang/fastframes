@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use crate::bind::{find_node_pointer, BindInputs};
 use crate::diag::{Diagnostic, Report, Severity, Target};
 use crate::model::{Anim, Prop, Time};
-use crate::resolve::{build_scene, Loader};
+use crate::resolve::{build_staged, Loader, Stage};
 use crate::schema::{child_pointer, error};
 
 /// One edit to a document. Every command names its target by id.
@@ -107,6 +107,14 @@ pub struct EditOutcome {
     pub new_codes: Vec<String>,
     /// Diagnostic codes the edit resolved.
     pub resolved_codes: Vec<String>,
+    /// Diagnostic codes of checks that could not run before the edit, because
+    /// the document stopped at its structural errors, and that run now. They
+    /// were not introduced by the edit and do not cause a rejection.
+    pub revealed_codes: Vec<String>,
+    /// False when structural errors (other than unknown fields, which are set
+    /// aside for the comparison) stop validation after the edit, so semantic
+    /// checks (times, anchors, values) could not verify it.
+    pub semantic_checked: bool,
 }
 
 /// Applies `commands` to `raw` and compares the document's report before and
@@ -154,26 +162,47 @@ pub fn apply_edits(
         }
     }
 
-    let (_, before) = build_scene(raw, extra, loader);
-    let (_, after) = build_scene(&edit.doc, extra, loader);
-    let before_errors = counts(&before, true);
-    let added_error = counts(&after, true)
+    let before = build_staged(raw, extra, loader, true);
+    let after = build_staged(&edit.doc, extra, loader, true);
+    // Compare like with like: when only one side got past the structural
+    // stage, compare the structural findings of both, and report what the
+    // later stage found as revealed rather than introduced.
+    let (cmp_before, cmp_after) = match (before.stage, after.stage) {
+        (Stage::Structure, Stage::Full) => (&before.report, &after.structural),
+        (Stage::Full, Stage::Structure) => (&before.structural, &after.report),
+        _ => (&before.report, &after.report),
+    };
+    let before_errors = counts(cmp_before, true);
+    let added_error = counts(cmp_after, true)
         .iter()
         .any(|(k, n)| *n > before_errors.get(k).copied().unwrap_or(0));
     if added_error {
-        return Err(after);
+        return Err(after.report);
     }
-    let all_before = counts(&before, false);
-    let all_after = counts(&after, false);
+    let all_before = counts(cmp_before, false);
+    let all_after = counts(cmp_after, false);
     let new_codes = changed_codes(&all_after, &all_before);
     let resolved_codes = changed_codes(&all_before, &all_after);
+    let revealed_codes = if (before.stage, after.stage) == (Stage::Structure, Stage::Full) {
+        changed_codes(&counts(&after.report, false), &all_after)
+    } else {
+        Vec::new()
+    };
     let changed = edit.changed_pointers();
+    let semantic_checked = after.stage == Stage::Full;
+    let report = if after.set_aside {
+        after.structural
+    } else {
+        after.report
+    };
     Ok(EditOutcome {
         document: edit.doc,
         changed,
-        report: after,
+        report,
         new_codes,
         resolved_codes,
+        revealed_codes,
+        semantic_checked,
     })
 }
 
@@ -312,7 +341,7 @@ impl Editing {
                 self.set_timing(i, id, [at.is_some(), dur.is_some(), end.is_some()], raw)
             }
             EditCommand::SetKeyframes { id, prop, animate } => {
-                self.set_keyframes(i, id, prop, animate.as_deref())
+                self.set_keyframes(i, id, prop, animate.as_deref(), raw.get("animate"))
             }
             EditCommand::AddTrack { id, index } => self.add_track(i, id, *index),
             EditCommand::RemoveTrack { id } => self.remove_track(i, id),
@@ -478,6 +507,12 @@ impl Editing {
             )));
         }
         let removing = value.is_null();
+        // A nested path into a field the node takes from its style lands on a
+        // copy of the style's value (style < node < edit), not on an empty
+        // object that would hide the rest of it.
+        let seeded = !removing
+            && segments.len() > 1
+            && crate::bind::seed_from_style(&mut self.doc, &node_ptr, first_segment);
         let bad = |why: String| {
             Box::new(ed(
                 i,
@@ -556,10 +591,15 @@ impl Editing {
                 }
             }
         }
-        if changed {
+        if changed || seeded {
+            let suffix = if seeded {
+                vec![first_segment.to_string()]
+            } else {
+                segments.iter().map(|s| (*s).to_string()).collect()
+            };
             self.changes.push(Change::Node {
                 id: id.to_string(),
-                suffix: segments.iter().map(|s| (*s).to_string()).collect(),
+                suffix,
                 fallback: node_ptr,
             });
         }
@@ -786,6 +826,7 @@ impl Editing {
         id: &str,
         prop: &Prop,
         animate: Option<&[Anim]>,
+        raw_animate: Option<&Value>,
     ) -> Result<(), Fail> {
         let ptr = self.node_ptr(i, id)?;
         let target = Some(("node", id));
@@ -794,9 +835,9 @@ impl Editing {
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_default();
         let mut fresh = Vec::new();
-        for a in animate.unwrap_or_default() {
-            let v = serde_json::to_value(a).unwrap_or(Value::Null);
-            if v.get("prop").and_then(Value::as_str) != Some(prop_name.as_str()) {
+        for (n, a) in animate.unwrap_or_default().iter().enumerate() {
+            let typed = serde_json::to_value(a).unwrap_or(Value::Null);
+            if typed.get("prop").and_then(Value::as_str) != Some(prop_name.as_str()) {
                 return Err(Box::new(ed(
                     i,
                     "edit_invalid_command",
@@ -805,6 +846,9 @@ impl Editing {
                     vec!["Fix the `prop` of the animations or the command's `prop`.".into()],
                 )));
             }
+            // Write the caller's JSON as given (it parsed as this animation),
+            // so `1` stays `1` instead of becoming `1.0`.
+            let v = raw_animate.and_then(|r| r.get(n)).cloned().unwrap_or(typed);
             fresh.push(v);
         }
         let Some(map) = self.doc.pointer_mut(&ptr).and_then(Value::as_object_mut) else {

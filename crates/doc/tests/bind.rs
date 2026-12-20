@@ -417,3 +417,59 @@ fn annotate_origins_covers_pointers_below_a_bound_value() {
     let msgs: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
     assert_eq!(msgs, vec!["m (from $x)", "m (from $x)", "m", "m"]);
 }
+
+fn styled_card_doc() -> Value {
+    json!({
+        "format": "fastframes", "version": 1,
+        "canvas": {"width": 320, "height": 240, "fps": 30},
+        "tokens": {"shade": "#00000080"},
+        "styles": {"card": {
+            "fill": "#ff0000",
+            "shadow": {"dx": 0, "dy": 4, "blur": 12, "color": "$tokens.shade"},
+            "box": {"x": 10, "y": 10, "w": 100, "h": 50}
+        }},
+        "tracks": [{"id": "a", "clips": [
+            {"id": "r1", "type": "rect", "style": "card", "dur": 2},
+            {"id": "r2", "type": "rect", "style": "card", "dur": 2, "box": {"x": 1, "y": 2}}
+        ]}]
+    })
+}
+
+#[test]
+fn nested_override_on_a_styled_object_keeps_the_rest_of_the_style_value() {
+    let (bound, diags) = bind(
+        &styled_card_doc(),
+        &with_overrides(vec![ov("r1", json!({"box.x": 50, "shadow.blur": 3}))]),
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    let node = clip(&bound.value, 0);
+    assert_eq!(node["box"], json!({"x": 50, "y": 10, "w": 100, "h": 50}));
+    assert_eq!(
+        node["shadow"],
+        json!({"dx": 0, "dy": 4, "blur": 3, "color": "#00000080"}),
+        "the style's bindings inside the copied value are bound too"
+    );
+    assert!(validate_structure(SchemaKind::Document, &bound.value).is_empty());
+}
+
+#[test]
+fn nested_override_on_the_nodes_own_object_ignores_the_style_value() {
+    // The node's own `box` replaces the style's whole `box` (shallow merge),
+    // and the override lands on the node's value.
+    let (bound, diags) = bind(
+        &styled_card_doc(),
+        &with_overrides(vec![ov("r2", json!({"box.x": 50}))]),
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(clip(&bound.value, 1)["box"], json!({"x": 50, "y": 2}));
+}
+
+#[test]
+fn whole_field_override_replaces_the_style_value() {
+    let (bound, diags) = bind(
+        &styled_card_doc(),
+        &with_overrides(vec![ov("r1", json!({"box": {"x": 5, "y": 6}}))]),
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(clip(&bound.value, 0)["box"], json!({"x": 5, "y": 6}));
+}

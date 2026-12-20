@@ -13,6 +13,19 @@ use super::times::Times;
 pub(crate) fn check_ids(entries: &[Entry], tracks: &[TrackInfo], diags: &mut Vec<Diagnostic>) {
     let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
     for t in tracks {
+        if t.id.is_empty() {
+            let mut d = error(
+                "invalid_id",
+                format!("{}/id", t.ptr),
+                "a track id may not be empty",
+                vec!["Give the track a name.".to_string()],
+            );
+            d.target = Some(Target {
+                kind: "track".into(),
+                id: String::new(),
+            });
+            diags.push(d);
+        }
         if let Some(first) = seen.insert(t.id.as_str(), t.ptr.as_str()) {
             let mut d = error(
                 "duplicate_id",

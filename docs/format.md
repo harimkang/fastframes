@@ -14,8 +14,13 @@ the file name.
 The format is strict. Unknown fields, values out of range, unresolved
 references and wrongly typed values are errors; nothing is silently ignored,
 clamped or replaced by a default you did not ask for. `fastframes schema`
-prints the JSON Schema of each file kind, and `fastframes check` reports every
-problem it finds at once (see [Diagnostics](#diagnostics)).
+prints the JSON Schema (draft 2020-12) of each file kind as it is written:
+it allows a [binding](#bindings) wherever a value goes and lets a node with a
+`style` leave fields to the style, so every document `check` accepts also
+validates against it. Being a schema of the unbound file, it cannot see
+what a binding or style will supply; `fastframes check` validates the bound
+document and reports every problem it finds at once (see
+[Diagnostics](#diagnostics)).
 
 All field names are `snake_case`. Lengths are pixels, times and durations are
 seconds, angles are degrees, and colors are strings.
@@ -148,7 +153,8 @@ different tracks, or inside a [group](#groups-and-components).
 
 Track ids and node ids are unique across the document. Node ids match
 `[A-Za-z_][A-Za-z0-9_-]*` (`invalid_id` otherwise), because time expressions
-name them.
+name them; `self` is reserved for the enclosing component instance. Marker
+names follow the same rule, and a track id may not be empty.
 
 ### Paths
 
@@ -690,7 +696,10 @@ for a complete one.
   short ids, and `self.start` / `self.end` refer to the instance. A typical
   component node lasts as long as its instance: `"end": "self.end"`.
 - Components may contain components, up to 15 levels; a component that
-  contains itself is `component_cycle`.
+  contains itself is `component_cycle`. A component file has no `components`
+  table of its own: the `use` of a component node inside a component is
+  looked up in the consuming document's `components`, so the document must
+  declare that alias too (`unknown_component` otherwise).
 - Styles do not reach into components.
 
 **Built-in: `std/lower-third@1`.** A 960 x 220 name plate: a translucent dark
@@ -731,6 +740,11 @@ overrides, then tokens, then input and token bindings, then styles.
 | `min`, `max` | `number` and `duration` only. |
 | `options` | `enum` only: the allowed strings. |
 
+Input names follow the [binding](#bindings) name rule, and `tokens` is
+reserved. `options` on a type other than `enum`, an `enum` without options,
+`min` or `max` on a type other than `number` or `duration`, and `min` above
+`max` are `invalid_value`, as are such names.
+
 `image`, `video` and `audio` values are paths (strings), `duration` is a
 non-negative number of seconds, and `cues` is a cue array or `{"src": path}`.
 A value of the wrong type is `invalid_input`, a value for an undeclared input
@@ -751,7 +765,11 @@ interpolation, so `"Hello $name"` is just text. Unknown names are
 ### Tokens
 
 `tokens` holds named constants, typically a palette and sizes. A job's tokens
-replace the document's of the same name, key by key.
+replace the document's of the same name, key by key. A job token must either
+be defined in the document's `tokens` or be read by a `"$tokens.<name>"`
+binding somewhere (in the document, an override value or a component the
+document uses); any other name is `unknown_token`, so a misspelled token is
+never silently ignored.
 
 ### Styles
 
@@ -768,6 +786,12 @@ Overrides set fields of nodes by id, with dotted paths, from a job (or
 ```json
 { "overrides": [{ "id": "title", "set": { "size": 80, "box.y": 320, "fill": "#ffd23f" } }] }
 ```
+
+Precedence is style, then the node's own fields, then overrides. A nested
+path such as `box.y` changes one field of the object the node ends up with:
+when the node has no `box` of its own and its style has one, the override
+applies to the style's `box` and keeps its other fields. A whole-field
+override (`"box": {...}`) replaces the value, like a node's own field does.
 
 Missing objects along the path are created; an array index is a number
 segment (`"animate.0.dur"`). An override may not set `id`, `type`, `children`
@@ -861,7 +885,7 @@ diagnostics:
 | `severity` | `error` (the document is not rendered) or `warning` (it is). |
 | `category` | `structure`, `layout`, `legibility` or `safe_zone`. |
 | `path` | JSON pointer into the document (or the job) where the problem is. For nodes that come from a component it is the instance's pointer. |
-| `target` | What it is about: `{"kind", "id"}`, where `kind` is `node`, `track`, `marker`, `input`, `component` or `document`. |
+| `target` | What it is about: `{"kind", "id"}`, where `kind` is `node`, `track`, `marker`, `input`, `token`, `component` or `document`. |
 | `message` | What is wrong, with the values involved. |
 | `next` | Plain-language next steps, most likely first. |
 | `fix` | Optional. Edit commands that fix the problem, offered only when the change is unambiguous. `check --fix` applies them. |
@@ -881,7 +905,7 @@ Codes by stage:
   `unknown_field`, `missing_field`, `wrong_type`, `invalid_value`,
   `unknown_node_type`, `invalid_document`, `document_hash_mismatch`.
 - **Binding:** `unknown_binding`, `missing_input`, `invalid_input`,
-  `unknown_input`, `unknown_style`, `override_unknown_id`,
+  `unknown_input`, `unknown_token`, `unknown_style`, `override_unknown_id`,
   `override_forbidden_path`, `override_invalid_path`,
   `override_component_internal`.
 - **Components:** `unknown_component`, `component_not_found`,

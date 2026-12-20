@@ -10,3 +10,7 @@ rust-version.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+
+[dev-dependencies]
+# An independent draft 2020-12 validator, to test the published schema.
+boon = "0.6"

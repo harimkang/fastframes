@@ -586,15 +586,26 @@ fn move_node_index_out_of_range_has_a_target_and_changes_nothing() {
 }
 
 #[test]
-fn marker_names_are_escaped_in_changed_pointers() {
+fn marker_names_are_escaped_in_pointers() {
     let raw = doc1(vec![rect("a", json!(0), 1.0)]);
     let out = run(
         &raw,
-        vec![json!({"op": "set_marker", "name": "a/b~c", "time": 1.5})],
+        vec![json!({"op": "set_marker", "name": "drop-1", "time": 1.5})],
     )
     .unwrap();
-    assert_eq!(out.changed, vec!["/markers/a~1b~0c"]);
-    assert_eq!(out.document.pointer("/markers/a~1b~0c"), Some(&json!(1.5)));
+    assert_eq!(out.changed, vec!["/markers/drop-1"]);
+    // A name `@` cannot refer to is refused; its pointer is escaped.
+    let report = run(
+        &raw,
+        vec![json!({"op": "set_marker", "name": "a/b~c", "time": 1.5})],
+    )
+    .unwrap_err();
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "invalid_id")
+        .expect("invalid_id");
+    assert_eq!(d.path, "/markers/a~1b~0c");
 }
 
 #[test]
@@ -658,4 +669,105 @@ fn a_new_error_in_an_already_broken_document_is_rejected() {
         vec![json!({"op": "set", "id": "b", "path": "opacity", "value": 7})],
     );
     assert!(report.is_err());
+}
+
+#[test]
+fn nested_set_on_a_styled_field_keeps_the_rest_of_the_style_value() {
+    let mut raw = doc1(vec![
+        json!({"type": "rect", "id": "r", "dur": 1, "style": "card"}),
+    ]);
+    raw["styles"] = json!({"card": {"fill": "#fff", "box": {"x": 10, "y": 10, "w": 100, "h": 50}}});
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "r", "path": "box.x", "value": 40})],
+    )
+    .unwrap();
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/0/box"),
+        Some(&json!({"x": 40, "y": 10, "w": 100, "h": 50}))
+    );
+}
+
+/// `r1` carries an unknown field (a structural error); `r2` has a semantic
+/// error that the structural error hides.
+fn structurally_broken() -> Value {
+    doc1(vec![
+        json!({"type": "rect", "id": "r1", "dur": 1, "fill": "#fff", "colour": "#000"}),
+        json!({"type": "rect", "id": "r2", "at": 1, "fill": "#fff"}),
+    ])
+}
+
+#[test]
+fn a_structural_fix_that_reveals_a_hidden_error_is_accepted() {
+    let raw = structurally_broken();
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "r1", "path": "colour", "value": null})],
+    )
+    .expect("fixing the typo must be accepted");
+    assert!(out.resolved_codes.contains(&"unknown_field".to_string()));
+    assert_eq!(out.revealed_codes, Vec::<String>::new(), "{:?}", out.report);
+    assert!(out.semantic_checked);
+    assert!(codes(&out.report).contains(&"missing_duration".to_string()));
+}
+
+#[test]
+fn a_breaking_edit_behind_a_structural_error_is_rejected() {
+    let raw = doc1(vec![
+        json!({"type": "rect", "id": "r1", "dur": 1, "fill": "#fff", "colour": "#000"}),
+        json!({"type": "rect", "id": "r3", "at": 1, "dur": 1, "fill": "#fff"}),
+        json!({"type": "rect", "id": "r2", "at": "r3.end", "dur": 1, "fill": "#fff"}),
+    ]);
+    let codes = err_codes(run(&raw, vec![json!({"op": "remove_node", "id": "r3"})]));
+    assert!(
+        codes.contains(&"unresolved_anchor".to_string()),
+        "{codes:?}"
+    );
+}
+
+#[test]
+fn an_edit_on_a_document_stuck_at_the_structural_stage_says_so() {
+    // A wrongly typed value cannot be set aside, so semantic checks cannot
+    // run before or after; the edit is accepted but flagged.
+    let raw = doc1(vec![
+        json!({"type": "rect", "id": "r1", "dur": 1, "fill": "#fff", "opacity": "x"}),
+        json!({"type": "rect", "id": "r2", "at": 1, "dur": 1, "fill": "#fff"}),
+    ]);
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "r2", "path": "opacity", "value": 0.5})],
+    )
+    .unwrap();
+    assert!(!out.semantic_checked);
+}
+
+#[test]
+fn a_fix_that_moves_past_the_structural_stage_reports_revealed_errors() {
+    let raw = doc1(vec![
+        json!({"type": "rect", "id": "r1", "dur": 1, "fill": "#fff", "opacity": "x"}),
+        json!({"type": "rect", "id": "r2", "at": 1, "fill": "#fff"}),
+    ]);
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "r1", "path": "opacity", "value": 1})],
+    )
+    .expect("the fix must be accepted although it reveals an error");
+    assert_eq!(out.revealed_codes, vec!["missing_duration".to_string()]);
+    assert!(out.new_codes.is_empty(), "{:?}", out.new_codes);
+    assert!(out.semantic_checked);
+}
+
+#[test]
+fn set_keyframes_writes_the_callers_json() {
+    let raw = base();
+    let out = run(
+        &raw,
+        vec![json!({"op": "set_keyframes", "id": "r1", "prop": "opacity",
+                    "animate": [{"prop": "opacity", "from": 0, "to": 1, "dur": 1}]})],
+    )
+    .unwrap();
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/0/animate/0"),
+        Some(&json!({"prop": "opacity", "from": 0, "to": 1, "dur": 1}))
+    );
 }

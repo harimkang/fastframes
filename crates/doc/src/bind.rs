@@ -175,6 +175,9 @@ fn apply_overrides(
                 diags.push(d);
                 continue;
             }
+            if dotted.contains('.') {
+                seed_from_style(value, &node_ptr, first);
+            }
             match set_dotted(value, &node_ptr, dotted, new_value.clone()) {
                 Ok(pointers) => {
                     for (p, mark) in pointers {
@@ -237,6 +240,39 @@ fn apply_overrides(
     }
     found.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     diags.extend(found.into_iter().map(|(_, _, d)| d));
+}
+
+/// Before a nested override (`box.x`) on a node that does not have the field
+/// itself but takes it from its style, copies the style's value onto the node
+/// so the override lands on top of it instead of replacing it. The copied
+/// value is still raw: its bindings are replaced later like any other.
+/// Precedence stays style < node < override.
+/// Returns whether a value was copied.
+pub(crate) fn seed_from_style(root: &mut Value, node_ptr: &str, key: &str) -> bool {
+    let Some(node) = root.pointer(node_ptr).and_then(Value::as_object) else {
+        return false;
+    };
+    if node.contains_key(key) {
+        return false;
+    }
+    let Some(style_name) = node.get("style").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(style_value) = root
+        .get("styles")
+        .and_then(|s| s.get(style_name))
+        .and_then(|s| s.get(key))
+        .cloned()
+    else {
+        return false;
+    };
+    match root.pointer_mut(node_ptr).and_then(Value::as_object_mut) {
+        Some(node) => {
+            node.insert(key.to_string(), style_value);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Sets `dotted` below the node at `node_ptr`, creating objects on the way.
@@ -368,6 +404,20 @@ fn parse_binding(s: &str) -> Option<Binding<'_>> {
     is_name(rest).then_some(Binding::Input(rest))
 }
 
+/// Adds the name of every `$tokens.<name>` binding in `value` to `out`.
+pub(crate) fn collect_token_refs(value: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match value {
+        Value::String(s) => {
+            if let Some(Binding::Token(name)) = parse_binding(s) {
+                out.insert(name.to_string());
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect_token_refs(v, out)),
+        Value::Object(map) => map.values().for_each(|v| collect_token_refs(v, out)),
+        _ => {}
+    }
+}
+
 fn replace_bindings(
     value: &mut Value,
     extra: &BindInputs,
@@ -381,10 +431,18 @@ fn replace_bindings(
         .filter_map(|k| value.get(*k).and_then(Value::as_object))
         .flat_map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())))
         .collect();
+    let decl_section = if value.get("params").is_some()
+        || value.get("format").and_then(Value::as_str) == Some("fastframes-component")
+    {
+        "params"
+    } else {
+        "inputs"
+    };
     let ctx = BindCtx {
         extra,
         decls: &decls,
         tokens,
+        decl_section,
     };
     let Some(root) = value.as_object_mut() else {
         return;
@@ -402,6 +460,8 @@ struct BindCtx<'a> {
     extra: &'a BindInputs,
     decls: &'a Map<String, Value>,
     tokens: &'a Map<String, Value>,
+    /// Where a name is declared: `inputs` (documents) or `params` (components).
+    decl_section: &'static str,
 }
 
 fn walk_bindings(
@@ -472,7 +532,7 @@ fn resolve_binding(
                     "unknown_binding",
                     ptr,
                     format!("\"{written}\" refers to an input that is not declared"),
-                    vec![format!("Declare \"{name}\" in `inputs`.")],
+                    vec![format!("Declare \"{name}\" in `{}`.", ctx.decl_section)],
                 )));
             };
             if let Some(v) = ctx.extra.inputs.get(*name) {

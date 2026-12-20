@@ -18,7 +18,7 @@ pub use edit::{apply_edits, edit_command_schema, EditCommand, EditOutcome};
 pub use model::*;
 pub use resolve::{build_scene, media_runs_out, Loader, MediaKind};
 pub use scene::*;
-pub use schema::{json_schema, validate_structure, SchemaKind};
+pub use schema::{authoring_schema, json_schema, validate_structure, SchemaKind};
 pub use time::{
     parse_local_at, parse_time_expr, Anchor, Fps, LocalAt, Ticks, TimeExpr, TICKS_PER_SECOND,
 };

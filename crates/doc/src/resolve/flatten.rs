@@ -89,6 +89,8 @@ pub(crate) struct TrackInfo {
 pub(crate) struct Flat {
     pub entries: Vec<Entry>,
     pub tracks: Vec<TrackInfo>,
+    /// Token names the expanded components refer to (`$tokens.<name>`).
+    pub component_token_refs: std::collections::BTreeSet<String>,
 }
 
 struct Work {
@@ -248,6 +250,13 @@ pub(crate) fn flatten(
                 ),
                 "Rename the node; time expressions can only name ids of that shape.",
             ));
+        } else if local_id == "self" {
+            diags.push(entry.error(
+                "invalid_id",
+                "/id",
+                "node id \"self\" is reserved: `self.start` and `self.end` name the enclosing component instance".to_string(),
+                "Rename the node.",
+            ));
         }
 
         let is_group = matches!(entry.node, Node::Group(_) | Node::Component(_));
@@ -291,7 +300,15 @@ pub(crate) fn flatten(
         entries.push(entry);
         stack.extend(works.into_iter().rev());
     }
-    Flat { entries, tracks }
+    let mut component_token_refs = std::collections::BTreeSet::new();
+    for raw in source.loaded() {
+        crate::bind::collect_token_refs(raw, &mut component_token_refs);
+    }
+    Flat {
+        entries,
+        tracks,
+        component_token_refs,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -66,6 +66,11 @@ impl<'a> ComponentSource<'a> {
         }
     }
 
+    /// Every component file that was read successfully.
+    pub fn loaded(&self) -> impl Iterator<Item = &Value> {
+        self.cache.values().filter_map(|r| r.as_ref().ok())
+    }
+
     pub fn raw(&mut self, name: &str, revision: u32) -> Result<Value, LoadError> {
         let key = format!("{name}@{revision}");
         if let Some(hit) = self.cache.get(&key) {
@@ -96,6 +101,53 @@ impl<'a> ComponentSource<'a> {
         serde_json::from_str(&text)
             .map_err(|e| LoadError::Invalid(format!("{key} is not valid JSON: {e}")))
     }
+}
+
+/// Problems of an input declaration (a document input or a component param)
+/// that make it unusable or carry fields that would be ignored, as
+/// `(field, message)`; the field is empty when the name itself is wrong.
+pub(crate) fn decl_problems(name: &str, decl: &InputDecl) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if name == "tokens" {
+        out.push((
+            "",
+            "the name \"tokens\" is reserved for `$tokens.<name>`".to_string(),
+        ));
+    } else if !crate::resolve::is_valid_name(name) {
+        out.push((
+            "",
+            format!(
+                "the name \"{name}\" can never be referenced: use letters, digits, `_` and `-`, starting with a letter or `_`"
+            ),
+        ));
+    }
+    let numeric = matches!(decl.kind, InputType::Number | InputType::Duration);
+    if decl.options.is_some() && decl.kind != InputType::Enum {
+        out.push((
+            "options",
+            "`options` applies only to enum inputs".to_string(),
+        ));
+    }
+    if decl.kind == InputType::Enum && decl.options.as_ref().is_none_or(Vec::is_empty) {
+        out.push((
+            "options",
+            "an enum input needs a non-empty `options` list".to_string(),
+        ));
+    }
+    for (field, v) in [("min", decl.min), ("max", decl.max)] {
+        if v.is_some() && !numeric {
+            out.push((
+                field,
+                format!("`{field}` applies only to number and duration inputs"),
+            ));
+        }
+    }
+    if let (Some(min), Some(max)) = (decl.min, decl.max) {
+        if min > max {
+            out.push(("min", format!("`min` {min} is above `max` {max}")));
+        }
+    }
+    out
 }
 
 /// Checks `value` against an input declaration.
@@ -212,6 +264,18 @@ pub(crate) fn instantiate(
     };
 
     let mut diags = Vec::new();
+    for (key, decl) in &params {
+        for (_, why) in decl_problems(key, decl) {
+            diags.push(component_error(
+                "invalid_component",
+                format!("component \"{label}\" param \"{key}\": {why}"),
+                "Fix the `params` of the component file.",
+            ));
+        }
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
     let empty = Map::new();
     let vars_obj = match vars {
         None | Some(Value::Null) => &empty,
@@ -302,10 +366,13 @@ pub(crate) fn instantiate(
         overrides: Vec::new(),
     };
     let (mut bound, bind_diags) = bind(raw, &extra);
-    // The component's own tokens section is the document's; it is not part of
-    // the component file format.
-    if let Some(root) = bound.value.as_object_mut() {
-        root.remove("tokens");
+    // The tokens section `bind` adds is the document's; it is not part of
+    // the component file format. One the file itself has is left in place,
+    // so structural validation reports it as an unknown field.
+    if raw.get("tokens").is_none() {
+        if let Some(root) = bound.value.as_object_mut() {
+            root.remove("tokens");
+        }
     }
     let mut found: Vec<Diagnostic> = bind_diags
         .into_iter()

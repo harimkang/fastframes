@@ -63,16 +63,82 @@ pub fn build_scene(
     extra: &BindInputs,
     loader: &dyn Loader,
 ) -> (Option<Scene>, Report) {
+    let built = build_staged(raw, extra, loader, false);
+    (built.scene, built.report)
+}
+
+/// `[A-Za-z_][A-Za-z0-9_-]*`: the names bindings, markers and time
+/// expressions can refer to.
+pub(crate) fn is_valid_name(name: &str) -> bool {
+    flatten::is_valid_id(name)
+}
+
+/// How far validation got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Stopped after binding and structural validation: semantic checks
+    /// (times, anchors, layout values, ...) did not run.
+    Structure,
+    /// Every check ran.
+    Full,
+}
+
+/// The result of [`build_staged`].
+pub(crate) struct Built {
+    pub scene: Option<Scene>,
+    /// Every finding of the stages that ran.
+    pub report: Report,
+    pub stage: Stage,
+    /// Only the findings of binding and structural validation.
+    pub structural: Report,
+    /// Set when `lenient` set unknown fields aside to run the semantic
+    /// checks; `structural` is then what `check` reports.
+    pub set_aside: bool,
+}
+
+/// [`build_scene`] that also says how far validation got. With `lenient`, a
+/// document whose only structural errors are unknown fields has those fields
+/// set aside (they carry no meaning) so the semantic checks still run; the
+/// unknown-field errors stay in the report and no scene is returned.
+pub(crate) fn build_staged(
+    raw: &Value,
+    extra: &BindInputs,
+    loader: &dyn Loader,
+    lenient: bool,
+) -> Built {
     let mut diags: Vec<Diagnostic> = Vec::new();
     let (bound, bind_diags) = bind(raw, extra);
     diags.extend(bind_diags);
     check_inputs(&bound.value, extra, &mut diags);
     diags.extend(validate_structure(SchemaKind::Document, &bound.value));
     annotate_origins(&mut diags, &bound.origins);
+    let structural = finish(None, diags.clone(), &bound.value, &bound.origins).1;
+    let stop = |diags: Vec<Diagnostic>, structural: Report| {
+        let (scene, report) = finish(None, diags, &bound.value, &bound.origins);
+        Built {
+            scene,
+            report,
+            stage: Stage::Structure,
+            structural,
+            set_aside: false,
+        }
+    };
+    let mut set_aside = false;
+    let mut readable = None;
     if has_errors(&diags) {
-        return finish(None, diags, &bound.value, &bound.origins);
+        match lenient
+            .then(|| without_unknown_fields(&bound.value, &diags))
+            .flatten()
+        {
+            Some(stripped) => {
+                readable = Some(stripped);
+                set_aside = true;
+            }
+            None => return stop(diags, structural),
+        }
     }
-    let mut doc: Document = match serde_json::from_value(bound.value.clone()) {
+    let readable = readable.unwrap_or_else(|| bound.value.clone());
+    let mut doc: Document = match serde_json::from_value(readable) {
         Ok(d) => d,
         Err(e) => {
             diags.push(error(
@@ -81,7 +147,8 @@ pub fn build_scene(
                 format!("the document could not be read: {e}"),
                 vec!["Check the document against the schema.".to_string()],
             ));
-            return finish(None, diags, &bound.value, &bound.origins);
+            let structural = finish(None, diags.clone(), &bound.value, &bound.origins).1;
+            return stop(diags, structural);
         }
     };
 
@@ -97,6 +164,23 @@ pub fn build_scene(
         })
         .unwrap_or_default();
     let markers: BTreeMap<String, Time> = doc.markers.clone().unwrap_or_default();
+    for name in markers.keys() {
+        if !is_valid_name(name) {
+            let mut d = error(
+                "invalid_id",
+                child_pointer("/markers", name),
+                format!(
+                    "marker name \"{name}\" can never be referenced: use letters, digits, `_` and `-`, starting with a letter or `_`"
+                ),
+                vec!["Rename the marker.".to_string()],
+            );
+            d.target = Some(Target {
+                kind: "marker".into(),
+                id: name.clone(),
+            });
+            diags.push(d);
+        }
+    }
     let inputs: BTreeMap<String, InputDecl> = doc.inputs.clone().unwrap_or_default();
     for (alias, r) in doc.components.iter().flatten() {
         if let Err(why) = parse_component_ref(&r.reference) {
@@ -124,6 +208,7 @@ pub fn build_scene(
         .unwrap_or_default();
 
     let flat = flatten::flatten(&mut doc, &tokens, loader, &mut diags);
+    check_job_tokens(raw, extra, &flat.component_token_refs, &mut diags);
     checks::check_ids(&flat.entries, &flat.tracks, &mut diags);
     let times = times::resolve_times(&flat.entries, &markers, fps, loader, &mut diags);
     let mut built = {
@@ -179,7 +264,38 @@ pub fn build_scene(
         tracks,
         inputs,
     };
-    finish(Some(scene), diags, &bound.value, &bound.origins)
+    let (scene, report) = finish(Some(scene), diags, &bound.value, &bound.origins);
+    Built {
+        scene,
+        report,
+        stage: Stage::Full,
+        structural,
+        set_aside,
+    }
+}
+
+/// `value` with every field an `unknown_field` error points at removed, when
+/// those are the only errors and the result is structurally valid.
+fn without_unknown_fields(value: &Value, diags: &[Diagnostic]) -> Option<Value> {
+    let errors: Vec<&Diagnostic> = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    if errors.iter().any(|d| d.code != "unknown_field") {
+        return None;
+    }
+    let mut out = value.clone();
+    for d in errors {
+        let (parent, key) = d.path.rsplit_once('/')?;
+        let key = key.replace("~1", "/").replace("~0", "~");
+        out.pointer_mut(parent)?
+            .as_object_mut()?
+            .shift_remove(&key)?;
+    }
+    validate_structure(SchemaKind::Document, &out)
+        .iter()
+        .all(|d| d.severity != Severity::Error)
+        .then_some(out)
 }
 
 fn has_errors(diags: &[Diagnostic]) -> bool {
@@ -249,6 +365,25 @@ fn check_inputs(root: &Value, extra: &BindInputs, diags: &mut Vec<Diagnostic>) {
         let Ok(decl) = serde_json::from_value::<InputDecl>(decl_value.clone()) else {
             continue;
         };
+        for (field, why) in crate::component::decl_problems(name, &decl) {
+            let base = child_pointer("/inputs", name);
+            let path = if field.is_empty() {
+                base
+            } else {
+                child_pointer(&base, field)
+            };
+            let mut d = error(
+                "invalid_value",
+                path,
+                format!("input \"{name}\": {why}"),
+                vec![format!("Fix the declaration of \"{name}\".")],
+            );
+            d.target = Some(Target {
+                kind: "input".into(),
+                id: name.clone(),
+            });
+            diags.push(d);
+        }
         let (value, path) = match extra.inputs.get(name) {
             Some(v) => (Some(v), child_pointer("/inputs", name)),
             None => (
@@ -278,6 +413,48 @@ fn check_inputs(root: &Value, extra: &BindInputs, diags: &mut Vec<Diagnostic>) {
         if !decls.contains_key(name) {
             diags.push(unknown_input(name));
         }
+    }
+}
+
+/// A job token must be declared in the document's `tokens` or read by a
+/// `$tokens.<name>` binding somewhere (the document, an override value or an
+/// expanded component); otherwise a misspelled name would be ignored.
+fn check_job_tokens(
+    raw: &Value,
+    extra: &BindInputs,
+    component_refs: &std::collections::BTreeSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if extra.tokens.is_empty() {
+        return;
+    }
+    let declared = raw.get("tokens").and_then(Value::as_object);
+    let mut refs = component_refs.clone();
+    crate::bind::collect_token_refs(raw, &mut refs);
+    for ov in &extra.overrides {
+        for v in ov.set.values() {
+            crate::bind::collect_token_refs(v, &mut refs);
+        }
+    }
+    for name in extra.tokens.keys() {
+        if declared.is_some_and(|d| d.contains_key(name)) || refs.contains(name) {
+            continue;
+        }
+        let mut d = error(
+            "unknown_token",
+            child_pointer("/tokens", name),
+            format!(
+                "a value was supplied for token \"{name}\", which the document neither defines nor uses"
+            ),
+            vec![format!(
+                "Define \"{name}\" in the document's `tokens`, fix the name, or remove it from the job."
+            )],
+        );
+        d.target = Some(Target {
+            kind: "token".into(),
+            id: name.clone(),
+        });
+        diags.push(d);
     }
 }
 
@@ -316,8 +493,23 @@ fn lower_canvas(doc: &Document, diags: &mut Vec<Diagnostic>) -> (SceneCanvas, Fp
         },
         FpsSpec::Number(f) => fps_from_number(*f),
     };
-    // Any rate whose frame is a whole number of ticks is accepted.
-    if fps.frame_ticks().is_none() {
+    let written = match &c.fps {
+        FpsSpec::Rational { num, den } => format!("{num}/{den}"),
+        FpsSpec::Number(f) => format!("{f}"),
+    };
+    let in_range = fps.num > 0 && fps.den > 0 && u64::from(fps.num) <= 1000 * u64::from(fps.den);
+    if !in_range {
+        diags.push(error(
+            "fps_not_supported",
+            "/canvas/fps",
+            format!("the frame rate must be above 0 and at most 1000 fps, got {written}"),
+            vec![
+                "Use a common rate such as 24, 25, 30, 50, 60, or {\"num\": 30000, \"den\": 1001}."
+                    .to_string(),
+            ],
+        ));
+    } else if fps.frame_ticks().is_none() {
+        // Any rate whose frame is a whole number of ticks is accepted.
         diags.push(error(
             "fps_not_supported",
             "/canvas/fps",

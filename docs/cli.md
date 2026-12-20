@@ -214,18 +214,35 @@ fastframes edit <doc> (--cmd <json> | --cmds <file>) [--plan] [--json]
 
 Applies edit commands (one object or an array; see `fastframes schema edit`).
 The edited document is written back pretty-printed (two spaces, key order
-kept) unless `--plan` is given, which never writes. Prints what changed and
+kept) unless `--plan` is given, which never writes. Numbers are written in
+their shortest form, so `1e0` becomes `1.0` and `2.50` becomes `2.5`. Prints what changed and
 how the diagnostics moved.
 
 ```
 $ fastframes edit doc.ff.json --cmd '{"op":"set","id":"title","path":"size","value":80}' --plan --json
 {"ok": true, "plan": true, "job_sha256_updated": false, "changed": ["/tracks/1/clips/0/size"],
- "new_codes": [], "resolved_codes": [], "report": {"ok": true, "errors": 0, ...}}
+ "new_codes": [], "resolved_codes": [], "revealed_codes": [], "semantic_checked": true,
+ "report": {"ok": true, "errors": 0, ...}}
 ```
 
 If the engine rejects the edit (a malformed or inapplicable command, or an
 edit that adds an error), the report is printed, nothing is written and the
 exit code is 2.
+
+The before and after reports are compared stage by stage. Structural errors
+(unknown fields, wrong types, missing fields) normally stop validation before
+the timing, anchor and value checks. For the comparison, unknown fields are
+set aside so those checks still run, which lets a typo fix through and still
+rejects an edit that breaks an anchor behind the typo. When another kind of
+structural error remains after the edit, the later checks cannot run:
+`semantic_checked` is `false` and the edit was verified only structurally.
+When an edit fixes the last such error, the checks that run for the first
+time may find problems the edit did not cause; their codes are listed in
+`revealed_codes` and do not reject the edit.
+
+A nested `set` path (`box.x`) on a field the node takes from its style
+applies to a copy of the style's value, which is written into the node; the
+rest of the style's value is kept.
 
 ## schema
 
@@ -236,6 +253,13 @@ fastframes schema [document|component|job|edit] [--json]
 Prints a JSON Schema: the document (default), component or job format, or the
 edit command union. The schema is printed as is, so it can be saved to a
 file; with `--json` it is wrapped as `{"ok": true, "kind": "...", "schema": {...}}`.
+
+The document and component schemas describe files as they are written, before
+binding: any value may instead be a binding string (`"$name"`,
+`"$tokens.name"`), and a node that names a `style` needs only `type` and `id`.
+Every document that passes `check`'s structural stage without a job validates
+against them; `check` remains the authority, since only it sees the bound
+values, what a style supplies and a job's overrides.
 
 ## hash
 

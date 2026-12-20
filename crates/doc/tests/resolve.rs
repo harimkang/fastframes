@@ -366,6 +366,15 @@ fn unsupported_frame_rates_are_errors() {
         raw["canvas"]["fps"] = bad;
         fails(&raw, "fps_not_supported");
     }
+    // The rational form has the same 1000 fps ceiling as the number form,
+    // and a rate that is not positive is described as such.
+    raw["canvas"]["fps"] = json!({"num": 705_600_000u32, "den": 1});
+    fails(&raw, "fps_not_supported");
+    raw["canvas"]["fps"] = json!(-30);
+    let (_, report) = build(&raw);
+    let d = diag(&report, "fps_not_supported");
+    assert!(d.message.contains("above 0"), "{}", d.message);
+    assert!(d.message.contains("-30"), "{}", d.message);
     // 25/2 and 7/3 divide the tick grid exactly, so they are accepted
     raw["canvas"]["fps"] = json!(12.5);
     assert_eq!(ok(&raw).canvas.fps, Fps { num: 25, den: 2 });
@@ -1171,4 +1180,56 @@ fn playback_speed_is_bounded() {
         ok(&with(0.01));
         ok(&with(100.0));
     }
+}
+
+#[test]
+fn reserved_and_unusable_names_are_rejected() {
+    let base = doc(vec![rect("a", json!(0), 1.0)]);
+    let mut raw = base.clone();
+    raw["inputs"] = json!({"tokens": {"type": "text", "default": "x"}});
+    fails(&raw, "invalid_value");
+    let mut raw = base.clone();
+    raw["inputs"] = json!({"my input": {"type": "text", "default": "x"}});
+    fails(&raw, "invalid_value");
+    let mut raw = base.clone();
+    raw["markers"] = json!({"bad name!": 1});
+    fails(&raw, "invalid_id");
+    let mut raw = base.clone();
+    raw["tracks"][0]["id"] = json!("");
+    fails(&raw, "invalid_id");
+    let mut raw = base.clone();
+    raw["tracks"][0]["clips"][0]["id"] = json!("self");
+    fails(&raw, "invalid_id");
+}
+
+#[test]
+fn input_declaration_fields_that_do_not_apply_are_rejected() {
+    let base = doc(vec![rect("a", json!(0), 1.0)]);
+    for decl in [
+        json!({"type": "number", "default": 1, "options": ["a"]}),
+        json!({"type": "text", "default": "x", "min": 1}),
+        json!({"type": "enum", "default": "x"}),
+        json!({"type": "number", "default": 1, "min": 5, "max": 2}),
+    ] {
+        let mut raw = base.clone();
+        raw["inputs"] = json!({"v": decl.clone()});
+        let (_, report) = build(&raw);
+        assert!(
+            code_list(&report).contains(&"invalid_value"),
+            "{decl}: {:?}",
+            report.diagnostics
+        );
+    }
+    let mut raw = base.clone();
+    raw["inputs"] = json!({"v": {"type": "enum", "default": "x", "options": ["x", "y"]},
+                           "n": {"type": "duration", "default": 1, "min": 0, "max": 9}});
+    ok(&raw);
+}
+
+#[test]
+fn huge_invalid_times_are_printed_short() {
+    let raw = doc(vec![rect("a", json!(1e308), 1.0)]);
+    let (_, report) = build(&raw);
+    let d = diag(&report, "invalid_time");
+    assert!(d.message.len() < 120, "{}", d.message);
 }

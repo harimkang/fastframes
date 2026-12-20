@@ -76,6 +76,130 @@ fn build_schema(kind: SchemaKind) -> Value {
     value
 }
 
+/// The pattern of a binding string: `$<input>` or `$tokens.<name>`.
+const BINDING_PATTERN: &str = r"^\$(tokens\.)?[A-Za-z_][A-Za-z0-9_-]*$";
+
+/// Fields of a node that a style may not supply (see `bind::STYLE_FORBIDDEN`).
+const ALWAYS_REQUIRED: [&str; 2] = ["type", "id"];
+
+/// The JSON Schema (draft 2020-12) of a file as it is written, before
+/// binding: the schema to give editors and other validators.
+///
+/// [`json_schema`] describes a document after inputs, tokens and styles are
+/// applied, which is what the engine validates. A file as written may hold a
+/// binding string (`"$size"`, `"$tokens.accent"`) wherever a value goes, and a
+/// node with a `style` may leave required fields to the style. This schema
+/// allows both, so every document that passes the structural stage of
+/// `check` without a job also passes it. It is necessarily looser: a wrongly
+/// typed bound value or a field the style does not supply after all is still
+/// found by `check`. Job overrides are not taken into account. The job schema
+/// is the same as [`json_schema`]'s, because jobs are not bound.
+pub fn authoring_schema(kind: SchemaKind) -> Value {
+    let mut schema = json_schema(kind);
+    if kind == SchemaKind::Job {
+        return schema;
+    }
+    let Some(root) = schema.as_object_mut() else {
+        return schema;
+    };
+    if let Some(defs) = root.get_mut("$defs").and_then(Value::as_object_mut) {
+        for (name, def) in defs.iter_mut() {
+            // Only reachable from `inputs` / `params`, which are not bound.
+            if !matches!(name.as_str(), "InputDecl" | "InputType") {
+                loosen(def);
+            }
+        }
+        defs.insert(
+            "Binding".into(),
+            json!({
+                "description": "A binding: the whole string is `$<input>` or `$tokens.<name>`, replaced by that value before validation.",
+                "type": "string",
+                "pattern": BINDING_PATTERN
+            }),
+        );
+    }
+    if let Some(props) = root.get_mut("properties").and_then(Value::as_object_mut) {
+        for (key, prop) in props.iter_mut() {
+            // Declaration sections hold literal data, not bindings.
+            if !matches!(key.as_str(), "inputs" | "params" | "tokens") {
+                bindable(prop);
+            }
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(sub) = root.get_mut(key).filter(|s| s.is_object()) {
+            bindable(sub);
+        }
+    }
+    schema
+}
+
+/// Loosens `schema` for authoring and also accepts a binding string in its
+/// place.
+fn bindable(schema: &mut Value) {
+    if !schema.is_object() {
+        return;
+    }
+    loosen(schema);
+    let inner = schema.take();
+    *schema = json!({"anyOf": [inner, {"$ref": "#/$defs/Binding"}]});
+}
+
+/// Rewrites the positions below `schema` for authoring: values may be
+/// bindings, `oneOf` becomes `anyOf` (a binding in a discriminating field
+/// such as `type` can match several branches), and an object with a `style`
+/// property requires only `type` and `id` when a style is named.
+fn loosen(schema: &mut Value) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    if let Some(one_of) = obj.remove("oneOf") {
+        if obj.contains_key("anyOf") {
+            let all = obj.entry("allOf").or_insert_with(|| json!([]));
+            if let Some(all) = all.as_array_mut() {
+                all.push(json!({"anyOf": one_of}));
+            }
+        } else {
+            obj.insert("anyOf".into(), one_of);
+        }
+    }
+    let has_style = obj
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|p| p.contains_key("style"));
+    if has_style {
+        if let Some(required) = obj.get("required").and_then(Value::as_array).cloned() {
+            let (keep, rest): (Vec<Value>, Vec<Value>) = required
+                .into_iter()
+                .partition(|r| r.as_str().is_some_and(|r| ALWAYS_REQUIRED.contains(&r)));
+            if !rest.is_empty() {
+                obj.insert("required".into(), Value::Array(keep));
+                obj.insert(
+                    "if".into(),
+                    json!({"properties": {"style": {"type": "string"}}, "required": ["style"]}),
+                );
+                obj.insert("else".into(), json!({"required": rest}));
+            }
+        }
+    }
+    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        props.values_mut().for_each(bindable);
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(sub) = obj.get_mut(key).filter(|s| s.is_object()) {
+            bindable(sub);
+        }
+    }
+    if let Some(items) = obj.get_mut("prefixItems").and_then(Value::as_array_mut) {
+        items.iter_mut().for_each(bindable);
+    }
+    for key in ["anyOf", "allOf"] {
+        if let Some(branches) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            branches.iter_mut().for_each(loosen);
+        }
+    }
+}
+
 /// Checks `value` against the schema of `kind` and returns every violation.
 ///
 /// Codes: `unknown_field`, `missing_field`, `wrong_type`, `invalid_value`,
