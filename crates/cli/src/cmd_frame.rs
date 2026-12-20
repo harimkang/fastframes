@@ -1,0 +1,110 @@
+//! `fastframes frame`: render one frame to a PNG.
+
+use std::path::Path;
+
+use fastframes_doc::Ticks;
+use fastframes_render::{frame_time, FrameCache, Image, Renderer};
+use serde_json::json;
+
+use crate::args::FrameArgs;
+use crate::assets::{render_frames, unpremultiply, DiskAssets};
+use crate::load;
+use crate::output::{round3, Failure, Outcome};
+
+pub fn run(args: &FrameArgs) -> Result<Outcome, Failure> {
+    let loaded = load::open(
+        &args.doc,
+        args.bind.inputs.as_deref(),
+        args.bind.overrides.as_deref(),
+        args.bind.tokens.as_deref(),
+    )?;
+    let renderer = load::prepare(&loaded)?;
+    let renderer = &renderer;
+    let frame = match (args.frame, args.at) {
+        (Some(f), _) => f,
+        (None, Some(t)) => frame_at(renderer, t)?,
+        (None, None) => return Err(Failure::Usage("give --at or --frame".to_string())),
+    };
+    check_frame(renderer, frame)?;
+
+    let mut assets = DiskAssets::new();
+    assets.load_images(renderer.scene(), &loaded.loader)?;
+    let mut cache = FrameCache::new(false);
+    render_frames(
+        renderer,
+        &mut assets,
+        &loaded.loader,
+        &[frame],
+        &mut cache,
+        |_, image| write_png(&args.output, image),
+    )?;
+
+    let time = round3(frame_time(renderer.scene().canvas.fps, frame).seconds());
+    let visible = visible_ids(renderer, frame);
+    let human = format!(
+        "frame {frame} at {time:.3}s -> {}\nvisible: {}\n",
+        args.output.display(),
+        visible.join(", ")
+    );
+    Ok(Outcome::ok(
+        json!({
+            "ok": true,
+            "frame": frame,
+            "time": time,
+            "visible": visible,
+            "output": args.output.display().to_string(),
+        }),
+        human,
+    ))
+}
+
+/// The frame shown at `seconds`.
+pub fn frame_at(renderer: &Renderer, seconds: f64) -> Result<u64, Failure> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(Failure::Usage(format!(
+            "time {seconds} is not a valid scene time"
+        )));
+    }
+    Ok(renderer
+        .scene()
+        .canvas
+        .fps
+        .frame_of(Ticks::from_seconds(seconds)))
+}
+
+/// Fails with a usage error unless `frame` exists in the scene.
+pub fn check_frame(renderer: &Renderer, frame: u64) -> Result<(), Failure> {
+    let frames = renderer.scene().frames;
+    if frame >= frames {
+        return Err(Failure::Usage(format!(
+            "frame {frame} is out of range: the scene has {frames} frames (0..{frames})"
+        )));
+    }
+    Ok(())
+}
+
+/// Ids of the nodes that put pixels on the canvas at `frame`.
+pub fn visible_ids(renderer: &Renderer, frame: u64) -> Vec<String> {
+    renderer
+        .layout_at(frame)
+        .into_iter()
+        .filter(|b| b.visible && b.kind != "audio")
+        .map(|b| b.id)
+        .collect()
+}
+
+/// Writes premultiplied RGBA8 `image` as a straight-alpha PNG.
+pub fn write_png(path: &Path, image: &Image) -> Result<(), Failure> {
+    let straight = unpremultiply(&image.rgba);
+    let buffer = image::RgbaImage::from_raw(image.width, image.height, straight)
+        .ok_or_else(|| Failure::Internal("frame buffer has the wrong size".to_string()))?;
+    save_png(path, &buffer)
+}
+
+/// Saves an RGBA image as PNG; a path that cannot be written is an
+/// environment failure.
+pub fn save_png(path: &Path, buffer: &image::RgbaImage) -> Result<(), Failure> {
+    buffer
+        .save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| Failure::Environment(format!("cannot write {}: {e}", path.display())))
+}

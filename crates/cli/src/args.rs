@@ -1,0 +1,248 @@
+//! Command-line definition.
+
+use std::path::PathBuf;
+
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "fastframes",
+    version,
+    about = "Check, inspect and render declarative scene documents without a browser",
+    propagate_version = true
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Validate a document, lay out its text and run the design lint
+    Check(CheckArgs),
+    /// Render one frame to a PNG
+    Frame(FrameArgs),
+    /// Render a contact sheet of frames to a PNG
+    Sheet(SheetArgs),
+    /// Measure text with a document's fonts
+    Measure(MeasureArgs),
+    /// Describe a document: timing, nodes, fonts, media and features
+    Inspect(InspectArgs),
+    /// Apply edit commands to a document
+    Edit(EditArgs),
+    /// Print a JSON Schema
+    Schema(SchemaArgs),
+    /// Print a SHA-256 of each rendered frame
+    Hash(HashArgs),
+}
+
+impl Command {
+    /// Whether the command was asked for JSON output.
+    pub fn json(&self) -> bool {
+        match self {
+            Command::Check(a) => a.json,
+            Command::Frame(a) => a.json,
+            Command::Sheet(a) => a.json,
+            Command::Measure(a) => a.json,
+            Command::Inspect(a) => a.json,
+            Command::Edit(a) => a.json,
+            Command::Schema(a) => a.json,
+            Command::Hash(a) => a.json,
+        }
+    }
+}
+
+/// Values bound into the document, merged over a job file's own.
+#[derive(Args, Debug, Clone)]
+pub struct BindArgs {
+    /// JSON object file of input values, merged key by key over the job's
+    #[arg(long, value_name = "FILE")]
+    pub inputs: Option<PathBuf>,
+    /// JSON array file of overrides ({"id", "set"}), appended to the job's
+    #[arg(long, value_name = "FILE")]
+    pub overrides: Option<PathBuf>,
+    /// JSON object file of tokens, merged key by key over the job's
+    #[arg(long, value_name = "FILE")]
+    pub tokens: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum SafeZoneArg {
+    Shorts,
+    Reels,
+    Tiktok,
+}
+
+#[derive(Args, Debug)]
+pub struct CheckArgs {
+    /// A `.ff.json` document or a `.job.json` job
+    pub doc: PathBuf,
+    #[command(flatten)]
+    pub bind: BindArgs,
+    /// Also check text against a platform's interface margins (9:16 only)
+    #[arg(long, value_enum, value_name = "PLATFORM")]
+    pub safe_zone: Option<SafeZoneArg>,
+    /// Apply the fixes diagnostics offer, write the document and check again
+    #[arg(long)]
+    pub fix: bool,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct FrameArgs {
+    pub doc: PathBuf,
+    #[command(flatten)]
+    pub bind: BindArgs,
+    /// Scene time in seconds (the frame shown at that time)
+    #[arg(
+        long,
+        conflicts_with = "frame",
+        required_unless_present = "frame",
+        allow_negative_numbers = true
+    )]
+    pub at: Option<f64>,
+    /// Frame index
+    #[arg(long)]
+    pub frame: Option<u64>,
+    /// Output PNG
+    #[arg(short, long, value_name = "FILE")]
+    pub output: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SheetArgs {
+    pub doc: PathBuf,
+    #[command(flatten)]
+    pub bind: BindArgs,
+    /// Output PNG
+    #[arg(short, long, value_name = "FILE")]
+    pub output: PathBuf,
+    /// Number of cells when times are chosen automatically
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub count: u32,
+    /// Comma-separated times in seconds, instead of the automatic ones
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "T1,T2,...",
+        allow_negative_numbers = true
+    )]
+    pub at: Option<Vec<f64>>,
+    /// Cells per row
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub columns: u32,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum BreakArg {
+    Word,
+    Char,
+}
+
+#[derive(Args, Debug)]
+#[command(group(ArgGroup::new("target").required(true).args(["node", "text"])))]
+pub struct MeasureArgs {
+    pub doc: PathBuf,
+    #[command(flatten)]
+    pub bind: BindArgs,
+    /// Measure the text of this node
+    #[arg(long, value_name = "ID")]
+    pub node: Option<String>,
+    /// Measure this text
+    #[arg(long, requires_all = ["font", "size"])]
+    pub text: Option<String>,
+    /// Font name declared in the document
+    #[arg(long)]
+    pub font: Option<String>,
+    /// Font size in pixels
+    #[arg(long)]
+    pub size: Option<f32>,
+    /// Wrap width in pixels (no wrapping when absent)
+    #[arg(long)]
+    pub width: Option<f32>,
+    /// Where lines may break
+    #[arg(long = "break", value_enum, value_name = "MODE")]
+    pub break_mode: Option<BreakArg>,
+    /// Line height as a multiple of the size
+    #[arg(long, default_value_t = 1.2)]
+    pub line_height: f32,
+    /// Extra space after each character, in pixels
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    pub letter_spacing: f32,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct InspectArgs {
+    pub doc: PathBuf,
+    #[command(flatten)]
+    pub bind: BindArgs,
+    /// Add the boxes of the nodes visible at `--at`
+    #[arg(long)]
+    pub layout: bool,
+    /// Scene time in seconds for `--layout` (default 0)
+    #[arg(long, requires = "layout", allow_negative_numbers = true)]
+    pub at: Option<f64>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+#[command(group(ArgGroup::new("commands").required(true).args(["cmd", "cmds"])))]
+pub struct EditArgs {
+    pub doc: PathBuf,
+    #[command(flatten)]
+    pub bind: BindArgs,
+    /// One edit command (or an array of them) as JSON
+    #[arg(long, value_name = "JSON")]
+    pub cmd: Option<String>,
+    /// A file holding an edit command or an array of them
+    #[arg(long, value_name = "FILE")]
+    pub cmds: Option<PathBuf>,
+    /// Report what would change without writing the file
+    #[arg(long)]
+    pub plan: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub enum SchemaArg {
+    #[default]
+    Document,
+    Component,
+    Job,
+    Edit,
+}
+
+#[derive(Args, Debug)]
+pub struct SchemaArgs {
+    /// Which schema to print
+    #[arg(value_enum, default_value_t = SchemaArg::Document)]
+    pub kind: SchemaArg,
+    /// Wrap the schema as {"ok": true, "kind", "schema"}
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct HashArgs {
+    pub doc: PathBuf,
+    #[command(flatten)]
+    pub bind: BindArgs,
+    /// Half-open frame range `a..b` (either end may be omitted); default all
+    #[arg(long, value_name = "A..B")]
+    pub frames: Option<String>,
+    /// Render without the frame cache
+    #[arg(long)]
+    pub no_cache: bool,
+    #[arg(long)]
+    pub json: bool,
+}

@@ -1,0 +1,21 @@
+[package]
+name = "fastframes-cli"
+description = "The fastframes command-line tool: check, inspect and render declarative scene documents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "fastframes"
+path = "src/main.rs"
+
+[dependencies]
+fastframes-doc = { path = "../doc" }
+fastframes-text = { path = "../text" }
+fastframes-render = { path = "../render" }
+fastframes-media = { path = "../media" }
+clap.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+image.workspace = true

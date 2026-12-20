@@ -1,0 +1,520 @@
+//! Opening documents and jobs, the project-confined file loader, and the
+//! stages every command shares: structure, asset existence, renderer.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fastframes_doc::{
+    bind, build_scene, validate_structure, BindInputs, Diagnostic, JobFile, Loader, Override,
+    Report, SKind, SNode, Scene, SchemaKind, Severity, Skipped, Target,
+};
+use fastframes_media::{probe, Tools};
+use fastframes_render::Renderer;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::output::{error_diag, Failure};
+
+/// Reads files below one directory and nothing else.
+///
+/// Paths are relative to the root. Absolute paths and any path that leaves
+/// the root, lexically (`..`) or through a symlink, are refused.
+pub struct FsLoader {
+    root: PathBuf,
+    tools: Option<Tools>,
+}
+
+impl FsLoader {
+    /// A loader rooted at `root`, which must exist.
+    pub fn new(root: &Path, tools: Option<Tools>) -> std::io::Result<FsLoader> {
+        Ok(FsLoader {
+            root: std::fs::canonicalize(root)?,
+            tools,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// FFmpeg, when it was found on this machine.
+    pub fn tools(&self) -> Option<&Tools> {
+        self.tools.as_ref()
+    }
+
+    /// The path of `rel` inside the root. The file need not exist, but when
+    /// it does it must not resolve outside the root.
+    pub fn resolve(&self, rel: &str) -> Result<PathBuf, String> {
+        if !is_confined(rel) {
+            return Err(format!("\"{rel}\" is outside the project directory"));
+        }
+        let full = self.root.join(rel);
+        if let Ok(real) = std::fs::canonicalize(&full) {
+            if !real.starts_with(&self.root) {
+                return Err(format!(
+                    "\"{rel}\" resolves outside the project directory (through a symbolic link)"
+                ));
+            }
+            return Ok(real);
+        }
+        Ok(full)
+    }
+}
+
+impl Loader for FsLoader {
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        let full = self.resolve(path)?;
+        std::fs::read(&full).map_err(|e| format!("cannot read \"{path}\": {e}"))
+    }
+
+    fn media_duration(&self, path: &str) -> Option<f64> {
+        let tools = self.tools.as_ref()?;
+        let full = self.resolve(path).ok()?;
+        probe(tools, &full).ok().map(|info| info.duration)
+    }
+}
+
+/// Whether `rel` is a relative path that stays below its root once `.` and
+/// `..` are folded. Purely lexical (backslashes count as separators, so a
+/// Windows-style escape is refused on every platform); symlinks are checked
+/// by [`FsLoader::resolve`].
+pub fn is_confined(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    let bytes = norm.as_bytes();
+    if norm.is_empty()
+        || norm.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return false;
+    }
+    let mut depth = 0usize;
+    for part in norm.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    true
+}
+
+/// A document ready to be checked or rendered.
+pub struct Loaded {
+    /// The raw document (unbound).
+    pub raw: Value,
+    /// Inputs, tokens and overrides from the job file and the command line.
+    pub extra: BindInputs,
+    /// The document file itself (for a job, the file it refers to); edits
+    /// are written back here.
+    pub doc_path: PathBuf,
+    /// Reads below the document's directory, the root for every asset path.
+    pub loader: FsLoader,
+}
+
+/// Opens a `.ff.json` document or a `.job.json` job (detected by its
+/// `format` field) and merges `--inputs`, `--overrides` and `--tokens` files
+/// over the job's own values.
+pub fn open(
+    path: &Path,
+    inputs: Option<&Path>,
+    overrides: Option<&Path>,
+    tokens: Option<&Path>,
+) -> Result<Loaded, Failure> {
+    let bytes = read_file(path, "document")?;
+    let first = parse_json(&bytes, "")?;
+    let mut extra = BindInputs::default();
+    let (raw, doc_path) = if first.get("format").and_then(Value::as_str) == Some("fastframes-job") {
+        open_job(&first, path, &mut extra)?
+    } else {
+        (first, path.to_path_buf())
+    };
+
+    if let Some(file) = inputs {
+        for (k, v) in json_object(file, "--inputs")? {
+            extra.inputs.insert(k, v);
+        }
+    }
+    if let Some(file) = tokens {
+        for (k, v) in json_object(file, "--tokens")? {
+            extra.tokens.insert(k, v);
+        }
+    }
+    if let Some(file) = overrides {
+        let bytes = read_file(file, "--overrides")?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| Failure::Usage(format!("{} is not valid JSON: {e}", file.display())))?;
+        let list: Vec<Override> = serde_json::from_value(value).map_err(|e| {
+            Failure::Usage(format!(
+                "{} must be an array of {{\"id\", \"set\"}} objects: {e}",
+                file.display()
+            ))
+        })?;
+        extra.overrides.extend(list);
+    }
+
+    let dir = match doc_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let tools = Tools::locate(None, None).ok();
+    let loader = FsLoader::new(&dir, tools).map_err(|e| {
+        Failure::Environment(format!("cannot open directory {}: {e}", dir.display()))
+    })?;
+    Ok(Loaded {
+        raw,
+        extra,
+        doc_path,
+        loader,
+    })
+}
+
+fn open_job(
+    job: &Value,
+    job_path: &Path,
+    extra: &mut BindInputs,
+) -> Result<(Value, PathBuf), Failure> {
+    let problems = validate_structure(SchemaKind::Job, job);
+    if problems.iter().any(|d| d.severity == Severity::Error) {
+        return Err(Failure::Document(Report {
+            diagnostics: problems,
+            skipped: Vec::new(),
+        }));
+    }
+    let parsed: JobFile = serde_json::from_value(job.clone()).map_err(|e| {
+        Failure::document_error(
+            "invalid_job",
+            "",
+            format!("the job file could not be read: {e}"),
+            &["Check the job against `fastframes schema job`."],
+        )
+    })?;
+    let job_dir = job_path.parent().unwrap_or(Path::new(""));
+    let doc_path = job_dir.join(&parsed.document.src);
+    let bytes = read_file(&doc_path, "document")?;
+    if let Some(expected) = &parsed.document.sha256 {
+        let actual = sha256_hex(&bytes);
+        if !expected.eq_ignore_ascii_case(&actual) {
+            return Err(Failure::document_error(
+                "document_hash_mismatch",
+                "/document/sha256",
+                format!(
+                    "the job expects {} to have sha256 {expected}, but it is {actual}",
+                    parsed.document.src
+                ),
+                &["Update the job's `document.sha256`, or restore the document it was made for."],
+            ));
+        }
+    }
+    let raw = parse_json(&bytes, &parsed.document.src)?;
+    for (k, v) in parsed.inputs.into_iter().flatten() {
+        extra.inputs.insert(k, v);
+    }
+    for (k, v) in parsed.tokens.into_iter().flatten() {
+        extra.tokens.insert(k, v);
+    }
+    extra
+        .overrides
+        .extend(parsed.overrides.into_iter().flatten());
+    Ok((raw, doc_path))
+}
+
+/// Lowercase hex SHA-256.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn read_file(path: &Path, what: &str) -> Result<Vec<u8>, Failure> {
+    std::fs::read(path).map_err(|e| {
+        let why = if e.kind() == std::io::ErrorKind::NotFound {
+            "no such file".to_string()
+        } else {
+            e.to_string()
+        };
+        Failure::Environment(format!("cannot read {what} {}: {why}", path.display()))
+    })
+}
+
+fn parse_json(bytes: &[u8], name: &str) -> Result<Value, Failure> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        let which = if name.is_empty() {
+            "the file".to_string()
+        } else {
+            name.to_string()
+        };
+        Failure::document_error(
+            "invalid_json",
+            "",
+            format!("{which} is not valid JSON: {e}"),
+            &["Fix the JSON syntax at the reported line and column."],
+        )
+    })
+}
+
+fn json_object(path: &Path, flag: &str) -> Result<Map<String, Value>, Failure> {
+    let bytes = read_file(path, flag)?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Failure::Usage(format!("{} is not valid JSON: {e}", path.display())))?;
+    match value {
+        Value::Object(m) => Ok(m),
+        _ => Err(Failure::Usage(format!(
+            "{} must contain a JSON object",
+            path.display()
+        ))),
+    }
+}
+
+/// `value` as pretty JSON (two-space indentation, key order kept) with a
+/// trailing newline, written next to its destination first and renamed over
+/// it so a failure cannot leave half a document behind.
+pub fn write_json_file(path: &Path, value: &Value) -> Result<(), Failure> {
+    let mut text = serde_json::to_string_pretty(value)
+        .map_err(|e| Failure::Internal(format!("cannot serialize the document: {e}")))?;
+    text.push('\n');
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    let result = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path));
+    result.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        Failure::Environment(format!("cannot write {}: {e}", path.display()))
+    })
+}
+
+// --- Stages --------------------------------------------------------------------
+
+/// Structure and semantics: binding, `build_scene`, and the path-confinement
+/// scan of the document's `src` values.
+pub fn build(loaded: &Loaded) -> (Option<Scene>, Report) {
+    let (bound, _) = bind(&loaded.raw, &loaded.extra);
+    let mut diagnostics = scan_sources(&bound.value);
+    let (scene, report) = build_scene(&loaded.raw, &loaded.extra, &loaded.loader);
+    let mut build_diags = report.diagnostics;
+    if loaded.loader.tools().is_none() {
+        for d in build_diags
+            .iter_mut()
+            .filter(|d| d.code == "missing_duration")
+        {
+            d.next.push(
+                "ffprobe was not found, so the length of the media file could not be read; \
+                 install FFmpeg or give the clip a `dur`."
+                    .to_string(),
+            );
+        }
+    }
+    diagnostics.extend(build_diags);
+    let report = Report {
+        diagnostics,
+        skipped: report.skipped,
+    };
+    let scene = if report.ok() { scene } else { None };
+    (scene, report)
+}
+
+/// `path_outside_project` for every `src` of the bound document (fonts,
+/// images, video, audio, cue files) that is absolute or escapes the project.
+pub fn scan_sources(bound: &Value) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if let Some(fonts) = bound.pointer("/assets/fonts").and_then(Value::as_object) {
+        for (name, font) in fonts {
+            if let Some(src) = font.get("src").and_then(Value::as_str) {
+                let ptr = format!("/assets/fonts/{}/src", escape(name));
+                check_src(src, &ptr, "font", name, &mut out);
+            }
+        }
+    }
+    if let Some(tracks) = bound.get("tracks").and_then(Value::as_array) {
+        for (i, track) in tracks.iter().enumerate() {
+            if let Some(clips) = track.get("clips").and_then(Value::as_array) {
+                scan_nodes(clips, &format!("/tracks/{i}/clips"), &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn scan_nodes(nodes: &[Value], base: &str, out: &mut Vec<Diagnostic>) {
+    for (i, node) in nodes.iter().enumerate() {
+        let ptr = format!("{base}/{i}");
+        let id = node.get("id").and_then(Value::as_str).unwrap_or("");
+        match node.get("type").and_then(Value::as_str) {
+            Some("image" | "video" | "audio") => {
+                if let Some(src) = node.get("src").and_then(Value::as_str) {
+                    check_src(src, &format!("{ptr}/src"), "node", id, out);
+                }
+            }
+            Some("captions") => {
+                if let Some(src) = node.pointer("/cues/src").and_then(Value::as_str) {
+                    check_src(src, &format!("{ptr}/cues/src"), "node", id, out);
+                }
+            }
+            _ => {}
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            scan_nodes(children, &format!("{ptr}/children"), out);
+        }
+    }
+}
+
+fn check_src(src: &str, ptr: &str, kind: &str, id: &str, out: &mut Vec<Diagnostic>) {
+    if !is_confined(src) {
+        out.push(outside_project(src, ptr, kind, id));
+    }
+}
+
+fn outside_project(src: &str, ptr: &str, kind: &str, id: &str) -> Diagnostic {
+    error_diag(
+        "path_outside_project",
+        ptr,
+        format!("\"{src}\" is not inside the document's directory"),
+        &["Put the file below the document's directory and use a relative path without `..`."],
+        Some(Target {
+            kind: kind.to_string(),
+            id: id.to_string(),
+        }),
+    )
+}
+
+fn escape(s: &str) -> String {
+    s.replace('~', "~0").replace('/', "~1")
+}
+
+/// `asset_not_found` (and `path_outside_project` for what the lexical scan
+/// cannot see: symbolic links, component files) for every file the scene
+/// names, so a missing file is a document error found before rendering.
+pub fn check_assets(scene: &Scene, loader: &FsLoader) -> Report {
+    let mut diagnostics = Vec::new();
+    for (name, src) in &scene.fonts {
+        let ptr = format!("/assets/fonts/{}/src", escape(name));
+        check_file(src, &ptr, "font", name, loader, &mut diagnostics);
+    }
+    let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
+    stack.reverse();
+    while let Some(n) = stack.pop() {
+        let src = match &n.kind {
+            SKind::Image { src, .. } => Some(src),
+            SKind::Video(v) => Some(&v.src),
+            SKind::Audio(a) => Some(&a.src),
+            SKind::Group { children, .. } => {
+                stack.extend(children.iter().rev());
+                None
+            }
+            _ => None,
+        };
+        if let Some(src) = src {
+            // Nodes of an expanded component carry the instance's pointer.
+            let ptr = if n.id.contains('/') {
+                n.pointer.clone()
+            } else {
+                format!("{}/src", n.pointer)
+            };
+            check_file(src, &ptr, "node", &n.id, loader, &mut diagnostics);
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    diagnostics.retain(|d| seen.insert((d.code.clone(), d.path.clone(), d.message.clone())));
+    Report {
+        diagnostics,
+        skipped: Vec::new(),
+    }
+}
+
+fn check_file(
+    src: &str,
+    ptr: &str,
+    kind: &str,
+    id: &str,
+    loader: &FsLoader,
+    out: &mut Vec<Diagnostic>,
+) {
+    match loader.resolve(src) {
+        Err(_) => out.push(outside_project(src, ptr, kind, id)),
+        Ok(path) if !path.is_file() => out.push(error_diag(
+            "asset_not_found",
+            ptr,
+            format!("\"{src}\" does not exist next to the document"),
+            &[&format!(
+                "Create {src} below {}, or fix `src`.",
+                loader.root().display()
+            )],
+            Some(Target {
+                kind: kind.to_string(),
+                id: id.to_string(),
+            }),
+        )),
+        Ok(_) => {}
+    }
+}
+
+/// A declared font's name and the bytes of its file.
+pub type FontFile = (String, Arc<Vec<u8>>);
+
+/// The bytes of every font the scene declares.
+pub fn read_fonts(scene: &Scene, loader: &FsLoader) -> Result<Vec<FontFile>, Failure> {
+    scene
+        .fonts
+        .iter()
+        .map(|(name, src)| {
+            loader
+                .read(src)
+                .map(|b| (name.clone(), Arc::new(b)))
+                .map_err(|e| Failure::Environment(format!("font \"{name}\": {e}")))
+        })
+        .collect()
+}
+
+/// Lays out all text (`Renderer::new`). The renderer is `None` when layout
+/// reported errors; the report then holds them.
+pub fn make_renderer(
+    scene: Scene,
+    loader: &FsLoader,
+) -> Result<(Option<Renderer>, Report), Failure> {
+    let fonts = read_fonts(&scene, loader)?;
+    Ok(match Renderer::new(scene, fonts) {
+        Ok((renderer, report)) => (Some(renderer), report),
+        Err(report) => (None, report),
+    })
+}
+
+/// A report entry for a check that did not run.
+pub fn skipped(check: &str, reason: &str) -> Skipped {
+    Skipped {
+        check: check.to_string(),
+        target: None,
+        reason: reason.to_string(),
+    }
+}
+
+/// Runs structure, asset and layout stages; any error becomes
+/// [`Failure::Document`]. Used by every command except `check`.
+pub fn prepare(loaded: &Loaded) -> Result<Renderer, Failure> {
+    let (scene, mut report) = build(loaded);
+    let Some(scene) = scene else {
+        return Err(Failure::Document(report));
+    };
+    report.merge(check_assets(&scene, &loaded.loader));
+    if !report.ok() {
+        return Err(Failure::Document(report));
+    }
+    let (renderer, layout) = make_renderer(scene, &loaded.loader)?;
+    report.merge(layout);
+    match renderer {
+        Some(renderer) if report.ok() => Ok(renderer),
+        _ => Err(Failure::Document(report)),
+    }
+}
+
+/// The scene alone, for commands that only need the document's structure.
+pub fn structure(loaded: &Loaded) -> Result<Scene, Failure> {
+    let (scene, report) = build(loaded);
+    scene.ok_or(Failure::Document(report))
+}

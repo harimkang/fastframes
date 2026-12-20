@@ -1,0 +1,1052 @@
+//! End-to-end tests: run the built `fastframes` binary against small projects
+//! created under the system temp directory.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde_json::Value;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// A temporary project directory with the example fonts copied in. Removed on
+/// drop.
+struct Project {
+    dir: PathBuf,
+}
+
+impl Project {
+    fn new() -> Project {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("fastframes-cli-test-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/assets/fonts");
+        for f in ["Pretendard-Bold.otf", "Pretendard-Regular.otf"] {
+            std::fs::copy(src.join(f), dir.join("fonts").join(f)).unwrap();
+        }
+        Project { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn write(&self, name: &str, content: &str) -> PathBuf {
+        let p = self.path(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, content).unwrap();
+        p
+    }
+
+    fn read(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.path(name)).unwrap()
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_fastframes"))
+            .args(args)
+            .current_dir(&self.dir)
+            .output()
+            .expect("the binary runs")
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().expect("exited normally")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn json(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("stdout is one JSON document ({e}): {}", stdout(o)))
+}
+
+fn codes(v: &Value) -> Vec<String> {
+    v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A 1080x1920 document with a background, three text clips (the first one
+/// with a fade-in) and a Korean line.
+const DOC: &str = r##"{
+  "format": "fastframes", "version": 1,
+  "canvas": {"width": 1080, "height": 1920, "fps": 30, "background": "#101820"},
+  "assets": {"fonts": {"bold": {"src": "fonts/Pretendard-Bold.otf"},
+                       "regular": {"src": "fonts/Pretendard-Regular.otf"}}},
+  "tracks": [
+    {"id": "bg", "clips": [
+      {"id": "back", "type": "rect", "dur": 6, "fill": "#202a44"}]},
+    {"id": "text", "clips": [
+      {"id": "title", "type": "text", "at": 0, "dur": 2, "text": "안녕하세요 세계",
+       "font": "bold", "size": 72, "align": "center", "box": {"x": 90, "y": 800, "w": 900},
+       "animate": [{"prop": "opacity", "from": 0, "to": 1, "dur": 0.5}]},
+      {"id": "second", "type": "text", "at": 2, "dur": 2, "text": "Second clip",
+       "font": "regular", "size": 64, "box": {"x": 90, "y": 800, "w": 900}},
+      {"id": "third", "type": "text", "at": 4, "dur": 2, "text": "Third clip",
+       "font": "regular", "size": 64, "box": {"x": 90, "y": 800, "w": 900}}]},
+    {"id": "extra", "clips": [
+      {"id": "badge", "type": "rect", "at": 1, "dur": 4, "fill": "#e0a030",
+       "box": {"x": 40, "y": 40, "w": 200, "h": 80}, "radius": 16}]}
+  ]
+}"##;
+
+fn project_with_doc() -> (Project, PathBuf) {
+    let p = Project::new();
+    let doc = p.write("doc.ff.json", DOC);
+    (p, doc)
+}
+
+// --- check ------------------------------------------------------------------
+
+#[test]
+fn check_a_valid_document_passes() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["errors"], 0);
+    assert!(v["diagnostics"].as_array().unwrap().is_empty(), "{v}");
+}
+
+#[test]
+fn check_human_output_ends_with_a_summary() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&["check", "doc.ff.json"]);
+    assert_eq!(code(&o), 0);
+    assert!(
+        stdout(&o)
+            .trim_end()
+            .ends_with("0 errors, 0 warnings, 0 skipped"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn an_unknown_field_is_a_document_error_with_a_pointer() {
+    let p = Project::new();
+    let bad = DOC.replace(
+        r##""fill": "#202a44""##,
+        r##""fill": "#202a44", "colour": 1"##,
+    );
+    p.write("doc.ff.json", &bad);
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    let v = json(&o);
+    assert_eq!(v["ok"], false);
+    let d = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "unknown_field")
+        .unwrap_or_else(|| panic!("unknown_field in {v}"));
+    assert!(
+        d["path"].as_str().unwrap().starts_with("/tracks/0/clips/0"),
+        "{d}"
+    );
+    // Later stages are skipped and listed.
+    let skipped = v["skipped"].as_array().unwrap();
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["check"] == "lint" && s["reason"] == "document has errors"),
+        "{v}"
+    );
+}
+
+#[test]
+fn check_human_output_shows_code_path_message_and_next() {
+    let p = Project::new();
+    let bad = DOC.replace(
+        r##""fill": "#202a44""##,
+        r##""fill": "#202a44", "colour": 1"##,
+    );
+    p.write("doc.ff.json", &bad);
+    let o = p.run(&["check", "doc.ff.json"]);
+    assert_eq!(code(&o), 2);
+    let out = stdout(&o);
+    assert!(
+        out.contains("error[unknown_field] /tracks/0/clips/0"),
+        "{out}"
+    );
+    assert!(out.contains("\n  next: "), "{out}");
+    assert!(out.contains("skipped[lint]"), "{out}");
+    assert!(
+        out.trim_end().lines().last().unwrap().contains("1 error"),
+        "{out}"
+    );
+}
+
+#[test]
+fn check_fix_rewrites_an_off_canvas_text_and_a_second_check_is_clean() {
+    let p = Project::new();
+    let off = DOC.replace(
+        r##""id": "second", "type": "text", "at": 2, "dur": 2, "text": "Second clip",
+       "font": "regular", "size": 64, "box": {"x": 90, "y": 800, "w": 900}"##,
+        r##""id": "second", "type": "text", "at": 2, "dur": 2, "text": "Second clip",
+       "font": "regular", "size": 64, "box": {"x": 900, "y": 800, "w": 400}"##,
+    );
+    assert_ne!(off, DOC);
+    p.write("doc.ff.json", &off);
+    let before = p.read("doc.ff.json");
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0);
+    assert!(
+        codes(&json(&o)).contains(&"off_canvas".to_string()),
+        "{}",
+        stdout(&o)
+    );
+
+    let o = p.run(&["check", "doc.ff.json", "--fix", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    assert_eq!(v["ok"], true);
+    assert!(v["fixed"]["applied"].as_u64().unwrap() >= 1, "{v}");
+    assert!(!codes(&v).contains(&"off_canvas".to_string()), "{v}");
+    let after = p.read("doc.ff.json");
+    assert_ne!(before, after);
+    let text = String::from_utf8(after).unwrap();
+    assert!(text.ends_with("}\n"), "trailing newline");
+    assert!(text.contains("\n  \"format\""), "two-space indentation");
+    assert!(text.contains("안녕하세요"), "non-ASCII text is kept as is");
+
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0);
+    assert!(
+        json(&o)["diagnostics"].as_array().unwrap().is_empty(),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn check_fix_with_nothing_to_fix_changes_nothing() {
+    let (p, _) = project_with_doc();
+    let before = p.read("doc.ff.json");
+    let o = p.run(&["check", "doc.ff.json", "--fix"]);
+    assert_eq!(code(&o), 0);
+    assert!(stdout(&o).contains("nothing to fix"), "{}", stdout(&o));
+    assert_eq!(before, p.read("doc.ff.json"));
+}
+
+#[test]
+fn check_safe_zone_reports_text_in_the_platform_margin() {
+    let p = Project::new();
+    let low = DOC.replace(
+        r##""align": "center", "box": {"x": 90, "y": 800, "w": 900}"##,
+        r##""align": "center", "box": {"x": 90, "y": 1800, "w": 900}"##,
+    );
+    assert_ne!(low, DOC);
+    p.write("doc.ff.json", &low);
+    let plain = p.run(&["check", "doc.ff.json", "--json"]);
+    assert!(
+        !codes(&json(&plain)).iter().any(|c| c.contains("safe_zone")),
+        "{}",
+        stdout(&plain)
+    );
+    let zoned = p.run(&["check", "doc.ff.json", "--safe-zone", "shorts", "--json"]);
+    assert_eq!(code(&zoned), 0);
+    assert!(
+        codes(&json(&zoned)).iter().any(|c| c.contains("safe_zone")),
+        "{}",
+        stdout(&zoned)
+    );
+}
+
+#[test]
+fn check_accepts_a_job_file_and_detects_a_hash_mismatch() {
+    let (p, _) = project_with_doc();
+    p.write(
+        "a.job.json",
+        r##"{"format": "fastframes-job", "version": 1, "document": {"src": "doc.ff.json"}}"##,
+    );
+    let o = p.run(&["check", "a.job.json", "--json"]);
+    assert_eq!(code(&o), 0, "{} {}", stdout(&o), stderr(&o));
+    assert_eq!(json(&o)["ok"], true);
+
+    p.write(
+        "b.job.json",
+        &format!(
+            r##"{{"format": "fastframes-job", "version": 1,
+               "document": {{"src": "doc.ff.json", "sha256": "{}"}}}}"##,
+            "0".repeat(64)
+        ),
+    );
+    let o = p.run(&["check", "b.job.json", "--json"]);
+    assert_eq!(code(&o), 2);
+    assert!(
+        codes(&json(&o)).contains(&"document_hash_mismatch".to_string()),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn a_job_file_with_the_right_hash_and_inputs_applies_them() {
+    use sha2::{Digest, Sha256};
+    let p = Project::new();
+    let doc = DOC
+        .replace(
+            r##""assets":"##,
+            r##""inputs": {"headline": {"type": "text", "default": "Hi"}},
+      "assets":"##,
+        )
+        .replace("\"Second clip\"", "\"$headline\"");
+    p.write("doc.ff.json", &doc);
+    let sum: String = Sha256::digest(doc.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    p.write(
+        "ok.job.json",
+        &format!(
+            r##"{{"format": "fastframes-job", "version": 1,
+               "document": {{"src": "doc.ff.json", "sha256": "{sum}"}},
+               "inputs": {{"headline": "From the job"}}}}"##
+        ),
+    );
+    p.write("inputs.json", r##"{"headline": "From the command line"}"##);
+    let o = p.run(&["inspect", "ok.job.json", "--json"]);
+    assert_eq!(code(&o), 0, "{} {}", stdout(&o), stderr(&o));
+    // The command-line inputs win over the job's.
+    let o = p.run(&["measure", "ok.job.json", "--node", "second", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let from_job = json(&o)["lines"][0]["text"].as_str().unwrap().to_string();
+    assert_eq!(from_job, "From the job");
+    let o = p.run(&[
+        "measure",
+        "ok.job.json",
+        "--inputs",
+        "inputs.json",
+        "--node",
+        "second",
+        "--json",
+    ]);
+    assert_eq!(json(&o)["lines"][0]["text"], "From the command line");
+}
+
+#[test]
+fn a_missing_document_is_an_environment_error() {
+    let p = Project::new();
+    let o = p.run(&["check", "nope.ff.json"]);
+    assert_eq!(code(&o), 3);
+    assert!(stderr(&o).contains("nope.ff.json"), "{}", stderr(&o));
+    let o = p.run(&["check", "nope.ff.json", "--json"]);
+    assert_eq!(code(&o), 3);
+    let v = json(&o);
+    assert_eq!(v["ok"], false);
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("nope.ff.json"));
+}
+
+#[test]
+fn a_path_that_leaves_the_project_is_a_document_error() {
+    for src in ["../x.png", "/etc/hosts.png", "a/../../x.png"] {
+        let p = Project::new();
+        let doc = DOC.replace(
+            r##""tracks": ["##,
+            &format!(
+                r##""tracks": [{{"id": "pic", "clips": [{{"id": "pic1", "type": "image", "dur": 1, "src": "{src}"}}]}},"##
+            ),
+        );
+        p.write("doc.ff.json", &doc);
+        let o = p.run(&["check", "doc.ff.json", "--json"]);
+        assert_eq!(code(&o), 2, "{src}: {}", stdout(&o));
+        let v = json(&o);
+        let d = v["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "path_outside_project")
+            .unwrap_or_else(|| panic!("path_outside_project for {src} in {v}"));
+        assert_eq!(d["path"], "/tracks/0/clips/0/src");
+        assert_eq!(d["category"], "structure");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_that_escapes_the_project_is_refused() {
+    let p = Project::new();
+    let outside =
+        std::env::temp_dir().join(format!("fastframes-cli-outside-{}", std::process::id()));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("cues.json"), "[]").unwrap();
+    std::os::unix::fs::symlink(&outside, p.path("link")).unwrap();
+    let doc = DOC.replace(
+        r##""tracks": ["##,
+        r##""tracks": [{"id": "cap", "clips": [{"id": "caps", "type": "captions", "dur": 1,
+            "font": "bold", "size": 40, "box": {"x": 0, "y": 0, "w": 500}, "cues": {"src": "link/cues.json"}}]},"##,
+    );
+    p.write("doc.ff.json", &doc);
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    let _ = std::fs::remove_dir_all(&outside);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    assert!(
+        codes(&json(&o)).contains(&"cues_not_found".to_string()),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn a_missing_image_is_a_document_error_pointing_at_src() {
+    let p = Project::new();
+    let doc = DOC.replace(
+        r##""tracks": ["##,
+        r##""tracks": [{"id": "pic", "clips": [{"id": "pic1", "type": "image", "dur": 1, "src": "img/none.png"}]},"##,
+    );
+    p.write("doc.ff.json", &doc);
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2);
+    let v = json(&o);
+    let d = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "asset_not_found")
+        .unwrap();
+    assert_eq!(d["path"], "/tracks/0/clips/0/src");
+    assert!(
+        v["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["check"] == "lint"),
+        "{v}"
+    );
+}
+
+// --- frame ------------------------------------------------------------------
+
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "a PNG file");
+    let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    (w, h)
+}
+
+#[test]
+fn frame_writes_a_canvas_sized_png_and_prints_the_visible_ids() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&["frame", "doc.ff.json", "--at", "1", "-o", "f.png", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(png_size(&p.read("f.png")), (1080, 1920));
+    let v = json(&o);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["frame"], 30);
+    assert_eq!(v["time"], 1.0);
+    let ids: Vec<&str> = v["visible"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i.as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&"back") && ids.contains(&"title") && ids.contains(&"badge"),
+        "{ids:?}"
+    );
+    assert!(!ids.contains(&"second"), "{ids:?}");
+}
+
+#[test]
+fn frame_by_index_matches_frame_by_time() {
+    let (p, _) = project_with_doc();
+    assert_eq!(
+        code(&p.run(&["frame", "doc.ff.json", "--at", "1", "-o", "a.png"])),
+        0
+    );
+    let o = p.run(&["frame", "doc.ff.json", "--frame", "30", "-o", "b.png"]);
+    assert_eq!(code(&o), 0);
+    assert_eq!(p.read("a.png"), p.read("b.png"));
+    assert!(stdout(&o).contains("frame 30"), "{}", stdout(&o));
+}
+
+#[test]
+fn frame_needs_exactly_one_of_at_and_frame_and_a_frame_in_range() {
+    let (p, _) = project_with_doc();
+    assert_eq!(code(&p.run(&["frame", "doc.ff.json", "-o", "f.png"])), 2);
+    assert_eq!(
+        code(&p.run(&[
+            "frame",
+            "doc.ff.json",
+            "--at",
+            "1",
+            "--frame",
+            "3",
+            "-o",
+            "f.png"
+        ])),
+        2
+    );
+    let o = p.run(&["frame", "doc.ff.json", "--frame", "9999", "-o", "f.png"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("9999"), "{}", stderr(&o));
+}
+
+#[test]
+fn an_unwritable_output_is_an_environment_error() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&[
+        "frame",
+        "doc.ff.json",
+        "--at",
+        "1",
+        "-o",
+        "no-such-dir/f.png",
+    ]);
+    assert_eq!(code(&o), 3, "{}", stderr(&o));
+}
+
+#[test]
+fn frame_refuses_a_document_with_errors() {
+    let p = Project::new();
+    p.write(
+        "doc.ff.json",
+        &DOC.replace(r##""fill": "#202a44""##, r##""fill": "blue-ish""##),
+    );
+    let o = p.run(&["frame", "doc.ff.json", "--at", "1", "-o", "f.png"]);
+    assert_eq!(code(&o), 2);
+    assert!(
+        stderr(&o).contains("error[invalid_color]"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!p.path("f.png").exists());
+}
+
+// --- sheet ------------------------------------------------------------------
+
+#[test]
+fn sheet_has_the_documented_width_and_lists_its_cells() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&["sheet", "doc.ff.json", "-o", "s.png", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let (w, h) = png_size(&p.read("s.png"));
+    assert_eq!(w, 4 * 360 + 5 * 8);
+    let cell_h = (360.0f64 * 1920.0 / 1080.0).round() as u32;
+    let cells = json(&o)["cells"].as_array().unwrap().clone();
+    assert!(cells.len() >= 3, "{cells:?}");
+    let rows = (cells.len() as u32).div_ceil(4);
+    assert_eq!(h, rows * cell_h + (rows + 1) * 8);
+    for (i, c) in cells.iter().enumerate() {
+        assert_eq!(c["cell"], i);
+        assert!(
+            c["frame"].is_u64() && c["time"].is_f64() && c["visible"].is_array(),
+            "{c}"
+        );
+    }
+    // Times are increasing and distinct.
+    let frames: Vec<u64> = cells.iter().map(|c| c["frame"].as_u64().unwrap()).collect();
+    assert!(frames.windows(2).all(|w| w[0] < w[1]), "{frames:?}");
+}
+
+#[test]
+fn sheet_honours_at_columns_and_count() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&[
+        "sheet",
+        "doc.ff.json",
+        "-o",
+        "s.png",
+        "--at",
+        "0.5,2.5",
+        "--columns",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(png_size(&p.read("s.png")).0, 2 * 360 + 3 * 8);
+    let cells = json(&o)["cells"].as_array().unwrap().clone();
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[1]["time"], 2.5);
+
+    let o = p.run(&[
+        "sheet",
+        "doc.ff.json",
+        "-o",
+        "s.png",
+        "--count",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(json(&o)["cells"].as_array().unwrap().len(), 2);
+}
+
+// --- measure ----------------------------------------------------------------
+
+#[test]
+fn measure_node_matches_measure_text() {
+    let (p, _) = project_with_doc();
+    let n = p.run(&["measure", "doc.ff.json", "--node", "title", "--json"]);
+    assert_eq!(code(&n), 0, "{}", stderr(&n));
+    let t = p.run(&[
+        "measure",
+        "doc.ff.json",
+        "--text",
+        "안녕하세요 세계",
+        "--font",
+        "bold",
+        "--size",
+        "72",
+        "--width",
+        "900",
+        "--json",
+    ]);
+    assert_eq!(code(&t), 0, "{}", stderr(&t));
+    let (n, t) = (json(&n), json(&t));
+    assert_eq!(n["ok"], true);
+    assert!(n["width"].as_f64().unwrap() > 100.0, "{n}");
+    assert_eq!(n["width"], t["width"]);
+    assert_eq!(n["height"], t["height"]);
+    assert_eq!(n["lines"], t["lines"]);
+    assert_eq!(n["lines"][0]["text"], "안녕하세요 세계");
+}
+
+#[test]
+fn measure_wraps_to_the_width_and_char_breaks_differ() {
+    let (p, _) = project_with_doc();
+    let m = |extra: &[&str]| {
+        let mut a = vec![
+            "measure",
+            "doc.ff.json",
+            "--text",
+            "aaaa bbbb cccc dddd",
+            "--font",
+            "regular",
+            "--size",
+            "40",
+            "--json",
+        ];
+        a.extend_from_slice(extra);
+        json(&p.run(&a))
+    };
+    let wide = m(&[]);
+    assert_eq!(wide["lines"].as_array().unwrap().len(), 1);
+    let narrow = m(&["--width", "200"]);
+    assert!(narrow["lines"].as_array().unwrap().len() > 1, "{narrow}");
+    assert!(narrow["width"].as_f64().unwrap() <= 200.0);
+    let chars = m(&["--width", "200", "--break", "char"]);
+    assert!(chars["lines"].as_array().unwrap().len() >= narrow["lines"].as_array().unwrap().len());
+}
+
+#[test]
+fn measure_rejects_an_undeclared_font_and_missing_arguments() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&[
+        "measure",
+        "doc.ff.json",
+        "--text",
+        "hi",
+        "--font",
+        "nope",
+        "--size",
+        "40",
+    ]);
+    assert_eq!(code(&o), 2);
+    assert!(
+        stderr(&o).contains("nope") && stderr(&o).contains("bold"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(code(&p.run(&["measure", "doc.ff.json", "--text", "hi"])), 2);
+    assert_eq!(code(&p.run(&["measure", "doc.ff.json"])), 2);
+    let o = p.run(&["measure", "doc.ff.json", "--node", "missing"]);
+    assert_eq!(code(&o), 2);
+}
+
+// --- inspect ----------------------------------------------------------------
+
+#[test]
+fn inspect_reports_duration_and_every_node() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&["inspect", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["duration"], 6.0);
+    assert_eq!(v["frames"], 180);
+    assert_eq!(v["canvas"]["width"], 1080);
+    assert_eq!(v["canvas"]["fps"], 30);
+    let nodes = v["nodes"].as_array().unwrap();
+    let ids: Vec<&str> = nodes.iter().map(|n| n["id"].as_str().unwrap()).collect();
+    for id in ["back", "title", "second", "third", "badge"] {
+        assert!(ids.contains(&id), "{id} in {ids:?}");
+    }
+    let second = nodes.iter().find(|n| n["id"] == "second").unwrap();
+    assert_eq!(second["type"], "text");
+    assert_eq!(second["track"], "text");
+    assert_eq!(second["start"], 2.0);
+    assert_eq!(second["end"], 4.0);
+    assert!(v["fonts"].as_object().unwrap().contains_key("bold"));
+    let features: Vec<&str> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    assert!(
+        features.contains(&"animation") && features.contains(&"text") && features.contains(&"rect"),
+        "{features:?}"
+    );
+    assert!(v.get("layout").is_none());
+}
+
+#[test]
+fn inspect_layout_adds_boxes_at_a_time() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&["inspect", "doc.ff.json", "--layout", "--at", "1", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let layout = v["layout"].as_array().unwrap();
+    let title = layout.iter().find(|b| b["id"] == "title").unwrap();
+    assert_eq!(title["visible"], true);
+    assert_eq!(title["bounds"].as_array().unwrap().len(), 4);
+    assert!(layout.iter().all(|b| b["id"] != "second"));
+    assert_eq!(v["layout_at"], 1.0);
+}
+
+#[test]
+fn inspect_human_output_is_readable() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&["inspect", "doc.ff.json"]);
+    assert_eq!(code(&o), 0);
+    let out = stdout(&o);
+    assert!(
+        out.contains("1080x1920") && out.contains("title") && out.contains("6.00s"),
+        "{out}"
+    );
+}
+
+// --- edit -------------------------------------------------------------------
+
+const SET_SIZE: &str = r##"{"op": "set", "id": "second", "path": "size", "value": 80}"##;
+
+#[test]
+fn edit_plan_leaves_the_file_alone_and_edit_changes_it() {
+    let (p, _) = project_with_doc();
+    let before = p.read("doc.ff.json");
+    let o = p.run(&["edit", "doc.ff.json", "--cmd", SET_SIZE, "--plan", "--json"]);
+    assert_eq!(code(&o), 0, "{} {}", stdout(&o), stderr(&o));
+    let v = json(&o);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["plan"], true);
+    assert!(!v["changed"].as_array().unwrap().is_empty(), "{v}");
+    assert!(v["new_codes"].is_array() && v["resolved_codes"].is_array());
+    assert_eq!(before, p.read("doc.ff.json"));
+
+    let o = p.run(&["edit", "doc.ff.json", "--cmd", SET_SIZE, "--json"]);
+    assert_eq!(code(&o), 0);
+    assert_eq!(json(&o)["plan"], false);
+    let after = p.read("doc.ff.json");
+    assert_ne!(before, after);
+    let doc: Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(doc["tracks"][1]["clips"][1]["size"], 80);
+    assert!(String::from_utf8(after).unwrap().ends_with("}\n"));
+}
+
+#[test]
+fn edit_from_a_commands_file() {
+    let (p, _) = project_with_doc();
+    p.write(
+        "cmds.json",
+        r##"[{"op": "set", "id": "second", "path": "size", "value": 70},
+            {"op": "set", "id": "third", "path": "size", "value": 71}]"##,
+    );
+    let o = p.run(&["edit", "doc.ff.json", "--cmds", "cmds.json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let doc: Value = serde_json::from_slice(&p.read("doc.ff.json")).unwrap();
+    assert_eq!(doc["tracks"][1]["clips"][1]["size"], 70);
+    assert_eq!(doc["tracks"][1]["clips"][2]["size"], 71);
+}
+
+#[test]
+fn a_rejected_edit_prints_the_report_and_changes_nothing() {
+    let (p, _) = project_with_doc();
+    let before = p.read("doc.ff.json");
+    let o = p.run(&[
+        "edit",
+        "doc.ff.json",
+        "--cmd",
+        r##"{"op": "remove_node", "id": "ghost"}"##,
+        "--json",
+    ]);
+    assert_eq!(code(&o), 2);
+    let v = json(&o);
+    assert_eq!(v["ok"], false);
+    assert!(!v["diagnostics"].as_array().unwrap().is_empty());
+    assert_eq!(before, p.read("doc.ff.json"));
+    // Invalid JSON on the command line is a usage error.
+    assert_eq!(
+        code(&p.run(&["edit", "doc.ff.json", "--cmd", "{not json"])),
+        2
+    );
+}
+
+// --- schema -----------------------------------------------------------------
+
+#[test]
+fn schema_prints_valid_json_for_every_kind() {
+    let p = Project::new();
+    let o = p.run(&["schema", "document"]);
+    assert_eq!(code(&o), 0);
+    let v = json(&o);
+    assert!(stdout(&o).contains("\"tracks\""));
+    assert!(v["properties"]["tracks"].is_object());
+    for kind in ["component", "job", "edit"] {
+        let o = p.run(&["schema", kind]);
+        assert_eq!(code(&o), 0, "{kind}");
+        json(&o);
+    }
+    // The default is the document schema; --json wraps it.
+    assert_eq!(json(&p.run(&["schema"])), v);
+    let wrapped = json(&p.run(&["schema", "document", "--json"]));
+    assert_eq!(wrapped["ok"], true);
+    assert_eq!(wrapped["schema"], v);
+    assert_eq!(code(&p.run(&["schema", "nonsense"])), 2);
+}
+
+// --- hash -------------------------------------------------------------------
+
+#[test]
+fn hash_is_deterministic_and_the_cache_does_not_change_it() {
+    let (p, _) = project_with_doc();
+    let a = p.run(&["hash", "doc.ff.json", "--frames", "0..24"]);
+    assert_eq!(code(&a), 0, "{}", stderr(&a));
+    let b = p.run(&["hash", "doc.ff.json", "--frames", "0..24"]);
+    let c = p.run(&["hash", "doc.ff.json", "--frames", "0..24", "--no-cache"]);
+    assert_eq!(stdout(&a), stdout(&b));
+    assert_eq!(stdout(&a), stdout(&c));
+    assert_eq!(stdout(&a).lines().count(), 24);
+    let first = stdout(&a).lines().next().unwrap().to_string();
+    let (n, h) = first.split_once(' ').unwrap();
+    assert_eq!(n, "0");
+    assert_eq!(h.len(), 64);
+    assert!(h
+        .bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+    // The fade-in makes early frames differ; a static stretch repeats.
+    let hashes: Vec<String> = stdout(&a)
+        .lines()
+        .map(|l| l.split_once(' ').unwrap().1.to_string())
+        .collect();
+    assert_ne!(hashes[0], hashes[10]);
+    assert_eq!(hashes[20], hashes[23]);
+}
+
+#[test]
+fn hash_ranges_and_json() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&["hash", "doc.ff.json", "--frames", "5..8", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let frames = v["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["frame"], 5);
+    assert_eq!(frames[0]["sha256"].as_str().unwrap().len(), 64);
+    // The whole document by default.
+    p.write(
+        "tiny.ff.json",
+        r##"{"format": "fastframes", "version": 1, "canvas": {"width": 16, "height": 16, "fps": 10},
+            "tracks": [{"id": "t", "clips": [{"id": "r", "type": "rect", "dur": 1.2, "fill": "#ff0000"}]}]}"##,
+    );
+    let all = p.run(&["hash", "tiny.ff.json"]);
+    assert_eq!(stdout(&all).lines().count(), 12);
+    assert_eq!(
+        code(&p.run(&["hash", "doc.ff.json", "--frames", "10..5"])),
+        2
+    );
+    assert_eq!(
+        code(&p.run(&["hash", "doc.ff.json", "--frames", "0..9999"])),
+        2
+    );
+    assert_eq!(code(&p.run(&["hash", "doc.ff.json", "--frames", "x"])), 2);
+}
+
+// --- images and video --------------------------------------------------------
+
+fn write_png(path: &Path, w: u32, h: u32, rgba: [u8; 4]) {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+    img.save(path).unwrap();
+}
+
+#[test]
+fn an_image_is_drawn_and_a_corrupt_image_is_an_environment_error() {
+    let p = Project::new();
+    write_png(&p.path("red.png"), 16, 16, [255, 0, 0, 255]);
+    let doc = r##"{"format": "fastframes", "version": 1,
+        "canvas": {"width": 64, "height": 64, "fps": 10},
+        "tracks": [{"id": "t", "clips": [{"id": "pic", "type": "image", "dur": 1, "src": "red.png", "fit": "fill"}]}]}"##;
+    p.write("doc.ff.json", doc);
+    let o = p.run(&["frame", "doc.ff.json", "--at", "0", "-o", "f.png"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let img = image::open(p.path("f.png")).unwrap().to_rgba8();
+    assert_eq!(img.get_pixel(32, 32).0, [255, 0, 0, 255]);
+
+    p.write("bad.png", "this is not a png");
+    p.write("doc2.ff.json", &doc.replace("red.png", "bad.png"));
+    let o = p.run(&["frame", "doc2.ff.json", "--at", "0", "-o", "g.png"]);
+    assert_eq!(code(&o), 3);
+    assert!(stderr(&o).contains("bad.png"), "{}", stderr(&o));
+}
+
+fn have_ffmpeg() -> bool {
+    Command::new("ffmpeg").arg("-version").output().is_ok()
+        && Command::new("ffprobe").arg("-version").output().is_ok()
+}
+
+#[test]
+fn video_frames_are_decoded_for_frame_sheet_and_hash() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+    let p = Project::new();
+    let made = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=10:duration=2",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(p.path("clip.mp4"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    p.write(
+        "doc.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 64, "height": 64, "fps": 10},
+            "tracks": [{"id": "t", "clips": [{"id": "vid", "type": "video", "src": "clip.mp4", "fit": "fill"}]}]}"##,
+    );
+    let o = p.run(&["inspect", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{} {}", stdout(&o), stderr(&o));
+    assert!((json(&o)["duration"].as_f64().unwrap() - 2.0).abs() < 0.2);
+    assert_eq!(json(&o)["media"][0]["src"], "clip.mp4");
+
+    let o = p.run(&["frame", "doc.ff.json", "--at", "0.5", "-o", "f.png"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let img = image::open(p.path("f.png")).unwrap().to_rgba8();
+    assert!(
+        img.pixels().any(|px| px.0 != img.get_pixel(0, 0).0),
+        "the test pattern has detail"
+    );
+
+    let o = p.run(&["sheet", "doc.ff.json", "-o", "s.png", "--at", "0,0.5,1"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let a = p.run(&["hash", "doc.ff.json", "--frames", "0..15"]);
+    let b = p.run(&["hash", "doc.ff.json", "--frames", "0..15", "--no-cache"]);
+    assert_eq!(code(&a), 0, "{}", stderr(&a));
+    assert_eq!(stdout(&a), stdout(&b));
+    let hashes: Vec<String> = stdout(&a).lines().map(|l| l.to_string()).collect();
+    assert_ne!(hashes[0][2..], hashes[5][2..], "the picture moves");
+}
+
+#[test]
+fn a_video_without_ffmpeg_is_an_environment_error() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    let made = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=32x32:rate=10:duration=1",
+        ])
+        .arg(p.path("clip.mp4"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    p.write(
+        "doc.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 32, "height": 32, "fps": 10},
+            "tracks": [{"id": "t", "clips": [{"id": "vid", "type": "video", "src": "clip.mp4", "dur": 1}]}]}"##,
+    );
+    let o = Command::new(env!("CARGO_BIN_EXE_fastframes"))
+        .args(["frame", "doc.ff.json", "--at", "0", "-o", "f.png"])
+        .current_dir(&p.dir)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 3);
+    assert!(
+        stderr(&o).contains("ffmpeg") && stderr(&o).contains("install"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn a_video_without_dur_and_without_ffprobe_hints_at_the_cause() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.write("clip.mp4", "not really a video");
+    p.write(
+        "doc.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 32, "height": 32, "fps": 10},
+            "tracks": [{"id": "t", "clips": [{"id": "vid", "type": "video", "src": "clip.mp4"}]}]}"##,
+    );
+    let o = Command::new(env!("CARGO_BIN_EXE_fastframes"))
+        .args(["check", "doc.ff.json", "--json"])
+        .current_dir(&p.dir)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 2);
+    let v = json(&o);
+    let d = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "missing_duration")
+        .unwrap();
+    assert!(d["next"].to_string().contains("ffprobe"), "{d}");
+}
+
+// --- usage -------------------------------------------------------------------
+
+#[test]
+fn unknown_flags_and_commands_are_usage_errors() {
+    let p = Project::new();
+    assert_eq!(code(&p.run(&["check", "--bogus"])), 2);
+    assert_eq!(code(&p.run(&["bogus"])), 2);
+    assert_eq!(code(&p.run(&["--help"])), 0);
+}
