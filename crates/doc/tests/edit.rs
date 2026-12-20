@@ -879,3 +879,21 @@ fn set_keyframes_writes_the_callers_json() {
         Some(&json!({"prop": "opacity", "from": 0, "to": 1, "dur": 1}))
     );
 }
+
+#[test]
+fn set_reaches_into_effects() {
+    let mut r = rect("r1", json!(0), 2.0);
+    r["effects"] = json!([{"type": "blur", "radius": 8}]);
+    let raw = doc(vec![r]);
+    let out = run(
+        &raw,
+        vec![json!({"op": "set", "id": "r1", "path": "effects.0.radius", "value": 4})],
+    )
+    .unwrap();
+    assert_eq!(out.changed, vec!["/tracks/0/clips/0/effects/0/radius"]);
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/0/effects/0/radius"),
+        Some(&json!(4))
+    );
+    assert!(out.report.ok(), "{:#?}", out.report.diagnostics);
+}

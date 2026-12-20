@@ -3,16 +3,18 @@
 
 use std::cell::RefCell;
 
-use fastframes_doc::{Rgba, SFill, SKind, SNode, SShadow, SStroke, Ticks};
+use fastframes_doc::{Blend, Rgba, SFill, SKind, SNode, SShadow, SStroke, Ticks};
 use tiny_skia::{
-    Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Path, Pixmap, PixmapPaint, Point,
+    Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Path, Pixmap, Point,
     RadialGradient, Shader, SpreadMode, Stroke, Transform,
 };
 
 use crate::assets::Assets;
 use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
+use crate::effects::{draw_backdrop, effects_spread};
 use crate::eval::{node_state, NodeState};
+use crate::layer::draw_layered;
 use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
 use crate::media_draw::{draw_media, video_request};
 use crate::raster::{clip_path, ellipse_path, rect_path, svg_path};
@@ -333,10 +335,10 @@ pub(crate) struct Painter<'a> {
 }
 
 /// A node evaluated and placed, ready to draw.
-struct Placed<'n> {
-    node: &'n SNode,
-    s: NodeState,
-    m: Transform,
+pub(crate) struct Placed<'n> {
+    pub node: &'n SNode,
+    pub s: NodeState,
+    pub m: Transform,
     clip: Option<Path>,
     shape: Option<Shape>,
     text: Option<TextFrame>,
@@ -414,6 +416,12 @@ impl Painter<'_> {
                 (None, None) => grow(rect_bounds(&p.m, 0.0, 0.0, p.s.w, p.s.h), 1.0),
             },
         };
+        // Effects reach past what the node draws; its clip still cuts them.
+        let b = if p.s.effects.is_empty() {
+            b
+        } else {
+            grow(b, effects_spread(&p.s.effects, &p.m))
+        };
         Some(match &p.clip {
             Some(c) => intersect(b, path_bounds(c, &p.m)),
             None => b,
@@ -431,14 +439,28 @@ impl Painter<'_> {
         rect: &IRect,
     ) -> Option<Plan<'n>> {
         let p = self.place(node, parent, psize)?;
-        let area = self
-            .bounds(&p)
-            .and_then(IRect::round_out)
-            .and_then(|b| b.intersect(rect))?;
+        let bounds = self.bounds(&p).and_then(IRect::round_out)?;
+        let area = bounds.intersect(rect)?;
         let is_group = matches!(p.node.kind, SKind::Group { .. });
         let ops = p.shape.as_ref().map_or(1, Shape::draw_ops);
-        let layered = p.s.opacity < 1.0 && (is_group || ops > 1);
-        Some(Plan { p, area, layered })
+        let effects = !p.s.effects.is_empty();
+        let layered = (p.s.opacity < 1.0 && (is_group || ops > 1))
+            || effects
+            || p.node.common.blend != Blend::Normal;
+        // A layer with effects also holds what lies within their reach
+        // outside `rect`, so a blur near an edge sees past it.
+        let layer = if effects {
+            let reach = rect.grow(effects_spread(&p.s.effects, &p.m));
+            bounds.intersect(&reach).unwrap_or(area)
+        } else {
+            area
+        };
+        Some(Plan {
+            p,
+            area,
+            layer,
+            layered,
+        })
     }
 
     /// Draws `node` (and its children) into `target`; `rect` is the part of
@@ -451,11 +473,17 @@ impl Painter<'_> {
         rect: &IRect,
         target: &mut Target,
     ) -> Result<(), RenderError> {
-        let Some(Plan { p, area, layered }) = self.plan(node, parent, psize, rect) else {
+        let Some(Plan {
+            p,
+            area,
+            layer,
+            layered,
+        }) = self.plan(node, parent, psize, rect)
+        else {
             return Ok(());
         };
         // The clip in effect for this node: the target's, narrowed by its own.
-        let mask = match &p.clip {
+        let mut mask = match &p.clip {
             Some(c) => {
                 let ts = target.local(p.m);
                 let mut mask = match &target.mask {
@@ -473,29 +501,23 @@ impl Painter<'_> {
             }
             None => None,
         };
+        // The backdrop goes into the target first, under the node.
+        if let (Some(b), Some(shape)) = (&p.s.backdrop, &p.shape) {
+            if mask.is_some() {
+                let saved = std::mem::replace(&mut target.mask, mask.take());
+                draw_backdrop(target, &shape.path, p.m, b, p.s.opacity);
+                mask = std::mem::replace(&mut target.mask, saved);
+            } else {
+                draw_backdrop(target, &shape.path, p.m, b, p.s.opacity);
+            }
+        }
         if layered {
-            let Some(mut layer) = Target::new(area) else {
-                return Err(RenderError::Canvas {
-                    width: area.w as u32,
-                    height: area.h as u32,
-                });
-            };
-            self.draw_content(&p, &area, &mut layer, 1.0)?;
-            let paint = PixmapPaint {
-                opacity: p.s.opacity,
-                ..PixmapPaint::default()
-            };
-            let mask = mask.as_ref().or(target.mask.as_ref());
-            let (dx, dy) = (layer.x - target.x, layer.y - target.y);
-            target.pixmap.draw_pixmap(
-                dx,
-                dy,
-                layer.pixmap.as_ref(),
-                &paint,
-                Transform::identity(),
-                mask,
-            );
-            Ok(())
+            // The layer is drawn on its own; the target's clip is only
+            // needed for the final composite.
+            let parent = target.mask.take();
+            let r = draw_layered(self, &p, &layer, mask.as_ref().or(parent.as_ref()), target);
+            target.mask = parent;
+            r
         } else if mask.is_some() {
             let saved = std::mem::replace(&mut target.mask, mask);
             let r = self.draw_content(&p, &area, target, p.s.opacity);
@@ -509,7 +531,7 @@ impl Painter<'_> {
     /// Draws the node's own content with `opacity` (1 for groups, which only
     /// get here with full opacity or inside a layer). Children are culled
     /// against `area`, the part of the node that can show.
-    fn draw_content(
+    pub(crate) fn draw_content(
         &self,
         p: &Placed<'_>,
         area: &IRect,
@@ -551,9 +573,18 @@ impl Painter<'_> {
         rect: &IRect,
         out: &mut Vec<(String, Ticks)>,
     ) {
-        let Some(Plan { p, area, .. }) = self.plan(node, parent, psize, rect) else {
+        let Some(Plan {
+            p,
+            area,
+            layer,
+            layered,
+        }) = self.plan(node, parent, psize, rect)
+        else {
             return;
         };
+        // Children are culled as `draw` culls them: against the layer when
+        // there is one.
+        let area = if layered { layer } else { area };
         match &p.node.kind {
             SKind::Group { children, .. } => {
                 for child in children {
@@ -571,6 +602,9 @@ impl Painter<'_> {
 struct Plan<'n> {
     p: Placed<'n>,
     area: IRect,
+    /// Where an offscreen layer goes: `area`, or more when effects need to
+    /// see past `rect`.
+    layer: IRect,
     layered: bool,
 }
 

@@ -1262,3 +1262,209 @@ fn a_clip_whose_incoming_and_outgoing_transitions_overlap_is_rejected() {
     ]);
     ok(&raw);
 }
+
+// --- effects, blend and backdrop ------------------------------------------------
+
+fn fx(extra: Value) -> Value {
+    let mut r = json!({"type": "rect", "id": "r", "dur": 1, "fill": "#fff"});
+    for (k, v) in extra.as_object().unwrap() {
+        r[k] = v.clone();
+    }
+    doc(vec![r])
+}
+
+#[test]
+fn effects_lower_to_the_scene() {
+    use fastframes_doc::{Blend, SBackdrop, SEffect, SShadow};
+    let scene = ok(&fx(json!({
+        "effects": [{"type": "blur", "radius": 8},
+                    {"type": "drop_shadow", "dx": 0, "dy": 8, "blur": 24, "color": "#00000080"}],
+        "blend": "color-dodge",
+        "backdrop": {"blur": 20}
+    })));
+    let c = &node(&scene, "r").common;
+    assert_eq!(
+        c.effects,
+        vec![
+            SEffect::Blur(8.0),
+            SEffect::DropShadow(SShadow {
+                dx: 0.0,
+                dy: 8.0,
+                blur: 24.0,
+                color: [0, 0, 0, 128]
+            })
+        ]
+    );
+    assert_eq!(c.blend, Blend::ColorDodge);
+    assert_eq!(
+        c.backdrop,
+        Some(SBackdrop {
+            blur: 20.0,
+            brightness: 1.0,
+            saturate: 1.0
+        })
+    );
+    // Defaults.
+    let plain = ok(&fx(json!({})));
+    let c = &node(&plain, "r").common;
+    assert!(c.effects.is_empty());
+    assert_eq!(c.blend, Blend::Normal);
+    assert_eq!(c.backdrop, None);
+}
+
+#[test]
+fn effect_values_out_of_range_are_invalid() {
+    let d = fails(
+        &fx(json!({"effects": [{"type": "blur", "radius": 300}]})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/effects/0/radius");
+    assert!(!d.next.is_empty());
+    for (effect, path) in [
+        (json!({"type": "brightness", "amount": 10.5}), "amount"),
+        (json!({"type": "grayscale", "amount": 1.5}), "amount"),
+        (json!({"type": "invert", "amount": -0.1}), "amount"),
+        (
+            json!({"type": "drop_shadow", "dx": 0, "dy": 0, "blur": 251, "color": "#000"}),
+            "blur",
+        ),
+    ] {
+        let d = fails(&fx(json!({"effects": [effect]})), "invalid_value");
+        assert_eq!(d.path, format!("/tracks/0/clips/0/effects/0/{path}"));
+    }
+    let d = fails(
+        &fx(json!({"backdrop": {"blur": 10, "saturate": 11}})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/backdrop/saturate");
+    let d = fails(
+        &fx(
+            json!({"effects": [{"type": "drop_shadow", "dx": 0, "dy": 0, "blur": 1, "color": "red"}]}),
+        ),
+        "invalid_color",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/effects/0/color");
+    // Extremes of the ranges are fine.
+    ok(&fx(
+        json!({"effects": [{"type": "blur", "radius": 250}, {"type": "brightness", "amount": 10},
+                              {"type": "hue_rotate", "deg": -720}]}),
+    ));
+}
+
+#[test]
+fn backdrop_needs_a_shape() {
+    let raw = doc(vec![json!({
+        "type": "text", "id": "t", "dur": 1, "text": "Hi", "font": "main", "size": 40,
+        "box": {"w": 100}, "backdrop": {"blur": 10}
+    })]);
+    let d = fails(&raw, "backdrop_needs_shape");
+    assert_eq!(d.path, "/tracks/0/clips/0/backdrop");
+    assert!(!d.next.is_empty());
+    for shape in [
+        json!({"type": "ellipse", "id": "e", "dur": 1, "fill": "#fff", "backdrop": {"blur": 4}}),
+        json!({"type": "path", "id": "p", "dur": 1, "d": "M0 0 L10 0 L10 10 Z", "backdrop": {"blur": 4}}),
+    ] {
+        ok(&doc(vec![shape]));
+    }
+}
+
+#[test]
+fn effects_on_audio_are_not_applicable() {
+    let loader = MemLoader::default().with_media("a.wav", 5.0);
+    let raw = doc(vec![json!({
+        "type": "audio", "id": "a", "src": "a.wav", "dur": 1,
+        "effects": [{"type": "blur", "radius": 1}], "blend": "screen"
+    })]);
+    let d = fails_with(&raw, "field_not_applicable", &loader);
+    assert_eq!(d.path, "/tracks/0/clips/0/effects");
+    assert!(!d.next.is_empty());
+    assert_eq!(
+        d.fix,
+        Some(vec![
+            json!({"op": "set", "id": "a", "path": "effects", "value": null})
+        ])
+    );
+    let (_, report) = build_with(&raw, &loader);
+    assert_eq!(
+        code_list(&report)
+            .iter()
+            .filter(|c| **c == "field_not_applicable")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn effect_props_must_match_the_effect() {
+    let anim = |prop: &str, to: Value| json!([{"prop": prop, "to": to, "dur": 1}]);
+    let d = fails(
+        &fx(json!({"effects": [{"type": "blur", "radius": 4}],
+                   "animate": anim("effects.0.amount", json!(0.5))})),
+        "invalid_anim_prop",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/animate/0/prop");
+    assert!(d.message.contains("blur"), "{}", d.message);
+    let d = fails(
+        &fx(json!({"effects": [{"type": "blur", "radius": 4}],
+                   "animate": anim("effects.1.radius", json!(1))})),
+        "invalid_anim_prop",
+    );
+    assert!(d.message.contains("effect 1"), "{}", d.message);
+    fails(
+        &fx(json!({"animate": anim("backdrop.blur", json!(1))})),
+        "invalid_anim_prop",
+    );
+
+    let scene = ok(&fx(json!({
+        "effects": [{"type": "brightness", "amount": 1},
+                    {"type": "drop_shadow", "dx": 0, "dy": 0, "blur": 4, "color": "#000"}],
+        "backdrop": {"blur": 2},
+        "animate": [anim("effects.0.amount", json!(2))[0].clone(),
+                    anim("effects.1.color", json!("#ff0000"))[0].clone(),
+                    anim("backdrop.saturate", json!(3))[0].clone()]
+    })));
+    let anims = &node(&scene, "r").common.anims;
+    assert_eq!(anims.len(), 3);
+    // `from` defaults to the static value.
+    assert_eq!(anims[0].keys[0].value, AnimValue::Number(1.0));
+    assert_eq!(anims[1].keys[0].value, AnimValue::Color([0, 0, 0, 255]));
+    assert_eq!(anims[1].keys[1].value, AnimValue::Color([255, 0, 0, 255]));
+    assert_eq!(anims[2].keys[0].value, AnimValue::Number(1.0));
+}
+
+#[test]
+fn animated_effect_values_must_be_in_range() {
+    let d = fails(
+        &fx(json!({"effects": [{"type": "grayscale", "amount": 0}],
+                   "animate": [{"prop": "effects.0.amount", "to": 2, "dur": 1}]})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/animate/0/to");
+    let d = fails(
+        &fx(json!({"backdrop": {"blur": 2},
+                   "animate": [{"prop": "backdrop.blur", "keyframes": [{"t": 0, "value": 0}, {"t": 1, "value": 300}]}]})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/animate/0/keyframes/1/value");
+}
+
+#[test]
+fn overrides_reach_into_effects() {
+    use fastframes_doc::{Override, SEffect};
+    let raw = fx(json!({"effects": [{"type": "blur", "radius": 8}]}));
+    let extra = BindInputs {
+        overrides: vec![Override {
+            id: "r".into(),
+            set: [("effects.0.radius".to_string(), json!(4))]
+                .into_iter()
+                .collect(),
+        }],
+        ..BindInputs::default()
+    };
+    let (scene, report) = fastframes_doc::build_scene(&raw, &extra, &MemLoader::default());
+    assert!(report.ok(), "{:#?}", report.diagnostics);
+    assert_eq!(
+        node(&scene.unwrap(), "r").common.effects,
+        vec![SEffect::Blur(4.0)]
+    );
+}

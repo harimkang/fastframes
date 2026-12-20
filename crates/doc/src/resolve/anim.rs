@@ -37,10 +37,6 @@ pub(crate) fn kind_name(kind: &SKind) -> &'static str {
     }
 }
 
-fn is_color_prop(prop: Prop) -> bool {
-    matches!(prop, Prop::Fill | Prop::ShadowColor)
-}
-
 fn is_transform_prop(prop: Prop) -> bool {
     matches!(
         prop,
@@ -139,14 +135,43 @@ fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
                 Err(not_for("the node has no `shadow`"))
             }
         }
+        Prop::BackdropBlur | Prop::BackdropBrightness | Prop::BackdropSaturate => {
+            if common.backdrop.is_some() {
+                Ok(())
+            } else {
+                Err(not_for("the node has no `backdrop`"))
+            }
+        }
+        Prop::Effect(i, field) => match common.effects.get(i as usize) {
+            None => Err(not_for(&format!(
+                "the node has {} effect(s), so there is no effect {i}",
+                common.effects.len()
+            ))),
+            Some(effect) if !effect.fields().contains(&field) => Err(not_for(&format!(
+                "effect {i} is `{}`, which has no `{}`",
+                effect.type_name(),
+                field.name()
+            ))),
+            Some(_) => Ok(()),
+        },
     }
 }
 
 pub(crate) fn prop_name(prop: Prop) -> String {
-    serde_json::to_value(prop)
-        .ok()
-        .and_then(|v| v.as_str().map(String::from))
-        .unwrap_or_else(|| format!("{prop:?}"))
+    prop.name()
+}
+
+/// The range an animated value of `prop` must stay within, when it has one.
+fn prop_range(target: &Target<'_>, prop: Prop) -> Option<(f32, f32)> {
+    match (target, prop) {
+        (_, Prop::Opacity) => Some((0.0, 1.0)),
+        (Target::Node { common, .. }, Prop::Effect(i, field)) => {
+            common.effects.get(i as usize)?.range(field)
+        }
+        (_, Prop::BackdropBlur) => Some((0.0, 250.0)),
+        (_, Prop::BackdropBrightness | Prop::BackdropSaturate) => Some((0.0, 10.0)),
+        _ => None,
+    }
 }
 
 /// The value `prop` has without animation, when there is one.
@@ -224,18 +249,24 @@ fn static_value(target: &Target<'_>, prop: Prop) -> Option<AnimValue> {
                 _ => Some(AnimValue::Color(shadow.color)),
             }
         }
+        Prop::BackdropBlur => common.backdrop.and_then(|b| num(b.blur)),
+        Prop::BackdropBrightness => common.backdrop.and_then(|b| num(b.brightness)),
+        Prop::BackdropSaturate => common.backdrop.and_then(|b| num(b.saturate)),
+        Prop::Effect(i, field) => common.effects.get(i as usize)?.value(field),
     }
 }
 
-/// Why a value was rejected: a malformed color is `invalid_color`, anything
+/// Why a value was rejected: a malformed color is `invalid_color`, a number
+/// outside the range of an effect or backdrop field `invalid_value`, anything
 /// else `invalid_keyframes`.
 enum ValueError {
     Color(String),
+    Range(String),
     Other(String),
 }
 
-fn anim_value(prop: Prop, v: &Value) -> Result<AnimValue, ValueError> {
-    if is_color_prop(prop) {
+fn anim_value(prop: Prop, v: &Value, range: Option<(f32, f32)>) -> Result<AnimValue, ValueError> {
+    if prop.is_color() {
         let s = v.as_str().ok_or_else(|| {
             ValueError::Other(format!(
                 "`{}` animates colors, but the value is {v}",
@@ -256,6 +287,14 @@ fn anim_value(prop: Prop, v: &Value) -> Result<AnimValue, ValueError> {
         return Err(ValueError::Other(format!(
             "opacity must be within 0..=1, got {n}"
         )));
+    }
+    if let Some((lo, hi)) = range {
+        if !(f64::from(lo)..=f64::from(hi)).contains(&n) {
+            return Err(ValueError::Range(format!(
+                "`{}` must be within {lo}..={hi}, got {n}",
+                prop.name()
+            )));
+        }
     }
     Ok(AnimValue::Number(n as f32))
 }
@@ -329,8 +368,18 @@ impl Lowering<'_> {
         field: String,
         diags: &mut Vec<Diagnostic>,
     ) -> Option<AnimValue> {
-        match anim_value(prop, v) {
+        match anim_value(prop, v, prop_range(&self.target, prop)) {
             Ok(v) => Some(v),
+            Err(ValueError::Range(why)) => {
+                self.fail(
+                    diags,
+                    "invalid_value",
+                    field,
+                    format!("animation of \"{}\": {why}", self.entry.id),
+                    "Keep animated values within the property's range.",
+                );
+                None
+            }
             Err(ValueError::Color(why)) => {
                 self.fail(
                     diags,

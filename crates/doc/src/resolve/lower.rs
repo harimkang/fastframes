@@ -7,12 +7,12 @@ use serde_json::Value;
 
 use crate::diag::{Diagnostic, Severity};
 use crate::model::{
-    BoxSpec, Clip, ClipKind, Fill, Fit, Gradient, Node, ScaleSpec, Shadow, Stroke, Transition,
-    TransitionKind,
+    Backdrop, BoxSpec, Clip, ClipKind, Effect, Fill, Fit, Gradient, Node, ScaleSpec, Shadow,
+    Stroke, Transition, TransitionKind,
 };
 use crate::scene::{
-    Rgba, SActive, SAudio, SBox, SCaptions, SClip, SCommon, SFill, SKind, SNode, SShadow, SStop,
-    SStroke, SText, STransform, STransition, SVideo,
+    Rgba, SActive, SAudio, SBackdrop, SBox, SCaptions, SClip, SCommon, SEffect, SFill, SKind,
+    SNode, SShadow, SStop, SStroke, SText, STransform, STransition, SVideo,
 };
 use crate::syntax::{parse_color, validate_path_data};
 use crate::time::{Fps, Ticks};
@@ -188,6 +188,112 @@ impl Lower<'_> {
         f.as_ref().map(|s| self.shadow(e, "/shadow", s))
     }
 
+    /// A number within `lo..=hi`.
+    fn ranged(&mut self, e: &Entry, field: &str, v: f64, (lo, hi): (f64, f64), what: &str) -> f32 {
+        if !(v.is_finite() && (lo..=hi).contains(&v)) {
+            self.err(
+                e,
+                "invalid_value",
+                field,
+                format!("{what} of \"{}\" must be within {lo}..={hi}, got {v}", e.id),
+                &format!("Use a value from {lo} to {hi}."),
+            );
+        }
+        v as f32
+    }
+
+    /// A number that may be any finite value.
+    fn finite(&mut self, e: &Entry, field: &str, v: f64, what: &str) -> f32 {
+        if !v.is_finite() || v.abs() > super::MAX_SECONDS {
+            self.err(
+                e,
+                "invalid_value",
+                field,
+                format!("{what} of \"{}\" must be a finite number, got {v}", e.id),
+                "Use a smaller number.",
+            );
+        }
+        v as f32
+    }
+
+    // --- effects ----------------------------------------------------------
+
+    fn effects(&mut self, e: &Entry, effects: &[Effect]) -> Vec<SEffect> {
+        const BLUR: (f64, f64) = (0.0, 250.0);
+        const GAIN: (f64, f64) = (0.0, 10.0);
+        const UNIT: (f64, f64) = (0.0, 1.0);
+        let mut out = Vec::with_capacity(effects.len());
+        for (k, effect) in effects.iter().enumerate() {
+            let at = format!("/effects/{k}");
+            let amount = |this: &mut Self, a: f64, range, name: &str| {
+                this.ranged(
+                    e,
+                    &format!("{at}/amount"),
+                    a,
+                    range,
+                    &format!("{name} amount"),
+                )
+            };
+            out.push(match effect {
+                Effect::Blur { radius } => SEffect::Blur(self.ranged(
+                    e,
+                    &format!("{at}/radius"),
+                    *radius,
+                    BLUR,
+                    "blur radius",
+                )),
+                Effect::Brightness { amount: a } => {
+                    SEffect::Brightness(amount(self, *a, GAIN, "brightness"))
+                }
+                Effect::Contrast { amount: a } => {
+                    SEffect::Contrast(amount(self, *a, GAIN, "contrast"))
+                }
+                Effect::Saturate { amount: a } => {
+                    SEffect::Saturate(amount(self, *a, GAIN, "saturate"))
+                }
+                Effect::Grayscale { amount: a } => {
+                    SEffect::Grayscale(amount(self, *a, UNIT, "grayscale"))
+                }
+                Effect::Invert { amount: a } => SEffect::Invert(amount(self, *a, UNIT, "invert")),
+                Effect::Sepia { amount: a } => SEffect::Sepia(amount(self, *a, UNIT, "sepia")),
+                Effect::HueRotate { deg } => {
+                    SEffect::HueRotate(self.finite(e, &format!("{at}/deg"), *deg, "hue rotation"))
+                }
+                Effect::DropShadow {
+                    dx,
+                    dy,
+                    blur,
+                    color,
+                } => SEffect::DropShadow(SShadow {
+                    dx: self.finite(e, &format!("{at}/dx"), *dx, "drop shadow dx"),
+                    dy: self.finite(e, &format!("{at}/dy"), *dy, "drop shadow dy"),
+                    blur: self.ranged(e, &format!("{at}/blur"), *blur, BLUR, "drop shadow blur"),
+                    color: self.color(e, &format!("{at}/color"), color),
+                }),
+            });
+        }
+        out
+    }
+
+    fn backdrop(&mut self, e: &Entry, b: &Backdrop) -> SBackdrop {
+        let gain = |this: &mut Self, v: Option<f64>, name: &str| {
+            v.map_or(1.0, |v| {
+                this.ranged(
+                    e,
+                    &format!("/backdrop/{name}"),
+                    v,
+                    (0.0, 10.0),
+                    &format!("backdrop {name}"),
+                )
+            })
+        };
+        SBackdrop {
+            blur: self.ranged(e, "/backdrop/blur", b.blur, (0.0, 250.0), "backdrop blur"),
+            brightness: gain(self, b.brightness, "brightness"),
+            saturate: gain(self, b.saturate, "saturate"),
+        }
+    }
+
     // --- common -----------------------------------------------------------
 
     fn boxx(&mut self, e: &Entry) -> SBox {
@@ -344,12 +450,31 @@ impl Lower<'_> {
                 "Use a value from 0 to 1.",
             );
         }
+        let visual = super::checks::check_visual_fields(e, self.diags);
+        let (effects, blend, backdrop) = if visual {
+            let c = e.common();
+            let effects = c
+                .effects
+                .as_deref()
+                .map_or_else(Vec::new, |fx| self.effects(e, fx));
+            let backdrop = c
+                .backdrop
+                .as_ref()
+                .filter(|_| super::checks::has_outline(&e.node))
+                .map(|b| self.backdrop(e, b));
+            (effects, c.blend.unwrap_or_default(), backdrop)
+        } else {
+            (Vec::new(), Default::default(), None)
+        };
         let mut common = SCommon {
             boxx: self.boxx(e),
             transform: self.transform(e),
             opacity: opacity as f32,
             clip: e.common().clip.as_ref().map(|c| self.clip(e, c)),
             anims: Vec::new(),
+            effects,
+            blend,
+            backdrop,
         };
         let kind = self.kind(e, i, children, duration);
 

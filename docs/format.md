@@ -41,6 +41,7 @@ and are checked by the test suite. They expect the two Pretendard fonts in a
 - [Captions](#captions)
 - [Images, video and audio](#images-video-and-audio)
 - [Groups and components](#groups-and-components)
+- [Effects, blend and backdrop](#effects-blend-and-backdrop)
 - [Inputs, tokens, styles and overrides](#inputs-tokens-styles-and-overrides)
 - [Jobs](#jobs)
 - [Edit commands](#edit-commands)
@@ -184,6 +185,9 @@ Every node has an `id` and a `type`. These fields are common to all types:
 | `style` | string | none | Name of a [style](#styles). |
 | `animate` | array | none | [Animations](#animation). |
 | `transition` | object | none | How the clip enters over the previous one. See [Transitions](#transitions). |
+| `effects` | array | none | Up to 8 filter effects, applied in order. See [Effects](#effects-blend-and-backdrop). |
+| `blend` | string | `"normal"` | How the node combines with what is below it. |
+| `backdrop` | object | none | Blurs what is behind a shape. `rect`, `ellipse` and `path` only. |
 
 **Box.** `x` and `y` default to 0 and are relative to the parent's box (the
 canvas for clips on a track). `w` and `h` default to the parent's size, except
@@ -380,6 +384,12 @@ backwards (`invalid_keyframes`).
 | `clip.x`, `clip.y`, `clip.w`, `clip.h` | nodes with a `rect` or `ellipse` clip |
 | `clip.radius` | nodes with a `rect` clip |
 | `shadow.dx`, `shadow.dy`, `shadow.blur`, `shadow.color` | nodes with a `shadow` |
+| `backdrop.blur`, `backdrop.brightness`, `backdrop.saturate` | nodes with a `backdrop` |
+| `effects.<i>.<field>` | nodes whose effect `i` (0 to 7) has that field: `radius`, `amount`, `deg`, `dx`, `dy`, `blur` or `color` |
+
+Effect and backdrop values must stay in the field's range in `from`, `to`
+and keyframes (`invalid_value`); a spring or `back` easing that overshoots
+the range is clamped to it while rendering.
 
 Animating a property the node does not have is `invalid_anim_prop`. Colors
 interpolate per channel in sRGB.
@@ -737,6 +747,88 @@ plate with an accent bar, a title and a subtitle, sliding in.
 | `accent` | color | `#ffcc00` |
 | `font` | text (a font name from `assets.fonts`) | required |
 
+## Effects, blend and backdrop
+
+Every visual node (not `audio`, where these fields are
+`field_not_applicable`) can be filtered, blended and, for shapes, placed over
+a blurred copy of what is behind it:
+
+```json
+{
+  "id": "card", "type": "rect", "dur": 3,
+  "box": { "x": 140, "y": 600, "w": 800, "h": 500 }, "radius": 48,
+  "fill": "#ffffff24",
+  "backdrop": { "blur": 24, "saturate": 1.4 },
+  "effects": [
+    { "type": "drop_shadow", "dx": 0, "dy": 24, "blur": 60, "color": "#00000080" }
+  ],
+  "blend": "normal"
+}
+```
+
+**Effects.** `effects` is a list of at most 8 objects, each with a `type`.
+They apply in order to everything the node draws (for a group, to all of its
+children together), so `[blur, grayscale]` and `[grayscale, blur]` are both
+possible. Lengths are in the node's own pixels and scale with its transform,
+like `shadow`.
+
+| `type` | Fields | Range | Neutral value |
+| --- | --- | --- | --- |
+| `blur` | `radius` | 0 to 250 | 0 |
+| `brightness` | `amount` | 0 to 10 | 1 |
+| `contrast` | `amount` | 0 to 10 | 1 |
+| `saturate` | `amount` | 0 to 10 | 1 |
+| `grayscale` | `amount` | 0 to 1 | 0 |
+| `invert` | `amount` | 0 to 1 | 0 |
+| `sepia` | `amount` | 0 to 1 | 0 |
+| `hue_rotate` | `deg` | any number | 0 |
+| `drop_shadow` | `dx`, `dy`, `blur`, `color` | `blur` 0 to 250 | |
+
+Every field is required; a value outside its range is `invalid_value`.
+
+- `blur` is a Gaussian whose standard deviation is `radius` pixels (as CSS
+  `blur()`); it spreads the node's pixels about three times that far.
+- `drop_shadow` draws a copy of the node's alpha in `color`, moved by
+  `dx`, `dy` and blurred with a standard deviation of half of `blur` (the
+  same rule as `shadow`), under the node. Unlike `shadow`, it follows the
+  result of the effects before it.
+- The color effects are the matrices of the CSS Filter Effects
+  specification, applied to sRGB values (not linear light): `brightness`
+  multiplies each channel; `contrast` scales the distance from mid-grey;
+  `saturate`, `grayscale`, `sepia` and `hue_rotate` mix the channels with
+  the usual luminance weights; `invert` moves each channel toward
+  `1 - value`. Each result is clamped to the 0 to 1 range before the next
+  effect. Effects never change alpha, so transparent pixels stay
+  transparent.
+
+**Blend.** `blend` is one of `normal`, `multiply`, `screen`, `overlay`,
+`darken`, `lighten`, `color-dodge`, `color-burn`, `hard-light`,
+`soft-light`, `difference`, `exclusion`, `hue`, `saturation`, `color`,
+`luminosity` or `plus` (written with hyphens, as in CSS). The node is
+combined with what is already drawn below it in its group or on the canvas,
+using premultiplied sRGB colors.
+
+**Backdrop.** `backdrop` is `{"blur": <px>, "brightness"?: 1, "saturate"?: 1}`
+with `blur` from 0 to 250 and the other two from 0 to 10. Before the shape is
+drawn, what is already drawn under its outline (rounded corners included) is
+blurred, adjusted (brightness first, then saturation) and put back, clipped
+to the outline, the node's `clip` and scaled by its opacity. The shape's own
+fill then goes on top, so a translucent `fill` gives frosted glass. Only
+`rect`, `ellipse` and `path` take a backdrop (`backdrop_needs_shape`). Inside
+a group that is drawn as one layer (because of its opacity, effects or blend),
+the backdrop sees only what that group has drawn so far.
+
+**Order.** A node is drawn as: its content (with its own `shadow`), then the
+`effects` in order, then its `clip`, then it is combined with `opacity` and
+`blend` into what is below. The `backdrop` is drawn before all of that. A node
+with effects or a blend mode other than `normal` is drawn into a layer of its
+own first, which is also what isolates the children of a group: a group with
+`blend: "normal"`, no effects and opacity 1 is not a layer, and its children
+blend with what is below the group.
+
+Effects make a node draw outside its box; the extra area is not part of its
+`box` for layout or lint.
+
 ## Inputs, tokens, styles and overrides
 
 These are applied to the document before anything else, in this order:
@@ -949,8 +1041,9 @@ Codes by stage:
   `transition_overlap_mismatch`, `overlapping_transitions`, `transition_not_top_level`, `fps_not_supported`,
   `empty_scene` (warning).
 - **Values:** `invalid_color`, `invalid_path_data`, `invalid_anim_prop`,
-  `invalid_keyframes`, `unknown_font`, `invalid_cues`, `cues_not_found`,
-  `caption_words_mismatch`, `cue_outside_node` (warning).
+  `invalid_keyframes`, `field_not_applicable`, `backdrop_needs_shape`,
+  `unknown_font`, `invalid_cues`, `cues_not_found`, `caption_words_mismatch`,
+  `cue_outside_node` (warning).
 - **Files and media:** `path_outside_project`, `asset_not_found`,
   `invalid_media`, `no_video_stream`, `unsupported_media_format`,
   `trim_out_of_range`, `video_too_short`, `audio_shorter_than_clip` (warning),

@@ -215,6 +215,83 @@ pub struct Common {
     pub animate: Option<Vec<Anim>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
+    /// Filter effects applied in order to everything the node draws.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 8))]
+    pub effects: Option<Vec<Effect>>,
+    /// How the node is composited onto what is below it; default `normal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<Blend>,
+    /// Blurs what is already drawn under the node's outline; shapes only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop: Option<Backdrop>,
+}
+
+/// A filter effect. Lengths are node-local pixels.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Effect {
+    /// Gaussian blur with a standard deviation of `radius` (0..=250).
+    Blur { radius: f64 },
+    /// 1 is unchanged; 0..=10.
+    Brightness { amount: f64 },
+    /// 1 is unchanged; 0..=10.
+    Contrast { amount: f64 },
+    /// 1 is unchanged; 0..=10.
+    Saturate { amount: f64 },
+    /// 0 is unchanged, 1 is full; 0..=1.
+    Grayscale { amount: f64 },
+    /// 0 is unchanged, 1 is full; 0..=1.
+    Invert { amount: f64 },
+    /// 0 is unchanged, 1 is full; 0..=1.
+    Sepia { amount: f64 },
+    /// Degrees.
+    HueRotate { deg: f64 },
+    /// A shadow of what the node draws; `blur` is 0..=250 (sigma is half of it).
+    DropShadow {
+        dx: f64,
+        dy: f64,
+        blur: f64,
+        color: Color,
+    },
+}
+
+/// Blend mode of a node over what is below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    Plus,
+}
+
+/// A blur of the backdrop under a shape.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Backdrop {
+    /// Standard deviation in pixels, 0..=250.
+    pub blur: f64,
+    /// 1 is unchanged; 0..=10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<f64>,
+    /// 1 is unchanged; 0..=10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturate: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -359,56 +436,7 @@ pub struct Shadow {
 
 // --- Animation --------------------------------------------------------------
 
-/// The closed list of animatable properties.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub enum Prop {
-    #[serde(rename = "opacity")]
-    Opacity,
-    #[serde(rename = "box.x")]
-    BoxX,
-    #[serde(rename = "box.y")]
-    BoxY,
-    #[serde(rename = "box.w")]
-    BoxW,
-    #[serde(rename = "box.h")]
-    BoxH,
-    #[serde(rename = "transform.translate.x")]
-    TransformTranslateX,
-    #[serde(rename = "transform.translate.y")]
-    TransformTranslateY,
-    #[serde(rename = "transform.scale")]
-    TransformScale,
-    #[serde(rename = "transform.scale.x")]
-    TransformScaleX,
-    #[serde(rename = "transform.scale.y")]
-    TransformScaleY,
-    #[serde(rename = "transform.rotate")]
-    TransformRotate,
-    #[serde(rename = "fill")]
-    Fill,
-    #[serde(rename = "size")]
-    Size,
-    #[serde(rename = "radius")]
-    Radius,
-    #[serde(rename = "clip.x")]
-    ClipX,
-    #[serde(rename = "clip.y")]
-    ClipY,
-    #[serde(rename = "clip.w")]
-    ClipW,
-    #[serde(rename = "clip.h")]
-    ClipH,
-    #[serde(rename = "clip.radius")]
-    ClipRadius,
-    #[serde(rename = "shadow.dx")]
-    ShadowDx,
-    #[serde(rename = "shadow.dy")]
-    ShadowDy,
-    #[serde(rename = "shadow.blur")]
-    ShadowBlur,
-    #[serde(rename = "shadow.color")]
-    ShadowColor,
-}
+pub use crate::prop::{EffectField, Prop};
 
 /// An animation: either a from/to tween or a keyframe list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

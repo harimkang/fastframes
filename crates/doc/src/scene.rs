@@ -10,9 +10,10 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::model::{
-    Align, BackgroundMode, BreakMode, Direction, Fit, InputDecl, Overflow, Prop, StaggerUnit,
-    TransitionKind, VAlign,
+    Align, BackgroundMode, Blend, BreakMode, Direction, Fit, InputDecl, Overflow, Prop,
+    StaggerUnit, TransitionKind, VAlign,
 };
+use crate::prop::EffectField;
 use crate::time::{Fps, Ticks};
 
 /// Non-premultiplied RGBA.
@@ -74,6 +75,115 @@ pub struct SCommon {
     pub clip: Option<SClip>,
     /// In document order; see [`SAnim`].
     pub anims: Vec<SAnim>,
+    /// Applied in order; empty when the node has none.
+    pub effects: Vec<SEffect>,
+    pub blend: Blend,
+    /// Only on shapes.
+    pub backdrop: Option<SBackdrop>,
+}
+
+/// A filter effect with its static values. Lengths are node-local pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SEffect {
+    /// Standard deviation in node-local pixels.
+    Blur(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Saturate(f32),
+    Grayscale(f32),
+    Invert(f32),
+    Sepia(f32),
+    /// Degrees.
+    HueRotate(f32),
+    /// `blur` follows the `shadow` rule: the standard deviation is half of it.
+    DropShadow(SShadow),
+}
+
+impl SEffect {
+    /// The document name of the effect's `type`.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            SEffect::Blur(_) => "blur",
+            SEffect::Brightness(_) => "brightness",
+            SEffect::Contrast(_) => "contrast",
+            SEffect::Saturate(_) => "saturate",
+            SEffect::Grayscale(_) => "grayscale",
+            SEffect::Invert(_) => "invert",
+            SEffect::Sepia(_) => "sepia",
+            SEffect::HueRotate(_) => "hue_rotate",
+            SEffect::DropShadow(_) => "drop_shadow",
+        }
+    }
+
+    /// The fields this effect has, in document order.
+    pub fn fields(&self) -> &'static [EffectField] {
+        match self {
+            SEffect::Blur(_) => &[EffectField::Radius],
+            SEffect::Brightness(_)
+            | SEffect::Contrast(_)
+            | SEffect::Saturate(_)
+            | SEffect::Grayscale(_)
+            | SEffect::Invert(_)
+            | SEffect::Sepia(_) => &[EffectField::Amount],
+            SEffect::HueRotate(_) => &[EffectField::Deg],
+            SEffect::DropShadow(_) => &[
+                EffectField::Dx,
+                EffectField::Dy,
+                EffectField::Blur,
+                EffectField::Color,
+            ],
+        }
+    }
+
+    /// The allowed range of a numeric field; `None` when any finite value is
+    /// allowed or the effect has no such numeric field.
+    pub fn range(&self, field: EffectField) -> Option<(f32, f32)> {
+        match (self, field) {
+            (SEffect::Blur(_), EffectField::Radius) => Some((0.0, 250.0)),
+            (SEffect::DropShadow(_), EffectField::Blur) => Some((0.0, 250.0)),
+            (
+                SEffect::Brightness(_) | SEffect::Contrast(_) | SEffect::Saturate(_),
+                EffectField::Amount,
+            ) => Some((0.0, 10.0)),
+            (
+                SEffect::Grayscale(_) | SEffect::Invert(_) | SEffect::Sepia(_),
+                EffectField::Amount,
+            ) => Some((0.0, 1.0)),
+            _ => None,
+        }
+    }
+
+    /// The static value of a field the effect has.
+    pub fn value(&self, field: EffectField) -> Option<AnimValue> {
+        let n = |v: f32| Some(AnimValue::Number(v));
+        match (self, field) {
+            (SEffect::Blur(r), EffectField::Radius) => n(*r),
+            (
+                SEffect::Brightness(a)
+                | SEffect::Contrast(a)
+                | SEffect::Saturate(a)
+                | SEffect::Grayscale(a)
+                | SEffect::Invert(a)
+                | SEffect::Sepia(a),
+                EffectField::Amount,
+            ) => n(*a),
+            (SEffect::HueRotate(d), EffectField::Deg) => n(*d),
+            (SEffect::DropShadow(s), EffectField::Dx) => n(s.dx),
+            (SEffect::DropShadow(s), EffectField::Dy) => n(s.dy),
+            (SEffect::DropShadow(s), EffectField::Blur) => n(s.blur),
+            (SEffect::DropShadow(s), EffectField::Color) => Some(AnimValue::Color(s.color)),
+            _ => None,
+        }
+    }
+}
+
+/// A backdrop blur with defaults filled in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SBackdrop {
+    /// Standard deviation in node-local pixels.
+    pub blur: f32,
+    pub brightness: f32,
+    pub saturate: f32,
 }
 
 /// `w` and `h` are `None` when the node takes the parent's size (or, for

@@ -5,6 +5,7 @@ pub mod component;
 pub mod diag;
 pub mod edit;
 pub mod model;
+pub mod prop;
 pub mod resolve;
 pub mod scene;
 pub mod schema;

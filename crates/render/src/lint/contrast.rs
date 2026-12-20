@@ -1,6 +1,6 @@
 //! Contrast math and the search for the color behind a piece of text.
 
-use fastframes_doc::{BackgroundMode, Prop, SFill, SKind, STextProps};
+use fastframes_doc::{BackgroundMode, Blend, Prop, SFill, SKind, SNode, STextProps};
 
 use super::{is_text, text_props, Cx, FrameView, Info, OPAQUE};
 
@@ -62,6 +62,17 @@ pub(super) fn axis_aligned(info: &Info) -> bool {
         })
 }
 
+/// Whether the node or an enclosing group changes its pixels after drawing
+/// (effects, blend) or draws a backdrop, so its color is not its fill.
+fn has_effects(info: &Info) -> bool {
+    let fx = |n: &SNode| {
+        !n.common.effects.is_empty()
+            || n.common.blend != Blend::Normal
+            || n.common.backdrop.is_some()
+    };
+    fx(info.node) || info.ancestors.iter().any(|n| fx(n))
+}
+
 impl Cx<'_> {
     /// The contrast of the text node at `view.boxes[idx]` against its
     /// backdrop, or why it cannot be judged.
@@ -77,6 +88,9 @@ impl Cx<'_> {
         let Some(tb) = &nb.text else {
             return Outcome::Skip("text is not shown".to_string());
         };
+        if has_effects(&self.infos[i]) {
+            return Outcome::Skip("text has effects".to_string());
+        }
         // Text colors: the fill at this frame and the active-word color.
         let fill = match &nb.fill {
             Some(SFill::Solid(c)) => *c,
@@ -138,6 +152,9 @@ impl Cx<'_> {
                 continue;
             };
             let info = &self.infos[j];
+            if has_effects(info) {
+                return Err("backdrop has effects".to_string());
+            }
             match &info.node.kind {
                 // Containers draw nothing themselves.
                 SKind::Group { .. } | SKind::Audio(_) => {}

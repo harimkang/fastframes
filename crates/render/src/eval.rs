@@ -1,7 +1,8 @@
 //! Evaluating animated properties at a point in time.
 
 use fastframes_doc::{
-    AnimValue, Prop, Rgba, SAnim, SClip, SCommon, SFill, SKind, SNode, SShadow, Ticks,
+    AnimValue, EffectField, Prop, Rgba, SAnim, SBackdrop, SClip, SCommon, SEffect, SFill, SKind,
+    SNode, SShadow, Ticks,
 };
 
 use crate::ease::ease;
@@ -132,6 +133,9 @@ pub(crate) struct NodeState {
     pub fill: Option<SFill>,
     pub radius: f32,
     pub shadow: Option<SShadow>,
+    /// The node's effects with animations applied and clamped to range.
+    pub effects: Vec<SEffect>,
+    pub backdrop: Option<SBackdrop>,
 }
 
 impl NodeState {
@@ -254,6 +258,71 @@ pub(crate) fn node_state(
         fill,
         radius: radius.max(0.0),
         shadow,
+        effects: effects_at(anims, local, &c.effects),
+        backdrop: c.backdrop.map(|b| backdrop_at(anims, local, b)),
+    }
+}
+
+/// A number animated within `range`: easing overshoot is clamped.
+fn ranged(v: f32, range: Option<(f32, f32)>) -> f32 {
+    match range {
+        Some((lo, hi)) => v.clamp(lo, hi),
+        None => v,
+    }
+}
+
+fn effects_at(anims: &[SAnim], local: Ticks, effects: &[SEffect]) -> Vec<SEffect> {
+    if anims.is_empty() {
+        return effects.to_vec();
+    }
+    effects
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let i = i as u8;
+            let num = |f: EffectField, v: f32| {
+                let n = number(
+                    value_at(anims, Prop::Effect(i, f), local, AnimValue::Number(v)),
+                    v,
+                );
+                ranged(n, e.range(f))
+            };
+            match *e {
+                SEffect::Blur(r) => SEffect::Blur(num(EffectField::Radius, r)),
+                SEffect::Brightness(a) => SEffect::Brightness(num(EffectField::Amount, a)),
+                SEffect::Contrast(a) => SEffect::Contrast(num(EffectField::Amount, a)),
+                SEffect::Saturate(a) => SEffect::Saturate(num(EffectField::Amount, a)),
+                SEffect::Grayscale(a) => SEffect::Grayscale(num(EffectField::Amount, a)),
+                SEffect::Invert(a) => SEffect::Invert(num(EffectField::Amount, a)),
+                SEffect::Sepia(a) => SEffect::Sepia(num(EffectField::Amount, a)),
+                SEffect::HueRotate(d) => SEffect::HueRotate(num(EffectField::Deg, d)),
+                SEffect::DropShadow(s) => SEffect::DropShadow(SShadow {
+                    dx: num(EffectField::Dx, s.dx),
+                    dy: num(EffectField::Dy, s.dy),
+                    blur: num(EffectField::Blur, s.blur),
+                    color: color(
+                        value_at(
+                            anims,
+                            Prop::Effect(i, EffectField::Color),
+                            local,
+                            AnimValue::Color(s.color),
+                        ),
+                        s.color,
+                    ),
+                }),
+            }
+        })
+        .collect()
+}
+
+fn backdrop_at(anims: &[SAnim], local: Ticks, b: SBackdrop) -> SBackdrop {
+    let num = |prop: Prop, v: f32, hi: f32| {
+        number(value_at(anims, prop, local, AnimValue::Number(v)), v).clamp(0.0, hi)
+    };
+    SBackdrop {
+        blur: num(Prop::BackdropBlur, b.blur, 250.0),
+        brightness: num(Prop::BackdropBrightness, b.brightness, 10.0),
+        saturate: num(Prop::BackdropSaturate, b.saturate, 10.0),
     }
 }
 

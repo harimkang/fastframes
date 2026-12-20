@@ -596,3 +596,133 @@ fn generated_schemas_use_only_implemented_keywords() {
         assert!(bad.is_empty(), "{kind:?}: {bad:#?}");
     }
 }
+
+// --- effects, blend and backdrop ------------------------------------------------
+
+fn fx_rect(extra: Value) -> Value {
+    let mut r = json!({"type": "rect", "id": "r", "dur": 1, "fill": "#fff"});
+    for (k, v) in extra.as_object().unwrap() {
+        r[k] = v.clone();
+    }
+    doc_with_clip(r)
+}
+
+#[test]
+fn effects_blend_and_backdrop_are_valid_structure() {
+    let diags = validate_structure(
+        SchemaKind::Document,
+        &fx_rect(json!({
+            "effects": [{"type": "blur", "radius": 8},
+                        {"type": "drop_shadow", "dx": 0, "dy": 8, "blur": 24, "color": "#00000080"}],
+            "blend": "color-dodge",
+            "backdrop": {"blur": 20, "brightness": 1.1, "saturate": 1.4}
+        })),
+    );
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
+fn unknown_effect_type_names_the_nine_types() {
+    let diags = validate_structure(
+        SchemaKind::Document,
+        &fx_rect(json!({"effects": [{"type": "glow"}]})),
+    );
+    assert_eq!(diags.len(), 1, "{diags:#?}");
+    let d = &diags[0];
+    assert_eq!(d.code, "invalid_value");
+    assert_eq!(d.path, "/tracks/0/clips/0/effects/0/type");
+    for t in [
+        "blur",
+        "brightness",
+        "contrast",
+        "saturate",
+        "grayscale",
+        "invert",
+        "sepia",
+        "hue_rotate",
+        "drop_shadow",
+    ] {
+        assert!(d.message.contains(t), "{t} in {}", d.message);
+    }
+}
+
+#[test]
+fn nine_effects_are_too_many() {
+    let one = json!({"type": "invert", "amount": 1});
+    let diags = validate_structure(
+        SchemaKind::Document,
+        &fx_rect(json!({"effects": vec![one; 9]})),
+    );
+    assert_eq!(
+        summary(&diags),
+        vec![(
+            "invalid_value".to_string(),
+            "/tracks/0/clips/0/effects".to_string()
+        )],
+        "{diags:#?}"
+    );
+    assert!(
+        diags[0].message.contains("at most 8"),
+        "{}",
+        diags[0].message
+    );
+}
+
+#[test]
+fn blend_names_are_kebab_case() {
+    let diags = validate_structure(
+        SchemaKind::Document,
+        &fx_rect(json!({"blend": "color_dodge"})),
+    );
+    assert_eq!(
+        summary(&diags),
+        vec![(
+            "invalid_value".to_string(),
+            "/tracks/0/clips/0/blend".to_string()
+        )]
+    );
+    assert!(
+        diags[0].message.contains("\"color-dodge\""),
+        "{}",
+        diags[0].message
+    );
+}
+
+#[test]
+fn effect_prop_beyond_the_eighth_is_not_in_the_schema() {
+    let diags = validate_structure(
+        SchemaKind::Document,
+        &fx_rect(json!({
+            "effects": [{"type": "blur", "radius": 1}],
+            "animate": [{"prop": "effects.8.radius", "from": 0, "to": 1, "dur": 1}]
+        })),
+    );
+    assert_eq!(
+        summary(&diags),
+        vec![(
+            "invalid_value".to_string(),
+            "/tracks/0/clips/0/animate/0/prop".to_string()
+        )],
+        "{diags:#?}"
+    );
+    let ok = validate_structure(
+        SchemaKind::Document,
+        &fx_rect(json!({
+            "effects": [{"type": "blur", "radius": 1}],
+            "animate": [{"prop": "effects.7.radius", "from": 0, "to": 1, "dur": 1}]
+        })),
+    );
+    assert!(ok.is_empty(), "{ok:#?}");
+}
+
+#[test]
+fn prop_schema_lists_every_name() {
+    let schema = json_schema(SchemaKind::Document);
+    let names = schema
+        .pointer("/$defs/Prop/enum")
+        .and_then(Value::as_array)
+        .expect("Prop enum");
+    assert_eq!(names.len(), 82);
+    assert!(names.contains(&json!("effects.7.color")));
+    assert!(names.contains(&json!("backdrop.saturate")));
+}

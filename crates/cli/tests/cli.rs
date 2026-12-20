@@ -1401,3 +1401,33 @@ fn a_scene_without_frames_is_a_clear_error() {
         assert!(stderr(&o).contains("no frames"), "{args:?}: {}", stderr(&o));
     }
 }
+
+#[test]
+fn inspect_reports_effects_blend_and_backdrop() {
+    let p = Project::new();
+    p.write(
+        "fx.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "rect", "id": "a", "dur": 1, "fill": "#fff",
+                 "effects": [{"type": "blur", "radius": 4}]},
+                {"type": "group", "id": "g", "at": 1, "dur": 1, "children": [
+                    {"type": "ellipse", "id": "b", "dur": 1, "fill": "#fff", "blend": "screen",
+                     "backdrop": {"blur": 8}}
+                ]}
+            ]}]}"##,
+    );
+    let o = p.run(&["inspect", "fx.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let features: Vec<&str> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    for f in ["effects", "blend", "backdrop"] {
+        assert!(features.contains(&f), "{f} in {features:?}");
+    }
+}

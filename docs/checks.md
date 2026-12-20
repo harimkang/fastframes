@@ -107,7 +107,11 @@ The text color is too close to what is behind it.
     text`);
   - it is a solid shape that only partly covers the text, is clipped or rotated,
     or is translucent (opacity or color alpha below 0.95);
-  - the text itself is translucent (effective opacity below 0.95).
+  - the text itself is translucent (effective opacity below 0.95);
+  - the text, or a group it is in, has `effects` or a `blend` mode
+    (`text has effects`);
+  - something painted earlier under the text has `effects`, a `blend` mode or
+    a `backdrop` (`backdrop has effects`).
 - The plate of another text node counts as a backdrop only when it is opaque,
   solid, a `block` plate and covers the whole text; otherwise the check is
   skipped.

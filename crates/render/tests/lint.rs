@@ -831,3 +831,41 @@ fn text_in_a_rotated_group_uses_its_transformed_bounds() {
     let miss = lint_json(&doc(&[group, &plain(700)]));
     assert!(!has(&miss, "text_overlap"), "{:#?}", miss.diagnostics);
 }
+
+#[test]
+fn text_with_effects_or_blend_is_skipped() {
+    let bg = FULL_RECT("#ffffff");
+    for extra in [
+        r#""effects": [{"type": "invert", "amount": 1}]"#,
+        r#""blend": "difference""#,
+    ] {
+        let t = TITLE.replace(
+            r#""font": "bold","#,
+            &format!(r#""font": "bold", {extra},"#),
+        );
+        let report = lint_json(&doc(&[&bg, &t]));
+        assert!(!has(&report, "low_contrast"), "{extra}");
+        assert_eq!(report.skipped[0].reason, "text has effects", "{extra}");
+    }
+    // Inside a group that has effects.
+    let g = format!(
+        r#"{{"type": "group", "id": "g", "dur": 3, "effects": [{{"type": "blur", "radius": 2}}], "children": [{TITLE}]}}"#
+    );
+    let report = lint_json(&doc(&[&bg, &g]));
+    assert_eq!(report.skipped[0].reason, "text has effects");
+}
+
+#[test]
+fn a_backdrop_with_effects_is_skipped() {
+    for extra in [
+        r#""effects": [{"type": "brightness", "amount": 0.2}]"#,
+        r#""blend": "multiply""#,
+        r#""backdrop": {"blur": 10}"#,
+    ] {
+        let bg =
+            format!(r##"{{"type": "rect", "id": "bg", "dur": 3, "fill": "#ffffff", {extra}}}"##);
+        let report = lint_json(&doc(&[&bg, TITLE]));
+        assert!(!has(&report, "low_contrast"), "{extra}");
+        assert_eq!(report.skipped[0].reason, "backdrop has effects", "{extra}");
+    }
+}

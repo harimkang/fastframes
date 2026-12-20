@@ -204,6 +204,15 @@ impl Walk {
         if n.common.clip.is_some() {
             self.features.insert("clip");
         }
+        if !n.common.effects.is_empty() {
+            self.features.insert("effects");
+        }
+        if n.common.blend != fastframes_doc::Blend::Normal {
+            self.features.insert("blend");
+        }
+        if n.common.backdrop.is_some() {
+            self.features.insert("backdrop");
+        }
         match &n.kind {
             SKind::Rect {
                 fill,
