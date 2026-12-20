@@ -119,6 +119,9 @@ impl Cx<'_> {
         }
         self.retry_hidden(hidden);
         for i in 0..self.infos.len() {
+            self.check_wiggle_aliases(i);
+        }
+        for i in 0..self.infos.len() {
             if is_text(self.infos[i].node) {
                 self.emit_text(i);
                 self.check_reading_speed(i);
@@ -133,10 +136,12 @@ impl Cx<'_> {
         let node = self.infos[i].node;
         let (w, h) = self.canvas();
         // The first box (of the first copy, inside a repeat) that is outside.
+        // A wiggle may carry the box that far at its peaks.
         let outside = view.boxes_of(&node.id).iter().find(|&&idx| {
             let b = &view.boxes[idx];
             let [x0, y0, x1, y1] = b.bounds;
-            b.visible && (x1 <= 0.0 || x0 >= w || y1 <= 0.0 || y0 >= h)
+            let r = b.wiggle_reach;
+            b.visible && (x1 - r <= 0.0 || x0 + r >= w || y1 - r <= 0.0 || y0 + r >= h)
         });
         let Some(&idx) = outside else {
             return;
@@ -149,13 +154,43 @@ impl Cx<'_> {
             node.id
         )];
         next.extend(fix_note(&fix));
+        let peaks = if b.wiggle_reach > 0.0 {
+            format!(
+                " at the peaks of its wiggle (which moves it up to {:.0} px)",
+                b.wiggle_reach
+            )
+        } else {
+            String::new()
+        };
+        // Outside only at the wiggle's peaks: no one frame shows it, so
+        // name the span the node's wiggles run in.
+        let only_peaks = !(x1 <= 0.0 || x0 >= w || y1 <= 0.0 || y0 >= h);
+        let local = frame_time(self.fps, frame).0 - node.start.0;
+        let window = node
+            .common
+            .anims
+            .iter()
+            .filter_map(|a| a.wiggle.as_ref())
+            .filter(|wg| wg.start.0 <= local && local < wg.start.0 + wg.dur.0)
+            .map(|wg| (wg.start.0, wg.start.0 + wg.dur.0))
+            .reduce(|(a0, z0), (a1, z1)| (a0.min(a1), z0.max(z1)));
+        let secs = |t: i64| (node.start.0 + t) as f64 / fastframes_doc::TICKS_PER_SECOND as f64;
+        let when = match window {
+            Some((a, z)) if only_peaks => {
+                format!(
+                    "while it wiggles between {:.2} s and {:.2} s",
+                    secs(a),
+                    secs(z)
+                )
+            }
+            _ => format!("at {:.2}s", self.seconds(frame)),
+        };
         let msg = format!(
-            "{} \"{}\" lies entirely outside the {}x{} canvas at {:.2}s (x {:.0}..{:.0}, y {:.0}..{:.0}).",
+            "{} \"{}\" lies entirely outside the {}x{} canvas{peaks} {when} (x {:.0}..{:.0}, y {:.0}..{:.0}).",
             kind_label(node),
             b.id,
             w,
             h,
-            self.seconds(frame),
             x0,
             x1,
             y0,
@@ -197,11 +232,13 @@ impl Cx<'_> {
         let Some(&idx) = cut else {
             return;
         };
-        let reach = view.boxes[idx].effects_reach;
+        let b = &view.boxes[idx];
+        let reach = b.effects_reach;
+        // Named by its box, so a copy of a repeat is named with its number.
         let msg = format!(
             "The effects of {} \"{}\" reach {:.0} px, but content more than {m:.0} px outside the canvas is left out of them, so the blur may end in a hard edge at {:.2}s.",
             kind_label(node).to_lowercase(),
-            node.id,
+            b.id,
             reach,
             self.seconds(frame)
         );
@@ -436,11 +473,13 @@ impl Cx<'_> {
         let zone = self.zone;
         let agg = &mut self.aggs[i];
 
+        // A wiggle may carry the text that much further at its peaks.
+        let r = nb.wiggle_reach;
         let over = [
-            -nb.bounds[0],
-            -nb.bounds[1],
-            nb.bounds[2] - cw,
-            nb.bounds[3] - ch,
+            r - nb.bounds[0],
+            r - nb.bounds[1],
+            nb.bounds[2] + r - cw,
+            nb.bounds[3] + r - ch,
         ];
         let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
         if worst_over > EDGE_PX {
@@ -467,10 +506,10 @@ impl Cx<'_> {
         if let Some(m) = zone {
             let c = tb.content;
             let over = [
-                m.top * ch - c[1],
-                c[3] - (ch - m.bottom * ch),
-                m.left * cw - c[0],
-                c[2] - (cw - m.right * cw),
+                m.top * ch - c[1] + r,
+                c[3] + r - (ch - m.bottom * ch),
+                m.left * cw - c[0] + r,
+                c[2] + r - (cw - m.right * cw),
             ];
             let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
             if worst_over > 0.01 {
@@ -655,6 +694,54 @@ impl Cx<'_> {
             Category::Legibility,
             node,
             w.frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
+    // --- wiggle_aliases -------------------------------------------------------------------
+
+    /// A wiggle faster than half the frame rate: its noise passes through the
+    /// base value at every whole cycle, so the frames sample it too sparsely
+    /// and it freezes or strobes instead of shaking.
+    fn check_wiggle_aliases(&mut self, i: usize) {
+        let node = self.infos[i].node;
+        let fps = self.fps.num as f64 / self.fps.den as f64;
+        let half = fps / 2.0;
+        let Some((a, w)) = node
+            .common
+            .anims
+            .iter()
+            .filter_map(|a| Some((a, a.wiggle.as_ref()?)))
+            .filter(|(_, w)| w.freq > half)
+            .max_by(|(_, a), (_, b)| a.freq.total_cmp(&b.freq))
+        else {
+            return;
+        };
+        let num = |v: f64| format!("{}", (v * 1000.0).round() / 1000.0);
+        let msg = format!(
+            "{} \"{}\" wiggles `{}` {} times per second at {} fps; above {} the frames catch the shake too rarely, so it freezes or flickers instead.",
+            kind_label(node),
+            node.id,
+            a.prop.name(),
+            // In full, so that it never reads the same as the limit.
+            w.freq,
+            num(fps),
+            num(half)
+        );
+        let next = vec![format!(
+            "Use a freq of at most {} at {} fps.",
+            num(half),
+            num(fps)
+        )];
+        let frame = self.frame_ceil(node.start.0.saturating_add(w.start.0));
+        let d = self.diag(
+            "wiggle_aliases",
+            Category::Animation,
+            node,
+            frame,
             msg,
             next,
             None,

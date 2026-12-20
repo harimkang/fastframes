@@ -209,6 +209,8 @@ const DEFAULT_MASS: f64 = 1.0;
 const MAX_STEPS: u32 = 10_000;
 /// The highest wiggle frequency, in wiggles per second.
 pub const MAX_WIGGLE_FREQ: f64 = 60.0;
+/// The largest wiggle amplitude, in the property's units.
+pub const MAX_WIGGLE_AMP: f64 = 1e6;
 
 /// Whether `freq` is a valid wiggle frequency: above 0 and at most
 /// [`MAX_WIGGLE_FREQ`].
@@ -216,26 +218,11 @@ pub fn is_wiggle_freq(freq: f64) -> bool {
     freq.is_finite() && freq > 0.0 && freq <= MAX_WIGGLE_FREQ
 }
 
-/// Parses an easing name, spring or wiggle object. A wiggle comes back with
-/// `cycles` set to its frequency; the caller multiplies it by the length of
-/// the segment in seconds.
+/// Parses an easing name or spring object.
 pub fn parse_easing(e: &Ease) -> Result<Easing, String> {
     match e {
         Ease::Name(name) => parse_ease_name(name),
         Ease::Spring(s) => spring(s.stiffness, s.damping, s.mass),
-        Ease::Wiggle(w) => {
-            if is_wiggle_freq(w.freq) {
-                Ok(Easing::Wiggle {
-                    cycles: w.freq as f32,
-                    seed: w.seed,
-                })
-            } else {
-                Err(format!(
-                    "wiggle `freq` must be above 0 and at most {MAX_WIGGLE_FREQ}, got {}",
-                    w.freq
-                ))
-            }
-        }
     }
 }
 

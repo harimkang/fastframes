@@ -887,6 +887,48 @@ fn inspect_reports_spans_decorations_and_color_glyphs() {
     }
 }
 
+#[test]
+fn inspect_reports_bidi_for_right_to_left_text() {
+    let p = Project::new();
+    let doc = |clip: &str| {
+        format!(
+            r##"{{"format": "fastframes", "version": 1,
+              "canvas": {{"width": 1080, "height": 1920, "fps": 30, "background": "#101820"}},
+              "assets": {{"fonts": {{"regular": {{"src": "fonts/Pretendard-Regular.otf"}}}}}},
+              "tracks": [{{"id": "text", "clips": [{clip}]}}]}}"##
+        )
+    };
+    let features = |name: &str, clip: &str| -> Vec<String> {
+        p.write(name, &doc(clip));
+        let o = p.run(&["inspect", name, "--json"]);
+        assert_eq!(code(&o), 0, "{} {}", stdout(&o), stderr(&o));
+        json(&o)["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_string())
+            .collect()
+    };
+    let text = |extra: &str| {
+        format!(
+            r#"{{"id": "t", "type": "text", "dur": 1, "font": "regular", "size": 64,
+                "box": {{"x": 90, "y": 800, "w": 900}}{extra}}}"#
+        )
+    };
+    let bidi = "bidi".to_string();
+    assert!(features("hebrew.ff.json", &text(r#", "text": "Hi \u05d0\u05d1""#)).contains(&bidi));
+    assert!(features(
+        "rtl.ff.json",
+        &text(r#", "text": "Hi", "direction": "rtl""#)
+    )
+    .contains(&bidi));
+    assert!(!features("plain.ff.json", &text(r#", "text": "Hi""#)).contains(&bidi));
+    let captions = r#"{"id": "c", "type": "captions", "dur": 1, "font": "regular", "size": 64,
+        "box": {"x": 90, "y": 800, "w": 900},
+        "cues": [{"text": "\u0645\u0631\u062d\u0628\u0627", "start": 0, "end": 1}]}"#;
+    assert!(features("captions.ff.json", captions).contains(&bidi));
+}
+
 // --- inspect ----------------------------------------------------------------
 
 #[test]
@@ -1776,8 +1818,7 @@ fn inspect_reports_repeats_loops_and_wiggle() {
                      "box": {"x": 0, "y": 0, "w": 40, "h": 40},
                      "animate": [
                          {"prop": "opacity", "from": 0, "to": 1, "dur": 0.5, "repeat": "forever", "yoyo": true},
-                         {"prop": "box.y", "from": 0, "to": 20, "dur": 2,
-                          "ease": {"type": "wiggle", "freq": 3, "seed": 7}}]}]}
+                         {"prop": "box.y", "wiggle": {"amp": 10, "freq": 3, "seed": 7}}]}]}
             ]}]}"##,
     );
     let o = p.run(&[
@@ -1807,4 +1848,34 @@ fn inspect_reports_repeats_loops_and_wiggle() {
         .collect();
     assert_eq!(ids, ["row", "dot#0", "dot#1", "dot#2"]);
     assert_eq!(v["layout"][2]["type"], "rect");
+}
+
+#[test]
+fn wiggles_hash_the_same_with_and_without_the_cache() {
+    let p = Project::new();
+    p.write(
+        "w.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30, "background": "#101010"},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "rect", "id": "card", "dur": 1, "fill": "#3366ff",
+                 "box": {"x": 60, "y": 120, "w": 150, "h": 150},
+                 "effects": [{"type": "blur", "radius": 4}],
+                 "animate": [
+                     {"prop": "box.x", "wiggle": {"amp": 12, "freq": 3, "seed": 1}},
+                     {"prop": "transform.rotate", "wiggle": {"amp": 6, "freq": 2, "seed": 2}},
+                     {"prop": "opacity", "wiggle": {"amp": 0.3, "freq": 4, "seed": 3}, "at": 0.2, "dur": 0.6},
+                     {"prop": "effects.0.radius", "wiggle": {"amp": 3, "freq": 5, "seed": 4}}]}
+            ]}]}"##,
+    );
+    let a = p.run(&["hash", "w.ff.json", "--frames", "0..30"]);
+    assert_eq!(code(&a), 0, "{}", stderr(&a));
+    let b = p.run(&["hash", "w.ff.json", "--frames", "0..30", "--no-cache"]);
+    assert_eq!(code(&b), 0, "{}", stderr(&b));
+    assert_eq!(stdout(&a), stdout(&b));
+    // The frames do change while it shakes.
+    let out = stdout(&a);
+    let lines: Vec<&str> = out.lines().collect();
+    let distinct: std::collections::BTreeSet<_> = lines.iter().collect();
+    assert!(distinct.len() > 20, "{lines:?}");
 }

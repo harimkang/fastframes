@@ -54,6 +54,23 @@ reason "not visible at any sampled frame".
 Because the settled frame is the one that counts, an element that slides in
 from outside the canvas is fine as long as it has arrived by then.
 
+A wiggle can peak between the sampled frames, so for `off_canvas` and
+`outside_safe_zone` the bounds are grown by how far the wiggles of
+`box.*`, `transform.*` and `size` running at the sampled frame can move the
+node (and its groups) at their full amplitude: the amplitude of a position or
+size wiggle in canvas pixels, for rotation and scale the change their
+amplitude makes over the distance from the transform origin to the farthest
+corner of the node's bounds, and for a text or captions `size` the change it
+makes over the node's diagonal (text grows from where it is aligned, not
+from the origin). This is a conservative estimate,
+not the exact peak, so a node that shakes close to an edge can be reported
+although it never quite crosses it.
+
+Inside a repeat, the frames are taken from the child's own start and end, and
+every copy is checked at those frames. A copy with a `delay` runs behind
+them, so with a large delay a late copy may still be on its way in at the
+settled frame, or not have started yet, in which case it is not checked.
+
 ## Codes
 
 ### `off_canvas` (layout)
@@ -75,6 +92,11 @@ other node lies entirely outside the canvas.
   inside groups that move, scale or rotate their children.
 - Inside a repeat every copy is checked; the first copy that is outside is
   reported, named with its copy suffix (`dot#3`) in the message.
+- A node with a wiggle counts as outside when the wiggle can carry it there at
+  its peaks (see [Sampled frames](#sampled-frames)); the message says so,
+  and when only the peaks carry it out, it names the span the node's wiggles
+  run in rather than the sampled time. A
+  wiggle of the position counts as an animation, so no fix is offered.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
 
 ### `effects_cut_off` (layout)
@@ -88,6 +110,8 @@ carry onto the canvas is left out and the blur may end in a hard edge.
   shorter overshoot leaves out a tail too faint to show), and the node's bounds at the
   settled frame extend more than 750 px past a canvas edge while still lying
   within that reach of the canvas.
+- Inside a repeat every copy is checked; the first copy that is cut off is
+  named with its copy suffix (`dot#3`) in the message.
 - How to fix: reduce the blur or the node's scale, or keep what it draws
   within 750 px of the canvas.
 
@@ -136,7 +160,8 @@ The text color is too close to what is behind it.
   - the backdrop is an image, a video, an external layer, an ellipse, a path or
     a gradient;
   - the text overlaps other text that is painted earlier (`overlaps other
-    text`);
+    text`); earlier copies of the same text in a repeat are not other text, and
+    only their plates count as a backdrop;
   - it is a solid shape that only partly covers the text, is clipped or rotated,
     or is translucent (opacity or color alpha below 0.95);
   - the text itself is translucent (effective opacity below 0.95);
@@ -176,6 +201,18 @@ A caption cue or a text node does not stay long enough to be read.
   whole duration, a cue for the time between its `start` and `end`.
 - How to fix: show the text for longer, shorten it, or split a cue.
 
+### `wiggle_aliases` (animation)
+
+A wiggle shakes faster than the frames can show.
+
+- Threshold: a wiggle's `freq` above half the frame rate (15 at 30 fps). Its
+  noise passes through the property's value at every whole wiggle, so at
+  `freq` equal to the frame rate every frame lands on the value and nothing
+  moves, and close to it the shake turns into a slow drift or a flicker.
+- Reported once per node, for its fastest such wiggle, at the frame the
+  wiggle starts.
+- How to fix: lower `freq` to at most half the frame rate.
+
 ### `outside_safe_zone` (safe_zone)
 
 Text runs into the part of the screen that a platform's interface covers.
@@ -214,7 +251,40 @@ later span's fill, highlight or decorations do not show on it.
   that sets the same color look alike, unless the node's fill is animated.
 - How to fix: set `ligatures: false` on the spans (or the node) so the
   characters stay separate glyphs, or move the span boundary so the joined
-  characters are in one span.
+  characters are in one span. When the spans already have `ligatures: false`,
+  the join is required by the script (an Indic syllable, a required ligature)
+  and only moving the boundary helps; the hint then says only that.
+
+### `font_lacks_script` (legibility)
+
+Text in a script that needs the font's shaping rules (Arabic, Syriac, N'Ko,
+Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada,
+Malayalam, Sinhala, Myanmar, Khmer, Tibetan) was shaped with a font whose
+`GSUB` table has no entry for that script. The letters are drawn, but without
+joining forms, conjuncts or reordering, which readers of the script see as
+broken text.
+
+- Reported once per font and script when the text is laid out, also by
+  `render` (it is a warning, so rendering goes on). The path is the `font`
+  field to change: the span's when the span sets its own fonts, else the
+  node's. Only letters and marks count; digits and punctuation of the script
+  need no rules.
+- How to fix: use a font made for the script and list it before the other
+  fonts for that text (in the node's or the span's `font` list).
+
+### `letter_spacing_in_cursive_script` (layout)
+
+The text has `letter_spacing` and letters of a cursive script (Arabic, Syriac,
+N'Ko, Mandaic, Adlam, Hanifi Rohingya, Manichaean, Psalter Pahlavi, Sogdian,
+Old Uyghur) next to each other in a word, or such a letter next to a tatweel
+(U+0640). Spacing is not added between them, because it would break the joins, so those words look tighter than the
+setting suggests. Spacing still applies around spaces and other characters.
+
+- Reported once per script when the text is laid out. The path is the
+  `letter_spacing` field that applies: the span's when the span sets its own,
+  else the node's.
+- How to fix: remove `letter_spacing` from the joined text, or keep it if the
+  rest of the text should be spaced and the joined words may stay tight.
 
 ## Transforms
 

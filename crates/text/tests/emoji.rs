@@ -382,6 +382,57 @@ fn flag_pairs_cross_span_boundaries() {
     assert_eq!(bytes, vec![0, 0, 8]);
 }
 
+/// Regional indicators pair across spans inside a right-to-left paragraph too,
+/// and a bidi control before them does not change the pairing: in "שלום ",
+/// RLM, "B" | "CA", B and C make the flag (in the first span's run) and A
+/// stands alone.
+#[test]
+fn flag_pairs_cross_span_boundaries_in_rtl_text() {
+    let (Some(flags), Some(hebrew)) = (common::emoji_font("Flags"), common::script_font("Hebrew"))
+    else {
+        return;
+    };
+    let mut db = FontDb::new();
+    let f = db.add("flags", flags).unwrap();
+    let h = db.add("hebrew", hebrew).unwrap();
+    let ri = |s: &str| -> String {
+        s.chars()
+            .map(|c| char::from_u32(0x1F1E6 + (c as u32 - 'A' as u32)).unwrap())
+            .collect()
+    };
+    let run = |text: String| Run {
+        text: Box::leak(text.into_boxed_str()),
+        style: RunStyle {
+            fonts: vec![h, f],
+            size: 40.0,
+            letter_spacing: 0.0,
+            ligatures: true,
+        },
+    };
+    let lead = "\u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{200F}";
+    let para = ParaStyle {
+        direction: Direction::Rtl,
+        ..para()
+    };
+    let runs = [run(format!("{lead}{}", ri("B"))), run(ri("CA"))];
+    let l = layout_runs(&db, &runs, &para, None).unwrap();
+    let first = lead.len() as u32;
+    let flags: Vec<(u32, u32)> = l
+        .glyphs
+        .iter()
+        .filter(|g| g.font == f && g.advance > 60.0)
+        .map(|g| (g.byte, g.run))
+        .collect();
+    assert_eq!(flags, vec![(first, 0)], "{:?}", l.glyphs);
+    let singles: Vec<u32> = l
+        .glyphs
+        .iter()
+        .filter(|g| g.font == f && g.advance <= 60.0)
+        .map(|g| g.byte)
+        .collect();
+    assert_eq!(singles, vec![first + 8], "{:?}", l.glyphs);
+}
+
 /// A color glyph the caller refuses sends its cluster to the next font of
 /// the run; with no other font the character is missing, with the reason.
 #[test]

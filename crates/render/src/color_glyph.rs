@@ -27,7 +27,8 @@ pub(crate) const MAX_CLIPS: usize = 16;
 pub(crate) const MAX_PATH_POINTS: u64 = 36_000;
 /// Most estimated cost ([`ColorInfo::estimate`]) of drawing one color glyph
 /// once, about a second of drawing. The most costly glyphs of a full COLRv1
-/// emoji font come to about 470 million at 2,000 pixels per em.
+/// emoji font come to about 600 million at 2,000 pixels per em, 1.67 times
+/// under the budget.
 pub(crate) const GLYPH_BUDGET: f64 = 1e9;
 /// Most estimated cost of all the distinct color glyph rasters one text node
 /// draws in a frame.

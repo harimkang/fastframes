@@ -5,14 +5,15 @@ use std::cell::RefCell;
 
 use fastframes_doc::{Fit, SKind, SNode, SVideo, Ticks};
 use tiny_skia::{
-    FillRule, FilterQuality, Mask, Paint, Path, Pattern, PixmapRef, SpreadMode, Transform,
+    FillRule, FilterQuality, Mask, Paint, Path, Pattern, PixmapPaint, PixmapRef, SpreadMode,
+    Transform,
 };
 
 use crate::assets::{Assets, Image};
 use crate::cache::{draw_leaf, FrameCache};
 use crate::eval::NodeState;
 use crate::layout::rect_bounds;
-use crate::paint::Target;
+use crate::paint::{IRect, Target};
 use crate::raster::rect_path;
 use crate::svg::{is_svg_src, SvgImage};
 use crate::RenderError;
@@ -230,7 +231,7 @@ fn draw_image(
         pixels,
         SpreadMode::Pad,
         FilterQuality::Bilinear,
-        opacity,
+        1.0,
         Transform::from_row(f.scale[0], 0.0, 0.0, f.scale[1], f.offset[0], f.offset[1]),
     );
     let paint = Paint {
@@ -238,10 +239,47 @@ fn draw_image(
         anti_alias: true,
         ..Paint::default()
     };
-    let ts = target.local(m);
-    target
+    if opacity >= 1.0 {
+        let ts = target.local(m);
+        target
+            .pixmap
+            .fill_path(&path, &paint, FillRule::Winding, ts, target.mask.as_ref());
+        return Ok(());
+    }
+    // A pattern's own opacity does not mix with anti-aliased edge coverage
+    // correctly (a bright fringe on rounded edges), so a translucent image is
+    // drawn opaque into a layer over its bounds and composited with its
+    // opacity, as a translucent group would be.
+    let r = f.region;
+    let b = rect_bounds(&m, r[0], r[1], r[2] - r[0], r[3] - r[1]);
+    let Some(area) = IRect::round_out([b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0])
+        .and_then(|a| a.intersect(&target.rect()))
+    else {
+        return Ok(());
+    };
+    let Some(mut layer) = Target::new(area) else {
+        return Err(RenderError::Canvas {
+            width: area.w as u32,
+            height: area.h as u32,
+        });
+    };
+    let ts = layer.local(m);
+    layer
         .pixmap
-        .fill_path(&path, &paint, FillRule::Winding, ts, target.mask.as_ref());
+        .fill_path(&path, &paint, FillRule::Winding, ts, None);
+    let paint = PixmapPaint {
+        opacity,
+        quality: FilterQuality::Nearest,
+        ..PixmapPaint::default()
+    };
+    target.pixmap.draw_pixmap(
+        layer.x - target.x,
+        layer.y - target.y,
+        layer.pixmap.as_ref(),
+        &paint,
+        Transform::identity(),
+        target.mask.as_ref(),
+    );
     Ok(())
 }
 

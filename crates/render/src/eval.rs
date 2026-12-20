@@ -2,17 +2,78 @@
 
 use fastframes_doc::{
     AnimValue, EffectField, Prop, Rgba, SAnim, SBackdrop, SClip, SCommon, SEffect, SFill, SKind,
-    SNode, SShadow, SStroke, Ticks, EFFECT_LIMIT, REPEAT_FOREVER,
+    SNode, SShadow, SStroke, SWiggle, Ticks, EFFECT_LIMIT, REPEAT_FOREVER, TICKS_PER_SECOND,
 };
 
-use crate::ease::ease;
+use crate::ease::{ease, wiggle_noise};
 
 /// The value of `prop` at `local` ticks from the node start.
 ///
-/// Among the animations of `prop`, the last one whose first key is at or
-/// before `local` decides; before any has started, the first one's first
-/// value holds. Without animations of `prop` the static value is returned.
+/// Among the keyed animations of `prop`, the last one whose first key is at
+/// or before `local` decides; before any has started, the first one's first
+/// value holds. Without them the static value is the base. Every wiggle of
+/// `prop` running at `local` is then added to a number; the caller clamps
+/// the sum to the property's range.
 pub fn value_at(anims: &[SAnim], prop: Prop, local: Ticks, static_value: AnimValue) -> AnimValue {
+    let base = keyed_value_at(anims, prop, local, static_value);
+    let AnimValue::Number(n) = base else {
+        return base;
+    };
+    let mut shake = 0.0f64;
+    for w in anims
+        .iter()
+        .filter(|a| a.prop == prop)
+        .filter_map(|a| a.wiggle.as_ref())
+    {
+        shake += wiggle_offset(w, local);
+    }
+    if shake == 0.0 {
+        base
+    } else {
+        AnimValue::Number((f64::from(n) + shake) as f32)
+    }
+}
+
+/// What wiggle `w` adds at `local` ticks from the node start:
+/// `amp * n(tau * freq) * env(tau)` within its span, exactly 0 outside.
+pub(crate) fn wiggle_offset(w: &SWiggle, local: Ticks) -> f64 {
+    let rel = local.0.saturating_sub(w.start.0);
+    if rel < 0 || rel >= w.dur.0 {
+        return 0.0;
+    }
+    let tps = TICKS_PER_SECOND as f64;
+    let (tau, dur) = (rel as f64 / tps, w.dur.0 as f64 / tps);
+    let env = if w.fade > 0.0 {
+        smoothstep(tau / w.fade) * smoothstep((dur - tau) / w.fade)
+    } else {
+        1.0
+    };
+    w.amp * f64::from(wiggle_noise(w.seed, tau * w.freq)) * env
+}
+
+/// The number `prop` has at `local` without its wiggles (`v` when it has no
+/// keyed animation), and the sum of the amplitudes of the wiggles of `prop`
+/// running then: the value stays within `base ± reach`.
+pub(crate) fn wiggle_span(anims: &[SAnim], prop: Prop, local: Ticks, v: f32) -> (f32, f32) {
+    let base = number(keyed_value_at(anims, prop, local, AnimValue::Number(v)), v);
+    let reach = anims
+        .iter()
+        .filter(|a| a.prop == prop)
+        .filter_map(|a| a.wiggle.as_ref())
+        .filter(|w| w.start <= local && local.0 < w.start.0.saturating_add(w.dur.0))
+        .map(|w| w.amp)
+        .sum::<f64>();
+    (base, reach as f32)
+}
+
+/// `3x^2 - 2x^3` of `x` clamped to `0..=1`.
+fn smoothstep(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// [`value_at`] without wiggles.
+fn keyed_value_at(anims: &[SAnim], prop: Prop, local: Ticks, static_value: AnimValue) -> AnimValue {
     let mut first: Option<&SAnim> = None;
     let mut current: Option<&SAnim> = None;
     for a in anims

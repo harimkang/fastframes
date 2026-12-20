@@ -39,6 +39,7 @@ and are checked by the test suite. They expect the two Pretendard fonts in a
 - [Transitions](#transitions)
 - [Text](#text)
 - [Rich text](#rich-text)
+- [Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text)
 - [Emoji and color fonts](#emoji-and-color-fonts)
 - [Captions](#captions)
 - [Images, video and audio](#images-video-and-audio)
@@ -384,6 +385,9 @@ A **keyframe** animation lists values at times from the node start:
 A keyframe's `ease` shapes the segment that arrives at it. Times must not go
 backwards (`invalid_keyframes`).
 
+A **wiggle** shakes a numeric property around its value (see
+[Wiggle](#wiggle) below).
+
 **Animatable properties** (a closed list; anything else is a schema error):
 
 | `prop` | Nodes |
@@ -413,9 +417,10 @@ Animating a property the node does not have is `invalid_anim_prop`. Colors
 interpolate per channel in sRGB.
 
 **Several animations of one property.** The value comes from the last
-animation in the list that has started; before any has started, it is the
-first animation's first value. An animated property replaces the static value.
-After its last key an animation holds its final value.
+tween or keyframe animation in the list that has started; before any has
+started, it is the first animation's first value. An animated property
+replaces the static value. After its last key an animation holds its final
+value. Wiggles are then added on top (see below).
 
 ### Looping animations
 
@@ -452,9 +457,7 @@ whose keys all sit at one time (a single keyframe, for example) is
 - `cubic-bezier(x1, y1, x2, y2)`, as in CSS, with `x1` and `x2` within 0..1;
 - `steps(n)`, `n` from 1 to 10,000: jumps at the end of each of `n` equal steps;
 - `spring`, or `{"type": "spring", "stiffness": 170, "damping": 26, "mass": 1}`
-  (those are the defaults; all three must be above zero);
-- `{"type": "wiggle", "freq": 4, "seed": 1}`: a smooth random wobble (see
-  below).
+  (those are the defaults; all three must be above zero).
 
 **The spring** describes a weight on a spring, released at the start value and
 pulled toward the end value. Depending on the parameters it either glides in
@@ -465,24 +468,62 @@ the animation's `dur`. So a spring animation always lasts `dur` and ends
 exactly on its `to` value; the parameters change the shape of the motion, not
 its length.
 
-**The wiggle** does not travel from the start value to the end value: it
-wobbles around the value halfway between them, reaching at most the start
-value on one side and the end value on the other. Animate from `-a` to `a`
-to shake by up to `a` around 0, or from `x - a` to `x + a` around `x`.
+### Wiggle
 
-| Field | Meaning |
-| --- | --- |
-| `freq` | Wiggles per second, above 0 and at most 60 (`invalid_value` otherwise). |
-| `seed` | An integer from 0 to 4,294,967,295 that picks the shape of the wobble. The same seed always gives the same motion; two seeds give unrelated ones. |
+A wiggle adds a smooth random shake to a numeric property, around whatever
+value the property has (its static value and its tweens and keyframes). A
+title shaking by up to ±3° for its whole life:
 
-The wobble is one-dimensional gradient noise: at every whole number of
-wiggles since the segment started it passes exactly through the middle value,
-and between those points it swings smoothly to a random height. A segment of
-`d` seconds therefore makes `freq * d` wiggles; it starts at the middle
-value, and when the segment ends the next key's value takes over, as with
-any easing. Give two animated properties different seeds so they do not
-wobble in step. The wiggle is computed with fixed integer hashing and the
-same arithmetic everywhere, so it is identical on every machine and frame.
+```json
+{ "prop": "transform.rotate", "wiggle": { "amp": 3, "freq": 4 } }
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `wiggle.amp` | required | The largest distance from the value, in the property's own units: pixels for `box.*` and `transform.translate.*`, degrees for `transform.rotate`, plain numbers for scales, opacity and the like. Above 0 and at most 1,000,000. |
+| `wiggle.freq` | required | Wiggles per second, above 0 and at most 60. |
+| `wiggle.seed` | 0 | An integer from 0 to 4,294,967,295 that picks the shape of the shake. The same seed always gives the same motion; two seeds give unrelated ones. |
+| `at` | 0 | When the shake starts, in the same forms as a tween's `at`. |
+| `dur` | until the node ends | Seconds above 0. Like a tween, the wiggle must fit inside the node. |
+| `fade` | `1 / freq`, at most half of `dur` | Seconds over which the shake grows at its start and dies down at its end; at most half of `dur`. `0` starts and stops at once. |
+
+With `tau` the seconds since the wiggle started, the property's value is
+
+```
+value + amp * n(tau * freq) * env(tau)       while the wiggle runs
+env(tau) = smoothstep(tau / fade) * smoothstep((dur - tau) / fade)
+```
+
+where `smoothstep(x)` is `3x² - 2x³` of `x` clamped to 0..1 (and `env` is 1
+when `fade` is 0). `n` is one-dimensional gradient noise in -1..1: it passes
+through 0 at every whole number of wiggles and swings smoothly to a random
+height in between. So the value starts exactly at the property's value, stays
+within `amp` of it, averages out to it over time and is back on it exactly
+when the wiggle ends; outside its span a wiggle adds nothing. With `fade: 0`
+the shake stops at once, a jump of at most `amp`.
+
+Several wiggles of one property add up, and a wiggle adds to a tween or
+keyframe animation of the same property rather than replacing it. The sum is
+clamped to the property's range, as an overshooting easing is. A wiggle
+needs the property to be set on the node or animated by a tween or keyframes
+on the same node; defaults such as opacity 1, rotate 0 and scale 1 count.
+Otherwise, for example for `box.h` of text that takes its height from its
+lines, or `transform.scale` when the scale differs between x and y, it is
+`invalid_anim_prop`.
+Colors cannot wiggle (`invalid_anim_prop`). An entry with a `wiggle` is read
+as a wiggle: a `from`, `to`, `keyframes`, `ease`, `repeat` or `yoyo` next to
+it is `unknown_field` on that field, and a `wiggle` without `amp` or `freq` is
+`missing_field`. `amp`, `freq` and `fade` out of range are `invalid_value`;
+a wiggle that starts after the node ends is reported at its `at`, one that
+runs past the end at its `dur`. Give two wiggling properties different seeds so
+they do not shake in step. Inside a [repeat](#repeaters) with a `delay`, each
+copy shakes on its own clock, so the copies are out of step.
+
+The noise is computed with fixed integer hashing and 64-bit arithmetic, so it
+is identical on every machine and stays precise late in long videos. Because
+it passes through the value at every whole wiggle, a `freq` above half the
+frame rate is caught too rarely by the frames and freezes or flickers; the
+lint warns about it (`wiggle_aliases`).
 
 ## Transitions
 
@@ -541,7 +582,7 @@ A clip on a track may enter over the clip before it:
 | `strike` | bool | `false` | Strike the text through. |
 | `highlight` | color | none | A rectangle of this color behind each line of the text. |
 | `text_transform` | `none`, `uppercase`, `lowercase`, `capitalize` | `none` | Changes letter case before layout. |
-| `direction` | `auto`, `ltr`, `rtl` | `auto` | The paragraph direction. Accepted and stored; text is still laid out left to right (see [Limitations](#limitations)). |
+| `direction` | `auto`, `ltr`, `rtl` | `auto` | The paragraph direction for bidirectional text: `auto` takes it from the first letter with a strong direction in each paragraph (left to right when there is none). See [Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text). |
 | `overflow` | `error`, `shrink`, `visible` | `error` | What happens when the text does not fit. |
 | `min_size` | px | `size / 2` | The smallest size `shrink` may use. |
 | `stroke` | stroke | none | An outline; takes `cap` and `join`, not dashes or trims ([Stroke styling](#stroke-styling)). |
@@ -570,7 +611,12 @@ overshooting ease. It reports `text_overflow` with `at` set to the first
 tested frame that does not fit. When some frames were not tested, the report
 says so under `skipped` (`"check": "text_overflow"`, with how many frames
 were tested). An animated `box.h` is tested the same way under
-`overflow: "error"`.
+`overflow: "error"`. A wiggle counts as an animation here (its start is
+tested like a keyframe), and because it can peak between tested frames it is
+taken at its full `amp` in the direction that fits worse: the text larger and
+its box narrower and lower by the sum of the amplitudes running at that
+frame. When the text fits without its wiggles, the report has no `at` and
+the message names the span the wiggles run in instead.
 
 **Fonts.** Fonts are OpenType or TrueType files declared in `assets.fonts`.
 Nothing else is used: there are no system fonts and no implicit fallback. Each
@@ -584,11 +630,12 @@ U+007F to U+009F, for example the vertical tab some office software uses for
 a soft line break) is `control_character`, naming the code points, because no
 font draws it.
 
-**Scripts.** Text is laid out left to right without complex shaping. That
-covers Latin, Greek, Cyrillic, Hangul, Kana, Han and similar scripts. Scripts
-that need right-to-left layout or complex shaping (Arabic, Hebrew, the Indic
-scripts, Thai, Khmer, Myanmar, Tibetan, Mongolian and others) are rejected
-with `unsupported_script` rather than drawn wrong.
+**Scripts.** Text in every horizontal script is shaped with the font's own
+rules, including right-to-left scripts (Arabic, Hebrew) and scripts that join
+or reorder letters (the Indic scripts, Thai, Khmer, Myanmar, Tibetan); see
+[Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text).
+The vertical scripts Mongolian and Phags-pa are rejected with
+`unsupported_script` rather than drawn wrong.
 
 **Plates.** `background` with `mode: "block"` draws one rectangle around all
 lines; `mode: "line"` draws one per line, each as wide as its line. `padding`
@@ -635,7 +682,9 @@ interrupt it. A glyph formed from characters of two spans (a ligature across
 the boundary) takes the color, decorations and letter spacing of the span of
 its first character. When that hides a different look of the later span, the
 warning `span_splits_ligature` says so; set `ligatures: false` on the spans or
-move the boundary.
+move the boundary. Some joins are required by the script and happen even with
+`ligatures: false` (an Indic syllable, Arabic lam-alef in many fonts); for
+those only moving the boundary helps.
 
 ```json
 {
@@ -684,6 +733,106 @@ Decorations follow staggered units and the active caption word.
 (`capitalize` upper-cases the first letter of each word, also across spans).
 For captions it is applied to each cue and its words, so word timing still
 matches.
+
+## Complex scripts and bidirectional text
+
+Each run of text is shaped with its script and direction set explicitly, so
+the font's rules apply: Arabic letters take their joining forms, Indic vowel
+signs move before their consonants and conjuncts form, Thai marks stack on
+their base. Runs are cut wherever the font, the size, the script or the
+direction changes; spaces, digits and punctuation belong to the script of the
+text before them. Spans that differ only in color or decorations are shaped
+together, so nothing changes at their boundaries. Where a cut is real (another
+font or size, or a change of `ligatures`), the shaper still sees the
+neighbouring letters, so Arabic letters keep their joining forms on both
+sides; but rules that replace letters on both sides of the cut with one form
+cannot apply across it. For example, lam followed by alef takes its required
+lam-alef shape only when both letters are in the same font and size.
+
+```json
+{
+  "id": "hello", "type": "text", "dur": 3, "box": { "x": 64, "y": 300, "w": 900 },
+  "font": ["arabic", "regular"], "size": 72, "align": "right",
+  "text": "مرحبا fastframes 2026"
+}
+```
+
+**Direction.** Text may mix left-to-right and right-to-left writing. Every
+paragraph (text between line feeds) has a direction: `direction: "ltr"` or
+`"rtl"` sets it, and `auto` takes the direction of the paragraph's first
+letter that has one (left to right when there is none, for example only
+digits). Within a paragraph the Unicode Bidirectional Algorithm decides which
+pieces read right to left; numbers keep reading left to right inside Arabic or
+Hebrew text. The explicit formatting characters work as defined there: the
+isolates U+2066 to U+2069, the embeddings and overrides U+202A to U+202E and
+the Arabic letter mark U+061C. They draw nothing, take no space and are not
+counted as characters for `stagger` or as letters for `text_transform:
+"capitalize"`. They, the marks U+200E and U+200F, the zero-width space U+200B,
+the word joiner U+2060 and U+FEFF do not cut the text into separate shaping
+runs, so letters on both sides of one keep joining, kerning and forming
+ligatures (lam-alef included) as if it were not there; they take no letter
+spacing either. Only where a control changes the direction of the text after
+it (it opens an isolate, an embedding or an override) is the text cut there,
+since the two sides are then laid out apart. A tab separates segments: it and
+the spaces before it take the paragraph's direction, so the text on either side
+of a tab is ordered on its own.
+
+**Lines.** Lines are broken in reading (logical) order, and a line's width
+does not depend on direction, so the same text breaks at the same places in
+either direction. Each line is then put in display order on its own: in a
+right-to-left paragraph the first word is on the right. Spaces at the end of
+a line are left out of its width, as for left-to-right text.
+
+**Alignment** is physical: `left`, `center` and `right` mean the same in both
+directions, so right-to-left text usually wants `"align": "right"`.
+
+**Logical order.** Stagger units (`char`, `word`), caption word timing and
+everything that counts characters follow reading order, not screen position:
+staggered Arabic or Hebrew appears from right to left, and the active caption
+word is the spoken one. A grapheme cluster (an Indic syllable with its vowel
+signs, a Thai letter with its marks) is one `char` unit.
+
+**Letter spacing** is not added between two letters of a cursive script
+(Arabic, Syriac, N'Ko, Mandaic, Adlam, Hanifi Rohingya, Manichaean, Psalter
+Pahlavi, Sogdian, Old Uyghur) within one word, whether the font joins that
+particular pair or not, nor between such a letter and a tatweel (U+0640, the
+Arabic joining stroke), since spacing would pull joined letters apart. It is
+still added around spaces, digits and letters of other scripts. When spacing
+is left out this way, the warning `letter_spacing_in_cursive_script` says so.
+
+Where the spacing goes on a line: invisible characters (the controls, marks
+and zero-width characters listed under Direction) are left out, as if they
+were not there; every other character but the line's last in reading order
+adds its spacing to exactly one gap, so the drawn line is
+exactly as wide as the measured one. Within a stretch of one direction, a gap
+takes the spacing of the character that comes first in reading order (the
+one on its left in left-to-right text, on its right in right-to-left text), as
+in plain text. At a gap where the direction changes, the two characters on
+either side are usually not neighbours in reading order; such a gap takes the
+spacing of the character that ends, in reading order, the stretch on one side:
+the stretch on its left when the stretch holding the line's last character
+lies further right, otherwise the stretch on its right. For example, an Arabic
+word between two English words in a left-to-right line is spaced like any
+other word on both sides, and nothing is added inside it.
+
+**Decorations and highlights** follow the glyphs on screen. A span whose text
+crosses a change of direction can show as two or more pieces on one line, and
+each piece gets its own underline, strikethrough and highlight.
+
+**Fonts.** A script that needs the font's rules (Arabic, Syriac, N'Ko, the
+Indic scripts, Sinhala, Myanmar, Khmer, Tibetan) shaped with a font whose
+`GSUB` table has no entry for it is still drawn, without joining or
+reordering, and reported with the warning `font_lacks_script`, naming the font
+and the script and pointing at the `font` field to change (the span's, when
+the span sets its own font). Digits and punctuation of such a script need no
+rules and do not trigger it. Fallback picks fonts per character cluster by whether they
+have the glyphs, not by their rules, so list the font made for the script
+first for that text.
+
+**Line breaks** follow the Unicode line breaking rules. Thai, Lao, Khmer and
+Myanmar write words without spaces and need a dictionary to find word
+boundaries, which fastframes does not have: their text breaks only at spaces
+(or, when a single word is wider than the box, between characters).
 
 ## Emoji and color fonts
 
@@ -1476,7 +1625,7 @@ diagnostics:
 | --- | --- |
 | `code` | A stable identifier to branch on. |
 | `severity` | `error` (the document is not rendered) or `warning` (it is). |
-| `category` | `structure`, `layout`, `legibility` or `safe_zone`. |
+| `category` | `structure`, `layout`, `legibility`, `safe_zone` or `animation`. |
 | `path` | JSON pointer into the document (or the job) where the problem is. For nodes that come from a component it is the instance's pointer. |
 | `target` | What it is about: `{"kind", "id"}`, where `kind` is `node`, `track`, `marker`, `input`, `token`, `component` or `document`. |
 | `message` | What is wrong, with the values involved. |
@@ -1524,10 +1673,12 @@ Codes by stage:
   `unsupported_node`.
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,
   `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
-  `text_shrunk` (warning), `span_splits_ligature` (warning).
+  `text_shrunk` (warning), `span_splits_ligature` (warning),
+  `font_lacks_script` (warning, legibility),
+  `letter_spacing_in_cursive_script` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
-  `effects_cut_off`, `dash_too_dense`, `text_overlap`, `low_contrast`, `small_text`,
-  `reading_speed`, `outside_safe_zone`.
+  `effects_cut_off`, `dash_too_dense`, `text_overlap`, `low_contrast`,
+  `small_text`, `reading_speed`, `outside_safe_zone`, `wiggle_aliases`.
 
 ## Determinism
 
@@ -1555,9 +1706,10 @@ Version 1 deliberately leaves these out:
   always read as a binding, so such a literal text cannot be written in
   version 1. Strings like `"$5off"` (a digit after `$`), `"$5 off"` or
   `"Price: $name"` are not bindings and stay literal.
-- **Scripts.** Only horizontal left-to-right text without complex shaping;
-  see [Text](#text). No vertical text, no bidirectional text; `direction` is
-  stored but does not reorder text yet.
+- **Scripts.** Only horizontal text; vertical scripts (Mongolian, Phags-pa)
+  are rejected. Thai, Lao, Khmer and Myanmar break lines only at spaces (no
+  dictionary); see
+  [Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text).
 - **Emoji** need a declared font that contains them; there is no color emoji
   font built in. `SVG` color glyphs and bitmap formats other than PNG are not
   drawn.

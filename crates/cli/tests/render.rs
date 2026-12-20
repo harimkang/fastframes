@@ -264,6 +264,45 @@ fn renders_a_text_and_rect_scene_to_h264() {
 }
 
 #[test]
+fn wiggles_render_the_same_with_one_or_eight_workers() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.write(
+        "w.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30, "background": "#101010"},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "repeat", "id": "row", "dur": 1, "count": 3, "delay": 0.1,
+                 "offset": {"y": 120},
+                 "children": [{"type": "rect", "id": "dot", "dur": 1, "fill": "#ffcc00",
+                     "box": {"x": 100, "y": 40, "w": 60, "h": 60},
+                     "animate": [
+                         {"prop": "box.x", "wiggle": {"amp": 30, "freq": 4, "seed": 8}},
+                         {"prop": "transform.rotate", "wiggle": {"amp": 10, "freq": 3}}]}]}
+            ]}]}"##,
+    );
+    for (workers, out) in [("1", "one.mp4"), ("8", "eight.mp4")] {
+        let o = p.run(&[
+            "render",
+            "w.ff.json",
+            "-o",
+            out,
+            "--crf",
+            "0",
+            "--workers",
+            workers,
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+    }
+    let one = frame_md5s(&p.path("one.mp4"));
+    assert_eq!(one.len(), 30);
+    assert_eq!(one, frame_md5s(&p.path("eight.mp4")));
+    assert_ne!(one[5], one[20]);
+}
+
+#[test]
 fn output_does_not_depend_on_the_number_of_workers() {
     if !have_ffmpeg() {
         return;

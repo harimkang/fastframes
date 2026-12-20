@@ -99,10 +99,11 @@ impl Renderer {
     /// supplied (`font_not_loaded`) or cannot be parsed (`invalid_font`),
     /// text without `box.w` (`missing_box_width`), characters no font has
     /// (`missing_glyph`), control characters (`control_character`),
-    /// unsupported scripts (`unsupported_script`) and text
+    /// unsupported (vertical) scripts (`unsupported_script`) and text
     /// that does not fit its box (`text_overflow`). Any error makes this
-    /// return `Err` with the report; warnings (`text_shrunk`) come back
-    /// next to the renderer.
+    /// return `Err` with the report; warnings (`text_shrunk`,
+    /// `span_splits_ligature`, `font_lacks_script`) come back next to the
+    /// renderer.
     pub fn new(
         scene: Scene,
         fonts: Vec<(String, Arc<Vec<u8>>)>,
