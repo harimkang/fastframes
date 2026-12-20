@@ -892,11 +892,16 @@ refused:
   grows with the size, so a glyph refused at one size may be drawn smaller; a
   glyph whose cost alone, without its pixels, is over the limit is refused at
   any size. A glyph far larger than the canvas (zoomed in) is charged only for
-  the outlines near the part of it the canvas can show;
+  the outlines near the part of it the canvas can show, and since such a
+  glyph costs less the more it is zoomed in, it is also checked at the
+  smaller sizes down to where it fits the canvas. A glyph inside a node with
+  effects (or a group with them) is drawn on a layer that may reach 750 px
+  past each side of the canvas, and is checked on that larger surface;
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
-  pixels on a side. Small images are decoded while laying out; large ones
-  once the text is within the budgets, and text using a damaged one is laid
-  out again without it.
+  pixels on a side. Small images (up to 512 px on a side) are decoded while
+  laying out, and text using a damaged one is laid out again with the next
+  font; larger ones are decoded only once the whole document is within the
+  budgets below, and a damaged one is then `missing_glyph`.
 
 The `missing_glyph` message says which of these applies to each character:
 too complex at any size, too complex at a given size, too large, or damaged.
@@ -916,24 +921,30 @@ the next font draws the character at every frame, and `check` warns with
 `color_glyph_fallback`. The `missing_glyph` message names the size and what
 makes it that large, such as "at 2400 px after its group "g"'s scale 1.6
 and its group "g"'s rotation". Drawing checks each glyph again at the scale
-of the frame and fails with `missing_glyph` should it be over a limit that
-`check` did not see.
+and position of the frame (allowing 5% for the rounding between the two) and
+fails with `missing_glyph`, naming the frame, should it be over a limit that
+`check` did not see; a glyph is never left out or drawn with another font on
+some frames only. Turns that cancel out, such as a group turned 10 degrees
+holding text turned -10, count as none.
 
 The color glyphs of one text node (or caption cue) are also bounded together,
 at that largest size: every raster it draws in a frame adds to the node's
 cost, which may reach about three times that of one glyph (twice as much with
 a shadow, which draws the glyphs again). A glyph repeated at the same size
 and sub-pixel position is drawn once when nothing scales, turns or moves the
-glyphs apart; otherwise each counts. Each distinct bitmap image is decoded
+glyphs apart and it is no larger than the canvas (copies the canvas cuts
+reuse the whole raster); otherwise each counts. Each distinct bitmap image is decoded
 once a frame, if the node's images fit in 64 MB decoded, else once per
 glyph. A node over its budget is `missing_glyph`.
 
 Last, the color glyphs that can be on screen at the same time are bounded per
 frame: the cost of every text node, times its copies in repeats, summed over
-the nodes whose times overlap (later copies of a repeat by its `delay`), at
-the worst moment. That may reach about sixteen times the cost of one glyph
-at the limit, a few seconds of drawing; above it, `check` and `render` fail
-with `color_glyphs_too_heavy`, naming the time and the nodes that weigh most.
+the nodes whose times overlap (each copy of a repeat at its own times, later
+by its `delay`), at the worst moment. Nodes count while they are on the
+timeline, also when they are transparent or off the canvas. That may reach
+about sixteen times the cost of one glyph at the limit, a few seconds of
+drawing; above it, `check` and `render` fail with `color_glyphs_too_heavy`,
+naming the time and the nodes that weigh most with their shares.
 
 These are estimates, made to stay on the safe side, and they have limits:
 

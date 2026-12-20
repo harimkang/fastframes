@@ -39,12 +39,47 @@ pub(crate) const NODE_BUDGET: f64 = 3e9;
 /// frame (see `check_frame_colors` in `text_prep`): about 4 to 5 seconds of
 /// drawing at the costliest rate measured.
 pub(crate) const FRAME_BUDGET: f64 = 8.0e9;
+/// How much more the check made before drawing each frame allows than the
+/// budgets `check` applies: estimates at a frame's exact scale and sub-pixel
+/// position may differ from those at the largest scale by rounding.
+pub(crate) const GUARD_SLACK: f64 = 1.05;
 /// Most bytes of offscreen layers, clip masks and its own raster one color
 /// glyph holds at once. The glyphs of a full COLRv1 emoji font need at most
 /// about 124 MB at 2,000 pixels per em.
 pub(crate) const MAX_GLYPH_BYTES: f64 = (256u64 << 20) as f64;
 /// Wedges of the sweep gradient approximation.
 const SWEEP_WEDGES: usize = 64;
+
+/// Whether `m` keeps rows of the source in rows of the device: its skew
+/// `ky` is nothing next to its scale. Transforms composed of rotations that
+/// cancel (a group turned one way, its child the other) leave a skew of the
+/// order of 1e-8, which counts as none, the same when checking and drawing.
+pub(crate) fn rows_aligned(m: &Transform) -> bool {
+    m.ky.abs() <= ALIGNED * m.sx.abs().max(m.sy.abs())
+}
+
+/// Whether `m` keeps both rows and columns (see [`rows_aligned`]).
+pub(crate) fn axis_aligned(m: &Transform) -> bool {
+    let k = ALIGNED * m.sx.abs().max(m.sy.abs());
+    m.ky.abs() <= k && m.kx.abs() <= k
+}
+
+const ALIGNED: f32 = 1e-6;
+
+/// The size of the raster a color glyph is drawn into, as checking and the
+/// draw-time check estimate it: its device box (`w` by `h` pixels) with a
+/// pixel of anti-aliasing and rounding out on each side, at most the
+/// surface it is drawn on.
+pub(crate) fn raster_extent(w: f64, h: f64, surface: (f64, f64)) -> (f64, f64) {
+    let side = |v: f64, s: f64| {
+        if v.is_finite() {
+            (v.max(0.0) + 4.0).min(s)
+        } else {
+            s
+        }
+    };
+    (side(w, surface.0), side(h, surface.1))
+}
 
 pub(crate) fn flip() -> Transform {
     Transform::from_scale(1.0, -1.0)
@@ -218,7 +253,7 @@ impl PathStats {
         // flattened.
         let sy = m.sy.abs() as f64;
         let tall = sy * (self.bbox[3] - self.bbox[1]) as f64 > rows;
-        if !any_rotation && m.ky == 0.0 && sy > 0.0 && tall && !spans.lows.is_empty() {
+        if !any_rotation && rows_aligned(m) && sy > 0.0 && tall && !spans.lows.is_empty() {
             let band = ((rows + 2.0) / sy) as f32;
             edges = edges.min(spans.most_in_band(band) as f64);
             if let Some(c) = &spans.curves {
@@ -934,9 +969,7 @@ impl ColorInfo {
         // A glyph much larger than its raster without a turn: its fills are
         // bounded by where the raster can lie on it.
         let mut grid = match self.bounds {
-            Some(b) if !any_rotation && base.kx == 0.0 && base.ky == 0.0 => {
-                Grid::new(transformed(base, b), w, h)
-            }
+            Some(b) if !any_rotation && axis_aligned(base) => Grid::new(transformed(base, b), w, h),
             _ => None,
         };
         let gridded = |shape: &Shape, weight: f64, grid: &mut Grid| match shape {
@@ -945,7 +978,7 @@ impl ColorInfo {
                 let spans = &p.spans[*i as usize];
                 let m = base.pre_concat(*t);
                 let d = transformed(&m, st.bbox);
-                if m.kx == 0.0 && m.ky == 0.0 && m.sy != 0.0 {
+                if axis_aligned(&m) && m.sy != 0.0 {
                     grid.add(d, weight, &|a, b| st.edge_cost_within(spans, &m, a, b));
                 } else {
                     let all = st.edge_cost(spans, &m, h, false);
@@ -1149,7 +1182,8 @@ pub(crate) fn measure(db: &FontDb, font: FontId, glyph: u16, kind: ColorKind) ->
 /// later occurrences that differ only by a whole-pixel offset.
 #[derive(Default)]
 pub(crate) struct Rasters {
-    map: std::collections::HashMap<RasterKey, Option<Pixmap>>,
+    /// Rasters of whole glyphs and their top left corners.
+    map: Anchors<(Option<Pixmap>, f32, f32)>,
     bytes: usize,
     /// Bitmap images decoded during this draw, kept up to
     /// [`crate::text_prep::DECODED_BYTES`] so each is decoded once.
@@ -1160,16 +1194,70 @@ pub(crate) struct Rasters {
 /// Most bytes of rasterized color glyphs kept for reuse in one leaf draw.
 pub(crate) const RASTER_BYTES: usize = 32 << 20;
 
-/// What a raster depends on: the glyph, how it is drawn, the foreground color,
-/// the transform from font units to the raster (bits), and the raster size.
+/// What a raster depends on besides where it is drawn: the glyph, how it is
+/// drawn, the foreground color, and the linear part of its transform (bits).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct RasterKey {
+pub(crate) struct AnchorKey {
     font: u32,
     glyph: u16,
     kind: ColorKind,
     foreground: [u8; 4],
-    local: [u32; 6],
-    size: (u32, u32),
+    linear: [u32; 4],
+}
+
+impl AnchorKey {
+    pub(crate) fn new(
+        font: FontId,
+        glyph: u16,
+        kind: ColorKind,
+        foreground: [u8; 4],
+        ts: &Transform,
+    ) -> Self {
+        AnchorKey {
+            font: font.0,
+            glyph,
+            kind,
+            foreground,
+            linear: [ts.sx, ts.kx, ts.ky, ts.sy].map(f32::to_bits),
+        }
+    }
+}
+
+/// How far (pixels) from a whole-pixel offset of an earlier copy a glyph may
+/// be drawn and still reuse its raster. Copies the layout places at the same
+/// fraction of a pixel differ by rounding only (far less); the shift is
+/// invisible.
+const SNAP: f32 = 1.0 / 256.0;
+
+/// Rasters (or anything else) by the copy of a glyph they were made for:
+/// another copy reuses one when it lies a whole number of pixels away, up
+/// to [`SNAP`]. Drawing and the check made before it find copies alike.
+pub(crate) struct Anchors<T> {
+    map: std::collections::HashMap<AnchorKey, Vec<(f32, f32, T)>>,
+}
+
+impl<T> Default for Anchors<T> {
+    fn default() -> Self {
+        Anchors {
+            map: Default::default(),
+        }
+    }
+}
+
+impl<T> Anchors<T> {
+    /// What was kept for a copy of `key` a whole number of pixels from
+    /// (`tx`, `ty`), and that number on each axis.
+    pub(crate) fn find(&self, key: &AnchorKey, tx: f32, ty: f32) -> Option<(&T, f32, f32)> {
+        self.map.get(key)?.iter().find_map(|(ax, ay, t)| {
+            let (dx, dy) = (tx - ax, ty - ay);
+            let (nx, ny) = (dx.round(), dy.round());
+            ((dx - nx).abs() <= SNAP && (dy - ny).abs() <= SNAP).then_some((t, nx, ny))
+        })
+    }
+
+    pub(crate) fn insert(&mut self, key: AnchorKey, tx: f32, ty: f32, t: T) {
+        self.map.entry(key).or_default().push((tx, ty, t));
+    }
 }
 
 /// Draws the color glyph `glyph` of `font` with the transform `ts` (font units,
@@ -1206,36 +1294,44 @@ pub(crate) fn draw(
         r[3].ceil() + 1.0,
     ];
     let (pw, ph) = (pm.width() as f32, pm.height() as f32);
-    let x0 = full[0].max(0.0);
-    let y0 = full[1].max(0.0);
-    let x1 = full[2].min(pw);
-    let y1 = full[3].min(ph);
-    if x1 <= x0 || y1 <= y0 {
+    if full[2].min(pw) <= full[0].max(0.0) || full[3].min(ph) <= full[1].max(0.0) {
         return;
     }
-    let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
-    let local = Transform::from_translate(-x0, -y0).pre_concat(ts);
-    let inside = full[0] >= 0.0 && full[1] >= 0.0 && full[2] <= pw && full[3] <= ph;
-    let key = RasterKey {
-        font: font.0,
-        glyph,
-        kind,
-        foreground,
-        local: [local.sx, local.kx, local.ky, local.sy, local.tx, local.ty].map(f32::to_bits),
-        size: (w, h),
+    // A glyph no larger than the canvas is rasterized whole, also when the
+    // target cuts it, so every copy at the same sub-pixel position reuses
+    // one raster; a larger one only where the target shows it.
+    let (cw, ch) = engine.canvas();
+    let whole = ((full[2] - full[0]) as f64) <= cw && ((full[3] - full[1]) as f64) <= ch;
+    let [x0, y0, x1, y1] = if whole {
+        full
+    } else {
+        [
+            full[0].max(0.0),
+            full[1].max(0.0),
+            full[2].min(pw),
+            full[3].min(ph),
+        ]
     };
+    let key = AnchorKey::new(font, glyph, kind, foreground, &ts);
     let fresh;
-    let raster: &Pixmap = match inside.then(|| rasters.map.get(&key)).flatten() {
-        Some(Some(p)) => p,
-        Some(None) => return,
+    let (raster, x0, y0): (&Pixmap, f32, f32) = match whole
+        .then(|| rasters.map.find(&key, ts.tx, ts.ty))
+        .flatten()
+    {
+        Some(((Some(p), ax, ay), dx, dy)) => (p, *ax + dx, *ay + dy),
+        Some(((None, ..), ..)) => return,
         None => {
+            let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+            let local = Transform::from_translate(-x0, -y0).pre_concat(ts);
             fresh = rasterize(engine, font, glyph, kind, local, foreground, w, h, rasters);
-            if inside && rasters.bytes + (w * h * 4) as usize <= RASTER_BYTES {
+            if whole && rasters.bytes + (w * h * 4) as usize <= RASTER_BYTES {
                 rasters.bytes += (w * h * 4) as usize;
-                rasters.map.insert(key, fresh.clone());
+                rasters
+                    .map
+                    .insert(key, ts.tx, ts.ty, (fresh.clone(), x0, y0));
             }
             match &fresh {
-                Some(p) => p,
+                Some(p) => (p, x0, y0),
                 None => return,
             }
         }
@@ -1274,12 +1370,9 @@ fn rasterize(
         ColorKind::Colr0 | ColorKind::Colr1 => {
             let outline = |g: u16| engine.glyph(font, g).map(|p| p.into_owned());
             let info = engine.color_info(font, glyph, kind);
-            // Text checks its glyphs against the budgets before drawing.
-            if info.refused
-                || !info
-                    .estimate(&local.pre_concat(flip()), w as f64, h as f64)
-                    .fits()
-            {
+            // Text checks its glyphs against the budgets before drawing
+            // (and fails the frame rather than leave a glyph out).
+            if info.refused {
                 return None;
             }
             paint_colr(

@@ -276,10 +276,71 @@ fn color_glyphs_on_screen_together_are_bounded_per_frame() {
         .expect("refused");
     let d = heavy(&report);
     assert!(d.message.contains("at 0.50 s"), "{}", d.message);
+    // Each of many nodes has a small share; the heaviest together, more.
+    assert!(d.message.contains("8.3%"), "{}", d.message);
+    assert!(
+        d.message.contains("(these 3 of 12 nodes: 25%)"),
+        "{}",
+        d.message
+    );
     let apart: Vec<String> = (0..12)
         .map(|i| near_cap(&format!("n{i}"), i as f64, 1.0))
         .collect();
     assert!(build(&doc(2048, &group(&apart)), font).is_ok());
+}
+
+/// Copies of a repeat with a delay show at their own times: ten copies of a
+/// heavy glyph each shown for half a second, a second apart, are never on
+/// screen together; without the delay they are.
+#[test]
+fn delayed_repeat_copies_count_while_they_show() {
+    let Some(font) = emoji_font("COLRv1Gradients") else {
+        return;
+    };
+    let repeat = |delay: f64| {
+        format!(
+            r#"{{"type": "repeat", "id": "r", "dur": 11, "count": 10, "delay": {delay},
+                "offset": {{"x": 0.37}}, "children": [{}]}}"#,
+            near_cap("x", 0.0, 0.5)
+        )
+    };
+    assert!(build(&doc(2048, &repeat(1.0)), font.clone()).is_ok());
+    let report = build(&doc(2048, &repeat(0.02)), font)
+        .err()
+        .expect("refused");
+    heavy(&report);
+}
+
+/// Bitmap images are decoded (to find damaged ones) only once the frame
+/// budget is met: fifteen nodes of twenty different 2,048 x 2,048 images
+/// each are refused together from the images' headers, quickly.
+#[test]
+fn bitmap_images_are_not_decoded_for_a_refused_document() {
+    let Some(font) = emoji_font("sbixLarge") else {
+        return;
+    };
+    let nodes: Vec<String> = (0..15)
+        .map(|n| {
+            let line: String = (0..20)
+                .map(|i| char::from_u32(0x1FA00 + n * 4 + i).unwrap())
+                .collect();
+            text(r#"["emoji"]"#, 40, &line, "").replace(r#""id": "x""#, &format!(r#""id": "n{n}""#))
+        })
+        .collect();
+    let group = format!(
+        r#"{{"type": "group", "id": "g", "dur": 1, "children": [{}]}}"#,
+        nodes.join(", ")
+    );
+    let start = Instant::now();
+    let report = build(&doc(1080, &group), font).err().expect("refused");
+    let took = start.elapsed().as_secs_f64();
+    heavy(&report);
+    assert!(
+        !report.diagnostics.iter().any(|d| d.code == "missing_glyph"),
+        "{:#?}",
+        report.diagnostics
+    );
+    assert!(took < 1.0, "{took}");
 }
 
 /// Decoding a bitmap glyph costs as much as its PNG header says it holds:

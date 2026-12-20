@@ -57,14 +57,13 @@ pub(crate) struct Reach {
     pub exact: bool,
     /// Copies of the node a frame can draw (repeats).
     pub copies: f64,
-    /// How much later than the node's own times its last copy can show, in
-    /// ticks (repeat delays).
-    pub lag: i64,
-    /// Scene times (ticks, end excluded) outside which no copy shows: the
-    /// node's own times and those of its parents, later by the delays of the
-    /// repeats between.
-    pub window: [i64; 2],
+    /// When its copies show: each entry a group of copies and the scene
+    /// times (ticks, end excluded) they can show in.
+    pub shows: Vec<Show>,
     pub causes: Vec<Cause>,
+    /// The node or a parent has effects: its glyphs may be drawn on a layer
+    /// larger than the canvas.
+    pub effects: bool,
     /// Some scale on the way is uneven or mirrored on one axis: with a
     /// rotation too, the glyphs can be sheared.
     uneven: bool,
@@ -79,13 +78,32 @@ impl Default for Reach {
             grow: 1.0,
             exact: true,
             copies: 1.0,
-            lag: 0,
-            window: [i64::MIN, i64::MAX],
+            shows: vec![Show {
+                shift: [0, 0],
+                window: [i64::MIN, i64::MAX],
+                copies: 1.0,
+            }],
             causes: Vec::new(),
+            effects: false,
             uneven: false,
         }
     }
 }
+
+/// Copies of a node that show at the same times.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Show {
+    /// How much later than the node's own times they show (ticks, least and
+    /// most): repeat delays.
+    pub shift: [i64; 2],
+    /// Scene times (ticks, end excluded) outside which they do not show:
+    /// the times of the node and its parents, each moved by its shift.
+    pub window: [i64; 2],
+    pub copies: f64,
+}
+
+/// Groups of copies kept apart per node; more are merged.
+const MOST_SHOWS: usize = 64;
 
 /// One step of the way: a node's transform, a repeat's copies, stagger
 /// units or the active word.
@@ -221,7 +239,7 @@ fn ease_bounds(e: &Easing) -> (f32, f32) {
 
 /// The range `prop` covers over the animations of `anims`, starting from
 /// `range` (the value without them), widened by its wiggles.
-fn span(anims: &[SAnim], prop: Prop, range: (f32, f32)) -> (f32, f32) {
+pub(crate) fn span(anims: &[SAnim], prop: Prop, range: (f32, f32)) -> (f32, f32) {
     let (mut lo, mut hi) = range;
     let mut amp = 0.0f64;
     for a in anims.iter().filter(|a| a.prop == prop) {
@@ -341,10 +359,14 @@ fn walk(node: &SNode, outer: &Reach, out: &mut BTreeMap<String, Reach>) {
         )
     };
     let mut here = outer.clone();
-    here.window = [
-        here.window[0].max(node.start.0),
-        here.window[1].min(node.end.0.saturating_add(here.lag)),
-    ];
+    here.effects |= !c.effects.is_empty();
+    for s in &mut here.shows {
+        s.window = [
+            s.window[0].max(node.start.0.saturating_add(s.shift[0])),
+            s.window[1].min(node.end.0.saturating_add(s.shift[1])),
+        ];
+    }
+    here.shows.retain(|s| s.window[0] < s.window[1]);
     let turns = c.motion.as_ref().is_some_and(|m| m.rotate);
     here.then(
         transform_level(&c.anims, c.transform.scale, c.transform.rotate, turns),
@@ -421,9 +443,7 @@ fn walk(node: &SNode, outer: &Reach, out: &mut BTreeMap<String, Reach>) {
                 &format!("lower `offset.scale` or `count` of repeat \"{}\"", node.id),
             );
             copies.copies = (copies.copies * n as f64).min(1e9);
-            copies.lag = copies
-                .lag
-                .saturating_add(r.delay.0.saturating_mul(n as i64 - 1).max(0));
+            copies.shows = repeat_shows(&here.shows, n, r.delay.0);
             for child in &r.children {
                 walk(child, &copies, out);
             }
@@ -484,6 +504,43 @@ fn walk(node: &SNode, outer: &Reach, out: &mut BTreeMap<String, Reach>) {
     }
 }
 
+/// The groups of copies of a repeat's children: `n` copies of each of
+/// `shows`, copy `i` later by `i * delay`. Copies are grouped so there are at
+/// most [`MOST_SHOWS`] groups; a group shows for as long as any of its
+/// copies.
+fn repeat_shows(shows: &[Show], n: u32, delay: i64) -> Vec<Show> {
+    let n = n.max(1) as i64;
+    if delay <= 0 {
+        return shows
+            .iter()
+            .map(|s| Show {
+                copies: s.copies * n as f64,
+                ..s.clone()
+            })
+            .collect();
+    }
+    let per = (MOST_SHOWS / shows.len().max(1)).max(1) as i64;
+    // Copies in each group.
+    let size = (n + per - 1) / per;
+    let mut out = Vec::new();
+    for s in shows {
+        let mut first = 0i64;
+        while first < n {
+            let last = (first + size - 1).min(n - 1);
+            out.push(Show {
+                shift: [
+                    s.shift[0].saturating_add(delay.saturating_mul(first)),
+                    s.shift[1].saturating_add(delay.saturating_mul(last)),
+                ],
+                window: s.window,
+                copies: s.copies * (last - first + 1) as f64,
+            });
+            first = last + 1;
+        }
+    }
+    out
+}
+
 /// Shared default for nodes without a computed reach.
 pub(crate) fn identity() -> Arc<Reach> {
     Arc::new(Reach::default())
@@ -524,29 +581,45 @@ mod tests {
 
     /// A 2048 x 2048 document of `clip` with `fonts` (name, fixture).
     fn build_with(clip: &str, fonts: &[(&str, &str)]) -> Option<Built> {
+        build_on((2048, 2048), clip, fonts)
+    }
+
+    /// A document of `clip` on a canvas of `size`, with `fonts`.
+    fn build_on(size: (u32, u32), clip: &str, fonts: &[(&str, &str)]) -> Option<Built> {
+        Some(try_build_on(size, clip, fonts)?.unwrap_or_else(|d| panic!("{d:#?}")))
+    }
+
+    /// [`build_on`], or the errors of a document that is not valid.
+    fn try_build_on(
+        size: (u32, u32),
+        clip: &str,
+        fonts: &[(&str, &str)],
+    ) -> Option<Result<Built, Vec<Diagnostic>>> {
         let decl: Vec<String> = fonts
             .iter()
             .map(|(name, _)| format!(r#""{name}": {{"src": "{name}.ttf"}}"#))
             .collect();
         let json = format!(
             r##"{{"format": "fastframes", "version": 1,
-                "canvas": {{"width": 2048, "height": 2048, "fps": 30, "background": "#000000"}},
+                "canvas": {{"width": {}, "height": {}, "fps": 30, "background": "#000000"}},
                 "assets": {{"fonts": {{{}}}}},
                 "tracks": [{{"id": "t", "clips": [{clip}]}}]}}"##,
+            size.0,
+            size.1,
             decl.join(", ")
         );
         let raw: serde_json::Value = serde_json::from_str(&json).unwrap();
         let (scene, report) = build_scene(&raw, &BindInputs::default(), &NoFiles);
-        let scene = scene.unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+        let Some(scene) = scene else {
+            return Some(Err(report.diagnostics));
+        };
         let mut data = Vec::new();
         for (name, fixture) in fonts {
             data.push((name.to_string(), font(fixture)?));
         }
-        Some(
-            Renderer::new(scene, data)
-                .map(|(r, report)| (r, report.diagnostics))
-                .map_err(|r| r.diagnostics),
-        )
+        Some(Ok(Renderer::new(scene, data)
+            .map(|(r, report)| (r, report.diagnostics))
+            .map_err(|r| r.diagnostics)))
     }
 
     /// [`build_with`] font `emoji` being the gradients fixture: one of its
@@ -568,23 +641,35 @@ mod tests {
     /// passes the draw-time budget check (glyphs are not drawn, to keep the
     /// test quick).
     fn refused_or_renders(clip: &str) -> Option<Diagnostic> {
-        let r = match build(clip)? {
-            Ok(r) => r,
+        verdict(build(clip)?.map(|r| (r, Vec::new())), clip)
+    }
+
+    /// The color glyph error `built` was refused with, or `None` once every
+    /// frame passed the draw-time check (glyphs are not drawn) with no
+    /// glyph drawn larger than its node's reach allows.
+    fn verdict(built: Built, doc: &str) -> Option<Diagnostic> {
+        let r = match built {
+            Ok((r, _)) => r,
             Err(diags) => {
                 return Some(
                     diags
                         .into_iter()
-                        .find(|d| d.code == "missing_glyph")
-                        .expect("refused for its color glyphs"),
+                        .find(|d| d.code == "missing_glyph" || d.code == "color_glyphs_too_heavy")
+                        .unwrap_or_else(|| panic!("refused for its color glyphs: {doc}")),
                 );
             }
         };
         r.text.dry.store(true, Ordering::Relaxed);
         for frame in 0..r.scene.frames {
             if let Err(e) = r.render_frame(frame, &NoAssets, &mut FrameCache::new(false)) {
-                panic!("checked clean, but frame {frame} fails: {e}");
+                panic!("checked clean, but frame {frame} fails: {e}\n{doc}");
             }
         }
+        let over = r.text.over_scale.lock().unwrap();
+        assert!(
+            over.is_empty(),
+            "drawn larger than its reach: {over:?}\n{doc}"
+        );
         None
     }
 
@@ -751,5 +836,416 @@ mod tests {
                 .unwrap();
             assert!(b.layout.glyphs.iter().all(|g| g.font == colr), "{size}");
         }
+    }
+
+    /// A group turned one way and its text the other draw the text upright,
+    /// with a skew of rounding left over: checking and drawing both treat
+    /// it as none. So do repeat copies turned back to where they started.
+    #[test]
+    fn turns_that_cancel_are_checked_as_drawn() {
+        let flag = |rotate: &str| {
+            format!(
+                r#"{{"type": "group", "id": "g", "dur": 0.5, "transform": {{"scale": 100, "rotate": 10}},
+                    "children": [{}]}}"#,
+                emoji(300, &format!(r#", "transform": {{"rotate": {rotate}}}"#))
+            )
+        };
+        for rotate in ["-10", "-9.9999999"] {
+            if let Some(d) = refused_or_renders(&flag(rotate)) {
+                assert_eq!(d.code, "missing_glyph");
+            }
+        }
+        let copies = format!(
+            r#"{{"type": "repeat", "id": "r", "dur": 0.5, "count": 3,
+                "offset": {{"rotate": 180}}, "children": [{}]}}"#,
+            emoji(1300, "")
+        );
+        assert!(refused_or_renders(&copies).is_none());
+    }
+
+    /// Effects draw into a layer that may reach past the canvas: checking
+    /// sizes the glyph's raster on that layer, as drawing does.
+    #[test]
+    fn glyphs_on_effect_layers_are_checked_on_the_layer() {
+        let big = r#"{"type": "text", "id": "x", "dur": 0.1, "font": "emoji", "size": 2000,
+            "box": {"x": -300, "y": -300, "w": 3000}, "text": "EMOJI", "overflow": "visible"EFFECTS}"#
+            .replace("EMOJI", "\u{1F900}");
+        let blur = r#", "effects": [{"type": "blur", "radius": 250}]"#;
+        let shadow =
+            r##"[{"type": "drop_shadow", "dx": 0, "dy": 0, "blur": 250, "color": "#00000080"}]"##;
+        let docs = [
+            big.replace("EFFECTS", blur),
+            format!(
+                r#"{{"type": "group", "id": "g", "dur": 0.1, "effects": {shadow}, "children": [{}]}}"#,
+                big.replace("EFFECTS", "")
+            ),
+            format!(
+                r#"{{"type": "group", "id": "g", "dur": 0.1, "effects": [{{"type": "blur", "radius": 250}}], "children": [{}]}}"#,
+                big.replace("EFFECTS", "")
+            ),
+        ];
+        for doc in &docs {
+            let built = build_on((1000, 1000), doc, &[("emoji", "COLRv1Gradients")]).unwrap();
+            verdict(built, doc);
+        }
+    }
+
+    /// The largest size of an overshooting `size` animation is bounded by
+    /// its ease, not by the frames sampled: a spring from 10 to 790 px
+    /// peaks near 1,474 px. A glyph refused at that size is refused by
+    /// `check`, or drawn with the next font at every frame.
+    #[test]
+    fn an_overshooting_size_is_checked_at_its_peak() {
+        let spring = |to: u32| {
+            format!(
+                r#", "animate": [{{"prop": "size", "from": 10, "to": {to}, "dur": 0.5,
+                    "ease": {{"type": "spring", "stiffness": 170, "damping": 1, "mass": 1}}}}]"#
+            )
+        };
+        let clip = emoji(10, &spring(790));
+        let Some(d) = refused_or_renders(&clip) else {
+            panic!("accepted");
+        };
+        assert!(
+            d.message.contains("after its animated size"),
+            "{}",
+            d.message
+        );
+        let clip = format!(
+            r#"{{"type": "text", "id": "x", "dur": 0.5, "font": ["heavy", "colr"], "size": 10,
+                "box": {{"x": 0, "y": 0, "w": 2048}}, "text": "{}"{}}}"#,
+            '\u{1F600}',
+            spring(836)
+        );
+        let built = build_with(&clip, &[("heavy", "COLRv1Heavy"), ("colr", "COLRv1")]).unwrap();
+        let Ok((_, warnings)) = &built else {
+            panic!("refused");
+        };
+        assert!(
+            warnings.iter().any(|w| w.code == "color_glyph_fallback"),
+            "{warnings:?}"
+        );
+        assert!(verdict(built, &clip).is_none());
+    }
+
+    /// A glyph checked just under its limit is accepted at every sub-pixel
+    /// position: checking and drawing pad its raster alike.
+    #[test]
+    fn a_glyph_at_its_limit_is_checked_at_every_sub_pixel_position() {
+        let mut accepted = 0;
+        for i in 0..32 {
+            let clip = format!(
+                r#"{{"type": "text", "id": "x", "dur": 0.04, "font": "emoji", "size": 1424.2313,
+                    "box": {{"x": {}, "y": {}, "w": 2040}}, "text": "{}"}}"#,
+                i as f32 / 32.0,
+                (i * 7 % 32) as f32 / 32.0,
+                '\u{1F900}'
+            );
+            if refused_or_renders(&clip).is_none() {
+                accepted += 1;
+            }
+        }
+        assert!(accepted == 0 || accepted == 32, "{accepted}");
+    }
+
+    /// A small deterministic generator (xorshift).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// A number in `lo..hi`.
+        fn range(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * (self.next() % 1_000_000) as f64 / 1_000_000.0
+        }
+
+        fn chance(&mut self, p: f64) -> bool {
+            self.range(0.0, 1.0) < p
+        }
+
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[(self.next() % items.len() as u64) as usize]
+        }
+    }
+
+    /// Random documents over what the reach models: nested groups, stacks
+    /// and repeats with static, eased and wiggled transforms, stagger,
+    /// captions, animated sizes and effects, near the limits of a glyph.
+    struct Gen {
+        rng: Rng,
+        ids: u32,
+    }
+
+    const EASES: [&str; 7] = [
+        r#""linear""#,
+        r#""out-back""#,
+        r#""in-out-back""#,
+        r#""spring""#,
+        r#""in-back""#,
+        r#""cubic-bezier(0.3, -0.6, 0.7, 1.6)""#,
+        r#"{"type": "spring", "stiffness": 300, "damping": 4}"#,
+    ];
+
+    impl Gen {
+        fn id(&mut self, kind: &str) -> String {
+            self.ids += 1;
+            format!("{kind}{}", self.ids)
+        }
+
+        fn ease(&mut self) -> String {
+            self.rng.pick(&EASES).to_string()
+        }
+
+        /// A tween of `prop` between two values of `lo..hi`.
+        fn tween(&mut self, prop: &str, lo: f64, hi: f64) -> String {
+            let (from, to) = (self.rng.range(lo, hi), self.rng.range(lo, hi));
+            let at = self.rng.range(0.0, 0.2);
+            let dur = self.rng.range(0.1, 0.4);
+            let ease = self.ease();
+            format!(
+                r#"{{"prop": "{prop}", "from": {from:.3}, "to": {to:.3}, "at": {at:.3}, "dur": {dur:.3}, "ease": {ease}}}"#
+            )
+        }
+
+        fn wiggle(&mut self, prop: &str, amp: f64) -> String {
+            let amp = self.rng.range(amp / 10.0, amp);
+            let freq = self.rng.range(1.0, 12.0);
+            let seed = self.rng.next() % 100;
+            format!(
+                r#"{{"prop": "{prop}", "wiggle": {{"amp": {amp:.3}, "freq": {freq:.2}, "seed": {seed}}}}}"#
+            )
+        }
+
+        /// Transform fields and animations of a node.
+        fn motion(&mut self) -> (String, Vec<String>) {
+            let mut fields = String::new();
+            let mut anims = Vec::new();
+            let mut t = Vec::new();
+            let mut uneven = false;
+            if self.rng.chance(0.4) {
+                if self.rng.chance(0.3) {
+                    uneven = true;
+                    let (x, y) = (self.rng.range(0.3, 1.8), self.rng.range(0.3, 1.8));
+                    t.push(format!(r#""scale": {{"x": {x:.3}, "y": {y:.3}}}"#));
+                } else {
+                    t.push(format!(r#""scale": {:.3}"#, self.rng.range(0.3, 2.0)));
+                }
+            }
+            if self.rng.chance(0.4) {
+                let r = *[0.0, 90.0, 180.0, -10.0, 10.0, 45.0, 1.0]
+                    .get((self.rng.next() % 7) as usize)
+                    .unwrap();
+                t.push(format!(r#""rotate": {r}"#));
+            }
+            if !t.is_empty() {
+                fields.push_str(&format!(r#", "transform": {{{}}}"#, t.join(", ")));
+            }
+            if self.rng.chance(0.3) {
+                anims.push(self.tween("transform.scale", 0.2, 1.6));
+            }
+            if self.rng.chance(0.15) {
+                let p = self.rng.pick(&["transform.scale.x", "transform.scale.y"]);
+                anims.push(self.tween(p, 0.3, 1.6));
+            }
+            if self.rng.chance(0.2) {
+                anims.push(self.tween("transform.rotate", -60.0, 60.0));
+            }
+            if self.rng.chance(0.15) {
+                let p = if uneven {
+                    "transform.scale.x"
+                } else {
+                    "transform.scale"
+                };
+                anims.push(self.wiggle(p, 0.5));
+            }
+            if self.rng.chance(0.15) {
+                anims.push(self.wiggle("transform.rotate", 20.0));
+            }
+            if self.rng.chance(0.2) {
+                anims.push(self.tween("box.x", -800.0, 1500.0));
+            }
+            if self.rng.chance(0.1) {
+                let e = if self.rng.chance(0.5) {
+                    r#"{"type": "blur", "radius": 120}"#
+                } else {
+                    r##"{"type": "drop_shadow", "dx": 30, "dy": 10, "blur": 200, "color": "#00000080"}"##
+                };
+                fields.push_str(&format!(r#", "effects": [{e}]"#));
+            }
+            (fields, anims)
+        }
+
+        fn animate(anims: &[String]) -> String {
+            if anims.is_empty() {
+                String::new()
+            } else {
+                format!(r#", "animate": [{}]"#, anims.join(", "))
+            }
+        }
+
+        fn text(&mut self, in_stack: bool) -> String {
+            let id = self.id("t");
+            let size = self.rng.range(150.0, 1500.0);
+            let glyphs = ["\u{1F900}", "\u{1F900}\u{1F900}", "\u{1F900}\n\u{1F900}"];
+            let text = self.rng.pick(&glyphs).replace('\n', "\\n");
+            let place = if in_stack {
+                String::new()
+            } else {
+                let (x, y) = (
+                    self.rng.range(-1200.0, 1800.0),
+                    self.rng.range(-1200.0, 1800.0),
+                );
+                format!(r#", "box": {{"x": {x:.3}, "y": {y:.3}, "w": 4000}}"#)
+            };
+            let (fields, mut anims) = self.motion();
+            if self.rng.chance(0.2) {
+                anims.push(self.tween("size", size * 0.3, size * 1.1));
+            }
+            let mut extra = String::new();
+            if self.rng.chance(0.15) {
+                let stagger = self.tween("transform.scale", 0.3, 1.8);
+                extra.push_str(&format!(
+                    r#", "stagger": {{"unit": "char", "each": 0.1, "animate": [{stagger}]}}"#
+                ));
+            }
+            if !in_stack && self.rng.chance(0.1) {
+                let text = text.replace("\\n", "");
+                let scale = self.rng.range(1.0, 1.8);
+                return format!(
+                    r##"{{"type": "captions", "id": "{id}", "dur": 0.6, "font": "emoji", "size": {size:.3}{place},
+                        "active": {{"fill": "#ff0000", "scale": {scale:.3}}}{fields}{},
+                        "cues": [{{"text": "{text}", "start": 0, "end": 0.6,
+                                   "words": [{{"text": "{text}", "start": 0, "end": 0.6}}]}}]}}"##,
+                    Self::animate(&anims)
+                );
+            }
+            format!(
+                r#"{{"type": "text", "id": "{id}", "dur": 0.6, "font": "emoji", "size": {size:.3}{place},
+                    "text": "{text}", "overflow": "visible"{fields}{extra}{}}}"#,
+                Self::animate(&anims)
+            )
+        }
+
+        fn node(&mut self, depth: u32) -> String {
+            let roll = self.rng.range(0.0, 1.0);
+            if depth >= 3 || roll < 0.4 {
+                return self.text(false);
+            }
+            let (fields, anims) = self.motion();
+            let anims = Self::animate(&anims);
+            if roll < 0.65 {
+                let n = 1 + self.rng.next() % 2;
+                let children: Vec<String> = (0..n).map(|_| self.node(depth + 1)).collect();
+                let id = self.id("g");
+                format!(
+                    r#"{{"type": "group", "id": "{id}", "dur": 0.6{fields}{anims}, "children": [{}]}}"#,
+                    children.join(", ")
+                )
+            } else if roll < 0.85 {
+                let count = 1 + self.rng.next() % 4;
+                let mut offset = vec![format!(r#""x": {:.2}"#, self.rng.range(-300.0, 300.0))];
+                if self.rng.chance(0.5) {
+                    let r = self.rng.pick(&["90", "180", "-180", "10", "0.5"]);
+                    offset.push(format!(r#""rotate": {r}"#));
+                }
+                if self.rng.chance(0.5) {
+                    offset.push(format!(r#""scale": {:.3}"#, self.rng.range(0.6, 1.4)));
+                }
+                let delay = if self.rng.chance(0.5) {
+                    format!(r#", "delay": {:.2}"#, self.rng.range(0.05, 0.5))
+                } else {
+                    String::new()
+                };
+                let child = self.node(depth + 1);
+                let id = self.id("r");
+                format!(
+                    r#"{{"type": "repeat", "id": "{id}", "dur": 0.6, "count": {count}{delay},
+                        "offset": {{{}}}{fields}{anims}, "children": [{child}]}}"#,
+                    offset.join(", ")
+                )
+            } else {
+                let n = 1 + self.rng.next() % 2;
+                let children: Vec<String> = (0..n).map(|_| self.text(true)).collect();
+                let id = self.id("s");
+                let (x, y) = (
+                    self.rng.range(-600.0, 1200.0),
+                    self.rng.range(-600.0, 1200.0),
+                );
+                let dir = self.rng.pick(&["row", "column"]);
+                format!(
+                    r#"{{"type": "stack", "id": "{id}", "dur": 0.6, "direction": "{dir}", "gap": 10,
+                        "box": {{"x": {x:.2}, "y": {y:.2}}}{fields}{anims}, "children": [{}]}}"#,
+                    children.join(", ")
+                )
+            }
+        }
+    }
+
+    /// Runs `cases` random documents from `seed`: whatever `check` accepts,
+    /// every frame passes the check made before drawing it, and no glyph is
+    /// drawn larger than its node's reach. The numbers accepted and not
+    /// valid.
+    fn random_documents(seed: u64, cases: u32) -> (u32, u32) {
+        let (mut accepted, mut invalid) = (0, 0);
+        let canvases = [(1000, 1000), (1080, 1920), (2048, 2048)];
+        for case in 0..cases {
+            let mut g = Gen {
+                rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (case as u64 + 1)),
+                ids: 0,
+            };
+            for _ in 0..4 {
+                g.rng.next();
+            }
+            let canvas = canvases[(g.rng.next() % 3) as usize];
+            let clip = g.node(0);
+            let built = match try_build_on(canvas, &clip, &[("emoji", "COLRv1Gradients")]) {
+                Some(Ok(b)) => b,
+                Some(Err(d)) => {
+                    invalid += 1;
+                    eprintln!("case {case} is not valid: {}: {}", d[0].code, d[0].message);
+                    continue;
+                }
+                None => return (0, 0),
+            };
+            if verdict(built, &format!("case {case} on {canvas:?}: {clip}")).is_none() {
+                accepted += 1;
+            }
+        }
+        (accepted, invalid)
+    }
+
+    #[test]
+    fn random_documents_checked_clean_draw_every_frame() {
+        if font("COLRv1Gradients").is_none() {
+            return;
+        }
+        let (accepted, invalid) = random_documents(1, 32);
+        assert!(
+            accepted >= 8 && invalid <= 3,
+            "{accepted} of 32 accepted, {invalid} not valid"
+        );
+    }
+
+    /// More random documents: `cargo test -p fastframes-render --release
+    /// random_documents_many -- --ignored` (2,000 by default; set
+    /// `FASTFRAMES_RANDOM_CASES` and `FASTFRAMES_RANDOM_SEED` for others).
+    #[test]
+    #[ignore]
+    fn random_documents_many() {
+        let cases = std::env::var("FASTFRAMES_RANDOM_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2000);
+        let seed = std::env::var("FASTFRAMES_RANDOM_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(7);
+        let (accepted, invalid) = random_documents(seed, cases);
+        eprintln!("{accepted} of {cases} accepted, {invalid} not valid");
     }
 }
