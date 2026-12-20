@@ -10,7 +10,7 @@ use tiny_skia::Transform;
 use crate::effects::effects_spread;
 use crate::eval::{node_state, wiggle_span, NodeState};
 use crate::repeat::{copy_shows, copy_time, copy_transform};
-use crate::stack::{arrange, fixed_size, ChildBox};
+use crate::stack::{arrange, fixed_size, wiggle_growth, ChildBox};
 use crate::text_draw::text_state;
 use crate::text_prep::TextEngine;
 
@@ -43,11 +43,13 @@ pub struct NodeBox {
     /// How far, in canvas pixels, the node's `effects` carry what it draws
     /// past its bounds (blurs and drop shadows together); 0 without effects.
     pub effects_reach: f32,
-    /// How far, in canvas pixels, the wiggles running at this frame on the
-    /// node's position, size, rotation or scale (and its groups') can carry
-    /// `bounds` at their peaks: an estimate from the wiggles' full
-    /// amplitudes; 0 without such wiggles.
-    pub wiggle_reach: f32,
+    /// How far, in canvas pixels along x and along y, the wiggles running
+    /// at this frame can carry `bounds` at their peaks: those of the node's
+    /// position, size, rotation or scale, of its groups', and, inside a
+    /// stack, the size wiggles that move it there (see [`sibling_reach`]).
+    /// An estimate from the wiggles' full amplitudes; `[0, 0]` without such
+    /// wiggles.
+    pub wiggle_reach: [f32; 2],
 }
 
 /// Laid-out text facts of a text or captions node at one frame.
@@ -200,7 +202,7 @@ pub(crate) fn layout_with(
             opacity: 1.0,
             visible: true,
             suffix: String::new(),
-            reach: 0.0,
+            reach: [0.0; 2],
         };
         for node in &tr.nodes {
             walk(node, text, t, &ctx, None, &mut out, facts);
@@ -218,20 +220,25 @@ struct Ctx {
     /// Appended to every id: `#<copy>` for each repeat the node is inside,
     /// outermost first.
     suffix: String,
-    /// The enclosing groups' wiggle reach, in canvas pixels.
-    reach: f32,
+    /// The wiggle reach the node gets from around it (enclosing groups and
+    /// stacks), in canvas pixels along x and y.
+    reach: [f32; 2],
 }
 
-/// The largest factor by which `m` stretches a length.
-fn max_scale(m: &Transform) -> f32 {
-    let a = (m.sx * m.sx + m.ky * m.ky).sqrt();
-    let b = (m.kx * m.kx + m.sy * m.sy).sqrt();
-    a.max(b)
+/// How far along x and y a move of up to `v[0]` along x and `v[1]` along y
+/// in the space `m` maps from can go after `m`.
+fn map_reach(m: &Transform, v: [f32; 2]) -> [f32; 2] {
+    let r = [
+        m.sx.abs() * v[0] + m.kx.abs() * v[1],
+        m.ky.abs() * v[0] + m.sy.abs() * v[1],
+    ];
+    r.map(|x| if x.is_finite() { x } else { f32::MAX })
 }
 
-/// How far, in canvas pixels, the wiggles of `node` running at `t` can move
-/// what it draws, given its state `s`, its canvas `bounds`, its transform
-/// origin `origin` in canvas pixels and the parent transform `parent`.
+/// How far, in canvas pixels along x and y, the wiggles of `node` running
+/// at `t` can move what it draws, given its state `s`, its canvas `bounds`,
+/// its transform origin `origin` in canvas pixels and the parent transform
+/// `parent`.
 fn wiggle_reach(
     node: &SNode,
     t: Ticks,
@@ -239,10 +246,10 @@ fn wiggle_reach(
     bounds: [f32; 4],
     origin: [f32; 2],
     parent: &Transform,
-) -> f32 {
+) -> [f32; 2] {
     let anims = &node.common.anims;
     if !anims.iter().any(|a| a.wiggle.is_some()) {
-        return 0.0;
+        return [0.0; 2];
     }
     let local = Ticks(t.0 - node.start.0);
     let amp = |prop: Prop| wiggle_span(anims, prop, local, 0.0).1;
@@ -252,80 +259,110 @@ fn wiggle_reach(
         .iter()
         .flat_map(|x| [bounds[1], bounds[3]].map(|y| (x - origin[0]).hypot(y - origin[1])))
         .fold(0.0f32, f32::max);
-    // Position and size move the box in parent space.
-    let moved = amp(Prop::BoxX).max(amp(Prop::BoxW))
-        + amp(Prop::BoxY).max(amp(Prop::BoxH))
-        + amp(Prop::TransformTranslateX)
-        + amp(Prop::TransformTranslateY);
-    let mut reach = moved * max_scale(parent);
+    // Position and size move the box along their own axis in parent space.
+    let moved = [
+        amp(Prop::BoxX).max(amp(Prop::BoxW)) + amp(Prop::TransformTranslateX),
+        amp(Prop::BoxY).max(amp(Prop::BoxH)) + amp(Prop::TransformTranslateY),
+    ];
+    let [mut rx, mut ry] = map_reach(parent, moved);
     // Turning by `a` degrees moves a point by at most `a` radians times
-    // its distance from the origin.
-    reach += amp(Prop::TransformRotate).to_radians() * arm;
+    // its distance from the origin, in any direction.
+    let mut any = amp(Prop::TransformRotate).to_radians() * arm;
     // Scaling by `a` more moves a point by `a / scale` of its distance.
     let scale = s.scale[0].abs().min(s.scale[1].abs()).max(0.05);
     let scaled =
         amp(Prop::TransformScale) + amp(Prop::TransformScaleX).max(amp(Prop::TransformScaleY));
-    reach += scaled / scale * arm;
+    any += scaled / scale * arm;
     // Text grows from where it is aligned, not from the origin, so a size
     // wiggle is taken over the whole diagonal.
     if let SKind::Text(SText { props, .. }) | SKind::Captions(SCaptions { props, .. }) = &node.kind
     {
         let diag = (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]);
-        reach += amp(Prop::Size) / props.size.max(1.0) * diag;
+        any += amp(Prop::Size) / props.size.max(1.0) * diag;
     }
-    if reach.is_finite() {
-        reach
-    } else {
-        f32::MAX
-    }
+    rx += any;
+    ry += any;
+    [rx, ry].map(|r| if r.is_finite() { r } else { f32::MAX })
 }
 
-/// For each child of `stack`, how far (in the stack's pixels) wiggles of
-/// other sizes can move it at `t`: those of the siblings before it and of
-/// the gaps between them with `justify: "start"`, of every sibling and gap
-/// otherwise; plus the wiggles of the stack's own size, which move children
-/// placed from its end, its center or across it.
-fn sibling_reach(stack: &SNode, st: &SStack, boxes: &[Option<ChildBox>], t: Ticks) -> Vec<f32> {
+/// For each child of `stack`, how far (in the stack's own pixels, along x
+/// and y) size wiggles of other nodes can move it at `t`. Along the main
+/// axis: how much the wiggles of the siblings placed before it (and of what
+/// they lay out, and of `size` for text) can make them longer and the gaps
+/// between them wider with `justify: "start"`; of every other sibling and
+/// gap, and of the stack's own main size, otherwise. Across it, unless
+/// `align` is `"start"`: the stack's own cross size wiggle, and, for a stack
+/// sized by its content, the most any other sibling can grow across it.
+fn sibling_reach(
+    stack: &SNode,
+    st: &SStack,
+    boxes: &[Option<ChildBox>],
+    t: Ticks,
+    engine: &TextEngine,
+) -> Vec<[f32; 2]> {
     let amp =
         |n: &SNode, prop: Prop| wiggle_span(&n.common.anims, prop, Ticks(t.0 - n.start.0), 0.0).1;
-    let (main, cross) = match st.direction {
-        StackDirection::Row => (Prop::BoxW, Prop::BoxH),
-        StackDirection::Column => (Prop::BoxH, Prop::BoxW),
+    let (m, main, cross) = match st.direction {
+        StackDirection::Row => (0, Prop::BoxW, Prop::BoxH),
+        StackDirection::Column => (1, Prop::BoxH, Prop::BoxW),
     };
+    let c = 1 - m;
     let gap = amp(stack, Prop::Gap);
     let own_main = amp(stack, main);
-    let own_cross = if st.align == StackAlign::Start {
-        0.0
-    } else {
-        amp(stack, cross)
-    };
-    let kids: Vec<f32> = st
+    let growth: Vec<[f32; 2]> = st
         .children
         .iter()
         .zip(boxes)
-        .map(|(c, b)| if b.is_some() { amp(c, main) } else { 0.0 })
+        .map(|(k, b)| {
+            if b.is_some() {
+                wiggle_growth(k, t, engine, m)
+            } else {
+                [0.0; 2]
+            }
+        })
         .collect();
     let active = boxes.iter().filter(|b| b.is_some()).count();
-    let all = kids.iter().sum::<f32>() + gap * active.saturating_sub(1) as f32 + own_main;
+    let all =
+        growth.iter().map(|g| g[m]).sum::<f32>() + gap * active.saturating_sub(1) as f32 + own_main;
+    let content_cross = match st.direction {
+        StackDirection::Row => stack.common.boxx.h.is_none(),
+        StackDirection::Column => stack.common.boxx.w.is_none(),
+    };
     let mut before = 0.0f32;
     let mut seen = 0usize;
-    kids.iter()
+    growth
+        .iter()
         .zip(boxes)
-        .map(|(&k, b)| {
+        .enumerate()
+        .map(|(i, (g, b))| {
             let along = match st.justify {
                 StackJustify::Start => before + gap * seen as f32,
-                _ => all,
+                // Its own growth is in its own reach already.
+                _ => all - g[m],
             };
             if b.is_some() {
-                before += k;
+                before += g[m];
                 seen += 1;
             }
-            let r = along + own_cross;
-            if r.is_finite() {
-                r
+            let across = if st.align == StackAlign::Start {
+                0.0
             } else {
-                f32::MAX
-            }
+                let others = if content_cross {
+                    growth
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| j != i)
+                        .map(|(_, o)| o[c])
+                        .fold(0.0f32, f32::max)
+                } else {
+                    0.0
+                };
+                amp(stack, cross) + others
+            };
+            let mut r = [0.0; 2];
+            r[m] = along;
+            r[c] = across;
+            r.map(|v| if v.is_finite() { v.max(0.0) } else { f32::MAX })
         })
         .collect()
 }
@@ -372,7 +409,8 @@ fn walk(
         matrix.sx * ox + matrix.kx * oy + matrix.tx,
         matrix.ky * ox + matrix.sy * oy + matrix.ty,
     ];
-    let reach = ctx.reach + wiggle_reach(node, t, &s, bounds, origin, &ctx.matrix);
+    let own = wiggle_reach(node, t, &s, bounds, origin, &ctx.matrix);
+    let reach = [ctx.reach[0] + own[0], ctx.reach[1] + own[1]];
     out.push(NodeBox {
         id: format!("{}{}", node.id, ctx.suffix),
         kind: kind_name(&node.kind),
@@ -394,8 +432,7 @@ fn walk(
     match &node.kind {
         SKind::Stack(st) => {
             let boxes = arranged.as_ref().map_or(&[][..], |a| &a.children);
-            let moves = sibling_reach(node, st, boxes, t);
-            let scale = max_scale(&matrix);
+            let moves = sibling_reach(node, st, boxes, t, text);
             for ((child, b), extra) in st.children.iter().zip(boxes).zip(moves) {
                 if let Some(b) = b {
                     let inner = Ctx {
@@ -405,7 +442,10 @@ fn walk(
                         opacity,
                         visible,
                         suffix: ctx.suffix.clone(),
-                        reach: reach + extra * scale,
+                        reach: {
+                            let e = map_reach(&matrix, extra);
+                            [reach[0] + e[0], reach[1] + e[1]]
+                        },
                     };
                     walk(child, text, t, &inner, Some(b), out, facts);
                 }

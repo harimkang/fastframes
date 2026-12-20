@@ -522,8 +522,10 @@ fn a_size_wiggle_on_captions_reaches_further() {
         let (r, _) = text_renderer(&text_doc(30, "#000000", &[&caps(anim)]));
         r.layout_at(15)[0].wiggle_reach
     };
-    assert_eq!(reach(""), 0.0);
-    assert!(reach(r#"{"prop": "size", "wiggle": {"amp": 6, "freq": 2}}"#) > 0.0);
+    assert_eq!(reach(""), [0.0, 0.0]);
+    // A size wiggle grows the text both ways.
+    let r = reach(r#"{"prop": "size", "wiggle": {"amp": 6, "freq": 2}}"#);
+    assert!(r[0] > 0.0 && r[1] > 0.0, "{r:?}");
 }
 
 #[test]
@@ -544,13 +546,12 @@ fn rotation_reaches_from_the_transform_origin() {
             .fold(0.0f32, f32::max)
     };
     let want = 10f32.to_radians() * corner(b.bounds);
-    assert!(
-        (b.wiggle_reach - want).abs() < 0.01,
-        "{} vs {want}",
-        b.wiggle_reach
-    );
-    // Well under the full diagonal the estimate used to take.
-    assert!(b.wiggle_reach < 10f32.to_radians() * 2.0 * half_diag * 0.8);
+    // Turning moves a point in any direction: the same reach on both axes.
+    for r in b.wiggle_reach {
+        assert!((r - want).abs() < 0.01, "{r} vs {want}");
+        // Well under the full diagonal the estimate used to take.
+        assert!(r < 10f32.to_radians() * 2.0 * half_diag * 0.8);
+    }
 }
 
 #[test]

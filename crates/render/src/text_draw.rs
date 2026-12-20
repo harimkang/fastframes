@@ -203,24 +203,27 @@ pub(crate) fn text_block(
     t: Ticks,
     width: Option<f32>,
     height: Option<f32>,
+    size: Option<f32>,
 ) -> Option<Block> {
-    laid_block(engine, node, t, width, height).map(|(b, _)| b)
+    laid_block(engine, node, t, width, height, size).map(|(b, _)| b)
 }
 
 /// [`text_block`], and why it is empty when the text cannot be laid out at
-/// this frame's size (then the block is empty).
+/// this frame's size (then the block is empty). `size` replaces the font
+/// size the node has at `t` (checks lay text out at its wiggle's peak).
 fn laid_block(
     engine: &TextEngine,
     node: &SNode,
     t: Ticks,
     width: Option<f32>,
     height: Option<f32>,
+    size: Option<f32>,
 ) -> Option<(Block, Option<String>)> {
     let props = props_of(node)?;
     let prepared = engine.prepared(&node.id)?;
     let local = Ticks(t.0 - node.start.0);
     let (index, _) = shown(node, local)?;
-    if !prepared.dynamic {
+    if !prepared.dynamic && size.is_none() {
         if width == prepared.width {
             return Some((prepared.blocks.get(index)?.clone(), None));
         }
@@ -229,7 +232,7 @@ fn laid_block(
             return Some((b.clone(), None));
         }
     }
-    let size = num(&node.common.anims, Prop::Size, local, props.size);
+    let size = size.unwrap_or_else(|| num(&node.common.anims, Prop::Size, local, props.size));
     let pieces = node_runs(node, &prepared.fonts);
     let (_, runs) = pieces.get(index)?;
     Some(
@@ -279,7 +282,14 @@ fn frame(
     // The block shown now, and the active word of a cue.
     let (index, active_word) = shown(node, local)?;
     let height = explicit_size(node, t)[1];
-    let (block, failure) = laid_block(engine, node, t, layout_width(node, t, stretched), height)?;
+    let (block, failure) = laid_block(
+        engine,
+        node,
+        t,
+        layout_width(node, t, stretched),
+        height,
+        None,
+    )?;
     let l = &block.layout;
     // Per run: color, whether it follows the node fill, decorations, and the
     // primary font.

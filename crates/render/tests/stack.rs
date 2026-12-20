@@ -521,8 +521,10 @@ fn sibling_wiggles_count_toward_off_canvas() {
         "{diags:#?}"
     );
     let b = boxes(&json, 0);
-    assert!(b["b"].wiggle_reach >= 60.0, "{:?}", b["b"]);
-    assert_eq!(b["a"].wiggle_reach, 60.0, "{:?}", b["a"]);
+    // Along the row only: nothing moves them up or down.
+    assert!(b["b"].wiggle_reach[0] >= 60.0, "{:?}", b["b"]);
+    assert_eq!(b["b"].wiggle_reach[1], 0.0, "{:?}", b["b"]);
+    assert_eq!(b["a"].wiggle_reach, [60.0, 0.0], "{:?}", b["a"]);
 }
 
 #[test]
@@ -1266,4 +1268,472 @@ fn natural_sizes_come_from_boxes_text_and_stacks() {
         &[rect("a", r#""h": 30"#)],
     ));
     assert_eq!(at(&boxes(&json, 0), "a").1, [120.0, 30.0]);
+}
+
+// --- wiggles the stack checks must see -----------------------------------------------
+
+fn lint_text(json: &str) -> fastframes_doc::Report {
+    let (r, _) = text_renderer(json);
+    lint(&r, &LintOptions::default())
+}
+
+#[test]
+fn text_size_wiggle_counts_toward_stack_overflow() {
+    // 30 px text fits the row with the rect, but at its size wiggle's peak
+    // it is wider.
+    let json = bf_doc(
+        json!({"type": "stack", "id": "s", "dur": 10, "direction": "row",
+        "box": {"w": 337, "h": 60}, "children": [
+            {"type": "text", "id": "t", "dur": 10, "text": "Hello wiggly world", "font": "regular",
+             "size": 30, "fill": "#ffffff",
+             "animate": [{"prop": "size", "wiggle": {"amp": 4, "freq": 3, "seed": 1}}]},
+            bf_rect("r", 78.0, 20.0, vec![])]}),
+    );
+    let report = lint_text(&json);
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "stack_overflow")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert!(d.message.contains("while sizes wiggle"), "{}", d.message);
+}
+
+#[test]
+fn a_wiggling_parent_is_taken_at_its_smallest() {
+    // The column stretches the row to its width, which wiggles 40 px
+    // narrower: the two 140 px rects do not fit then.
+    let json = bf_doc(
+        json!({"type": "stack", "id": "s", "dur": 10, "align": "stretch",
+        "box": {"w": 300}, "animate": [bf_wiggle("box.w", 40.0, 0)],
+        "children": [{"type": "stack", "id": "row", "dur": 10, "direction": "row", "children": [
+            bf_rect("a", 140.0, 20.0, vec![]), bf_rect("b", 140.0, 20.0, vec![])]}]}),
+    );
+    let report = lint_text(&json);
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "stack_overflow")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert_eq!(d.target.as_ref().unwrap().id, "row");
+    assert!(d.message.contains("20.0 px"), "{}", d.message);
+    assert_eq!(d.at, None);
+}
+
+#[test]
+fn wiggles_inside_a_sibling_move_the_next_child() {
+    // A wiggle inside a nested stack, and a text size wiggle, push B past
+    // the canvas's right edge.
+    let nested = bf_doc(
+        json!({"type": "stack", "id": "s", "dur": 4, "direction": "row",
+        "box": {"x": 600, "y": 140, "w": 300, "h": 50}, "children": [
+            {"type": "stack", "id": "A", "dur": 4, "direction": "row", "children": [
+                {"type": "rect", "id": "a1", "dur": 4, "box": {"w": 180, "h": 20}, "fill": "#ff0000",
+                 "animate": [{"prop": "box.w", "wiggle": {"amp": 60, "freq": 3, "seed": 1}}]}]},
+            {"type": "rect", "id": "B", "dur": 4, "box": {"w": 20, "h": 20}, "fill": "#ff0000"}]}),
+    );
+    let text = bf_doc(
+        json!({"type": "stack", "id": "s", "dur": 4, "direction": "row",
+        "box": {"x": 540, "y": 140, "w": 300, "h": 50}, "children": [
+            {"type": "text", "id": "A", "dur": 4, "text": "Hello world wide", "font": "regular",
+             "size": 30, "fill": "#ffffff",
+             "animate": [{"prop": "size", "wiggle": {"amp": 10, "freq": 3, "seed": 1}}]},
+            {"type": "rect", "id": "B", "dur": 4, "box": {"w": 20, "h": 20}, "fill": "#ff0000"}]}),
+    );
+    for json in [nested, text] {
+        let report = lint_text(&json);
+        let d = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "off_canvas" && d.target.as_ref().unwrap().id == "B")
+            .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+        assert!(
+            d.message
+                .contains("a wiggle in its stack can move it up to"),
+            "{}",
+            d.message
+        );
+        assert!(d.message.contains("while it runs between"), "{}", d.message);
+        assert_eq!(d.at, None);
+    }
+}
+
+#[test]
+fn size_wiggles_reach_along_their_own_axis_only() {
+    // A centered row of chips at the top edge whose widths wiggle, and a
+    // column at the left edge whose first item's height wiggles: nothing
+    // moves them off the canvas across the stack.
+    let chips: Vec<Value> = (0..4)
+        .map(|i| {
+            bf_rect(
+                &format!("c{i}"),
+                120.0,
+                48.0,
+                vec![bf_wiggle("box.w", 15.0, i)],
+            )
+        })
+        .collect();
+    let header = json!({"type": "stack", "id": "s", "dur": 10, "direction": "row", "justify": "center",
+        "gap": 12, "box": {"x": 0, "y": 0, "w": 800, "h": 64}, "children": chips});
+    let mut items = vec![bf_rect("i0", 56.0, 56.0, vec![bf_wiggle("box.h", 30.0, 1)])];
+    items.extend((1..5).map(|i| bf_rect(&format!("i{i}"), 56.0, 56.0, vec![])));
+    let side = json!({"type": "stack", "id": "s", "dur": 10, "direction": "column", "justify": "center",
+        "gap": 20, "box": {"x": 0, "y": 0, "w": 56, "h": 600}, "children": items});
+    for clip in [header, side] {
+        let json = bf_doc(clip);
+        let report = lint_text(&json);
+        assert!(
+            !report.diagnostics.iter().any(|d| d.code == "off_canvas"),
+            "{:#?}",
+            report.diagnostics
+        );
+    }
+    // Along the row, a centered chip is moved by the others' wiggles, not
+    // its own again: 3 x 15 px.
+    let json = bf_doc(
+        json!({"type": "stack", "id": "s", "dur": 10, "direction": "row", "justify": "center",
+        "gap": 12, "box": {"x": 0, "y": 0, "w": 800, "h": 64},
+        "children": (0..4).map(|i| bf_rect(&format!("c{i}"), 120.0, 48.0, vec![bf_wiggle("box.w", 15.0, i)])).collect::<Vec<_>>()}),
+    );
+    let (r, _) = text_renderer(&json);
+    let c0 = r.layout_at(0).into_iter().find(|b| b.id == "c0").unwrap();
+    assert_eq!(c0.wiggle_reach, [15.0 + 45.0, 0.0]);
+}
+
+#[test]
+fn a_stack_in_a_repeat_says_its_wiggle_peaks_are_not_checked() {
+    let json = bf_doc(
+        json!({"type": "repeat", "id": "rp", "dur": 10, "count": 2, "delay": 0.3,
+        "box": {"w": 400, "h": 60}, "children": [{"type": "stack", "id": "s", "dur": 10, "direction": "row",
+            "box": {"w": 300, "h": 50}, "children": [
+                bf_rect("a", 100.0, 20.0, vec![bf_wiggle("box.w", 40.0, 1)]),
+                bf_rect("b", 190.0, 20.0, vec![])]}]}),
+    );
+    let report = lint_text(&json);
+    let s = report
+        .skipped
+        .iter()
+        .find(|s| s.check == "stack_overflow")
+        .unwrap_or_else(|| panic!("{:#?}", report.skipped));
+    assert_eq!(s.target.as_ref().unwrap().id, "s");
+    assert!(s.reason.contains("inside a repeat"), "{}", s.reason);
+}
+
+// --- brute force: wiggles against every frame ------------------------------------
+
+/// A small deterministic generator for the brute-force cases.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// An integer in `lo..=hi`.
+    fn int(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + (self.next() % (hi - lo + 1) as u64) as i64
+    }
+    /// A number in `lo..hi`.
+    fn num(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (self.next() % 1_000_000) as f64 / 1_000_000.0 * (hi - lo)
+    }
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[(self.next() % from.len() as u64) as usize]
+    }
+}
+
+const BF_DUR: f64 = 10.0;
+
+fn bf_wiggle(prop: &str, amp: f64, seed: u64) -> Value {
+    json!({"prop": prop, "wiggle": {"amp": amp, "freq": 2, "seed": seed}})
+}
+
+fn bf_rect(id: &str, w: f64, h: f64, anims: Vec<Value>) -> Value {
+    json!({"type": "rect", "id": id, "dur": BF_DUR, "box": {"w": w, "h": h}, "fill": "#ff0000", "animate": anims})
+}
+
+fn bf_text(id: &str, anims: Vec<Value>) -> Value {
+    json!({"type": "text", "id": id, "dur": BF_DUR, "text": "Hello wiggly world", "font": "regular",
+           "size": 30, "fill": "#ffffff", "animate": anims})
+}
+
+fn bf_doc(clip: Value) -> String {
+    json!({"format": "fastframes", "version": 1,
+           "canvas": {"width": 800, "height": 600, "fps": 30, "background": "#000000"},
+           "assets": {"fonts": {"bold": {"src": "fonts/Pretendard-Bold.otf"},
+                                "regular": {"src": "fonts/Pretendard-Regular.otf"}}},
+           "tracks": [{"id": "t", "clips": [clip]}]})
+    .to_string()
+}
+
+/// The width of the brute-force text at size 30 without wiggles.
+fn bf_text_width() -> f64 {
+    let json = bf_doc(
+        json!({"type": "stack", "id": "s", "dur": BF_DUR, "direction": "row",
+                             "children": [bf_text("t", vec![])]}),
+    );
+    let (r, _) = text_renderer(&json);
+    let b = r
+        .layout_at(0)
+        .into_iter()
+        .find(|b| b.id == "s")
+        .unwrap()
+        .bounds;
+    (b[2] - b[0]) as f64
+}
+
+/// What a case checks: that stack `stack` never overflows along its main
+/// axis (`column`) past its last child `last`, or that node `last` is never
+/// entirely past the canvas's right edge.
+enum BfCheck {
+    Overflow { stack: &'static str, column: bool },
+    OffCanvas,
+}
+
+/// A brute-force case of `kind`: the document, what it checks and the node
+/// it checks.
+fn bf_case(kind: &str, seed: u64, text_w: f64) -> (String, BfCheck, String) {
+    let mut r =
+        Rng(0x9E37_79B9_7F4A_7C15 ^ (seed + 1).wrapping_mul(0x1000_0001) ^ kind.len() as u64);
+    for _ in 0..4 {
+        r.next();
+    }
+    let row = |w: f64, kids: Vec<Value>, anims: Vec<Value>| {
+        json!({"type": "stack", "id": "s", "dur": BF_DUR, "direction": "row",
+               "box": {"w": w.round(), "h": 60}, "children": kids, "animate": anims})
+    };
+    let over = |stack| BfCheck::Overflow {
+        stack,
+        column: false,
+    };
+    match kind {
+        "child" => {
+            let n = r.int(2, 3) as usize;
+            let ws: Vec<f64> = (0..n).map(|_| r.int(60, 120) as f64).collect();
+            let mut amps: Vec<f64> = (0..n)
+                .map(|_| r.pick(&[0.0, 0.0, 15.0, 30.0, 40.0]))
+                .collect();
+            amps[0] = amps[0].max(20.0);
+            let kids = (0..n)
+                .map(|i| {
+                    let a = if amps[i] > 0.0 {
+                        vec![bf_wiggle("box.w", amps[i], seed * 10 + i as u64)]
+                    } else {
+                        vec![]
+                    };
+                    bf_rect(&format!("k{i}"), ws[i], 20.0, a)
+                })
+                .collect();
+            let slack = r.num(-4.0, amps.iter().sum::<f64>() * 1.3);
+            (
+                bf_doc(row(ws.iter().sum::<f64>() + slack, kids, vec![])),
+                over("s"),
+                format!("k{}", n - 1),
+            )
+        }
+        "own" => {
+            let ws = [r.int(80, 140) as f64, r.int(80, 140) as f64];
+            let amp = r.pick(&[20.0, 30.0, 50.0]);
+            let kids = vec![
+                bf_rect("k0", ws[0], 20.0, vec![]),
+                bf_rect("k1", ws[1], 20.0, vec![]),
+            ];
+            let w = ws[0] + ws[1] + r.num(-4.0, amp * 1.3);
+            (
+                bf_doc(row(w, kids, vec![bf_wiggle("box.w", amp, seed)])),
+                over("s"),
+                "k1".into(),
+            )
+        }
+        "gap" => {
+            let n = r.int(3, 4) as usize;
+            let ws: Vec<f64> = (0..n).map(|_| r.int(60, 100) as f64).collect();
+            let amp = r.pick(&[10.0, 20.0, 30.0]);
+            let kids = (0..n)
+                .map(|i| bf_rect(&format!("k{i}"), ws[i], 20.0, vec![]))
+                .collect();
+            let gaps = 5.0 * (n - 1) as f64;
+            let w = ws.iter().sum::<f64>() + gaps + r.num(-4.0, amp * (n - 1) as f64 * 1.3);
+            let mut st = row(w, kids, vec![bf_wiggle("gap", amp, seed)]);
+            st["gap"] = json!(5);
+            (bf_doc(st), over("s"), format!("k{}", n - 1))
+        }
+        "tween" => {
+            let ws = [r.int(60, 100) as f64, r.int(60, 100) as f64];
+            let amp = r.pick(&[15.0, 30.0]);
+            let to = r.int(120, 180) as f64;
+            let a = vec![
+                json!({"prop": "box.w", "from": ws[0], "to": to, "dur": 6}),
+                bf_wiggle("box.w", amp, seed),
+            ];
+            let kids = vec![
+                bf_rect("k0", ws[0], 20.0, a),
+                bf_rect("k1", ws[1], 20.0, vec![]),
+            ];
+            (
+                bf_doc(row(to + ws[1] + r.num(-4.0, amp * 1.3), kids, vec![])),
+                over("s"),
+                "k1".into(),
+            )
+        }
+        "column" => {
+            let hs: Vec<f64> = (0..3).map(|_| r.int(40, 80) as f64).collect();
+            let amp = r.pick(&[10.0, 25.0]);
+            let kids: Vec<Value> = (0..3)
+                .map(|i| {
+                    let a = if i == 1 {
+                        vec![bf_wiggle("box.h", amp, seed + i as u64)]
+                    } else {
+                        vec![]
+                    };
+                    bf_rect(&format!("k{i}"), 50.0, hs[i], a)
+                })
+                .collect();
+            let h = hs.iter().sum::<f64>() + r.num(-4.0, amp * 1.3);
+            let st = json!({"type": "stack", "id": "s", "dur": BF_DUR, "direction": "column",
+                            "box": {"w": 60, "h": h.round()}, "children": kids});
+            (
+                bf_doc(st),
+                BfCheck::Overflow {
+                    stack: "s",
+                    column: true,
+                },
+                "k2".into(),
+            )
+        }
+        "nested" => {
+            let (a, b) = (r.int(80, 120) as f64, r.int(60, 100) as f64);
+            let amp = r.pick(&[20.0, 40.0]);
+            let inner = json!({"type": "stack", "id": "row", "dur": BF_DUR, "direction": "row",
+                "children": [bf_rect("a", a, 20.0, vec![bf_wiggle("box.w", amp, seed)]), bf_rect("k", b, 20.0, vec![])]});
+            let st = json!({"type": "stack", "id": "s", "dur": BF_DUR, "align": "stretch",
+                "box": {"w": (a + b + r.num(-4.0, amp * 1.3)).round()}, "children": [inner]});
+            (bf_doc(st), over("row"), "k".into())
+        }
+        "parent" => {
+            let (a, b) = (r.int(60, 140) as f64, r.int(60, 140) as f64);
+            let amp = r.pick(&[20.0, 40.0]);
+            let inner = json!({"type": "stack", "id": "row", "dur": BF_DUR, "direction": "row",
+                "children": [bf_rect("a", a, 20.0, vec![]), bf_rect("k", b, 20.0, vec![])]});
+            let st = json!({"type": "stack", "id": "s", "dur": BF_DUR, "align": "stretch",
+                "box": {"w": (a + b + r.num(-4.0, amp * 1.3)).round()}, "padding": 4,
+                "animate": [bf_wiggle("box.w", amp, seed)], "children": [inner]});
+            // The padding takes 8 px of the column's width.
+            let mut st = st;
+            st["box"]["w"] = json!(st["box"]["w"].as_f64().unwrap() + 8.0);
+            (bf_doc(st), over("row"), "k".into())
+        }
+        "textsize" => {
+            let amp = r.pick(&[2.0, 4.0, 6.0]);
+            let rw = r.int(40, 80) as f64;
+            let grow = text_w * amp / 30.0;
+            let kids = vec![
+                bf_text("t", vec![bf_wiggle("size", amp, seed)]),
+                bf_rect("k", rw, 20.0, vec![]),
+            ];
+            (
+                bf_doc(row(text_w + rw + r.num(-3.0, grow * 1.3), kids, vec![])),
+                over("s"),
+                "k".into(),
+            )
+        }
+        "sib_nested" => {
+            let a = r.int(150, 180) as f64;
+            let amp = r.pick(&[20.0, 40.0, 60.0]);
+            let x = 800.0 - a - 20.0 - r.num(0.0, amp * 1.3);
+            let inner = json!({"type": "stack", "id": "A", "dur": BF_DUR, "direction": "row",
+                "children": [bf_rect("a1", a, 20.0, vec![bf_wiggle("box.w", amp, seed)])]});
+            let st = json!({"type": "stack", "id": "s", "dur": BF_DUR, "direction": "row",
+                "box": {"x": x.round(), "y": 140, "w": 400, "h": 50}, "children": [inner, bf_rect("k", 20.0, 20.0, vec![])]});
+            (bf_doc(st), BfCheck::OffCanvas, "k".into())
+        }
+        "sib_text" => {
+            let amp = r.pick(&[4.0, 8.0, 10.0]);
+            let grow = text_w * amp / 30.0;
+            let x = 800.0 - text_w - 20.0 - r.num(0.0, grow * 1.3);
+            let st = json!({"type": "stack", "id": "s", "dur": BF_DUR, "direction": "row",
+                "box": {"x": x.round(), "y": 140, "w": 600, "h": 60},
+                "children": [bf_text("t", vec![bf_wiggle("size", amp, seed)]), bf_rect("k", 20.0, 20.0, vec![])]});
+            (bf_doc(st), BfCheck::OffCanvas, "k".into())
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// For each kind of wiggle a stack check has to cover, ten generated
+/// documents laid out at every frame of 10 s: every frame where a stack
+/// really overflows (or a node is really off the canvas) must be covered by
+/// a diagnostic. Prints the false negatives (must be 0) and the false
+/// positives. Slow: run with `--release -- --ignored`.
+#[test]
+#[ignore]
+fn wiggle_checks_cover_every_frame() {
+    let text_w = bf_text_width();
+    let kinds = [
+        "child",
+        "own",
+        "gap",
+        "tween",
+        "column",
+        "nested",
+        "parent",
+        "textsize",
+        "sib_nested",
+        "sib_text",
+    ];
+    let (mut fneg, mut fpos, mut real_cases) = (0, 0, 0);
+    for kind in kinds {
+        let (mut kneg, mut kpos, mut kreal) = (0, 0, 0);
+        for seed in 0..10 {
+            let (json, check, last) = bf_case(kind, seed, text_w);
+            let (r, _) = text_renderer(&json);
+            let mut worst = f32::MIN;
+            for f in 0..(BF_DUR as u64 * 30) {
+                let boxes: BTreeMap<String, NodeBox> = r
+                    .layout_at(f)
+                    .into_iter()
+                    .map(|b| (b.id.clone(), b))
+                    .collect();
+                let Some(k) = boxes.get(&last) else { continue };
+                worst = worst.max(match &check {
+                    BfCheck::Overflow { stack, column } => {
+                        let a = usize::from(*column) + 2;
+                        k.bounds[a] - boxes[*stack].bounds[a]
+                    }
+                    BfCheck::OffCanvas => k.bounds[0] - 800.0,
+                });
+            }
+            let report = lint(&r, &LintOptions::default());
+            let flagged = report.diagnostics.iter().any(|d| {
+                let id = d.target.as_ref().map(|t| t.id.as_str());
+                match &check {
+                    BfCheck::Overflow { stack, .. } => {
+                        d.code == "stack_overflow" && id == Some(*stack)
+                    }
+                    BfCheck::OffCanvas => d.code == "off_canvas" && id == Some(last.as_str()),
+                }
+            });
+            let real = match check {
+                BfCheck::Overflow { .. } => worst > 0.01,
+                BfCheck::OffCanvas => worst >= 0.0,
+            };
+            if real {
+                kreal += 1;
+            }
+            if real && !flagged {
+                kneg += 1;
+                println!("false negative: {kind} seed {seed}: {worst:.2} px\n{json}");
+            }
+            if flagged && !real {
+                kpos += 1;
+            }
+        }
+        println!("{kind}: {kreal} of 10 really go past, {kneg} missed, {kpos} flagged without");
+        fneg += kneg;
+        fpos += kpos;
+        real_cases += kreal;
+    }
+    println!("{real_cases} real, {fneg} false negatives, {fpos} false positives");
+    assert_eq!(fneg, 0);
 }

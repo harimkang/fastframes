@@ -79,8 +79,9 @@ pub(crate) struct Naturals {
     sizes: Generations<NaturalKey, Option<Measured>>,
 }
 
-/// Node id, scene time and how sizes are taken.
-type NaturalKey = (String, i64, Sizes);
+/// Node id, scene time, how sizes are taken and the main axis of the stack
+/// measuring it (which way worst-case sizes grow).
+type NaturalKey = (String, i64, Sizes, usize);
 
 /// How a layout takes the sizes of what it lays out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -145,7 +146,12 @@ fn measure(
     if !is_active(node, t) || matches!(node.kind, SKind::Audio(_)) {
         return None;
     }
-    let key = (node.id.clone(), t.0, how);
+    let key = (
+        node.id.clone(),
+        t.0,
+        how,
+        if how == Sizes::Worst { main } else { 0 },
+    );
     let lock = || {
         engine
             .naturals
@@ -160,8 +166,15 @@ fn measure(
     let explicit = box_size(node, t, how, grow);
     let size = match &node.kind {
         SKind::Text(_) | SKind::Captions(_) => {
-            let laid = text_block(engine, node, t, explicit[0], explicit[1])
-                .map_or([0.0, 0.0], |b| [b.layout.width, b.layout.height]);
+            let laid = text_block(
+                engine,
+                node,
+                t,
+                explicit[0],
+                explicit[1],
+                text_size(node, t, how),
+            )
+            .map_or([0.0, 0.0], |b| [b.layout.width, b.layout.height]);
             [
                 explicit[0].unwrap_or(laid[0]),
                 explicit[1].unwrap_or(laid[1]),
@@ -224,6 +237,72 @@ pub(crate) fn arrange_with(
     .clamp(0.0, EFFECT_LIMIT);
     let fixed = fixed.map(|v| v.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }));
     Layout::new(st, gap, fixed, how).run(t, engine)
+}
+
+/// Whether a size wiggle (`box.w`, `box.h`, `size` or `gap`) of `node`, or
+/// of what it lays out as a stack, can change its natural size.
+pub(crate) fn has_size_wiggle(node: &SNode) -> bool {
+    let own = node.common.anims.iter().any(|a| {
+        a.wiggle.is_some() && matches!(a.prop, Prop::BoxW | Prop::BoxH | Prop::Size | Prop::Gap)
+    });
+    own || match &node.kind {
+        SKind::Stack(st) => st.children.iter().any(has_size_wiggle),
+        _ => false,
+    }
+}
+
+/// How much larger, on each axis, the wiggles of `node` (a child of a
+/// stack whose main axis is `main`) and of what it lays out can make its
+/// natural size at `t` than it is without them: its worst-case size minus
+/// its base size, `[0, 0]` without size wiggles.
+pub(crate) fn wiggle_growth(node: &SNode, t: Ticks, engine: &TextEngine, main: usize) -> [f32; 2] {
+    if !has_size_wiggle(node) {
+        return [0.0; 2];
+    }
+    let c = 1 - main;
+    let Some(base) = measure(node, t, engine, Sizes::Base, main) else {
+        return [0.0; 2];
+    };
+    let along = measure(node, t, engine, Sizes::Worst, main);
+    let across = measure(node, t, engine, Sizes::Worst, c);
+    let grow = |m: Option<Measured>, a: usize| {
+        let g = m.map_or(0.0, |m| m.size[a] - base.size[a]).max(0.0);
+        if g.is_finite() {
+            g
+        } else {
+            f32::MAX
+        }
+    };
+    let mut out = [0.0; 2];
+    out[main] = grow(along, main);
+    out[c] = grow(across, c);
+    out
+}
+
+/// The font size text is laid out at to take its size as `how` says: at
+/// the peak of its `size` wiggles in the worst case, without them in the
+/// base case; `None` for the size it has at `t` (also when nothing
+/// wiggles it).
+fn text_size(node: &SNode, t: Ticks, how: Sizes) -> Option<f32> {
+    let props = match &node.kind {
+        SKind::Text(x) => &x.props,
+        SKind::Captions(x) => &x.props,
+        _ => return None,
+    };
+    if how == Sizes::Exact {
+        return None;
+    }
+    let local = Ticks(t.0 - node.start.0);
+    let (base, reach) = wiggle_span(&node.common.anims, Prop::Size, local, props.size);
+    if reach <= 0.0 {
+        return None;
+    }
+    let n = if how == Sizes::Worst {
+        base + reach
+    } else {
+        base
+    };
+    (n.is_finite() && n > 0.0).then_some(n)
 }
 
 /// The node's own box size at `t` on each axis it has one, taken as
@@ -341,8 +420,15 @@ impl<'a> Layout<'a> {
                         SKind::Text(_) if c == 0 => {
                             text_width[i] = Some(target);
                             if explicit[1].is_none() {
-                                sizes[i][1] = text_block(engine, node, t, Some(target), None)
-                                    .map_or(0.0, |b| b.layout.height);
+                                sizes[i][1] = text_block(
+                                    engine,
+                                    node,
+                                    t,
+                                    Some(target),
+                                    None,
+                                    text_size(node, t, self.how),
+                                )
+                                .map_or(0.0, |b| b.layout.height);
                             }
                         }
                         SKind::Stack(_) if !k.explicit[m] => {
