@@ -505,3 +505,94 @@ fn validator_never_accepts_what_typed_parsing_rejects() {
         }
     }
 }
+
+#[test]
+fn every_missing_field_is_its_own_diagnostic() {
+    let doc = json!({"format": "fastframes", "version": 1});
+    let diags = validate_structure(SchemaKind::Document, &doc);
+    assert_eq!(diags.len(), 2, "{diags:#?}");
+    assert!(diags
+        .iter()
+        .all(|d| d.code == "missing_field" && d.path.is_empty()));
+    for field in ["canvas", "tracks"] {
+        assert!(diags.iter().any(|d| d.message.contains(field)), "{field}");
+    }
+
+    let doc = doc_with_clip(json!({"type": "text", "id": "t", "dur": 1, "text": "x"}));
+    let diags = validate_structure(SchemaKind::Document, &doc);
+    assert_eq!(diags.len(), 2, "{diags:#?}");
+    assert!(diags
+        .iter()
+        .all(|d| d.code == "missing_field" && d.path == "/tracks/0/clips/0"));
+    for field in ["font", "size"] {
+        assert!(diags.iter().any(|d| d.message.contains(field)), "{field}");
+    }
+}
+
+/// Fails when the generated schema uses a keyword the validator ignores, so a
+/// model change that introduces one fails loudly instead of being unchecked.
+#[test]
+fn generated_schemas_use_only_implemented_keywords() {
+    const IMPLEMENTED: [&str; 18] = [
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "enum",
+        "const",
+        "items",
+        "minItems",
+        "maxItems",
+        "minimum",
+        "maximum",
+        "format",
+        "$ref",
+        "$defs",
+        "allOf",
+        "oneOf",
+        "anyOf",
+    ];
+    const ANNOTATIONS: [&str; 5] = ["$schema", "title", "description", "default", "examples"];
+    const FORMATS: [&str; 2] = ["double", "uint32"];
+
+    fn walk(schema: &Value, at: &str, bad: &mut Vec<String>) {
+        let Some(obj) = schema.as_object() else {
+            return;
+        };
+        for (key, value) in obj {
+            let here = format!("{at}/{key}");
+            if !IMPLEMENTED.contains(&key.as_str()) && !ANNOTATIONS.contains(&key.as_str()) {
+                bad.push(format!("{here}: unimplemented keyword"));
+                continue;
+            }
+            match key.as_str() {
+                "format" => {
+                    if !FORMATS.contains(&value.as_str().unwrap_or("")) {
+                        bad.push(format!("{here}: unhandled format {value}"));
+                    }
+                }
+                "properties" | "$defs" => {
+                    for (name, sub) in value.as_object().into_iter().flatten() {
+                        walk(sub, &format!("{here}/{name}"), bad);
+                    }
+                }
+                "items" | "additionalProperties" | "unevaluatedProperties" => {
+                    walk(value, &here, bad)
+                }
+                "allOf" | "oneOf" | "anyOf" => {
+                    for (i, sub) in value.as_array().into_iter().flatten().enumerate() {
+                        walk(sub, &format!("{here}/{i}"), bad);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for kind in [SchemaKind::Document, SchemaKind::Component, SchemaKind::Job] {
+        let mut bad = Vec::new();
+        walk(&json_schema(kind), "", &mut bad);
+        assert!(bad.is_empty(), "{kind:?}: {bad:#?}");
+    }
+}

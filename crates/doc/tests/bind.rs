@@ -48,7 +48,7 @@ fn codes(diags: &[fastframes_doc::Diagnostic]) -> Vec<&str> {
 #[test]
 fn input_is_replaced_by_supplied_value() {
     let (bound, diags) = bind(&base_doc(), &inputs(&[("title", json!("Hello"))]));
-    assert!(diags.iter().all(|d| d.code == "missing_input"), "{diags:?}");
+    assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(clip(&bound.value, 0)["text"], "Hello");
     assert_eq!(bound.origins["/tracks/0/clips/0/text"], "$title");
 }
@@ -349,4 +349,71 @@ fn component_params_act_as_input_declarations() {
     let (bound, _) = bind(&component, &BindInputs::default());
     assert_eq!(bound.value["nodes"][0]["text"], "Name");
     assert_eq!(bound.value["params"]["label"]["default"], "Name");
+}
+
+#[test]
+fn override_may_not_set_structural_fields() {
+    let (bound, diags) = bind(
+        &base_doc(),
+        &with_overrides(vec![ov(
+            "g",
+            json!({"id": "x", "type": "rect", "children": [], "style": "big", "children.0": 1}),
+        )]),
+    );
+    assert_eq!(
+        codes(&diags),
+        vec!["override_forbidden_path"; 5],
+        "{diags:?}"
+    );
+    assert!(diags[0].message.contains("\"g\""));
+    assert_eq!(clip(&bound.value, 1)["id"], "g");
+    assert_eq!(
+        clip(&bound.value, 1)["children"].as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn override_induced_type_errors_mention_the_override() {
+    let (bound, diags) = bind(
+        &base_doc(),
+        &with_overrides(vec![ov(
+            "t1",
+            json!({"size": "huge", "transform.translate.x": 3}),
+        )]),
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    let mut found = validate_structure(SchemaKind::Document, &bound.value);
+    annotate_origins(&mut found, &bound.origins);
+    let size = found.iter().find(|d| d.code == "wrong_type").unwrap();
+    assert!(
+        size.message
+            .contains("(from override of \"size\" on \"t1\")"),
+        "{}",
+        size.message
+    );
+    // translate.y is missing because the override created `translate`.
+    let missing = found.iter().find(|d| d.code == "missing_field").unwrap();
+    assert!(
+        missing
+            .message
+            .contains("override of \"transform.translate.x\""),
+        "{}",
+        missing.message
+    );
+}
+
+#[test]
+fn annotate_origins_covers_pointers_below_a_bound_value() {
+    let origins = BTreeMap::from([("/a/b".to_string(), "$x".to_string())]);
+    let mk = |path: &str| {
+        let mut d = validate_structure(SchemaKind::Document, &json!({}))[0].clone();
+        d.path = path.into();
+        d.message = "m".into();
+        d
+    };
+    let mut diags = vec![mk("/a/b"), mk("/a/b/c"), mk("/a/bc"), mk("/a")];
+    annotate_origins(&mut diags, &origins);
+    let msgs: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(msgs, vec!["m (from $x)", "m (from $x)", "m", "m"]);
 }

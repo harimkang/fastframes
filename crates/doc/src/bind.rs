@@ -41,7 +41,7 @@ pub fn bind(raw: &Value, extra: &BindInputs) -> (Bound, Vec<Diagnostic>) {
     let mut diags = Vec::new();
     let mut origins = BTreeMap::new();
 
-    apply_overrides(&mut value, &extra.overrides, &mut diags);
+    apply_overrides(&mut value, &extra.overrides, &mut origins, &mut diags);
     let tokens = merge_tokens(&mut value, &extra.tokens);
     replace_bindings(&mut value, extra, &tokens, &mut origins, &mut diags);
     merge_styles(&mut value, &mut origins, &mut diags);
@@ -51,10 +51,20 @@ pub fn bind(raw: &Value, extra: &BindInputs) -> (Bound, Vec<Diagnostic>) {
     (Bound { value, origins }, diags)
 }
 
-/// Appends `(from $name)` to diagnostics whose pointer is a bound value.
+/// Appends `(from $name)` to diagnostics whose pointer is a bound value or
+/// lies below one (matched on a `/` boundary; the longest match wins).
 pub fn annotate_origins(diags: &mut [Diagnostic], origins: &BTreeMap<String, String>) {
     for d in diags {
-        if let Some(origin) = origins.get(&d.path) {
+        let found = origins
+            .iter()
+            .filter(|(ptr, _)| {
+                d.path == **ptr
+                    || d.path
+                        .strip_prefix(ptr.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .max_by_key(|(ptr, _)| ptr.len());
+        if let Some((_, origin)) = found {
             d.message = format!("{} (from {origin})", d.message);
         }
     }
@@ -110,7 +120,15 @@ fn node_target(raw: &Value, ptr: &str) -> Option<Target> {
 // Overrides
 // ---------------------------------------------------------------------------
 
-fn apply_overrides(value: &mut Value, overrides: &[Override], diags: &mut Vec<Diagnostic>) {
+/// Top-level keys an override may not set: they identify or structure a node.
+const OVERRIDE_FORBIDDEN: [&str; 4] = ["id", "type", "children", "style"];
+
+fn apply_overrides(
+    value: &mut Value,
+    overrides: &[Override],
+    origins: &mut BTreeMap<String, String>,
+    diags: &mut Vec<Diagnostic>,
+) {
     // document pointer created by an override -> (override index, dotted path)
     let mut created: BTreeMap<String, (usize, String)> = BTreeMap::new();
 
@@ -142,9 +160,30 @@ fn apply_overrides(value: &mut Value, overrides: &[Override], diags: &mut Vec<Di
         let target = node_target(value, &node_ptr);
         for (dotted, new_value) in &ov.set {
             let set_path = child_pointer(&format!("{job_path}/set"), dotted);
+            let first = dotted.split('.').next().unwrap_or("");
+            if OVERRIDE_FORBIDDEN.contains(&first) {
+                let mut d = error(
+                    "override_forbidden_path",
+                    set_path,
+                    format!(
+                        "override of \"{dotted}\" on node \"{}\" is not allowed: \"{first}\" is structural",
+                        ov.id
+                    ),
+                    vec![format!("Remove \"{dotted}\" from the override.")],
+                );
+                d.target = target.clone();
+                diags.push(d);
+                continue;
+            }
             match set_dotted(value, &node_ptr, dotted, new_value.clone()) {
                 Ok(pointers) => {
-                    for p in pointers {
+                    for (p, mark) in pointers {
+                        if mark {
+                            origins.insert(
+                                p.clone(),
+                                format!("override of \"{dotted}\" on \"{}\"", ov.id),
+                            );
+                        }
                         created.insert(p, (index, dotted.clone()));
                     }
                 }
@@ -201,13 +240,14 @@ fn apply_overrides(value: &mut Value, overrides: &[Override], diags: &mut Vec<Di
 }
 
 /// Sets `dotted` below the node at `node_ptr`, creating objects on the way.
-/// Returns the pointers of every segment along the path.
+/// Returns the pointer of every segment along the path, each flagged when the
+/// override created or replaced the value there.
 fn set_dotted(
     root: &mut Value,
     node_ptr: &str,
     dotted: &str,
     new_value: Value,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<(String, bool)>, String> {
     if dotted.is_empty() {
         return Err("the path is empty".into());
     }
@@ -222,14 +262,16 @@ fn set_dotted(
         .ok_or_else(|| "the node disappeared".to_string())?;
     for (i, seg) in segments.iter().enumerate() {
         ptr = child_pointer(&ptr, seg);
-        pointers.push(ptr.clone());
+        pointers.push((ptr.clone(), false));
         let last = i + 1 == segments.len();
         match cur {
             Value::Object(map) => {
                 if last {
                     map.insert((*seg).to_string(), new_value);
+                    pointers[i].1 = true;
                     return Ok(pointers);
                 }
+                pointers[i].1 = map.get(*seg).is_none_or(Value::is_null);
                 let entry = map
                     .entry((*seg).to_string())
                     .or_insert_with(|| Value::Object(Map::new()));
@@ -248,6 +290,7 @@ fn set_dotted(
                     .ok_or_else(|| format!("index {idx} is out of range (length {len})"))?;
                 if last {
                     *slot = new_value;
+                    pointers[i].1 = true;
                     return Ok(pointers);
                 }
                 cur = slot;

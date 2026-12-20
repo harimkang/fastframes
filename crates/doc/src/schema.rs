@@ -100,7 +100,7 @@ pub(crate) fn validate_against(schema: &Value, value: &Value) -> Vec<Diagnostic>
     let mut out = Vec::new();
     walker.check(schema, value, "", None, &mut out);
     let mut seen = BTreeSet::new();
-    out.retain(|d| seen.insert((d.code.clone(), d.path.clone())));
+    out.retain(|d| seen.insert((d.code.clone(), d.path.clone(), d.message.clone())));
     for d in &mut out {
         d.target = target_for(value, &d.path);
     }
