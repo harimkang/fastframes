@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,8 +50,14 @@ pub struct Stats {
     /// Wall time spent in the frame consumer (for `render`: writing to the
     /// encoder, which blocks while FFmpeg catches up).
     pub consume: Duration,
-    /// The largest batch processed, in frames.
-    pub peak_batch: usize,
+    /// The most rendered frames held at once: rendered and not yet passed
+    /// to the consumer (counted from the end of a batch's rendering until
+    /// each frame has been consumed and dropped).
+    pub peak_rendered: usize,
+    /// The most decoded video pictures handed on to rendering at once: from
+    /// the end of a batch's decoding until the render stage releases them
+    /// (a picture shown in two batches counts in both).
+    pub peak_decoded: usize,
     /// FFmpeg video decoders started (first opens and seeks).
     pub decoder_opens: u64,
 }
@@ -71,7 +77,8 @@ pub struct Pipeline<'a> {
 
 impl<'a> Pipeline<'a> {
     /// Loads the scene's images and prepares `workers` render threads (none
-    /// for one worker: frames are rendered on the calling thread).
+    /// for one worker: frames are then rendered on the render stage's own
+    /// thread, see [`Pipeline::run`]).
     pub fn new(
         renderer: &'a Renderer,
         loader: &'a FsLoader,
@@ -109,7 +116,12 @@ impl<'a> Pipeline<'a> {
         })
     }
 
-    /// Frames per batch.
+    /// Frames per batch: one per worker. Every stage holds a batch and hands
+    /// it on whole, so the frames in memory grow with the batch size; one
+    /// frame per worker keeps that at `2 * workers` rendered frames. The cost
+    /// is that workers wait at the end of each batch for its slowest frame,
+    /// which matters little because neighbouring frames cost about the same
+    /// to draw and decoding and encoding carry on meanwhile.
     pub fn batch_size(&self) -> usize {
         self.workers
     }
@@ -152,6 +164,9 @@ impl<'a> Pipeline<'a> {
         };
         let mut decode_time = Duration::ZERO;
         let mut render_time = Duration::ZERO;
+        let rendered_held = Gauge::default();
+        let decoded_held = Gauge::default();
+        let (rendered_held, decoded_held) = (&rendered_held, &decoded_held);
         let result = std::thread::scope(|scope| {
             // Decoding: the video frames of each batch, in batch order. A
             // rendezvous channel: a decoded batch waits here until the
@@ -179,6 +194,9 @@ impl<'a> Pipeline<'a> {
                         Ok(VideoFrames::new())
                     };
                     *decode_time += started.elapsed();
+                    if let Ok(video) = &video {
+                        decoded_held.add(pictures(video));
+                    }
                     let failed = video.is_err();
                     if to_render.send(video).is_err() || failed {
                         return;
@@ -201,12 +219,15 @@ impl<'a> Pipeline<'a> {
                             return;
                         }
                     };
+                    let held = pictures(&video);
                     assets.set_video_frames(video);
                     let started = Instant::now();
                     let images = workers.render_batch(assets, batch);
                     *render_time += started.elapsed();
                     // The pictures are not needed any more.
                     assets.set_video_frames(VideoFrames::new());
+                    decoded_held.sub(held);
+                    rendered_held.add(images.iter().filter(|i| i.is_ok()).count());
                     if to_consume.send(Rendered::Batch(images)).is_err() {
                         return;
                     }
@@ -219,7 +240,6 @@ impl<'a> Pipeline<'a> {
                 if stopped() {
                     return Err(interruption(cancel));
                 }
-                stats.peak_batch = stats.peak_batch.max(batch.len());
                 let images = match rendered.recv() {
                     Ok(Rendered::Batch(images)) => images,
                     Ok(Rendered::Failed(e)) => return Err(e),
@@ -229,7 +249,10 @@ impl<'a> Pipeline<'a> {
                 let started = Instant::now();
                 for (&f, image) in batch.iter().zip(images) {
                     let image = image.map_err(|e| render_failure(f, e))?;
-                    on_frame(f, &image)?;
+                    let consumed = on_frame(f, &image);
+                    drop(image);
+                    rendered_held.sub(1);
+                    consumed?;
                 }
                 stats.consume += started.elapsed();
                 done += batch.len();
@@ -240,6 +263,8 @@ impl<'a> Pipeline<'a> {
             // stages at their next hand-over, and joins them.
         });
         self.stats.decode += decode_time;
+        self.stats.peak_rendered = self.stats.peak_rendered.max(rendered_held.peak());
+        self.stats.peak_decoded = self.stats.peak_decoded.max(decoded_held.peak());
         self.stats.render += render_time;
         // Nothing is kept once the run is over.
         self.assets.set_video_frames(VideoFrames::new());
@@ -247,6 +272,41 @@ impl<'a> Pipeline<'a> {
         self.pool.clear();
         result
     }
+}
+
+/// A count of things held at once and its peak, shared between stages.
+#[derive(Default)]
+struct Gauge {
+    now: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Gauge {
+    fn add(&self, n: usize) {
+        let now = self.now.fetch_add(n, Ordering::SeqCst) + n;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+    }
+
+    fn sub(&self, n: usize) {
+        self.now.fetch_sub(n, Ordering::SeqCst);
+    }
+
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+}
+
+/// Distinct decoded pictures in `video`.
+fn pictures(video: &VideoFrames) -> usize {
+    video
+        .values()
+        .map(|by_time| {
+            let mut seen: Vec<*const Image> = by_time.values().map(Arc::as_ptr).collect();
+            seen.sort();
+            seen.dedup();
+            seen.len()
+        })
+        .sum()
 }
 
 /// What the render stage hands on.

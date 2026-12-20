@@ -24,7 +24,8 @@
 # Linux). The kernel reports the largest resident set of the process and of
 # the child processes it waited for, so with an FFmpeg encoder as a child
 # that number is usually FFmpeg's. The sampled "own RSS" column polls `ps`
-# every 20 ms and so can miss short peaks.
+# every 20 ms (every second where `sleep` takes whole seconds only) and so
+# can miss short peaks.
 
 set -eu
 
@@ -83,10 +84,19 @@ done
 
 os=$(uname -s)
 
+# Escapes a string for the replacement side of a sed `s|...|...|` command.
+sed_escape() {
+    printf '%s' "$1" | sed -e 's/[\\|&]/\\&/g'
+}
+
 # Expands a template: expand <template> <scene> <out>
 expand() {
-    printf '%s' "$1" | sed -e "s|{scene}|$2|g" -e "s|{assets}|$assets|g" -e "s|{out}|$3|g"
+    printf '%s' "$1" | sed -e "s|{scene}|$(sed_escape "$2")|g" \
+        -e "s|{assets}|$(sed_escape "$assets")|g" -e "s|{out}|$(sed_escape "$3")|g"
 }
+
+# Fractional sleep is not POSIX; fall back to whole seconds where it fails.
+if sleep 0.02 2>/dev/null; then poll=0.02; else poll=1; fi
 
 # Runs a command once under /usr/bin/time; prints "<seconds> <peak bytes>".
 timed() {
@@ -114,7 +124,7 @@ sampled() {
     while kill -0 "$pid" 2>/dev/null; do
         kb=$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ') || kb=
         if [ -n "$kb" ] && [ "$kb" -gt "$peak" ]; then peak=$kb; fi
-        sleep 0.02
+        sleep "$poll"
     done
     wait "$pid" || { echo "command failed: $1" >&2; exit 1; }
     echo $((peak * 1024))

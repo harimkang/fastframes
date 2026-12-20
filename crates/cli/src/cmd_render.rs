@@ -194,7 +194,8 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
                 "encode_wait_seconds".into(),
                 json!(round3(stats.consume.as_secs_f64())),
             );
-            obj.insert("peak_batch_frames".into(), json!(stats.peak_batch));
+            obj.insert("peak_batch_frames".into(), json!(stats.peak_rendered));
+            obj.insert("peak_decoded_frames".into(), json!(stats.peak_decoded));
             obj.insert("decoder_opens".into(), json!(stats.decoder_opens));
         }
         // The video is done; a stats file that cannot be written is only

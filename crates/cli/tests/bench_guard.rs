@@ -1,7 +1,10 @@
 //! A quick guard (not a benchmark) on the memory bound of the render
 //! pipeline: the benchmark's shapes scene, rendered at a fifth of its size,
-//! never holds a batch of more than `2 * workers` frames. Skipped (with a
-//! note) when FFmpeg is not installed.
+//! never holds more than `2 * workers` rendered frames at once
+//! (`peak_batch_frames` counts the frames actually held). The scene is
+//! encoder-bound, so rendering runs ahead as far as the pipeline lets it: a
+//! hand-over that stopped bounding it would show here. Skipped (with a note)
+//! when FFmpeg is not installed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -363,7 +363,9 @@ check's warning diagnostics. The `--stats-json` file holds the same fields
 `render_seconds` (drawing frames), `decode_seconds` (decoding video frames),
 `encode_wait_seconds` (waiting for FFmpeg to take frames and to finish; the
 three stages overlap, so they can add up to more than `elapsed_seconds`),
-`peak_batch_frames` (the largest batch held at once) and `decoder_opens`
+`peak_batch_frames` (the most rendered frames held at once, at most
+`2 * workers`), `peak_decoded_frames` (the most decoded video pictures held
+for rendering at once) and `decoder_opens`
 (video decoders started, including seeks). The stats file is written after
 the video; if it cannot be written, a warning goes to stderr and the exit code
 stays 0.

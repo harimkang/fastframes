@@ -58,6 +58,9 @@ is the memory the renderer itself uses.
   frame rate, duration, layers and animations, the same fonts and video
   clip; its group blur on the kinetic scene's fade-out has no fastframes
   equivalent and is left in), with its default settings (4 workers).
+- Each tool ran with its own default worker count, on purpose, since the
+  defaults are what users get: fastframes 5 (half of 10 CPUs), baseline 10
+  (all CPUs, the old default), reference 4.
 - The machine was shared: other processes kept roughly 30 % of the CPU busy
   during the runs, so absolute times are about twice those of a quiet
   machine. Every tool ran under the same load, interleaved run by run.
@@ -109,5 +112,6 @@ extra work.
   batches of `workers` frames rendered and two decoded, 8 MB each at
   1080x1920), while more than about five workers did not make these scenes
   measurably faster on this 10-CPU machine (in noisy, interleaved runs),
-  because the encoder and decoder need the other CPUs. The default is therefore half the CPUs (1 to 8); `--workers`
-  overrides it and never changes the output.
+  because the encoder and decoder need the other CPUs. The default is
+  therefore half the CPUs (1 to 8); `--workers` overrides it and never
+  changes the output.
