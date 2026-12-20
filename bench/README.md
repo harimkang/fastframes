@@ -78,6 +78,15 @@ Single runs in a quieter moment earlier the same day (fastframes with the
 overlapped pipeline and 10 workers; reference with defaults): shapes 0.54 s
 vs 0.59 s, kinetic 0.43 s vs 0.62 s, video 1.32 s vs 1.47 s.
 
+**Caveats.** (1) Background load: about 30 % of the CPU was busy with other
+processes, so differences below about 5 % are noise. (2) The process-tree
+peak is the x264 encoder child's, not the renderer's. (3) Own RSS is one
+sampled run per tool and scene (`ps` every 20 ms) and can miss short peaks;
+it varied by up to about 30 MB between runs. (4) The kinetic scene is not a
+perfect match: the reference scene blurs the whole group during its
+fade-out, which fastframes has no equivalent for, so the reference does that
+extra work.
+
 ## What the numbers say
 
 - **Speed: met.** fastframes is as fast as the reference renderer or
