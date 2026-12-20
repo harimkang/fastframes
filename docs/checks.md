@@ -1,0 +1,157 @@
+# Design checks
+
+`fastframes` has two kinds of checks. The structural check validates a document
+and produces errors; this page is about the second kind, the **design lint**.
+It looks at a few sampled frames of a scene and reports things that usually
+look wrong to a viewer. It never draws a pixel: it asks the renderer where
+every node is and reads colors and sizes from the resolved scene.
+
+Every lint finding is a **warning**. Warnings do not fail a report.
+
+## What a diagnostic contains
+
+```json
+{
+  "code": "off_canvas",
+  "severity": "warning",
+  "category": "layout",
+  "path": "/tracks/1/clips/0",
+  "target": {"kind": "node", "id": "title"},
+  "message": "Text \"title\" extends outside the 1080x1920 canvas at 1.20s ...",
+  "next": ["Move the node inside the canvas or give it a narrower box."],
+  "fix": [{"op": "set", "id": "title", "path": "box.x", "value": 680}],
+  "at": 1.2
+}
+```
+
+- `path` is the JSON pointer of the node in the document.
+- `at` is the scene time, in seconds, of the sampled frame the finding is about.
+- `fix`, when present, is a list of edit commands that
+  `fastframes_doc::apply_edits` accepts. It is only offered when the change is
+  unambiguous (see `off_canvas`).
+- There is one diagnostic per code and node. `text_overlap` is one per pair of
+  nodes. For a `captions` node, each cue is checked and the worst cue is
+  reported once per code, with its index in the message.
+- Diagnostics are sorted by `at`, then code, then target id.
+
+Checks that could not be decided are listed under `skipped` with a
+human-readable `reason`; there is one entry per check and node.
+
+## Sampled frames
+
+For each node the lint looks at the frame 60% into the node's duration (the
+"settled" frame) and, for the overlap check, at 20% and 90%. A clip that has a
+transition is never sampled before the first frame after its overlap window.
+Each caption cue is sampled at its own midpoint.
+
+Because the settled frame is the one that counts, an element that slides in
+from outside the canvas is fine as long as it has arrived by then.
+
+## Codes
+
+### `off_canvas` (layout)
+
+A text or captions node reaches outside the canvas at the settled frame, or any
+other node lies entirely outside the canvas.
+
+- Threshold: the node's bounds (box, glyphs, stroke, shadow and background plate
+  together) extend more than 2 px past a canvas edge. For shapes and media only
+  a node that is completely outside counts; a background that bleeds over the
+  edge is normal.
+- Fix: for a node with no animation of `box.*` or `transform.*`, the diagnostic
+  carries `set` commands that move `box.x` and `box.y` to the nearest position
+  that is fully inside. An axis is left alone when the node is larger than the
+  canvas on that axis. No fix is offered for nodes inside component instances
+  (ids containing `/`) or inside groups that move, scale or rotate their
+  children.
+- How to fix by hand: move the node, narrow its box, or reduce the text size.
+
+### `text_overlap` (layout)
+
+Two text or captions nodes show text in the same place at the same time.
+
+- Threshold: the content boxes of the laid-out text intersect by more than 4 px
+  in both axes at a sampled frame. The check uses the space the text occupies,
+  not the node's box.
+- Reported once per pair on the lexicographically smaller id; the message names
+  the other node.
+- Frames inside a clip's transition window are ignored, so a crossfade between
+  two titles is not an overlap.
+- How to fix: move one of them, or end one before the other starts.
+
+### `low_contrast` (legibility)
+
+The text color is too close to what is behind it.
+
+- Threshold: WCAG 2.x contrast ratio below 3.0 at the settled frame. For
+  captions each cue is checked, including the active-word color.
+- The backdrop is, in order: the text's own `background` plate if it is opaque;
+  otherwise the topmost opaque solid-color `rect` that fully covers the text, or
+  the canvas background if nothing is in the way. Animated fills are evaluated
+  at the sampled frame.
+- **Skipped**, with a reason, when the backdrop cannot be known without looking
+  at pixels:
+  - the backdrop is an image, a video, an external layer, an ellipse, a path or
+    a gradient;
+  - it is a solid shape that only partly covers the text, is clipped or rotated,
+    or is translucent (opacity or color alpha below 0.95);
+  - the text itself is translucent (effective opacity below 0.95).
+- A clean lint is **not a guarantee of legibility on video or image
+  backdrops**: those are reported under `skipped`, not passed. Text strokes and
+  shadows are not taken into account when the backdrop is a known solid color.
+- How to fix: change the text or backdrop color, or give the text a `background`
+  plate.
+
+### `small_text` (legibility)
+
+The text is drawn smaller than it can be read comfortably on a phone.
+
+- Threshold: rendered size below `32 * canvas.width / 1080` px (32 px on a
+  1080 px wide canvas, 16 px on 540 px). The size is the one used after any
+  `overflow: "shrink"` and after the node's and its groups' scale.
+- How to fix: raise `size`, or shorten the text so that it fits at a larger
+  size.
+
+### `reading_speed` (legibility)
+
+A caption cue or a text node does not stay long enough to be read.
+
+- Threshold: more than 17 non-space graphemes per second of visible time. A
+  grapheme is what a reader sees as one character (an emoji or an accented
+  letter counts once); spaces do not count. A text node is visible for its
+  whole duration, a cue for the time between its `start` and `end`.
+- How to fix: show the text for longer, shorten it, or split a cue.
+
+### `outside_safe_zone` (safe_zone)
+
+Text runs into the part of the screen that a platform's interface covers.
+Only checked when a safe zone is selected.
+
+- Applies to 9:16 canvases (`width * 16 == height * 9`). On any other canvas
+  the check is **skipped** with the reason
+  `safe zones are defined for 9:16 only`.
+- Threshold: the text's content box intersects a margin. Margins are fractions
+  of the canvas size:
+
+  | Platform | top  | bottom | left | right |
+  |----------|------|--------|------|-------|
+  | Shorts   | 0.10 | 0.20   | 0.04 | 0.14  |
+  | Reels    | 0.12 | 0.22   | 0.04 | 0.14  |
+  | TikTok   | 0.08 | 0.20   | 0.04 | 0.13  |
+
+- **The margins are approximations** of where each platform draws its
+  interface (titles, buttons, progress bars) over a video. The platforms change
+  their interfaces without notice, and the real areas differ between devices
+  and between feed and full-screen views, so the numbers may change in later
+  versions. Treat a clean result as "probably fine", not as a promise. The
+  table lives in one place in the code (`safe_zone_margins`) so tools print the
+  same numbers.
+- How to fix: move the text toward the center of the frame.
+
+## What the lint does not do
+
+- It does not look at pixels, so it cannot judge text over photos or video.
+  Those cases show up under `skipped`.
+- It checks sampled frames, not every frame. A problem that only exists for a
+  few frames between samples can be missed.
+- It does not judge taste: spacing, hierarchy and color choices are up to you.

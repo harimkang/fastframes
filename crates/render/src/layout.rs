@@ -1,7 +1,7 @@
 //! Node geometry: local transforms, canvas-space bounds and the per-frame
 //! box list used by lint and inspection tools.
 
-use fastframes_doc::{Fps, SKind, SNode, Scene, Ticks, TICKS_PER_SECOND};
+use fastframes_doc::{Fps, SFill, SKind, SNode, Scene, Ticks, TICKS_PER_SECOND};
 use tiny_skia::Transform;
 
 use crate::eval::{node_state, NodeState};
@@ -27,6 +27,10 @@ pub struct NodeBox {
     /// cover everything a text node draws (glyphs, stroke, shadow, plates,
     /// stagger offsets). A text box without a height is as tall as its text.
     pub bounds: [f32; 4],
+    /// The node's fill at this frame with animations applied: the shape fill
+    /// of `rect`, `ellipse` and `path`, the (solid) text color of `text` and
+    /// `captions`; `None` for everything else and for shapes without a fill.
+    pub fill: Option<SFill>,
     /// Text layout facts of text and captions; `None` for other nodes and
     /// for captions without an active cue.
     pub text: Option<TextBox>,
@@ -39,6 +43,9 @@ pub struct TextBox {
     pub lines: u32,
     /// The font size used after any shrinking.
     pub size: f32,
+    /// `size` as drawn on the canvas: scaled by the node's transform and its
+    /// ancestors' (the geometric mean of the two axis scales).
+    pub rendered_size: f32,
     /// `[x0, y0, x1, y1]` in canvas pixels of the laid-out text block (the
     /// bounding box of the block rectangle under the node transform).
     pub content: [f32; 4],
@@ -197,6 +204,7 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
         visible,
         opacity,
         bounds,
+        fill: s.fill.clone(),
         text: frame.map(|f| f.text_box(&matrix)),
     });
     if let SKind::Group { children, .. } = &node.kind {

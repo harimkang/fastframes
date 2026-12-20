@@ -10,6 +10,7 @@ mod cache;
 pub mod ease;
 pub mod eval;
 pub mod layout;
+pub mod lint;
 mod media_draw;
 mod paint;
 mod raster;
@@ -29,6 +30,7 @@ pub use cache::{FrameCache, DEFAULT_CACHE_BYTES};
 pub use ease::ease;
 pub use eval::value_at;
 pub use layout::{frame_time, kind_name, NodeBox, TextBox};
+pub use lint::{contrast_ratio, lint, safe_zone_margins, LintOptions, Margins, SafeZone};
 pub use media_draw::video_source_time;
 
 use paint::{color, find_external, IRect, Painter, Target};

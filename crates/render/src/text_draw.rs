@@ -425,6 +425,7 @@ impl TextFrame {
         TextBox {
             lines: self.block.layout.lines.len() as u32,
             size: self.block.size,
+            rendered_size: self.block.size * (m.sx * m.sy - m.kx * m.ky).abs().sqrt(),
             content: rect_bounds(m, c[0], c[1], c[2] - c[0], c[3] - c[1]),
             overflow: self.overflow,
         }
