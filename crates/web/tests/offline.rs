@@ -1008,8 +1008,11 @@ fn server_records_unreadable_files_and_hashes_every_send() {
     let root = t.path().join("doc");
     write(&root.join("locked.css"), b"x");
     write(&root.join("same.css"), b"aaaa");
-    std::fs::set_permissions(root.join("locked.css"), std::fs::Permissions::from_mode(0o000))
-        .unwrap();
+    std::fs::set_permissions(
+        root.join("locked.css"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
     let server = ProjectServer::start(&root).unwrap();
     let prefix = token_prefix(&server);
     // Running as root can read anything: then there is nothing to check.
@@ -1026,8 +1029,11 @@ fn server_records_unreadable_files_and_hashes_every_send() {
             fastframes_web::UNREADABLE
         );
     }
-    std::fs::set_permissions(root.join("locked.css"), std::fs::Permissions::from_mode(0o644))
-        .unwrap();
+    std::fs::set_permissions(
+        root.join("locked.css"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
     assert_ne!(
         fastframes_web::file_state(&root.join("locked.css")),
         fastframes_web::UNREADABLE
