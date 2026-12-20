@@ -849,7 +849,30 @@ boundaries, which fastframes does not have: their text breaks only at spaces
 ## Emoji and color fonts
 
 Emoji are drawn from declared fonts like any other character: list a color
-font as a fallback, for example `"font": ["regular", "emoji"]`. Fallback works
+font as a fallback. With a color emoji font declared next to the text font,
+
+```json
+{
+  "assets": {
+    "fonts": {
+      "regular": { "src": "fonts/Pretendard-Regular.otf" },
+      "emoji": { "src": "fonts/NotoColorEmoji-subset.ttf" }
+    }
+  }
+}
+```
+
+a text node uses it for the characters the first font lacks:
+
+```json
+{
+  "id": "launch", "type": "text", "dur": 3, "box": { "x": 64, "y": 300 },
+  "text": "Launch day ✨🚀", "font": ["regular", "emoji"], "size": 72
+}
+```
+
+([`examples/expressive-9x16`](../examples/expressive-9x16) has such a font:
+a two-character subset of Noto Color Emoji.) Fallback works
 per grapheme cluster, so a whole emoji sequence (a ZWJ family, a skin tone
 modifier, a keycap or a flag) comes from one font and is one unit for
 `stagger`. Variation selectors and joiners never force a font change on their
@@ -1104,7 +1127,17 @@ of a sequential decode. Images and video frames are scaled with a bilinear filte
 ### SVG images
 
 An `image` whose `src` ends in `.svg` (in any letter case) is read as an SVG
-document instead of being decoded into pixels. Its intrinsic size is the
+document instead of being decoded into pixels:
+
+```json
+{
+  "id": "logo", "type": "image", "src": "logo.svg", "dur": 3,
+  "box": { "x": 440, "y": 200, "w": 200, "h": 200 }, "fit": "contain",
+  "animate": [{ "prop": "transform.scale", "from": 0.5, "to": 2, "dur": 3, "ease": "out-cubic" }]
+}
+```
+
+The logo stays sharp while it grows to twice its box. Its intrinsic size is the
 root `width` and `height`, or the `viewBox` size when those are missing, and
 `fit` uses that aspect ratio exactly as for raster images. `radius` rounds
 the corners of the area that shows the picture, and anything the SVG draws
@@ -1605,6 +1638,11 @@ may load any file below it. A request for anything outside it (`..`, an
 absolute path, a symbolic link that leads out, a `file:` URL from any API,
 with or without `--allow-network`) is refused and is an error
 (`html_path_outside_project`).
+
+A file below the directory that does not exist is answered with "not
+found", as a web server would, and is **not** reported: a missing picture
+or script simply does not show or run, with no diagnostic. Look at a frame
+(`frame` or `sheet`) after adding a page.
 
 There is no network access by default. A request to any other host is
 refused and reported as a warning (`html_network_blocked`). Two command-line
@@ -2111,3 +2149,24 @@ Version 1 deliberately leaves these out:
   plates only, and inside `COLR` glyphs.
 - **Audio** is mixed at 48 kHz stereo; there are no audio effects besides
   volume and fades.
+- **Auto layout** measures and places each stack once per frame. There is
+  no `flex-grow` or `flex-shrink`: children never take a share of free
+  space beyond `align: "stretch"` and `justify`. Children that are not on
+  screen take no space (see [Auto layout](#auto-layout)).
+- **Translucent pictures cost more.** An image or video drawn with an
+  opacity below 1 goes through a layer of its own; one that covers a
+  1080x1920 canvas costs about 8 ms more per frame than the same picture at
+  opacity 1.
+- **Lint estimates for wiggles** are conservative and not exact: a text
+  `size` wiggle is counted along both axes, and one case of a wiggle inside
+  nested stacks is not counted; see [checks.md](checks.md#sampled-frames).
+- **SVG images** are drawn without `<text>`, embedded or linked pictures,
+  external files, scripts and animation (each is warned about); see
+  [SVG images](#svg-images).
+- **HTML layers** need Chrome (or Chromium, or chrome-headless-shell) and do
+  not work on Windows. Each frame of a page is a screenshot taken through
+  the browser, which costs far more than drawing natively: see
+  [bench/README.md](../bench/README.md) for measured numbers. Their pixels
+  depend on the Chrome build, and a page draws the same on every frame
+  order only when its picture depends on the frame time alone (see
+  [HTML layers](#html-layers)).

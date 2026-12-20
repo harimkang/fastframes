@@ -1,18 +1,53 @@
 # fastframes
 
-fastframes renders declarative JSON scene documents to MP4 video without a
-browser. A document describes a canvas, tracks of timed nodes (shapes, text,
-captions, images, video, audio, groups and reusable components) and their
-animations; fastframes checks it, explains every problem it finds in a
-machine-readable form, and draws each frame on the CPU.
+fastframes renders declarative JSON scene documents to MP4 video. A
+document describes a canvas, tracks of timed nodes (shapes, text, captions,
+images, video, audio, groups, stacks, repeaters and reusable components) and
+their animations; fastframes checks it, explains every problem it finds in a
+machine-readable form, and draws each frame on the CPU, without a browser.
+Web pages can be added as layers too; those are captured by headless Chrome.
 
 **Status: early.** The document format is version 1 and may still change
 before fastframes 1.0.
+
+## What it draws
+
+**Natively**, with no browser and the same pixels for any number of
+workers:
+
+- shapes, paths, gradients, images (PNG, JPEG, WebP and SVG), video and
+  audio, with keyframes, springs, looping animations and `wiggle`;
+- text with rich spans (per-span font, size, color, underline, strikethrough
+  and highlight), color emoji (COLR v0 and v1, sbix and CBDT fonts), complex
+  scripts (Arabic, Hebrew, the Indic scripts, Thai and more) and
+  bidirectional text, word-timed captions and per-character stagger;
+- filter effects (blur, color adjustments, drop shadow), 17 blend modes,
+  frosted-glass backdrop blur, alpha and luminance masks;
+- stroke caps, joins, dashes and trims (draw-on lines), and motion along a
+  path;
+- auto layout (`stack`: rows and columns with gap, padding, alignment and
+  wrapping) and repeaters (`repeat`: copies with a stepped offset and delay);
+- components, inputs, tokens, styles and jobs for templating.
+
+[`examples/expressive-9x16`](examples/expressive-9x16) uses all of these in
+one short; [docs/format.md](docs/format.md) describes each.
+
+**Through Chrome**, an [`html` layer](docs/format.md#html-layers) shows a web
+page from the project, seeked and captured at every frame: canvas and WebGL
+drawings, chart libraries, Lottie players, CSS and GSAP animation. `fastframes
+import-html` turns a HyperFrames composition into a document with such a
+layer; [docs/hyperframes.md](docs/hyperframes.md) says what carries over.
+This path needs Chrome, Chromium or chrome-headless-shell, does not work on
+Windows, has no network access unless allowed, and is much slower than
+native drawing (see [Performance](#performance)); its frames are cached on
+disk between runs. Documents without `html` layers never start or look for
+Chrome.
 
 ## Quick start
 
 Requirements: Rust 1.91 or later, and FFmpeg 4.4 or later (`ffmpeg` and
 `ffprobe` on `PATH`) for `render` and for documents with video layers.
+Chrome is optional: only documents with `html` layers need it.
 
 ```sh
 cargo build --release
@@ -26,6 +61,14 @@ mkdir -p out
 The example is an 8-second 1080x1920 short with two crossfaded video clips, a
 staggered Korean title, word-timed captions, a lower third, a call-to-action
 badge and background music. See [examples/short-9x16](examples/short-9x16).
+
+More examples:
+[examples/expressive-9x16](examples/expressive-9x16) (every native drawing
+feature: glass card, emoji, Korean and Arabic, masks, trims, motion path,
+repeater, wiggle, SVG),
+[examples/html-layer](examples/html-layer) (a WebGL scene and a canvas
+animation under native text, needs Chrome) and
+[examples/lottie](examples/lottie) (a Lottie player in an `html` layer).
 
 ## A document
 
@@ -61,7 +104,8 @@ test suite checks (it expects the fonts in a `fonts/` folder next to it):
 ```
 
 The full format (time expressions, animation and easing, transitions, text
-and captions, components, inputs, tokens, styles, jobs, edit commands and
+and captions, effects, masks, strokes, motion paths, auto layout, repeaters,
+html layers, components, inputs, tokens, styles, jobs, edit commands and
 diagnostics) is described in [docs/format.md](docs/format.md).
 
 ## Commands
@@ -101,7 +145,7 @@ fastframes is built to be driven by programs, including language models:
 
 ## How it fits together
 
-The workspace has five crates:
+The workspace has six crates:
 
 - `crates/doc` (`fastframes-doc`): the document model, binding of inputs,
   tokens, styles and overrides, time resolution, diagnostics and edit commands.
@@ -111,6 +155,10 @@ The workspace has five crates:
   rasterizes it on the CPU, and runs the design lint.
 - `crates/media` (`fastframes-media`): probing, decoding, encoding and audio
   mixing through FFmpeg and ffprobe, run as external programs.
+- `crates/web` (`fastframes-web`): html layers: finding and driving Chrome
+  over its DevTools pipe, the loopback file server confined to the
+  document's directory, the seek script put into pages, and the html frame
+  cache.
 - `crates/cli` (`fastframes-cli`): the `fastframes` command-line tool.
 
 `fastframes-doc`, `fastframes-text` and `fastframes-render` do no file,
@@ -144,6 +192,8 @@ The release binary is 4.9 MB and needs only FFmpeg at run time.
 
 ## License
 
-Apache-2.0; see [LICENSE](LICENSE). The Pretendard fonts in
-`examples/short-9x16/fonts` are under the SIL Open Font License 1.1
-(see the `OFL.txt` next to them).
+Apache-2.0; see [LICENSE](LICENSE). The fonts in the repository are under
+the SIL Open Font License 1.1, each with an `OFL.txt` next to it: Pretendard
+in `examples/short-9x16/fonts`, the Noto Sans subsets in
+`crates/text/tests/fonts` and the Noto Color Emoji subset in
+`examples/expressive-9x16/fonts`.

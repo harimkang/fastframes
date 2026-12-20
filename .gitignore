@@ -7,3 +7,4 @@ docs/superpowers
 /bench/hyperframes/*/.hyperframes/
 .fastframes/
 /examples/expressive-9x16/assets/
+/bench/hyperframes/*.ff.json

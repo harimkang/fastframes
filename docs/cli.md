@@ -102,7 +102,7 @@ print their text as usual.
 | --- | --- |
 | 0 | Success. |
 | 1 | Internal error, including a panic (one line `internal error: ...` on stderr). |
-| 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). An asset the document names that is missing or cannot be decoded (an image, video or audio file) is a document error: `asset_not_found`, `invalid_media`, `no_video_stream` or `unsupported_media_format`. |
+| 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). An asset the document names that is missing or cannot be decoded (an image, video or audio file) is a document error: `asset_not_found`, `invalid_media`, `no_video_stream` or `unsupported_media_format`. So is a page of an html layer that does not load or seek in time, fails, reads outside the project or changes during the run (`html_load_timeout`, `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`, `html_files_changed_during_render`). |
 | 3 | Environment error: FFmpeg missing when the scene needs video frames (always for `render`), Chrome missing, failing to start, crashing or not answering when the scene has html nodes (not for `check`, which skips them), the document or job file not found, an output that cannot be written or already exists (`render` without `--force`), FFmpeg failing while decoding or encoding, an html frame cache directory that cannot be created (a cache that exists but cannot be written is a warning, see [format.md](format.md#frame-cache)). |
 | 130 | `render` was interrupted with Ctrl-C, SIGTERM or SIGHUP. |
 
@@ -627,7 +627,8 @@ recently used first. While a node's page is open, its frames for the next 64
 frames are captured as well (kept in the cache, and in memory up to 256 MiB),
 so with more html nodes than tabs each page is still loaded only about once
 per 64 frames. A page error (`html_load_timeout`,
-`html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`) stops
+`html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
+`html_files_changed_during_render`) stops
 `render`, `hash`, `frame` and `sheet` with exit 2; page warnings are printed on
 stderr, and with `--json` listed under `warnings` (`render`, `hash`, `frame`
 and `sheet`). On every exit, including Ctrl-C, SIGTERM and SIGHUP (exit 130,
@@ -640,3 +641,12 @@ seeking is abandoned at once.
 | `FASTFRAMES_CHROME` | The Chrome program, when `--chrome-path` is not given. |
 | `FASTFRAMES_CHROME_ARGS` | Extra Chrome flags, separated by spaces (for example `--no-sandbox` in a container). They are part of the html cache key. |
 | `FASTFRAMES_HTML_TIMEOUT_SCALE` | Multiplies the page limits (page load 30 s, one frame 10 s); default 1. A scale above 1 also lengthens the browser's limits (start 20 s, shutdown 2 s), but a scale below 1 leaves them as they are, so shortening the page limits never makes a slow Chrome start fail. |
+
+Three more variables are read only by the test suite:
+`FASTFRAMES_REQUIRE_CHROME=1` makes the tests that need Chrome fail instead
+of skipping when none is found; `FASTFRAMES_TEST_GSAP` names a local
+`gsap.min.js` (3.15.0) that the HyperFrames import tests map to the
+compositions' CDN URL, so they run without the network; and
+`FASTFRAMES_TEST_LOTTIE_DIR` names a directory holding the vendor files of
+[`examples/lottie`](../examples/lottie), for that example's full test. CI
+sets the first two.
