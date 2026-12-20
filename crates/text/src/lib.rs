@@ -13,6 +13,7 @@ mod shape;
 
 pub use color::{
     BitmapGlyph, ColorKind, ColrComposite, ColrPaint, ColrSink, Decorations, Extend, Stop,
+    COLR_MAX_OPERATIONS, MAX_BITMAP_SIDE,
 };
 pub use font::{FontDb, FontId, FontMetrics, OutlineSink};
 pub use layout::{

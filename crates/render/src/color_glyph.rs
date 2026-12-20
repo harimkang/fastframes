@@ -4,8 +4,10 @@
 //! A color glyph is painted into its own pixmap over its device bounds, so its
 //! layers composite among themselves and the glyph's opacity applies once.
 
+use std::sync::Arc;
+
 use fastframes_text::{
-    ColorKind, ColrComposite, ColrPaint, ColrSink, Extend, FontDb, FontId, Stop,
+    ColorKind, ColrComposite, ColrPaint, ColrSink, Extend, FontDb, FontId, Stop, MAX_BITMAP_SIDE,
 };
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient, Mask, Paint,
@@ -16,13 +18,11 @@ use tiny_skia::{
 use crate::text_prep::TextEngine;
 
 /// Most offscreen COLR layers open at once; deeper layers paint in place.
-const MAX_LAYERS: usize = 16;
+pub(crate) const MAX_LAYERS: usize = 16;
 /// Most nested COLR clips; deeper clips are ignored.
-const MAX_CLIPS: usize = 16;
+pub(crate) const MAX_CLIPS: usize = 16;
 /// Wedges of the sweep gradient approximation.
 const SWEEP_WEDGES: usize = 64;
-/// Largest decoded bitmap glyph, per side.
-const MAX_BITMAP_SIDE: u32 = 2048;
 
 fn flip() -> Transform {
     Transform::from_scale(1.0, -1.0)
@@ -49,6 +49,8 @@ struct Measure<'a> {
     font: FontId,
     transforms: Vec<Transform>,
     outline: Option<(u16, Transform)>,
+    /// Clip boxes (with their transform) of the open clips; `None` for glyph clips.
+    clips: Vec<Option<([f32; 4], Transform)>>,
     bounds: Option<[f32; 4]>,
     layers: Vec<u16>,
 }
@@ -122,11 +124,22 @@ impl ColrSink for Measure<'_> {
             if self.db.outline(self.font, g, &mut b) && b.1 {
                 self.add(b.0, &t);
             }
+        } else if let Some(Some((b, t))) = self.clips.last().copied() {
+            // A paint without its own glyph fills the clip box.
+            self.add(b, &t);
         }
     }
-    fn push_clip(&mut self) {}
-    fn push_clip_box(&mut self, _: [f32; 4]) {}
-    fn pop_clip(&mut self) {}
+    fn push_clip(&mut self) {
+        self.clips.push(None);
+    }
+    fn push_clip_box(&mut self, b: [f32; 4]) {
+        let t = self.current();
+        self.clips.push(Some((b, t)));
+    }
+    fn pop_clip(&mut self) {
+        self.clips.pop();
+        self.outline = None;
+    }
     fn push_layer(&mut self, _: ColrComposite) {}
     fn pop_layer(&mut self) {}
     fn push_transform(&mut self, t: [f32; 6]) {
@@ -154,10 +167,13 @@ pub(crate) fn bounds(
                 font,
                 transforms: Vec::new(),
                 outline: None,
+                clips: Vec::new(),
                 bounds: None,
                 layers: Vec::new(),
             };
-            db.paint_colr(font, glyph, [0, 0, 0, 255], &mut m);
+            if !db.paint_colr(font, glyph, [0, 0, 0, 255], &mut m) {
+                return (None, Vec::new());
+            }
             // y up to y down.
             let b = m.bounds.map(|b| [b[0], -b[3], b[2], -b[1]]);
             (b, m.layers)
@@ -168,8 +184,8 @@ pub(crate) fn bounds(
             };
             let upem = db.units_per_em(font) as f32;
             let u = upem / b.ppem.max(1) as f32;
-            // Other strikes may place the image slightly differently.
-            let pad = upem * 0.1;
+            // Room for bilinear filtering at the edges.
+            let pad = upem * 0.02;
             let x0 = b.x as f32 * u;
             let x1 = (b.x as f32 + b.width as f32) * u;
             let y0 = -(b.y as f32 + b.height as f32) * u;
@@ -220,22 +236,23 @@ pub(crate) fn draw(
         ColorKind::Outline => return,
         ColorKind::Colr0 | ColorKind::Colr1 => {
             let upem = engine.units_per_em(font);
+            let outline = |g: u16| engine.glyph(font, g).map(|p| p.into_owned());
             let mut canvas = Canvas {
-                engine,
-                font,
+                glyph: &outline,
                 base: local.pre_concat(flip()),
                 transforms: Vec::new(),
                 outline: Outline::Unset,
                 clips: Vec::new(),
                 layers: Vec::new(),
                 skipped_layers: 0,
-                skipped_clips: 0,
                 target: &mut glyph_pm,
                 reach: upem * 4.0,
             };
             engine.db.paint_colr(font, glyph, foreground, &mut canvas);
         }
-        ColorKind::Bitmap { .. } => draw_bitmap(engine, &mut glyph_pm, font, glyph, local),
+        ColorKind::Bitmap { strike_ppem } => {
+            draw_bitmap(engine, &mut glyph_pm, font, glyph, strike_ppem, local)
+        }
     }
     let paint = PixmapPaint {
         opacity,
@@ -251,17 +268,50 @@ pub(crate) fn draw(
     );
 }
 
-/// Draws the PNG bitmap of `glyph` for the device size of `ts`.
-fn draw_bitmap(engine: &TextEngine, pm: &mut Pixmap, font: FontId, glyph: u16, ts: Transform) {
+/// A decoded bitmap glyph: its image (premultiplied) and placement.
+#[derive(Debug)]
+pub(crate) struct Bitmap {
+    pub image: Pixmap,
+    /// Bottom-left corner of the image from the glyph origin, strike pixels, y up.
+    pub x: i16,
+    pub y: i16,
+    pub ppem: u16,
+}
+
+/// Decodes the bitmap of `glyph` from the strike of `strike` pixels per em;
+/// `None` when it is not a PNG the decoder accepts within the size limits.
+pub(crate) fn load_bitmap(db: &FontDb, font: FontId, glyph: u16, strike: u16) -> Option<Bitmap> {
+    let b = db.bitmap(font, glyph, strike as f32)?;
+    Some(Bitmap {
+        image: decode_png(&b.png)?,
+        x: b.x,
+        y: b.y,
+        ppem: b.ppem,
+    })
+}
+
+/// Draws the PNG bitmap of `glyph` from the strike the layout chose.
+fn draw_bitmap(
+    engine: &TextEngine,
+    pm: &mut Pixmap,
+    font: FontId,
+    glyph: u16,
+    strike: u16,
+    ts: Transform,
+) {
     let upem = engine.units_per_em(font);
-    let det = (ts.sx * ts.sy - ts.kx * ts.ky).abs();
-    let ppem = det.sqrt() * upem;
-    let Some(b) = engine.db.bitmap(font, glyph, ppem) else {
-        return;
+    let loaded;
+    let b: &Bitmap = match engine.bitmap(font, glyph, strike) {
+        Some(b) => b,
+        None => match load_bitmap(&engine.db, font, glyph, strike) {
+            Some(b) => {
+                loaded = Arc::new(b);
+                &loaded
+            }
+            None => return,
+        },
     };
-    let Some(img) = decode_png(&b.png) else {
-        return;
-    };
+    let img = &b.image;
     let u = upem / b.ppem.max(1) as f32;
     let h = img.height() as f32;
     let place = ts
@@ -333,17 +383,18 @@ enum Outline {
 
 /// Paints COLR operations into a pixmap.
 struct Canvas<'a> {
-    engine: &'a TextEngine,
-    font: FontId,
+    /// The outline of a glyph of the font (font units, y down).
+    glyph: &'a dyn Fn(u16) -> Option<Path>,
     /// Font units, y up, to the pixmap.
     base: Transform,
     /// Nested COLR transforms (font units, y up); empty is the identity.
     transforms: Vec<Transform>,
     outline: Outline,
-    clips: Vec<Mask>,
+    /// One entry per open clip: its mask (intersected with the clips under it),
+    /// or `None` for a clip that is ignored (invalid, or past `MAX_CLIPS`).
+    clips: Vec<Option<Mask>>,
     layers: Vec<(Pixmap, ColrComposite)>,
     skipped_layers: usize,
-    skipped_clips: usize,
     target: &'a mut Pixmap,
     /// Radius of the sweep wedges, in font units.
     reach: f32,
@@ -370,29 +421,32 @@ impl Canvas<'_> {
         (self.target.width(), self.target.height())
     }
 
-    fn push_mask(&mut self, path: &Path, ts: Transform) {
-        if self.clips.len() >= MAX_CLIPS {
-            self.skipped_clips += 1;
-            return;
-        }
-        let mask = match self.clips.last() {
-            Some(m) => {
-                let mut m = m.clone();
-                m.intersect_path(path, FillRule::Winding, true, ts);
-                Some(m)
-            }
-            None => {
-                let (w, h) = self.size();
-                Mask::new(w, h).map(|mut m| {
+    /// The mask of the innermost clip in effect.
+    fn mask(&self) -> Option<&Mask> {
+        self.clips.iter().rev().find_map(Option::as_ref)
+    }
+
+    fn push_mask(&mut self, path: Option<&Path>, ts: Transform) {
+        let active = self.clips.iter().filter(|m| m.is_some()).count();
+        let mask = if active >= MAX_CLIPS {
+            None
+        } else {
+            let (w, h) = self.size();
+            match (self.mask(), path) {
+                (Some(m), Some(path)) => {
+                    let mut m = m.clone();
+                    m.intersect_path(path, FillRule::Winding, true, ts);
+                    Some(m)
+                }
+                (None, Some(path)) => Mask::new(w, h).map(|mut m| {
                     m.fill_path(path, FillRule::Winding, true, ts);
                     m
-                })
+                }),
+                // Clipping to nothing.
+                (_, None) => Mask::new(w, h),
             }
         };
-        match mask {
-            Some(m) => self.clips.push(m),
-            None => self.skipped_clips += 1,
-        }
+        self.clips.push(mask);
     }
 
     fn fill(&mut self, shader: Shader<'_>) {
@@ -406,26 +460,23 @@ impl Canvas<'_> {
             Outline::Empty => return,
             Outline::Unset => None,
         };
-        let mask = self.clips.last().cloned();
         let (w, h) = self.size();
-        let surface = self.surface();
+        let mask = self.clips.iter().rev().find_map(Option::as_ref);
+        let surface = match self.layers.last_mut() {
+            Some((pm, _)) => pm,
+            None => &mut *self.target,
+        };
         match path {
             // The path goes to device space first: a fill's transform would
             // also apply to the shader, whose transform is already final.
             Some((p, ts)) => {
                 if let Some(p) = p.transform(ts) {
-                    surface.fill_path(
-                        &p,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        mask.as_ref(),
-                    );
+                    surface.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), mask);
                 }
             }
             None => {
                 if let Some(r) = Rect::from_xywh(0.0, 0.0, w as f32, h as f32) {
-                    surface.fill_rect(r, &paint, Transform::identity(), mask.as_ref());
+                    surface.fill_rect(r, &paint, Transform::identity(), mask);
                 }
             }
         }
@@ -578,14 +629,14 @@ fn solid_of(stops: &[Stop]) -> Option<Shader<'static>> {
 impl ColrSink for Canvas<'_> {
     fn outline_glyph(&mut self, glyph: u16) {
         let t = self.current();
-        self.outline = match self.engine.glyph(self.font, glyph) {
-            Some(p) => Outline::Path(p.into_owned(), t),
+        self.outline = match (self.glyph)(glyph) {
+            Some(p) => Outline::Path(p, t),
             None => Outline::Empty,
         };
     }
 
     fn paint(&mut self, paint: ColrPaint) {
-        if matches!(self.outline, Outline::Unset) && self.clips.is_empty() {
+        if matches!(self.outline, Outline::Unset) && self.mask().is_none() {
             // Nothing bounds the paint.
             return;
         }
@@ -670,31 +721,26 @@ impl ColrSink for Canvas<'_> {
         match self.outline.clone() {
             Outline::Path(path, t) => {
                 let ts = self.outline_ts(&t);
-                self.push_mask(&path, ts);
+                self.push_mask(Some(&path), ts);
             }
-            // Clipping to nothing.
-            Outline::Empty => match Mask::new(self.size().0, self.size().1) {
-                Some(m) if self.clips.len() < MAX_CLIPS => self.clips.push(m),
-                _ => self.skipped_clips += 1,
-            },
-            Outline::Unset => self.skipped_clips += 1,
+            Outline::Empty => self.push_mask(None, Transform::identity()),
+            Outline::Unset => self.clips.push(None),
         }
     }
 
     fn push_clip_box(&mut self, r: [f32; 4]) {
         let ts = self.base.pre_concat(self.current());
         match Rect::from_ltrb(r[0], r[1], r[2], r[3]).map(PathBuilder::from_rect) {
-            Some(path) => self.push_mask(&path, ts),
-            None => self.skipped_clips += 1,
+            Some(path) => self.push_mask(Some(&path), ts),
+            None => self.clips.push(None),
         }
     }
 
     fn pop_clip(&mut self) {
-        if self.skipped_clips > 0 {
-            self.skipped_clips -= 1;
-        } else {
-            self.clips.pop();
-        }
+        self.clips.pop();
+        // The outline belonged to the clip just closed; a later paint without a
+        // glyph of its own fills the clip that is now current.
+        self.outline = Outline::Unset;
     }
 
     fn push_layer(&mut self, mode: ColrComposite) {
@@ -765,5 +811,67 @@ fn blend(m: ColrComposite) -> BlendMode {
         C::Saturation => BlendMode::Saturation,
         C::Color => BlendMode::Color,
         C::Luminosity => BlendMode::Luminosity,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canvas<'a>(target: &'a mut Pixmap, glyph: &'a dyn Fn(u16) -> Option<Path>) -> Canvas<'a> {
+        Canvas {
+            glyph,
+            base: Transform::identity(),
+            transforms: Vec::new(),
+            outline: Outline::Unset,
+            clips: Vec::new(),
+            layers: Vec::new(),
+            skipped_layers: 0,
+            target,
+            reach: 100.0,
+        }
+    }
+
+    fn lit(pm: &Pixmap, x: u32, y: u32) -> bool {
+        pm.pixel(x, y).is_some_and(|p| p.alpha() > 0)
+    }
+
+    /// An ignored clip box keeps its place on the clip stack: closing the clip
+    /// nested in it closes that clip, not the ignored one.
+    #[test]
+    fn an_invalid_clip_box_pops_in_order() {
+        let mut pm = Pixmap::new(40, 40).unwrap();
+        let none = |_: u16| None;
+        let mut c = canvas(&mut pm, &none);
+        c.push_clip_box([30.0, 0.0, 10.0, 10.0]); // left > right: ignored
+        c.push_clip_box([0.0, 0.0, 10.0, 10.0]);
+        c.pop_clip();
+        c.push_clip_box([20.0, 20.0, 30.0, 30.0]);
+        c.paint(ColrPaint::Solid([255, 0, 0, 255]));
+        c.pop_clip();
+        c.pop_clip();
+        assert!(lit(&pm, 25, 25));
+        assert!(!lit(&pm, 5, 5));
+    }
+
+    /// After a glyph clip is closed, a paint without its own glyph fills the
+    /// clip now in effect, not the outline of the closed one.
+    #[test]
+    fn a_closed_clip_forgets_its_outline() {
+        let mut pm = Pixmap::new(40, 40).unwrap();
+        let square = |_: u16| {
+            let r = Rect::from_ltrb(0.0, 0.0, 10.0, 10.0)?;
+            Some(PathBuilder::from_rect(r))
+        };
+        let mut c = canvas(&mut pm, &square);
+        c.push_clip_box([0.0, 0.0, 40.0, 40.0]);
+        c.outline_glyph(1);
+        c.push_clip();
+        c.paint(ColrPaint::Solid([0, 0, 255, 255]));
+        c.pop_clip();
+        c.paint(ColrPaint::Solid([255, 0, 0, 255]));
+        c.pop_clip();
+        let p = pm.pixel(30, 30).unwrap();
+        assert_eq!((p.red(), p.alpha()), (255, 255));
     }
 }

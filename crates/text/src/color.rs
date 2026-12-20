@@ -8,7 +8,7 @@ use rustybuzz::ttf_parser::{self, colr, GlyphId, RasterImageFormat, Tag};
 use crate::font::{FontDb, FontId};
 
 /// How a glyph is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ColorKind {
     /// A plain outline filled with the text color.
     Outline,
@@ -351,25 +351,248 @@ pub(crate) fn bitmap_of(face: &ttf_parser::Face<'_>, glyph: u16, ppem: u16) -> O
     })
 }
 
-/// How `glyph` is drawn at `ppem` pixels per em.
-pub(crate) fn kind_of(face: &ttf_parser::Face<'_>, glyph: u16, ppem: u16) -> ColorKind {
-    if face.is_color_glyph(GlyphId(glyph)) {
-        return if colr_v1_has(face, glyph) {
-            ColorKind::Colr1
-        } else {
-            ColorKind::Colr0
-        };
+/// Most paint operations a COLR glyph may expand to (layers, nested glyphs and
+/// paints of every kind, counted as if the paint graph were a tree).
+pub const COLR_MAX_OPERATIONS: u32 = 10_000;
+/// Most paint records the complexity walk of one glyph looks at.
+const COLR_MAX_STEPS: u32 = 100_000;
+/// Deepest nesting of COLR version 1 paints.
+const COLR_MAX_DEPTH: u32 = 64;
+/// Largest bitmap glyph image, per side, in pixels.
+pub const MAX_BITMAP_SIDE: u32 = 2048;
+
+fn read_u24(d: &[u8], at: usize) -> Option<usize> {
+    let b = d.get(at..at.checked_add(3)?)?;
+    Some(((b[0] as usize) << 16) | ((b[1] as usize) << 8) | b[2] as usize)
+}
+
+/// Counts the operations of a COLR version 1 paint graph with memoization by
+/// paint offset, so shared subgraphs are measured once but counted at every
+/// use. Gives up (`None`) on a cycle, a bad offset, an unknown paint format,
+/// too deep nesting, too many records or more than [`COLR_MAX_OPERATIONS`].
+struct Walk<'a> {
+    data: &'a [u8],
+    /// Absolute offsets of the base glyph list and the layer list.
+    list: usize,
+    layers: usize,
+    /// `None` while a paint is being measured (a repeat visit is a cycle).
+    memo: std::collections::BTreeMap<usize, Option<u32>>,
+    steps: u32,
+}
+
+impl Walk<'_> {
+    fn base_paint(&self, glyph: u16) -> Option<usize> {
+        let count = read_u32(self.data, self.list)? as usize;
+        let (mut lo, mut hi) = (0usize, count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let rec = self.list.checked_add(4)?.checked_add(mid.checked_mul(6)?)?;
+            let g = read_u16(self.data, rec)?;
+            match g.cmp(&glyph) {
+                std::cmp::Ordering::Equal => {
+                    let off = read_u32(self.data, rec + 2)? as usize;
+                    return (off != 0).then(|| self.list.checked_add(off)).flatten();
+                }
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
     }
-    match bitmap_of(face, glyph, ppem) {
-        Some(b) => ColorKind::Bitmap {
-            strike_ppem: b.ppem,
-        },
-        None => ColorKind::Outline,
+
+    fn child(&self, at: usize, field: usize) -> Option<usize> {
+        let off = read_u24(self.data, at.checked_add(field)?)?;
+        (off != 0).then(|| at.checked_add(off)).flatten()
+    }
+
+    fn cost(&mut self, at: usize, depth: u32) -> Option<u32> {
+        self.steps += 1;
+        if self.steps > COLR_MAX_STEPS || depth > COLR_MAX_DEPTH {
+            return None;
+        }
+        match self.memo.get(&at) {
+            Some(Some(c)) => return Some(*c),
+            Some(None) => return None,
+            None => {}
+        }
+        self.memo.insert(at, None);
+        let mut total: u32 = 1;
+        let mut add = |c: u32| -> Option<()> {
+            total = total.checked_add(c)?;
+            (total < COLR_MAX_OPERATIONS).then_some(())
+        };
+        let format = *self.data.get(at)?;
+        match format {
+            1 => {
+                let n = *self.data.get(at + 1)? as usize;
+                let first = read_u32(self.data, at + 2)? as usize;
+                if self.layers == 0 {
+                    return None;
+                }
+                let count = read_u32(self.data, self.layers)? as usize;
+                if first.checked_add(n)? > count {
+                    return None;
+                }
+                for i in first..first + n {
+                    let off = read_u32(self.data, self.layers + 4 + 4 * i)? as usize;
+                    if off == 0 {
+                        return None;
+                    }
+                    let c = self.cost(self.layers.checked_add(off)?, depth + 1)?;
+                    add(c)?;
+                }
+            }
+            2..=9 => {}
+            10 | 12..=31 => {
+                let c = self.cost(self.child(at, 1)?, depth + 1)?;
+                add(c)?;
+            }
+            11 => {
+                let glyph = read_u16(self.data, at + 1)?;
+                let c = self.cost(self.base_paint(glyph)?, depth + 1)?;
+                add(c)?;
+            }
+            32 => {
+                let a = self.cost(self.child(at, 1)?, depth + 1)?;
+                add(a)?;
+                let b = self.cost(self.child(at, 5)?, depth + 1)?;
+                add(b)?;
+            }
+            _ => return None,
+        }
+        self.memo.insert(at, Some(total));
+        Some(total)
     }
 }
 
-/// Whether `glyph` draws anything: an outline, COLR data or a PNG bitmap in any strike.
-pub(crate) fn drawable(face: &ttf_parser::Face<'_>, glyph: u16) -> bool {
+/// Whether the COLR paint of `glyph` stays within [`COLR_MAX_OPERATIONS`] and can
+/// be read.
+fn colr_ok(face: &ttf_parser::Face<'_>, glyph: u16) -> bool {
+    let Some(data) = face.raw_face().table(Tag::from_bytes(b"COLR")) else {
+        return false;
+    };
+    let within = || -> Option<bool> {
+        if colr_v1_has(face, glyph) {
+            let list = read_u32(data, 14)? as usize;
+            let layers = read_u32(data, 18)? as usize;
+            let mut w = Walk {
+                data,
+                list,
+                layers,
+                memo: Default::default(),
+                steps: 0,
+            };
+            let root = w.base_paint(glyph)?;
+            return Some(w.cost(root, 0).is_some());
+        }
+        // Version 0: one record per base glyph, with a layer count.
+        let count = read_u16(data, 2)? as usize;
+        let records = read_u32(data, 4)? as usize;
+        let (mut lo, mut hi) = (0usize, count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let rec = records.checked_add(mid.checked_mul(6)?)?;
+            let g = read_u16(data, rec)?;
+            match g.cmp(&glyph) {
+                std::cmp::Ordering::Equal => {
+                    let layers = read_u16(data, rec + 4)? as u32;
+                    return Some(1 + layers < COLR_MAX_OPERATIONS);
+                }
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        Some(false)
+    };
+    if within() != Some(true) {
+        return false;
+    }
+    // Within budget: a dry run tells whether the paint can be read.
+    struct Nothing;
+    impl colr::Painter<'_> for Nothing {
+        fn outline_glyph(&mut self, _: GlyphId) {}
+        fn paint(&mut self, _: colr::Paint<'_>) {}
+        fn push_clip(&mut self) {}
+        fn push_clip_box(&mut self, _: colr::ClipBox) {}
+        fn pop_clip(&mut self) {}
+        fn push_layer(&mut self, _: colr::CompositeMode) {}
+        fn pop_layer(&mut self) {}
+        fn push_transform(&mut self, _: ttf_parser::Transform) {}
+        fn pop_transform(&mut self) {}
+    }
+    face.paint_color_glyph(
+        GlyphId(glyph),
+        0,
+        ttf_parser::RgbaColor::new(0, 0, 0, 255),
+        &mut Nothing,
+    )
+    .is_some()
+}
+
+/// Whether `png` starts like a PNG image of at most [`MAX_BITMAP_SIDE`] pixels
+/// per side (its pixel data is checked when it is decoded).
+pub(crate) fn png_header_ok(png: &[u8]) -> bool {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if png.get(..8) != Some(&SIGNATURE[..]) || png.get(12..16) != Some(&b"IHDR"[..]) {
+        return false;
+    }
+    let (Some(len), Some(w), Some(h)) = (read_u32(png, 8), read_u32(png, 16), read_u32(png, 20))
+    else {
+        return false;
+    };
+    let (Some(&depth), Some(&color)) = (png.get(24), png.get(25)) else {
+        return false;
+    };
+    let depth_ok = match color {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        2 | 4 | 6 => matches!(depth, 8 | 16),
+        _ => false,
+    };
+    len == 13
+        && depth_ok
+        && (1..=MAX_BITMAP_SIDE).contains(&w)
+        && (1..=MAX_BITMAP_SIDE).contains(&h)
+}
+
+/// How `glyph` is drawn at `ppem` pixels per em, or `Err` when it has color data
+/// that cannot be drawn: a COLR paint that is too complex or unreadable, or a
+/// bitmap that is not a valid PNG of a supported size.
+pub(crate) fn glyph_state(
+    face: &ttf_parser::Face<'_>,
+    glyph: u16,
+    ppem: u16,
+) -> Result<ColorKind, ()> {
+    if face.is_color_glyph(GlyphId(glyph)) {
+        if !colr_ok(face, glyph) {
+            return Err(());
+        }
+        return Ok(if colr_v1_has(face, glyph) {
+            ColorKind::Colr1
+        } else {
+            ColorKind::Colr0
+        });
+    }
+    match bitmap_of(face, glyph, ppem) {
+        Some(b) if png_header_ok(&b.png) => Ok(ColorKind::Bitmap {
+            strike_ppem: b.ppem,
+        }),
+        Some(_) => Err(()),
+        None => Ok(ColorKind::Outline),
+    }
+}
+
+/// Whether `glyph` draws something at `ppem` pixels per em: valid color data, or
+/// else an outline.
+pub(crate) fn drawable(face: &ttf_parser::Face<'_>, glyph: u16, ppem: u16) -> bool {
+    match glyph_state(face, glyph, ppem) {
+        Err(()) => false,
+        Ok(ColorKind::Outline) => has_outline(face, glyph),
+        Ok(_) => true,
+    }
+}
+
+fn has_outline(face: &ttf_parser::Face<'_>, glyph: u16) -> bool {
     struct Any(bool);
     impl ttf_parser::OutlineBuilder for Any {
         fn move_to(&mut self, _: f32, _: f32) {}
@@ -385,10 +608,7 @@ pub(crate) fn drawable(face: &ttf_parser::Face<'_>, glyph: u16) -> bool {
         fn close(&mut self) {}
     }
     let mut any = Any(false);
-    if face.outline_glyph(GlyphId(glyph), &mut any).is_some() && any.0 {
-        return true;
-    }
-    face.is_color_glyph(GlyphId(glyph)) || bitmap_of(face, glyph, u16::MAX).is_some()
+    face.outline_glyph(GlyphId(glyph), &mut any).is_some() && any.0
 }
 
 impl FontDb {
@@ -396,7 +616,7 @@ impl FontDb {
     /// then sbix or CBDT PNG bitmaps, else its outline).
     pub fn color_kind(&self, font: FontId, glyph: u16, ppem: f32) -> ColorKind {
         match self.ttf_face(font) {
-            Some(face) => kind_of(&face, glyph, ppem_of(ppem)),
+            Some(face) => glyph_state(&face, glyph, ppem_of(ppem)).unwrap_or(ColorKind::Outline),
             None => ColorKind::Outline,
         }
     }
@@ -419,7 +639,7 @@ impl FontDb {
         let Some(face) = self.ttf_face(font) else {
             return false;
         };
-        if !face.is_color_glyph(GlyphId(glyph)) {
+        if !face.is_color_glyph(GlyphId(glyph)) || !colr_ok(&face, glyph) {
             return false;
         }
         let fg =

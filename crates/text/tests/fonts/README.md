@@ -22,6 +22,9 @@ fixed timestamps, so running it again gives byte-identical files.
 | `FFTestEmoji-sbix.ttf` | sbix PNG strikes at 32 and 64 ppem (orange `#ff8c00` body) |
 | `FFTestEmoji-CBDT.ttf` | CBDT/CBLC format 17 PNG bitmaps at 109 ppem (green `#00c850` body) |
 | `FFTestEmoji-Empty.ttf` | none: U+1F600 maps to a glyph with no outline and no color data |
+| `FFTestEmoji-COLRv1Fanout.ttf` | hostile: the COLRv1 font with the smile replaced by 12 nested `PaintColrLayers` of 10 layers each, all pointing at the next level (10^12 leaves from a few hundred bytes) |
+| `FFTestEmoji-CBDTHuge.ttf` | hostile: the CBDT font with every PNG header declaring 20000 x 20000 pixels |
+| `FFTestEmoji-CBDTCorrupt.ttf` | hostile: the CBDT font with valid PNG headers but garbled compressed pixels |
 
 Every font maps U+1F600 `smile`, U+1F468 `man`, U+1F469 `woman`, U+1F467 `girl`,
 U+1F44D `thumbs` and U+1F3FD `tone3`, maps U+200D and U+FE0F to an empty glyph of

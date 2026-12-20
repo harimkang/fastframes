@@ -232,3 +232,54 @@ fn decoration_metrics_come_from_post_and_os2() {
     assert_eq!(d.strike_position, 652.0);
     assert_eq!(d.strike_thickness, 139.0);
 }
+
+/// Shaping does not stop at a run boundary when font, size and ligature setting
+/// are the same: kerning (and contextual forms) continue across runs that only
+/// differ in paint.
+#[test]
+fn runs_that_differ_only_in_paint_shape_as_one() {
+    let (db, regular, _) = db();
+    let text = "AVAVAVAVAV To Wa -> fi";
+    let one = layout_runs(&db, &[run(text, vec![regular], 64.0)], &para(), None).unwrap();
+    let pieces: Vec<Run<'_>> = text
+        .char_indices()
+        .map(|(i, c)| run(&text[i..i + c.len_utf8()], vec![regular], 64.0))
+        .collect();
+    let split = layout_runs(&db, &pieces, &para(), None).unwrap();
+    assert_eq!(one.width, split.width);
+    let ids = |l: &TextLayout| l.glyphs.iter().map(|g| (g.id, g.x)).collect::<Vec<_>>();
+    assert_eq!(ids(&one), ids(&split));
+    // Pretendard joins "->" into one arrow glyph (`clig`), also across the
+    // boundary of the runs "-" and ">"; the glyph takes the run of its first
+    // character. Every other glyph keeps the run of its own character.
+    assert_eq!(split.glyphs.len(), text.len() - 1);
+    for g in &split.glyphs {
+        assert_eq!(g.run, g.byte, "glyph at byte {}", g.byte);
+    }
+    // "AV" kerns the same in one run or two.
+    let av = layout_runs(&db, &[run("AV", vec![regular], 64.0)], &para(), None).unwrap();
+    let a_v = layout_runs(
+        &db,
+        &[run("A", vec![regular], 64.0), run("V", vec![regular], 64.0)],
+        &para(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(av.glyphs[1].x, a_v.glyphs[1].x);
+    assert_eq!(av.width, a_v.width);
+}
+
+/// A different size still starts a new shaping segment.
+#[test]
+fn runs_of_different_sizes_shape_apart() {
+    let (db, regular, _) = db();
+    let l = layout_runs(
+        &db,
+        &[run("A", vec![regular], 64.0), run("V", vec![regular], 32.0)],
+        &para(),
+        None,
+    )
+    .unwrap();
+    let a = layout_runs(&db, &[run("A", vec![regular], 64.0)], &para(), None).unwrap();
+    assert_eq!(l.glyphs[1].x, a.width);
+}

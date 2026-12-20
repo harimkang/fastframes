@@ -35,6 +35,7 @@ from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 from fontTools.ttLib import newTable
+from fontTools.ttLib.tables.DefaultTable import DefaultTable
 from fontTools.ttLib.tables.sbixGlyph import Glyph as SbixGlyph
 from fontTools.ttLib.tables.sbixStrike import Strike as SbixStrike
 
@@ -384,6 +385,83 @@ def build_empty(path):
     fb.save(path)
 
 
+def build_colr_fanout(src, path, depth=12, fanout=10):
+    """A hostile COLR v1 font: the smile is a chain of `depth` PaintColrLayers,
+    each with `fanout` layers that all point at the next level, so the paint
+    graph is tiny but expands to fanout**depth leaves."""
+
+    f = TTFont(src, recalcTimestamp=False)
+    order = f.getGlyphOrder()
+    smile = order.index("smile")
+    body = order.index("smile.body")
+    header_len = 34
+    list_off = header_len
+    layers_off = list_off + 4 + 6
+    n_layers = depth * fanout
+    paints_off = layers_off + 4 + 4 * n_layers
+    leaf = paints_off + 6 * depth
+    solid = leaf + 6
+    base_list = struct.pack(">I", 1) + struct.pack(">HI", smile, paints_off - list_off)
+    layer_list = struct.pack(">I", n_layers)
+    for i in range(depth):
+        target = paints_off + 6 * (i + 1) if i + 1 < depth else leaf
+        layer_list += struct.pack(">I", target - layers_off) * fanout
+    paints = b"".join(struct.pack(">BBI", 1, fanout, i * fanout) for i in range(depth))
+    # PaintGlyph (format 10) of the body filled with PaintSolid (format 2).
+    paints += struct.pack(">B", 10) + (solid - leaf).to_bytes(3, "big") + struct.pack(">H", body)
+    paints += struct.pack(">BHh", 2, 0, 1 << 14)
+    header = struct.pack(">HHIIHIIIII", 1, 0, 0, 0, 0, list_off, layers_off, 0, 0, 0)
+    table = DefaultTable("COLR")
+    table.data = header + base_list + layer_list + paints
+    del f["COLR"]
+    f["COLR"] = table
+    f.save(path)
+
+
+def build_cbdt_patched(src, path, patch):
+    """A copy of the CBDT font with every embedded PNG changed by `patch`, which
+    gets the PNG bytes and returns new bytes of the same length."""
+
+    f = TTFont(src, recalcTimestamp=False, lazy=True)
+    data = bytearray(f.reader["CBDT"])
+    signature = b"\x89PNG\r\n\x1a\n"
+    i = data.find(signature)
+    while i >= 0:
+        end = data.find(b"IEND", i) + 8
+        png = bytes(data[i:end])
+        new = patch(png)
+        assert len(new) == len(png)
+        data[i:end] = new
+        i = data.find(signature, end)
+    cbdt = DefaultTable("CBDT")
+    cbdt.data = bytes(data)
+    cblc = DefaultTable("CBLC")
+    cblc.data = f.reader["CBLC"]
+    f["CBDT"] = cbdt
+    f["CBLC"] = cblc
+    f.save(path)
+
+
+def png_chunk(png, kind, change):
+    """`png` with the data of its first `kind` chunk replaced by `change(data)`
+    (same length) and the chunk's CRC recomputed."""
+    i = png.find(kind) - 4
+    (length,) = struct.unpack(">I", png[i:i + 4])
+    data = change(png[i + 8:i + 8 + length])
+    crc = struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return png[:i + 8] + data + crc + png[i + 12 + length:]
+
+
+def huge(png):
+    """Declares 20000 x 20000 pixels."""
+    return png_chunk(png, b"IHDR", lambda d: struct.pack(">II", 20000, 20000) + d[8:])
+
+
+def corrupt(png):
+    """Keeps a valid header but garbles the compressed pixels."""
+    return png_chunk(png, b"IDAT", lambda d: d[:2] + bytes(b ^ 0x5A for b in d[2:]))
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     build_colr0(os.path.join(here, "FFTestEmoji-COLRv0.ttf"))
@@ -391,6 +469,14 @@ def main():
     build_sbix(os.path.join(here, "FFTestEmoji-sbix.ttf"))
     build_cbdt(os.path.join(here, "FFTestEmoji-CBDT.ttf"))
     build_empty(os.path.join(here, "FFTestEmoji-Empty.ttf"))
+    # Hostile fonts: color data that must be refused rather than drawn.
+    build_colr_fanout(
+        os.path.join(here, "FFTestEmoji-COLRv1.ttf"),
+        os.path.join(here, "FFTestEmoji-COLRv1Fanout.ttf"),
+    )
+    cbdt = os.path.join(here, "FFTestEmoji-CBDT.ttf")
+    build_cbdt_patched(cbdt, os.path.join(here, "FFTestEmoji-CBDTHuge.ttf"), huge)
+    build_cbdt_patched(cbdt, os.path.join(here, "FFTestEmoji-CBDTCorrupt.ttf"), corrupt)
 
 
 if __name__ == "__main__":

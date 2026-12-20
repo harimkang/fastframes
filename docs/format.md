@@ -562,7 +562,16 @@ translate and rotate 0). Plates do not stagger.
 
 `spans` replaces `text` when parts of the text need their own look. The spans
 are laid out as one paragraph: lines wrap across span boundaries, and a
-character cluster never straddles two spans.
+character cluster never straddles two spans, so splitting an emoji sequence
+(a ZWJ family, a flag, a skin tone) or a letter and its combining mark between
+two spans breaks it into separate pieces.
+
+Shaping (kerning, ligatures, contextual forms) runs across span boundaries as
+long as the font, the size and whether ligatures are allowed (no
+`letter_spacing`) stay the same; color and decorations never interrupt it. A
+glyph formed from characters of two spans (a ligature across the boundary)
+takes the color, decorations and letter spacing of the span of its first
+character.
 
 ```json
 {
@@ -631,8 +640,21 @@ is the text color of the span. Sweep gradients are approximated with 64
 solid wedges. A bitmap glyph uses the smallest strike at least as large as the
 glyph's size on screen, or the largest one, and is scaled with bilinear
 filtering. Color glyphs are not stroked; their shadow follows their alpha.
-A glyph that a font maps but cannot draw (no outline, no color layers and no
-bitmap) is `missing_glyph`.
+A glyph that a font maps but cannot draw is `missing_glyph`, or comes from the
+next font that can draw it. That covers a glyph with no outline, color layers
+or bitmap, and color data that is refused:
+
+- a `COLR` paint graph that expands to more than 10,000 paint operations (paints
+  shared by several layers count at every use), nests deeper than 64 levels,
+  loops, or cannot be read;
+- a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
+  pixels on a side.
+
+While a `COLR` glyph is drawn, at most 16 offscreen layers and 16 clips are
+open at once. A deeper layer paints directly into the one below it (its blend
+mode is lost), and a deeper clip is ignored (its paint is bounded by the outer
+clips only). A bitmap glyph is drawn from the strike chosen for the laid-out
+size, also when the node is scaled.
 
 ## Captions
 

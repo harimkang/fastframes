@@ -68,6 +68,8 @@ pub(crate) struct TextFrame {
     background: Option<SBackground>,
     glyphs: Vec<GlyphDraw>,
     decos: Vec<Deco>,
+    /// The smallest size of a glyph with ink (whitespace does not count).
+    ink_size: Option<f32>,
     /// Box-space bounds of the glyphs (stroke included), if any is visible.
     ink: Option<[f32; 4]>,
     /// Box-space plate rectangles and their corner radius.
@@ -505,6 +507,14 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         );
     }
 
+    let ink_size = l
+        .glyphs
+        .iter()
+        .zip(&bases)
+        .filter(|(_, b)| b.ink.is_some())
+        .map(|(g, _)| g.size)
+        .reduce(f32::min);
+
     // Background plates.
     let mut plates = Vec::new();
     let mut plate_radius = 0.0;
@@ -547,6 +557,7 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         background,
         glyphs,
         decos,
+        ink_size,
         ink,
         plates,
         plate_radius,
@@ -605,15 +616,8 @@ impl TextFrame {
         TextBox {
             lines: self.block.layout.lines.len() as u32,
             size: self.block.size,
-            // The smallest run on screen decides.
-            rendered_size: self
-                .block
-                .layout
-                .glyphs
-                .iter()
-                .map(|g| g.size)
-                .reduce(f32::min)
-                .unwrap_or(self.block.size)
+            // The smallest run with visible glyphs decides.
+            rendered_size: self.ink_size.unwrap_or(self.block.size)
                 * (m.sx * m.sy - m.kx * m.ky).abs().sqrt(),
             content: rect_bounds(m, c[0], c[1], c[2] - c[0], c[3] - c[1]),
             plate: self

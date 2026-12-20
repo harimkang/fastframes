@@ -13,14 +13,16 @@ pub(crate) struct Shaped {
 }
 
 /// Shapes a paragraph. `graphemes` holds `(byte_start, font, run)` per grapheme cluster,
-/// in order. Consecutive clusters with the same font and run are shaped together with the
-/// default features of their script, so kerning and ligatures apply inside a run.
-/// `ligatures(run)` tells whether a run may form `liga`/`clig` ligatures.
+/// in order. `style(run)` gives what of a run matters to shaping: its size (as bits)
+/// and whether it may form `liga`/`clig` ligatures. Consecutive clusters with the same
+/// font and shaping style are shaped together with the default features of their
+/// script, so kerning and ligatures continue across runs that differ only in paint
+/// (fill, decorations); a glyph belongs to the cluster of its first character.
 pub(crate) fn shape(
     faces: &[Option<rustybuzz::Face>],
     text: &str,
     graphemes: &[(usize, FontId, usize)],
-    ligatures: impl Fn(usize) -> bool,
+    style: impl Fn(usize) -> (u32, bool),
 ) -> Vec<Shaped> {
     let no_ligatures: Vec<rustybuzz::Feature> = ["liga", "clig"]
         .iter()
@@ -35,12 +37,12 @@ pub(crate) fn shape(
     let mut out = Vec::new();
     let mut i = 0;
     while i < graphemes.len() {
-        let (font, run) = (graphemes[i].1, graphemes[i].2);
+        let (font, key) = (graphemes[i].1, style(graphemes[i].2));
         let mut j = i;
-        while j < graphemes.len() && graphemes[j].1 == font && graphemes[j].2 == run {
+        while j < graphemes.len() && graphemes[j].1 == font && style(graphemes[j].2) == key {
             j += 1;
         }
-        let features: &[rustybuzz::Feature] = if ligatures(run) { &[] } else { &no_ligatures };
+        let features: &[rustybuzz::Feature] = if key.1 { &[] } else { &no_ligatures };
         let run_start = graphemes[i].0;
         let run_end = if j < graphemes.len() {
             graphemes[j].0

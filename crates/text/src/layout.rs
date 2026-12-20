@@ -208,6 +208,8 @@ struct Para {
     offset: usize,
     clusters: Vec<Cluster>,
     glyphs: Vec<Shaped>,
+    /// How each glyph of `glyphs` is drawn.
+    kinds: Vec<ColorKind>,
     /// The letter spacing every cluster shares, if they all share one.
     uniform: Option<f32>,
     /// `prefix[i]`: the letter spacing of clusters `0..i` summed (when not uniform).
@@ -418,18 +420,23 @@ pub fn layout_runs(
     // A font covers a character when its cmap maps it to a glyph that draws
     // something (outline, COLR or bitmap); whitespace and default-ignorable
     // characters only need the mapping.
-    let mut covers: std::collections::BTreeMap<(u32, char), bool> = Default::default();
-    let mut has_char = |f: FontId, c: char| -> bool {
-        *covers.entry((f.0, c)).or_insert_with(|| {
+    let mut covers: std::collections::BTreeMap<(u32, char, u16), bool> = Default::default();
+    let mut has_char = |f: FontId, c: char, ppem: u16| -> bool {
+        *covers.entry((f.0, c, ppem)).or_insert_with(|| {
             let Some(face) = ttf_faces[f.0 as usize].as_ref() else {
                 return false;
             };
             match face.glyph_index(c) {
-                Some(g) => c.is_whitespace() || default_ignorable(c) || color::drawable(face, g.0),
+                Some(g) => {
+                    c.is_whitespace() || default_ignorable(c) || color::drawable(face, g.0, ppem)
+                }
                 None => false,
             }
         })
     };
+    // How each shaped glyph is drawn, per strike size.
+    let mut states: std::collections::BTreeMap<(u32, u16, u16), Result<ColorKind, ()>> =
+        Default::default();
 
     let mut paras: Vec<Para> = Vec::new();
     let mut missing: Vec<char> = Vec::new();
@@ -450,17 +457,18 @@ pub fn layout_runs(
             }
             let piece_end = run_end(r).min(para_end);
             let fonts = &runs[r].style.fonts;
+            let ppem = color::ppem_of(runs[r].style.size);
             for (i, g) in text[pos..piece_end].grapheme_indices(true) {
                 let start = pos - offset + i;
                 let required: Vec<char> = g.chars().filter(|c| !ignorable(*c)).collect();
                 let font = fonts
                     .iter()
                     .copied()
-                    .find(|f| required.iter().all(|c| has_char(*f, *c)));
+                    .find(|f| required.iter().all(|c| has_char(*f, *c, ppem)));
                 let Some(font) = font else {
                     let mut any = false;
                     for c in &required {
-                        if !fonts.iter().any(|f| has_char(*f, *c)) {
+                        if !fonts.iter().any(|f| has_char(*f, *c, ppem)) {
                             any = true;
                             if !missing.contains(c) {
                                 missing.push(*c);
@@ -504,11 +512,37 @@ pub fn layout_runs(
         }
         let glyphs = if missing.is_empty() {
             shape::shape(&buzz_faces, para_text, &picks, |r| {
-                runs[r].style.letter_spacing == 0.0
+                let s = &runs[r].style;
+                (s.size.to_bits(), s.letter_spacing == 0.0)
             })
         } else {
             Vec::new()
         };
+        // How each glyph is drawn; a glyph with color data that cannot be drawn
+        // makes the characters of its cluster missing.
+        let mut kinds = Vec::with_capacity(glyphs.len());
+        for g in &glyphs {
+            let c = &clusters[g.grapheme];
+            let ppem = color::ppem_of(runs[c.run].style.size);
+            let state = *states.entry((g.font.0, g.id, ppem)).or_insert_with(|| {
+                ttf_faces[g.font.0 as usize]
+                    .as_ref()
+                    .map_or(Ok(ColorKind::Outline), |face| {
+                        color::glyph_state(face, g.id, ppem)
+                    })
+            });
+            match state {
+                Ok(k) => kinds.push(k),
+                Err(()) => {
+                    kinds.push(ColorKind::Outline);
+                    for ch in para_text[c.start..c.end].chars().filter(|c| !ignorable(*c)) {
+                        if !missing.contains(&ch) {
+                            missing.push(ch);
+                        }
+                    }
+                }
+            }
+        }
         let first = clusters.first().map_or(0.0, |c: &Cluster| c.spacing);
         let uniform = clusters
             .iter()
@@ -530,6 +564,7 @@ pub fn layout_runs(
             offset,
             clusters,
             glyphs,
+            kinds,
             uniform,
             prefix,
         });
@@ -629,13 +664,10 @@ pub fn layout_runs(
         for ci in rl.from..rl.to {
             let c = &p.clusters[ci];
             let size = runs[c.run].style.size;
-            for g in &p.glyphs[c.glyphs.clone()] {
+            for gi in c.glyphs.clone() {
+                let g = &p.glyphs[gi];
                 let adv = scale(g.advance, size, db, g.font);
-                let color = ttf_faces[g.font.0 as usize]
-                    .as_ref()
-                    .map_or(ColorKind::Outline, |face| {
-                        color::kind_of(face, g.id, color::ppem_of(size))
-                    });
+                let color = p.kinds[gi];
                 out.glyphs.push(Glyph {
                     font: g.font,
                     id: g.id,

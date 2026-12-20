@@ -19,6 +19,7 @@ use fastframes_text::{
 };
 use serde_json::json;
 use tiny_skia::{Path, PathBuilder};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::cache::Fnv;
 
@@ -54,7 +55,11 @@ pub(crate) struct TextEngine {
     /// Glyph outlines in font units, y down; `None` for glyphs without one.
     glyphs: BTreeMap<(u32, u16), Option<Path>>,
     /// Bounds `[x0, y0, x1, y1]` (font units, y down) of color glyphs.
-    color_bounds: BTreeMap<(u32, u16), Option<[f32; 4]>>,
+    color_bounds: BTreeMap<(u32, u16, ColorKind), Option<[f32; 4]>>,
+    /// Decoded bitmap glyphs by (font, glyph, strike); `None` when the image
+    /// cannot be decoded. Images past `BITMAP_CACHE_BYTES` are decoded when drawn.
+    bitmaps: BTreeMap<(u32, u16, u16), Option<Arc<crate::color_glyph::Bitmap>>>,
+    bitmap_bytes: usize,
     nodes: BTreeMap<String, Prepared>,
 }
 
@@ -75,6 +80,36 @@ impl TextEngine {
 
     pub fn units_per_em(&self, font: FontId) -> f32 {
         self.db.units_per_em(font) as f32
+    }
+
+    /// The decoded bitmap of `glyph` from strike `strike`, when it was decoded
+    /// while preparing.
+    pub fn bitmap(
+        &self,
+        font: FontId,
+        glyph: u16,
+        strike: u16,
+    ) -> Option<&crate::color_glyph::Bitmap> {
+        self.bitmaps.get(&(font.0, glyph, strike))?.as_deref()
+    }
+
+    /// Decodes the bitmap of `glyph` from strike `strike` once; whether it can
+    /// be drawn.
+    fn check_bitmap(&mut self, font: FontId, glyph: u16, strike: u16) -> bool {
+        let key = (font.0, glyph, strike);
+        if let Some(b) = self.bitmaps.get(&key) {
+            return b.is_some();
+        }
+        let Some(b) = crate::color_glyph::load_bitmap(&self.db, font, glyph, strike) else {
+            self.bitmaps.insert(key, None);
+            return false;
+        };
+        let bytes = b.image.data().len();
+        if self.bitmap_bytes + bytes <= BITMAP_CACHE_BYTES {
+            self.bitmap_bytes += bytes;
+            self.bitmaps.insert(key, Some(Arc::new(b)));
+        }
+        true
     }
 
     /// Whether any prepared layout has a glyph drawn in color.
@@ -98,7 +133,7 @@ impl TextEngine {
                 [b.left(), b.top(), b.right(), b.bottom()]
             });
         }
-        match self.color_bounds.get(&(font.0, glyph)) {
+        match self.color_bounds.get(&(font.0, glyph, kind)) {
             Some(b) => *b,
             None => crate::color_glyph::bounds(&self.db, font, glyph, kind).0,
         }
@@ -122,6 +157,9 @@ impl TextEngine {
 
 /// Builds the text engine for `scene` with the supplied fonts, adding the
 /// layout diagnostics to `diags`.
+/// Most bytes of decoded bitmap glyphs kept between frames.
+const BITMAP_CACHE_BYTES: usize = 64 << 20;
+
 pub(crate) fn prepare(
     scene: &Scene,
     fonts: &[(String, Arc<Vec<u8>>)],
@@ -176,6 +214,8 @@ pub(crate) fn prepare(
         fonts_key: h.finish(),
         glyphs: BTreeMap::new(),
         color_bounds: BTreeMap::new(),
+        bitmaps: BTreeMap::new(),
+        bitmap_bytes: 0,
         nodes: BTreeMap::new(),
     };
     let fonts_ok = !diags.iter().any(|d| d.severity == Severity::Error);
@@ -201,7 +241,7 @@ pub(crate) fn prepare(
     }
     for (font, id, kind) in colored {
         if let std::collections::btree_map::Entry::Vacant(e) =
-            engine.color_bounds.entry((font.0, id))
+            engine.color_bounds.entry((font.0, id, kind))
         {
             let (bounds, layers) = crate::color_glyph::bounds(&engine.db, font, id, kind);
             e.insert(bounds);
@@ -321,6 +361,41 @@ fn prepare_node(
                 failed = true;
                 let mut diag = d.text_error(&e, field);
                 diag.at = at;
+                diags.push(diag);
+            }
+        }
+    }
+    // Bitmap glyphs are decoded once here; one that cannot be decoded makes its
+    // characters missing.
+    if !failed {
+        for (k, b) in blocks.iter().enumerate() {
+            let Some((field, runs)) = texts.get(k) else {
+                continue;
+            };
+            let text: String = runs.iter().map(|r| r.text).collect();
+            let mut bad: Vec<char> = Vec::new();
+            for g in &b.layout.glyphs {
+                let ColorKind::Bitmap { strike_ppem } = g.color else {
+                    continue;
+                };
+                if engine.check_bitmap(g.font, g.id, strike_ppem) {
+                    continue;
+                }
+                let cluster = text
+                    .get(g.byte as usize..)
+                    .and_then(|t| t.graphemes(true).next())
+                    .unwrap_or("");
+                for c in cluster.chars() {
+                    let joiner = matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}');
+                    if !joiner && !bad.contains(&c) {
+                        bad.push(c);
+                    }
+                }
+            }
+            if !bad.is_empty() {
+                failed = true;
+                let mut diag = d.text_error(&TextError::MissingGlyph { chars: bad }, field);
+                diag.at = cue_time(node, k);
                 diags.push(diag);
             }
         }
@@ -734,6 +809,8 @@ impl Diags<'_> {
                 ),
                 vec![
                     "Remove the characters, or declare a font that has them and list it in `fallback`."
+                        .into(),
+                    "A color font whose glyph is too complex (more than 10000 paint operations) or whose bitmap is damaged or larger than 2048 px counts as not having the glyph."
                         .into(),
                 ],
             ),

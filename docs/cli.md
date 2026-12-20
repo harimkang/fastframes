@@ -227,8 +227,14 @@ Describes the resolved document.
 `canvas.fps` is a number, or `{"num", "den"}` for fractional rates. Nodes of
 groups and components are listed too, with a `parent`. `features` holds the
 node types in use plus `animation`, `transition`, `clip`, `stagger`,
-`component`, `gradient` and `shadow` when used, and `svg` when an `image`
-shows an SVG file.
+`component`, `gradient` and `shadow` when used, `svg` when an `image`
+shows an SVG file, `spans` when a `text` node has more than one span,
+`text_decoration` when text is underlined, struck through or highlighted, and
+`color_glyphs` when some laid-out glyph is drawn from COLR or bitmap color
+data. To decide `color_glyphs`, `inspect` reads the declared fonts and lays
+out the text whenever the document has `text` or `captions` nodes; if the
+fonts cannot be read or the text cannot be laid out, the feature is left out
+and nothing is reported.
 
 `--layout` (default `--at 0`) adds `layout_at`, `layout_frame` and `layout`:
 one entry per node active at that frame, in paint order, with `id`, `type`,

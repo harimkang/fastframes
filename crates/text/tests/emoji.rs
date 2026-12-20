@@ -224,3 +224,66 @@ fn colr_paint_operations_are_reported() {
     assert!(!db.paint_colr(f1, 1, [0; 4], &mut r));
     assert!(r.0.is_empty());
 }
+
+/// A COLR v1 glyph whose paint graph expands past the operation budget (ten
+/// layers pointing at the next level, twelve levels deep) is refused quickly:
+/// the character is missing, or comes from the next font that can draw it.
+#[test]
+fn colr_paint_graph_over_budget_is_not_drawable() {
+    let (Some(bomb), Some(good)) = (
+        common::emoji_font("COLRv1Fanout"),
+        common::emoji_font("COLRv1"),
+    ) else {
+        return;
+    };
+    let mut db = FontDb::new();
+    let bomb = db.add("bomb", bomb).unwrap();
+    let good = db.add("good", good).unwrap();
+    let start = std::time::Instant::now();
+    let err = lay(&db, vec![bomb], "\u{1F600}", 40.0).unwrap_err();
+    assert_eq!(
+        err,
+        TextError::MissingGlyph {
+            chars: vec!['\u{1F600}']
+        }
+    );
+    let l = lay(&db, vec![bomb, good], "\u{1F600}", 40.0).unwrap();
+    assert_eq!(l.glyphs[0].font, good);
+    assert_eq!(db.color_kind(bomb, 3, 40.0), ColorKind::Outline);
+    struct Count(usize);
+    impl ColrSink for Count {
+        fn outline_glyph(&mut self, _: u16) {}
+        fn paint(&mut self, _: ColrPaint) {
+            self.0 += 1;
+        }
+        fn push_clip(&mut self) {}
+        fn push_clip_box(&mut self, _: [f32; 4]) {}
+        fn pop_clip(&mut self) {}
+        fn push_layer(&mut self, _: ColrComposite) {}
+        fn pop_layer(&mut self) {}
+        fn push_transform(&mut self, _: [f32; 6]) {}
+        fn pop_transform(&mut self) {}
+    }
+    let mut count = Count(0);
+    assert!(!db.paint_colr(bomb, 3, [0, 0, 0, 255], &mut count));
+    assert_eq!(count.0, 0);
+    assert!(start.elapsed().as_secs_f32() < 1.0, "{:?}", start.elapsed());
+}
+
+/// A bitmap glyph whose PNG declares an image larger than the limit is not drawable.
+#[test]
+fn oversized_bitmap_is_not_drawable() {
+    let (Some(huge), Some(good)) = (common::emoji_font("CBDTHuge"), common::emoji_font("CBDT"))
+    else {
+        return;
+    };
+    let mut db = FontDb::new();
+    let huge = db.add("huge", huge).unwrap();
+    let good = db.add("good", good).unwrap();
+    assert!(matches!(
+        lay(&db, vec![huge], "\u{1F600}", 40.0),
+        Err(TextError::MissingGlyph { .. })
+    ));
+    let l = lay(&db, vec![huge, good], "\u{1F600}", 40.0).unwrap();
+    assert_eq!(l.glyphs[0].font, good);
+}

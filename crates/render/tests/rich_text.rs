@@ -461,11 +461,10 @@ fn stagger_counts_a_zwj_family_as_one_unit() {
     assert_eq!(at(2.5).rgba, at(4.5).rgba);
 }
 
-#[test]
-fn empty_color_glyph_is_missing_glyph() {
-    let Some(emoji) = emoji_font("Empty") else {
-        return;
-    };
+/// The `missing_glyph` diagnostic of laying out "A😀" with the regular font and
+/// `FFTestEmoji-<name>.ttf`, or `None` when the font is not generated.
+fn smile_missing(name: &str) -> Option<fastframes_doc::Diagnostic> {
+    let emoji = emoji_font(name)?;
     let json = emoji_doc(&[
         r##"{"type": "text", "id": "t", "dur": 1, "font": ["regular", "emoji"],
         "size": 40, "box": {"x": 0, "y": 0, "w": 270}, "text": "A😀"}"##,
@@ -482,6 +481,90 @@ fn empty_color_glyph_is_missing_glyph() {
         .find(|d| d.code == "missing_glyph")
         .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
     assert!(d.message.contains("U+1F600"), "{}", d.message);
+    Some(d.clone())
+}
+
+#[test]
+fn empty_color_glyph_is_missing_glyph() {
+    smile_missing("Empty");
+}
+
+/// A COLR glyph whose paint graph fans out past the operation budget is
+/// refused at once instead of being expanded.
+#[test]
+fn colr_fanout_is_missing_glyph_quickly() {
+    let start = std::time::Instant::now();
+    if let Some(d) = smile_missing("COLRv1Fanout") {
+        assert!(
+            d.next.iter().any(|n| n.contains("too complex")),
+            "{:?}",
+            d.next
+        );
+    }
+    assert!(start.elapsed().as_secs_f32() < 1.0, "{:?}", start.elapsed());
+}
+
+/// With a usable color font after the hostile one, the smile comes from it.
+#[test]
+fn colr_fanout_falls_back_to_the_next_font() {
+    let (Some(bomb), Some(good)) = (emoji_font("COLRv1Fanout"), emoji_font("COLRv1")) else {
+        return;
+    };
+    let json = emoji_doc(&[
+        r##"{"type": "text", "id": "t", "dur": 1, "font": ["regular", "emoji", "good"],
+        "size": 100, "box": {"x": 20, "y": 20, "w": 250}, "text": "😀"}"##,
+    ])
+    .replace(
+        r#""emoji": {"src": "fonts/emoji.ttf"}"#,
+        r#""emoji": {"src": "fonts/emoji.ttf"}, "good": {"src": "fonts/good.ttf"}"#,
+    );
+    let mut fonts = test_fonts();
+    fonts.push(("emoji".to_string(), bomb));
+    fonts.push(("good".to_string(), good));
+    let r = match Renderer::new(scene(&json), fonts) {
+        Ok((r, _)) => r,
+        Err(report) => panic!("{:#?}", report.diagnostics),
+    };
+    let img = render(&r, 0);
+    assert!(count(&img, |_, _, p| p[2] > 128 || p[0] > 128) > 500);
+}
+
+/// A bitmap whose PNG data is damaged, or whose image is larger than the limit,
+/// makes its character missing.
+#[test]
+fn damaged_or_huge_bitmaps_are_missing_glyph() {
+    smile_missing("CBDTCorrupt");
+    smile_missing("CBDTHuge");
+}
+
+/// Spans that differ only in color are shaped together: kerning stays.
+#[test]
+fn a_fill_change_does_not_break_kerning() {
+    let width = |spans: &str| {
+        let json = text_doc(
+            30,
+            "#000000",
+            &[&format!(
+                r##"{{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 64,
+                    "box": {{"x": 0, "y": 0, "w": 1000}}, "spans": {spans}}}"##
+            )],
+        );
+        let (r, _) = text_renderer(&json);
+        let b = r.layout_at(0);
+        let t = b[0].text.as_ref().unwrap();
+        t.content[2] - t.content[0]
+    };
+    let one = width(r##"[{"text": "AVAVAVAVAV To Wa"}]"##);
+    let split: Vec<String> = "AVAVAVAVAV To Wa"
+        .chars()
+        .enumerate()
+        .map(|(i, c)| {
+            let fill = if i % 2 == 0 { "#ff0000" } else { "#00ff00" };
+            format!(r##"{{"text": "{c}", "fill": "{fill}"}}"##)
+        })
+        .collect();
+    let many = width(&format!("[{}]", split.join(", ")));
+    assert_eq!(one, many);
 }
 
 /// A 100 px smile at (20, 20) in the emoji font alone; its face center is at
@@ -577,6 +660,14 @@ fn small_text_uses_the_smallest_span() {
     };
     assert!(lint_codes(&lint_doc(&node(20))).contains(&"small_text".to_string()));
     assert!(!lint_codes(&lint_doc(&node(40))).contains(&"small_text".to_string()));
+    // A tiny space draws nothing, so it is not small text.
+    let space = r##"{"type": "text", "id": "t", "dur": 2, "font": "bold", "size": 72,
+        "box": {"x": 90, "y": 800, "w": 900},
+        "spans": ["Summer", {"text": " ", "size": 6}, "sale"]}"##;
+    let space = space
+        .replace(r#"["Summer""#, r#"[{"text": "Summer"}"#)
+        .replace(r#""sale"]"#, r#"{"text": "sale"}]"#);
+    assert!(!lint_codes(&lint_doc(&space)).contains(&"small_text".to_string()));
 }
 
 // --- cache ---------------------------------------------------------------------
