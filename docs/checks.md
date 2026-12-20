@@ -184,6 +184,21 @@ with its children and never starts a second line.
 - How to fix: give the stack `box.w` (row) or `box.h` (column), or remove
   `wrap`.
 
+### `html_size_changes` (layout)
+
+An `html` node without a `viewport` is laid out at the size of its box at its
+start (see [format.md](format.md#html-layers)). When its box later has
+another size, because `box.w` or `box.h` is animated or a stack around it
+changes the size it gives it, the page is not laid out again: its capture is
+stretched to the box.
+
+- Threshold: the node's laid-out box at 17 evenly spaced frames from its
+  first to its last differs from the box at its first frame by more than
+  0.5 px in width or height. The frame with the largest difference is
+  reported (`at`). Nodes inside a `repeat` are not checked.
+- How to fix: set `viewport` to the size the page should be laid out at, or
+  keep the box the same size for the node's whole life.
+
 ### `text_overlap` (layout)
 
 Two text or captions nodes show text in the same place at the same time.

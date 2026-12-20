@@ -24,14 +24,20 @@
 //! key directory: while it exists nothing is read or stored.
 
 use crate::page::SeekMode;
-use crate::server::{hex, sha256_file, ABSENT};
+use crate::server::{file_state, hex};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Served path to what was served (see [`crate::file_state`]).
+type Files = BTreeMap<String, String>;
+
+/// A decoded, premultiplied picture: `(width, height, rgba)`.
+type Decoded = (u32, u32, Vec<u8>);
 
 const FORMAT: &str = "fastframes-html-cache";
 /// The cache format and key version. 3: frames live in generations.
@@ -158,7 +164,7 @@ pub struct HtmlCache {
     dir: PathBuf,
     /// Generation directory names readable by this handle, in the order
     /// they were validated or created.
-    readable: Mutex<Vec<String>>,
+    readable: Mutex<Vec<(String, Arc<Files>)>>,
 }
 
 /// A generation being written: frames captured from one set of files.
@@ -298,6 +304,14 @@ impl HtmlCache {
                 None if stored.is_none() && !self.has_generations() => {
                     // Being created by another run, or empty: (re)write meta.
                 }
+                // Another run wrote its metadata (always before any
+                // generation) after it was read here: read again.
+                None if stored.is_none() && self.dir.join("meta.json").exists() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "metadata just written",
+                    ));
+                }
                 None => discard_dir(&self.dir)?,
             }
         }
@@ -350,8 +364,8 @@ impl HtmlCache {
             let valid = files
                 .as_ref()
                 .is_some_and(|f| generation_name(f) == name && self.files_match(f));
-            if valid {
-                readable.push(name);
+            if let (true, Some(files)) = (valid, files) {
+                readable.push((name, Arc::new(files)));
             } else {
                 let _ = discard_dir(&gen);
             }
@@ -366,10 +380,7 @@ impl HtmlCache {
             let Some(source) = self.source_path(path) else {
                 return false;
             };
-            if want == ABSENT {
-                return std::fs::symlink_metadata(&source).is_err();
-            }
-            sha256_file(&source).is_ok_and(|got| &got == want)
+            &file_state(&source) == want
         })
     }
 
@@ -395,6 +406,10 @@ impl HtmlCache {
     }
 
     fn readable(&self) -> Vec<String> {
+        self.readable_files().into_iter().map(|(g, _)| g).collect()
+    }
+
+    fn readable_files(&self) -> Vec<(String, Arc<Files>)> {
         self.readable
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -428,14 +443,38 @@ impl HtmlCache {
             })
     }
 
+    /// Like [`HtmlCache::get_decoded`], also returning the files the frame
+    /// was captured from (its generation's list).
+    pub fn get_decoded_with_files(&self, local_ticks: i64) -> Option<(Decoded, Arc<Files>)> {
+        let (bytes, files) = self.read_frame_with_files(local_ticks)?;
+        Some((crate::decode_png_premultiplied(&bytes).ok()?, files))
+    }
+
     fn read_frame(&self, local_ticks: i64) -> Option<Vec<u8>> {
+        self.read_frame_with_files(local_ticks).map(|(b, _)| b)
+    }
+
+    fn read_frame_with_files(&self, local_ticks: i64) -> Option<(Vec<u8>, Arc<Files>)> {
         if self.network_used() {
             return None;
         }
         let name = Self::frame_name(local_ticks);
-        self.readable()
-            .iter()
-            .find_map(|g| std::fs::read(self.dir.join(g).join(&name)).ok())
+        self.readable_files().into_iter().find_map(|(g, files)| {
+            std::fs::read(self.dir.join(g).join(&name))
+                .ok()
+                .map(|b| (b, files))
+        })
+    }
+
+    /// Deletes the generation of `files` (frames of a run that turned out
+    /// to mix file versions); it stops being readable.
+    pub fn discard_generation(&self, files: &Files) {
+        let name = generation_name(files);
+        let _ = discard_dir(&self.dir.join(&name));
+        self.readable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(g, _)| *g != name);
     }
 
     /// What the pages reported while the readable generations were
@@ -500,7 +539,7 @@ impl HtmlCache {
     }
 
     /// The generation for frames captured from exactly `files` (served path
-    /// to SHA-256 hex of what was served, or [`ABSENT`]), created whole if
+    /// to SHA-256 hex of what was served, or [`ABSENT`](crate::ABSENT)), created whole if
     /// it does not exist yet. It becomes readable through this handle.
     pub fn generation(&self, files: &BTreeMap<String, String>) -> io::Result<Generation> {
         let name = generation_name(files);
@@ -523,8 +562,8 @@ impl HtmlCache {
             }
         }
         let mut readable = self.readable.lock().unwrap_or_else(|e| e.into_inner());
-        if !readable.contains(&name) {
-            readable.push(name);
+        if !readable.iter().any(|(g, _)| *g == name) {
+            readable.push((name, Arc::new(files.clone())));
         }
         Ok(Generation {
             key_dir: self.dir.clone(),

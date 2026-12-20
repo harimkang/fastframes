@@ -1564,14 +1564,28 @@ Chrome at all. `--no-cache` turns the cache off.
 
 Inside that directory, frames are grouped by the exact contents of every
 file the page loaded (stylesheets, scripts, images, and files it asked for
-that did not exist): each group lists those files with their hashes and holds
+that did not exist or could not be read): each group lists those files with their hashes and holds
 only frames captured from exactly those contents. When a run starts it checks
 every group against the files on disk and uses only the groups that still
-match; the others are deleted and their frames captured again. A page whose
-files change while it is open (an edit during a render) stores nothing.
+match; the others are deleted and their frames captured again. Frames
+captured while a file was being edited are never stored (see below).
 Because of this, a run never uses a frame captured from other file contents
 than the ones it found when it started, even while other runs are capturing
 and files are being edited.
+
+A run also uses one version of every page file from start to end. The files
+are hashed whenever the server sends them and once more when the run ends;
+if any of them was edited in between (so some frames would show it before
+the edit and others after), the run stops with the error
+`html_files_changed_during_render` instead of writing a video that mixes
+both, and nothing it captured is kept in the cache. Each run hashes every
+file its pages load at least twice (when the cache is opened and when the
+run ends), so very large files cost time on every run, about 1 s per
+500 MB.
+
+Page URLs in messages are given as paths in the project (`p.html:3:9`, not
+the run's loopback address), so they read the same in every run and when a
+warning is replayed from the cache.
 
 The warnings a page produced while its frames were captured (for example
 `html_network_blocked`) are stored with them and reported again when the
@@ -1622,6 +1636,7 @@ depends on `t` only (see above).
 | `html_script_error` | warning | An uncaught exception in the page, or a refused shared or service worker. |
 | `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move; the message counts its animation frame and timer calls. |
 | `html_unregistered_tweens` | warning | (`check`) GSAP tweens run outside `window.__timelines`. |
+| `html_files_changed_during_render` | error | A file the page loaded (or tried to load) had different contents in different parts of the run: edited while the run captured frames or between the cache being read and the run's end. The run stops, writes no output, and what it stored in the cache for the node is deleted. |
 | `html_cache_disabled` | warning | The node's frame cache could not be opened or written (for example, a read-only directory); its new frames are not stored for the rest of the run, cached ones are still used. |
 
 `check` opens each page once, waits until it is ready and captures it at
@@ -1976,11 +1991,11 @@ Codes by stage:
   `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
   `html_network_blocked` (warning), `html_script_error` (warning),
   `html_no_seek_target` (warning), `html_unregistered_tweens` (warning),
-  `html_cache_disabled` (warning).
+  `html_files_changed_during_render`, `html_cache_disabled` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`,
   `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
-  `outside_safe_zone`, `wiggle_aliases`.
+  `outside_safe_zone`, `wiggle_aliases`, `html_size_changes`.
 
 ## Determinism
 

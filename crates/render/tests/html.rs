@@ -385,3 +385,48 @@ fn contrast_over_an_html_layer_is_skipped() {
     assert_eq!(s.len(), 1, "{:#?}", report.skipped);
     assert_eq!(s[0].reason, "backdrop is an html layer");
 }
+
+#[test]
+fn a_page_whose_box_changes_size_is_a_lint_warning() {
+    let sizes = |json: &str| -> Vec<fastframes_doc::Diagnostic> {
+        lint(&renderer(json), &LintOptions::default())
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "html_size_changes")
+            .collect()
+    };
+    // An animated box: captured at 100x200, drawn up to almost 300x200.
+    let grows = doc(&html_node(
+        r#""box": {"x": 0, "y": 0, "w": 100, "h": 200},
+           "animate": [{"prop": "box.w", "to": 300, "dur": 1}]"#,
+    ));
+    let d = sizes(&grows);
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert_eq!(d[0].category, fastframes_doc::Category::Layout);
+    assert!(d[0].message.contains("100x200"), "{}", d[0].message);
+    // The largest size, at the last frame (the animation ends with it).
+    assert!(
+        d[0].message.contains("but 293x200 at 0.97s"),
+        "{}",
+        d[0].message
+    );
+    assert!(d[0].next[0].contains("viewport"), "{:?}", d[0].next);
+    // A fixed box, or an explicit viewport: nothing to say.
+    let fixed = doc(&html_node(r#""box": {"x": 0, "y": 0, "w": 100, "h": 200}"#));
+    assert!(sizes(&fixed).is_empty());
+    let set = doc(&html_node(
+        r#""viewport": {"w": 300, "h": 200}, "box": {"x": 0, "y": 0, "w": 100, "h": 200},
+           "animate": [{"prop": "box.w", "to": 300, "dur": 1}]"#,
+    ));
+    assert!(sizes(&set).is_empty());
+    // Stretched by a stack whose width grows.
+    let stretched = doc(
+        r##"{"type": "stack", "id": "s", "dur": 1, "box": {"x": 0, "y": 0, "w": 100},
+            "align": "stretch",
+            "animate": [{"prop": "box.w", "to": 200, "dur": 1}],
+            "children": [
+              {"type": "html", "id": "page", "src": "page.html", "dur": 1, "box": {"h": 50}}
+            ]}"##,
+    );
+    assert_eq!(sizes(&stretched).len(), 1);
+}

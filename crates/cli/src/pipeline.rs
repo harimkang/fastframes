@@ -352,10 +352,10 @@ impl<'a> Pipeline<'a> {
         self.assets.set_html_frames(HtmlFrames::new());
         self.stats.decoder_opens = self.pool.opens;
         self.pool.clear();
-        if result.is_ok() {
-            self.html.finish();
-        }
-        result
+        result?;
+        // Before the caller finalises anything: the html pages' files must
+        // not have changed during the run.
+        self.html.finish()
     }
 }
 
