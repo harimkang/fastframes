@@ -85,7 +85,7 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
 
     let workers = match args.workers {
         Some(n) => n as usize,
-        None => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        None => default_workers(std::thread::available_parallelism().map_or(1, |n| n.get())),
     };
     let frames: Vec<u64> = (from..to).collect();
     let mut pipeline = Pipeline::new(&renderer, &loaded.loader, workers, !args.no_cache)?;
@@ -223,6 +223,15 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
         plural(audio_clips, "audio clip"),
     );
     Ok(Outcome::ok(summary, human))
+}
+
+/// Render workers when `--workers` is not given, for `cpus` CPUs: half of
+/// them, at least one and at most eight. The encoder (and any video decoder)
+/// runs next to the renderer and keeps the other half busy; on a 10-CPU
+/// machine more render workers only added memory (two batches of frames
+/// each) without making renders faster.
+pub fn default_workers(cpus: usize) -> usize {
+    (cpus / 2).clamp(1, 8)
 }
 
 /// Ctrl-C makes FFmpeg (in the same process group) fail too; report the
@@ -395,4 +404,18 @@ fn video_too_short(node: &SNode, src: &str, needed: f64, available: f64) -> Fail
         )],
         skipped: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_workers;
+
+    #[test]
+    fn default_workers_are_half_the_cpus_from_one_to_eight() {
+        assert_eq!(default_workers(1), 1);
+        assert_eq!(default_workers(2), 1);
+        assert_eq!(default_workers(10), 5);
+        assert_eq!(default_workers(16), 8);
+        assert_eq!(default_workers(64), 8);
+    }
 }

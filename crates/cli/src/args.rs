@@ -273,7 +273,7 @@ pub struct RenderArgs {
     /// Output file (MP4)
     #[arg(short, long, value_name = "FILE")]
     pub output: PathBuf,
-    /// Frames rendered in parallel (default: the number of CPUs)
+    /// Frames rendered in parallel (default: half the CPUs, 1 to 8)
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1024))]
     pub workers: Option<u32>,
     /// Render only the half-open frame range `a..b` (either end may be omitted)
