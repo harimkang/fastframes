@@ -26,19 +26,60 @@ pub(crate) const MAX_CLIPS: usize = 16;
 /// COLRv1 emoji font has about 14,700.
 pub(crate) const MAX_PATH_POINTS: u64 = 36_000;
 /// Most estimated cost ([`ColorInfo::estimate`]) of drawing one color glyph
-/// once, about a second of drawing. The most costly glyphs of a full COLRv1
-/// emoji font come to about 600 million at 2,000 pixels per em, 1.67 times
-/// under the budget.
+/// once, about half a second of drawing (the costliest draws measured took
+/// up to 0.56 ns per unit). The most costly glyphs of a full COLRv1 emoji
+/// font come to about 600 million at 2,000 pixels per em, 1.66 times under
+/// the budget.
 pub(crate) const GLYPH_BUDGET: f64 = 1e9;
 /// Most estimated cost of all the distinct color glyph rasters one text node
 /// draws in a frame.
 pub(crate) const NODE_BUDGET: f64 = 3e9;
+
+/// The most the color glyphs of all text on screen together may cost in one
+/// frame (see `check_frame_colors` in `text_prep`): about 4 to 5 seconds of
+/// drawing at the costliest rate measured.
+pub(crate) const FRAME_BUDGET: f64 = 8.0e9;
+/// How much more the check made before drawing each frame allows than the
+/// budgets `check` applies: estimates at a frame's exact scale and sub-pixel
+/// position may differ from those at the largest scale by rounding.
+pub(crate) const GUARD_SLACK: f64 = 1.05;
 /// Most bytes of offscreen layers, clip masks and its own raster one color
 /// glyph holds at once. The glyphs of a full COLRv1 emoji font need at most
 /// about 124 MB at 2,000 pixels per em.
 pub(crate) const MAX_GLYPH_BYTES: f64 = (256u64 << 20) as f64;
 /// Wedges of the sweep gradient approximation.
 const SWEEP_WEDGES: usize = 64;
+
+/// Whether `m` keeps rows of the source in rows of the device: its skew
+/// `ky` is nothing next to its scale. Transforms composed of rotations that
+/// cancel (a group turned one way, its child the other) leave a skew of the
+/// order of 1e-8, which counts as none, the same when checking and drawing.
+pub(crate) fn rows_aligned(m: &Transform) -> bool {
+    m.ky.abs() <= ALIGNED * m.sx.abs().max(m.sy.abs())
+}
+
+/// Whether `m` keeps both rows and columns (see [`rows_aligned`]).
+pub(crate) fn axis_aligned(m: &Transform) -> bool {
+    let k = ALIGNED * m.sx.abs().max(m.sy.abs());
+    m.ky.abs() <= k && m.kx.abs() <= k
+}
+
+const ALIGNED: f32 = 1e-6;
+
+/// The size of the raster a color glyph is drawn into, as checking and the
+/// draw-time check estimate it: its device box (`w` by `h` pixels) with a
+/// pixel of anti-aliasing and rounding out on each side, at most the
+/// surface it is drawn on.
+pub(crate) fn raster_extent(w: f64, h: f64, surface: (f64, f64)) -> (f64, f64) {
+    let side = |v: f64, s: f64| {
+        if v.is_finite() {
+            (v.max(0.0) + 4.0).min(s)
+        } else {
+            s
+        }
+    };
+    (side(w, surface.0), side(h, surface.1))
+}
 
 pub(crate) fn flip() -> Transform {
     Transform::from_scale(1.0, -1.0)
@@ -64,8 +105,9 @@ fn rgba(c: [u8; 4], opacity: f32) -> Color {
 // Drawing a color glyph is estimated once per size from a plan recorded in
 // font units: the outlines it fills and clips with, the masks it builds and
 // the layers it opens. The cost of rasterizing one outline is its points, the
-// rows of device pixels its edges cross, how often its edges may cross each
-// other, and the pixels it covers weighted by the paint. Units are about a
+// rows of device pixels its edges cross, the segments its curves are
+// flattened into, how often its edges may cross each other, and the pixels it
+// covers weighted by the paint. Units are about a
 // nanosecond on a recent desktop CPU; the weights were measured on such a
 // machine with paths built to be slow (dense self-intersecting outlines,
 // stacked gradients, rebuilt masks, nested layers).
@@ -85,6 +127,11 @@ const W_PIXEL: f64 = 1.0;
 const LAYER_PIXEL: f64 = 8.0;
 /// Cost of setting up one fill, mask pass or layer.
 const W_CALL: f64 = 3000.0;
+/// Cost of one line segment a curve is flattened into (up to 64 per curve,
+/// more for curves that bend further on the device).
+const W_SEGMENT: f64 = 25.0;
+/// Cost of decoding one pixel of a bitmap glyph's PNG.
+pub(crate) const W_DECODE: f64 = 12.0;
 /// The numbers of bands an outline's height is cut into to bound how often
 /// its edges cross.
 const TANGLE_BANDS: [usize; 5] = [16, 64, 256, 1024, 4096];
@@ -102,6 +149,80 @@ struct PathStats {
     dy: f64,
     /// An upper bound of the number of times two edges cross.
     tangles: f64,
+    /// Quadratic and cubic curves, and the sum over them of the square root
+    /// of how far each bends from its chord (font units): the rasterizer
+    /// flattens a curve into more segments the further it bends.
+    curves: u64,
+    bends: f64,
+}
+
+/// The y spans of a path's edges, sorted, for counting the edges a band of
+/// rows can meet, and those of its curves alone.
+#[derive(Clone, Debug, Default)]
+struct Spans {
+    lows: Vec<f32>,
+    highs: Vec<f32>,
+    /// Sums of the first `i` of `lows` and of `highs`.
+    low_sums: Vec<f64>,
+    high_sums: Vec<f64>,
+    curves: Option<Box<Spans>>,
+}
+
+impl Spans {
+    fn new(spans: &[(f32, f32)]) -> Self {
+        let mut lows: Vec<f32> = spans.iter().map(|s| s.0).collect();
+        let mut highs: Vec<f32> = spans.iter().map(|s| s.1).collect();
+        lows.sort_by(f32::total_cmp);
+        highs.sort_by(f32::total_cmp);
+        let sums = |v: &[f32]| {
+            let mut acc = 0.0f64;
+            std::iter::once(0.0)
+                .chain(v.iter().map(|x| {
+                    acc += *x as f64;
+                    acc
+                }))
+                .collect()
+        };
+        Spans {
+            low_sums: sums(&lows),
+            high_sums: sums(&highs),
+            lows,
+            highs,
+            curves: None,
+        }
+    }
+
+    /// The spans meeting `[a, b]`, and the total length of their parts
+    /// inside it.
+    fn within(&self, a: f32, b: f32) -> (u64, f64) {
+        // Sum over sorted values of v clamped to [a, b].
+        let clamped = |v: &[f32], sums: &[f64]| {
+            let i = v.partition_point(|x| *x < a);
+            let j = v.partition_point(|x| *x <= b);
+            i as f64 * a as f64 + (sums[j] - sums[i]) + (v.len() - j) as f64 * b as f64
+        };
+        let meeting =
+            self.lows.partition_point(|x| *x <= b) - self.highs.partition_point(|x| *x < a);
+        let length = clamped(&self.highs, &self.high_sums) - clamped(&self.lows, &self.low_sums);
+        (meeting as u64, length.max(0.0))
+    }
+
+    /// The most edges any band `height` tall (font units) meets.
+    fn most_in_band(&self, height: f32) -> u64 {
+        // A band [t, t + height] meets a span when low <= t + height and
+        // high >= t; the count is largest with t at some span's high.
+        let (mut i, mut best) = (0usize, 0usize);
+        for (j, &t) in self.highs.iter().enumerate() {
+            while i < self.lows.len() && self.lows[i] <= t + height {
+                i += 1;
+            }
+            // Spans ending before t: those before j in `highs` (ties count
+            // as meeting).
+            let before = self.highs[..j].partition_point(|&h| h < t);
+            best = best.max(i - before);
+        }
+        best as u64
+    }
 }
 
 impl PathStats {
@@ -110,11 +231,175 @@ impl PathStats {
         self.points as f64 * W_POINT + self.tangles * W_TANGLE
     }
 
-    /// Rows of device pixels the edges cross under `m` (font units to device
-    /// pixels) on a surface `rows` tall.
-    fn rows(&self, m: &Transform, rows: f64) -> f64 {
-        let v = (m.ky.abs() as f64) * self.dx + (m.sy.abs() as f64) * self.dy;
-        v.min(self.edges as f64 * rows) + self.edges as f64
+    /// The cost of the edges under `m` (font units to device pixels) on a
+    /// surface `rows` tall: the rows of device pixels they cross, and the
+    /// segments curves are flattened into. With `any_rotation` the bound
+    /// holds for `m` followed by any rotation (and any linear map no larger
+    /// than that). `spans` limits the rows to the edges a band as tall as
+    /// the surface can meet, for paths much taller than the surface.
+    fn edge_cost(&self, spans: &Spans, m: &Transform, rows: f64, any_rotation: bool) -> f64 {
+        let col = |a: f32, b: f32| libm::hypot(a as f64, b as f64);
+        let (cx, cy) = (col(m.sx, m.ky), col(m.kx, m.sy));
+        let v = if any_rotation {
+            cx * self.dx + cy * self.dy
+        } else {
+            (m.ky.abs() as f64) * self.dx + (m.sy.abs() as f64) * self.dy
+        };
+        let mut edges = self.edges as f64;
+        let mut curves = self.curves as f64;
+        // Only axis-aligned transforms map a band of rows to a band of the
+        // path: then edges outside the rows the surface shows cost nothing
+        // per row, and curves outside it are dropped before they are
+        // flattened.
+        let sy = m.sy.abs() as f64;
+        let tall = sy * (self.bbox[3] - self.bbox[1]) as f64 > rows;
+        if !any_rotation && rows_aligned(m) && sy > 0.0 && tall && !spans.lows.is_empty() {
+            let band = ((rows + 2.0) / sy) as f32;
+            edges = edges.min(spans.most_in_band(band) as f64);
+            if let Some(c) = &spans.curves {
+                curves = curves.min(c.most_in_band(band) as f64);
+            }
+        }
+        let crossed = v.min(edges * rows) + self.edges as f64;
+        let segments = (4.0 * libm::sqrt(cx.max(cy)) * self.bends + 2.0 * self.curves as f64)
+            .min(64.0 * curves);
+        crossed * W_ROW + segments * W_SEGMENT
+    }
+
+    /// [`PathStats::edge_cost`] of the edges within device rows `[a, b]`,
+    /// for an axis-aligned `m`: the rows they cross there, and the segments
+    /// of the curves that reach there.
+    fn edge_cost_within(&self, spans: &Spans, m: &Transform, a: f32, b: f32) -> f64 {
+        let (fa, fb) = ((a - m.ty) / m.sy, (b - m.ty) / m.sy);
+        let (fa, fb) = (fa.min(fb), fa.max(fb));
+        let (edges, length) = spans.within(fa, fb);
+        let crossed = m.sy.abs() as f64 * length + edges as f64;
+        let curves = spans
+            .curves
+            .as_ref()
+            .map_or(self.curves, |c| c.within(fa, fb).0);
+        let k = (m.sx.abs().max(m.sy.abs())) as f64;
+        let segments =
+            (4.0 * libm::sqrt(k) * self.bends + 2.0 * self.curves as f64).min(64.0 * curves as f64);
+        crossed * W_ROW + segments * W_SEGMENT
+    }
+}
+
+/// Bounds the fills of a glyph much larger than its raster by where the
+/// raster can lie on it: the glyph is cut into cells at least as large as
+/// the raster, and a raster meets at most two by two of them, so the fills
+/// cost at most what they cost in the worst two by two block.
+struct Grid {
+    origin: (f32, f32),
+    cell: (f32, f32),
+    n: (usize, usize),
+    /// The raster's size: no fill covers more of it.
+    window: (f64, f64),
+    /// Pixel cost per two by two block (by its first cell), row by row.
+    pixels: Vec<f64>,
+    /// Edge cost per row of cells and block column, added over column
+    /// ranges (differences along each row).
+    edges: Vec<f64>,
+}
+
+/// Cells along each side of a [`Grid`], at most.
+const GRID_CELLS: usize = 128;
+
+impl Grid {
+    fn new(bounds: [f32; 4], w: f64, h: f64) -> Option<Grid> {
+        let (gw, gh) = (bounds[2] - bounds[0], bounds[3] - bounds[1]);
+        if !(gw.is_finite() && gh.is_finite()) || (gw as f64 <= 2.0 * w && gh as f64 <= 2.0 * h) {
+            return None;
+        }
+        let cw = (w as f32 + 2.0).max(gw / GRID_CELLS as f32);
+        let ch = (h as f32 + 2.0).max(gh / GRID_CELLS as f32);
+        let n = (
+            ((gw / cw).ceil() as usize).clamp(1, GRID_CELLS),
+            ((gh / ch).ceil() as usize).clamp(1, GRID_CELLS),
+        );
+        Some(Grid {
+            origin: (bounds[0], bounds[1]),
+            cell: (cw, ch),
+            n,
+            window: (w + 2.0, h + 2.0),
+            pixels: vec![0.0; n.0 * n.1],
+            edges: vec![0.0; (n.0 + 1) * n.1],
+        })
+    }
+
+    /// The cells `d` (device) covers: columns and rows, inclusive.
+    fn range(&self, d: [f32; 4]) -> Option<((usize, usize), (usize, usize))> {
+        if !d.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let at =
+            |v: f32, o: f32, c: f32, n: usize| (((v - o) / c).floor().max(0.0) as usize).min(n - 1);
+        Some((
+            (
+                at(d[0], self.origin.0, self.cell.0, self.n.0),
+                at(d[2], self.origin.0, self.cell.0, self.n.0),
+            ),
+            (
+                at(d[1], self.origin.1, self.cell.1, self.n.1),
+                at(d[3], self.origin.1, self.cell.1, self.n.1),
+            ),
+        ))
+    }
+
+    /// Adds a fill covering `d` (device) at `weight` per pixel, whose edges
+    /// cost `edges(a, b)` within device rows `[a, b]`.
+    fn add(&mut self, d: [f32; 4], weight: f64, edges: &dyn Fn(f32, f32) -> f64) {
+        let Some(((c0, c1), (r0, r1))) = self.range(d) else {
+            return;
+        };
+        let (wx, wy) = self.window;
+        // Blocks starting one cell before the fill's first meet it.
+        for r in r0.saturating_sub(1)..=r1 {
+            let y0 = self.origin.1 + r as f32 * self.cell.1;
+            let y1 = y0 + 2.0 * self.cell.1;
+            let oy = ((d[3].min(y1) - d[1].max(y0)).max(0.0) as f64 + 2.0).min(wy);
+            for c in c0.saturating_sub(1)..=c1 {
+                let x0 = self.origin.0 + c as f32 * self.cell.0;
+                let x1 = x0 + 2.0 * self.cell.0;
+                let ox = ((d[2].min(x1) - d[0].max(x0)).max(0.0) as f64 + 2.0).min(wx);
+                self.pixels[r * self.n.0 + c] += weight * ox * oy * W_PIXEL;
+            }
+        }
+        for r in r0..=r1 {
+            let y0 = self.origin.1 + r as f32 * self.cell.1;
+            let y1 = y0 + self.cell.1;
+            // Block columns c0 - 1 ..= c1 meet the fill's columns.
+            let e = edges(y0 - 1.0, y1 + 1.0);
+            let row = &mut self.edges[r * (self.n.0 + 1)..(r + 1) * (self.n.0 + 1)];
+            row[c0.saturating_sub(1)] += e;
+            row[c1 + 1] -= e;
+        }
+    }
+
+    /// The most the fills cost, edges and pixels, in any two by two block.
+    fn worst(&self) -> (f64, f64) {
+        let (nx, ny) = self.n;
+        // Edge cost per row of cells and block column.
+        let mut rows = vec![0.0; nx * ny];
+        for r in 0..ny {
+            let mut acc = 0.0;
+            for c in 0..nx {
+                acc += self.edges[r * (nx + 1) + c];
+                rows[r * nx + c] = acc;
+            }
+        }
+        let mut worst = (0.0, 0.0);
+        for r in 0..ny {
+            for c in 0..nx {
+                let r1 = (r + 1).min(ny - 1);
+                let px = self.pixels[r * nx + c];
+                let e = rows[r * nx + c] + if r1 != r { rows[r1 * nx + c] } else { 0.0 };
+                if px + e > worst.0 + worst.1 {
+                    worst = (e, px);
+                }
+            }
+        }
+        worst
     }
 }
 
@@ -130,6 +415,10 @@ struct StatSink {
     spans: Vec<(f32, f32)>,
     start: (f32, f32),
     last: (f32, f32),
+    curves: u64,
+    bends: f64,
+    /// `(lowest, highest)` y of every curve's control points.
+    curve_spans: Vec<(f32, f32)>,
 }
 
 impl StatSink {
@@ -159,18 +448,35 @@ impl StatSink {
         self.last = (x, y);
     }
 
-    fn stats(self) -> Option<PathStats> {
+    /// How far a curve from the current point bends (`d` is a second
+    /// difference of its control points), as the rasterizer measures it.
+    fn bend(&mut self, d: (f32, f32), weight: f64) {
+        let (a, b) = (d.0.abs().max(d.1.abs()), d.0.abs().min(d.1.abs()));
+        let far = (a + b / 2.0) as f64 / 4.0;
+        self.curves += 1;
+        self.bends += weight * libm::sqrt(far.max(0.0));
+    }
+
+    fn stats(self) -> Option<(PathStats, Spans)> {
         if !self.any {
             return None;
         }
-        Some(PathStats {
+        let stats = PathStats {
             bbox: self.bbox,
             points: self.points,
             edges: self.spans.len() as u64,
             dx: self.dx,
             dy: self.dy,
             tangles: tangles(&self.spans, self.bbox[1], self.bbox[3]),
-        })
+            curves: self.curves,
+            bends: self.bends,
+        };
+        let mut spans = Spans::new(&self.spans);
+        // Spans are kept only while the path is small enough to be drawn.
+        if self.curve_spans.len() as u64 == self.curves {
+            spans.curves = Some(Box::new(Spans::new(&self.curve_spans)));
+        }
+        Some((stats, spans))
     }
 }
 
@@ -186,12 +492,30 @@ impl fastframes_text::OutlineSink for StatSink {
         self.edge(x, y);
     }
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (x0, y0) = self.last;
+        self.bend((2.0 * x1 - x0 - x, 2.0 * y1 - y0 - y), 1.0);
+        if self.points <= MAX_PATH_POINTS {
+            self.curve_spans
+                .push((y0.min(y1).min(y), y0.max(y1).max(y)));
+        }
         self.point(x1, y1);
         self.point(x, y);
         self.edge(x1, y1);
         self.edge(x, y);
     }
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (x0, y0) = self.last;
+        let d1 = (x0 - 2.0 * x1 + x2, y0 - 2.0 * y1 + y2);
+        let d2 = (x1 - 2.0 * x2 + x, y1 - 2.0 * y2 + y);
+        let d = (
+            if d1.0.abs() > d2.0.abs() { d1.0 } else { d2.0 },
+            if d1.1.abs() > d2.1.abs() { d1.1 } else { d2.1 },
+        );
+        self.bend(d, 2.0);
+        if self.points <= MAX_PATH_POINTS {
+            self.curve_spans
+                .push((y0.min(y1).min(y2).min(y), y0.max(y1).max(y2).max(y)));
+        }
         self.point(x1, y1);
         self.point(x2, y2);
         self.point(x, y);
@@ -292,6 +616,8 @@ enum Step {
 #[derive(Clone, Debug, Default)]
 struct Plan {
     paths: Vec<PathStats>,
+    /// The edge spans of each path of `paths`.
+    spans: Vec<Spans>,
     clips: Vec<ClipNode>,
     steps: Vec<Step>,
     /// The cost that does not depend on size: points and edge crossings of
@@ -386,8 +712,9 @@ impl Measure<'_> {
             self.refused = true;
             None
         } else {
-            ok.then(|| sink.stats()).flatten().map(|s| {
+            ok.then(|| sink.stats()).flatten().map(|(s, spans)| {
                 self.plan.paths.push(s);
+                self.plan.spans.push(spans);
                 (self.plan.paths.len() - 1) as u32
             })
         };
@@ -592,6 +919,14 @@ impl ColorInfo {
     /// lies inside the target). Surfaces never exceed that raster, so the
     /// estimate does not depend on where the glyph is.
     pub fn estimate(&self, base: &Transform, w: f64, h: f64) -> Estimate {
+        self.estimate_with(base, w, h, false)
+    }
+
+    /// [`ColorInfo::estimate`], bounding also `base` followed by any rotation
+    /// (and by any linear map that stretches no direction more than the
+    /// identity) when `any_rotation` is set: every box is taken as tall and
+    /// wide as its diagonal.
+    pub fn estimate_with(&self, base: &Transform, w: f64, h: f64, any_rotation: bool) -> Estimate {
         let p = &self.plan;
         let (w, h) = (w.max(0.0), h.max(0.0));
         // Points and edge crossings, rows crossed, pixels filled, pixels of
@@ -608,8 +943,11 @@ impl ColorInfo {
         // the surface, with a pixel of anti-aliasing on each side.
         let dims = |m: &Transform, r: [f32; 4], s: (f64, f64)| -> (f64, f64) {
             let d = transformed(m, r);
-            let fw = (d[2] - d[0]) as f64 + 2.0;
-            let fh = (d[3] - d[1]) as f64 + 2.0;
+            let (mut fw, mut fh) = ((d[2] - d[0]) as f64 + 2.0, (d[3] - d[1]) as f64 + 2.0);
+            if any_rotation {
+                fw = libm::hypot(fw, fh);
+                fh = fw;
+            }
             if fw.is_finite() && fh.is_finite() {
                 (fw.clamp(0.0, s.0), fh.clamp(0.0, s.1))
             } else {
@@ -622,33 +960,69 @@ impl ColorInfo {
                 Shape::Path(i, t) => {
                     let st = &p.paths[*i as usize];
                     let m = base.pre_concat(*t);
-                    (st.rows(&m, s.1), dims(&m, st.bbox, s))
+                    let edges = st.edge_cost(&p.spans[*i as usize], &m, s.1, any_rotation);
+                    (edges, dims(&m, st.bbox, s))
                 }
                 Shape::Rect(r) => (0.0, dims(base, *r, s)),
+            }
+        };
+        // A glyph much larger than its raster without a turn: its fills are
+        // bounded by where the raster can lie on it.
+        let mut grid = match self.bounds {
+            Some(b) if !any_rotation && axis_aligned(base) => Grid::new(transformed(base, b), w, h),
+            _ => None,
+        };
+        let gridded = |shape: &Shape, weight: f64, grid: &mut Grid| match shape {
+            Shape::Path(i, t) => {
+                let st = &p.paths[*i as usize];
+                let spans = &p.spans[*i as usize];
+                let m = base.pre_concat(*t);
+                let d = transformed(&m, st.bbox);
+                if axis_aligned(&m) && m.sy != 0.0 {
+                    grid.add(d, weight, &|a, b| st.edge_cost_within(spans, &m, a, b));
+                } else {
+                    let all = st.edge_cost(spans, &m, h, false);
+                    grid.add(d, weight, &|_, _| all);
+                }
+            }
+            Shape::Rect(r) => {
+                let d = transformed(base, *r);
+                grid.add(d, weight, &|a, b| {
+                    (2.0 * (d[3].min(b) - d[1].max(a)).max(0.0) as f64 + 4.0) * W_ROW
+                });
             }
         };
         for step in &p.steps {
             let s = surfaces.iter().rev().find_map(|s| *s).unwrap_or((w, h));
             match step {
                 Step::Fill { shape, weight } => {
-                    let (rows, (dw, dh)) = fill(shape, s);
                     parts[0] += W_CALL;
-                    parts[1] += rows * W_ROW;
+                    if let Some(g) = grid.as_mut() {
+                        gridded(shape, *weight, g);
+                        continue;
+                    }
+                    let (edges, (dw, dh)) = fill(shape, s);
+                    parts[1] += edges;
                     parts[2] += weight * dw * dh * W_PIXEL;
                 }
                 Step::Sweep { shape } => {
-                    let (rows, (dw, dh)) = fill(shape, s);
+                    let (edges, (dw, dh)) = fill(shape, s);
                     parts[0] += W_CALL + SWEEP_WEDGES as f64 * (W_CALL + 3.0 * W_POINT);
-                    parts[1] += (rows + SWEEP_WEDGES as f64 * 3.0 * dh) * W_ROW;
-                    parts[2] += SWEEP_WEIGHT * dw * dh * W_PIXEL;
+                    parts[1] += SWEEP_WEDGES as f64 * 3.0 * dh * W_ROW;
                     peak = peak.max(bytes + mask_bytes + 4.0 * dw * dh);
+                    if let Some(g) = grid.as_mut() {
+                        gridded(shape, SWEEP_WEIGHT, g);
+                        continue;
+                    }
+                    parts[1] += edges;
+                    parts[2] += SWEEP_WEIGHT * dw * dh * W_PIXEL;
                 }
                 Step::Mask { clip } => {
-                    let rows = chain_rows(p, base, *clip, h, &mut chains);
+                    let edges = chain_edges(p, base, *clip, h, any_rotation, &mut chains);
                     let n = p.clips[*clip as usize].depth as f64;
                     // A mask, and a mask-sized pass per clip in it.
                     parts[0] += W_CALL * (1.0 + n);
-                    parts[1] += rows * W_ROW;
+                    parts[1] += edges;
                     parts[3] += (1.0 + 2.0 * n) * s.0 * s.1 * W_PIXEL;
                     mask_bytes = 2.0 * s.0 * s.1;
                     peak = peak.max(bytes + mask_bytes);
@@ -678,6 +1052,11 @@ impl ColorInfo {
                 }
             }
         }
+        if let Some(g) = grid {
+            let (edges, pixels) = g.worst();
+            parts[1] += edges;
+            parts[2] += pixels;
+        }
         Estimate {
             cost: parts.iter().sum(),
             bytes: peak,
@@ -686,9 +1065,16 @@ impl ColorInfo {
     }
 }
 
-/// Rows of device pixels the edges of `clip` and every clip around it cross
-/// on a raster `h` tall, kept per clip in `memo`.
-fn chain_rows(p: &Plan, base: &Transform, clip: u32, h: f64, memo: &mut [Option<f64>]) -> f64 {
+/// The edge cost ([`PathStats::edge_cost`]) of `clip` and every clip around
+/// it on a raster `h` tall, kept per clip in `memo`.
+fn chain_edges(
+    p: &Plan,
+    base: &Transform,
+    clip: u32,
+    h: f64,
+    any_rotation: bool,
+    memo: &mut [Option<f64>],
+) -> f64 {
     // Walk out to the first clip already known, then back in.
     let mut path = Vec::new();
     let mut at = Some(clip);
@@ -703,10 +1089,20 @@ fn chain_rows(p: &Plan, base: &Transform, clip: u32, h: f64, memo: &mut [Option<
     }
     for c in path.into_iter().rev() {
         let own = match p.clips[c as usize].shape {
-            Some(Shape::Path(i, t)) => p.paths[i as usize].rows(&base.pre_concat(t), h),
+            Some(Shape::Path(i, t)) => p.paths[i as usize].edge_cost(
+                &p.spans[i as usize],
+                &base.pre_concat(t),
+                h,
+                any_rotation,
+            ),
             Some(Shape::Rect(r)) => {
                 let d = transformed(base, r);
-                2.0 * ((d[3] - d[1]) as f64).clamp(0.0, h) + 4.0
+                let tall = if any_rotation {
+                    libm::hypot((d[2] - d[0]) as f64, (d[3] - d[1]) as f64)
+                } else {
+                    (d[3] - d[1]) as f64
+                };
+                (2.0 * tall.clamp(0.0, h) + 4.0) * W_ROW
             }
             None => 0.0,
         };
@@ -752,16 +1148,18 @@ pub(crate) fn measure(db: &FontDb, font: FontId, glyph: u16, kind: ColorKind) ->
             }
         }
         ColorKind::Bitmap { strike_ppem } => {
-            let Some(b) = db.bitmap(font, glyph, strike_ppem as f32) else {
+            // The header only: the image is decoded when drawn.
+            let Some(b) = db.bitmap_header(font, glyph, strike_ppem as f32) else {
                 return ColorInfo::default();
             };
+            let (bw, bh) = b.placed;
             let upem = db.units_per_em(font) as f32;
             let u = upem / b.ppem.max(1) as f32;
             // Room for bilinear filtering at the edges.
             let pad = upem * 0.02;
             let x0 = b.x as f32 * u;
-            let x1 = (b.x as f32 + b.width as f32) * u;
-            let y0 = -(b.y as f32 + b.height as f32) * u;
+            let x1 = (b.x as f32 + bw as f32) * u;
+            let y0 = -(b.y as f32 + bh as f32) * u;
             let y1 = -(b.y as f32) * u;
             let bounds = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
             ColorInfo {
@@ -784,23 +1182,82 @@ pub(crate) fn measure(db: &FontDb, font: FontId, glyph: u16, kind: ColorKind) ->
 /// later occurrences that differ only by a whole-pixel offset.
 #[derive(Default)]
 pub(crate) struct Rasters {
-    map: std::collections::HashMap<RasterKey, Option<Pixmap>>,
+    /// Rasters of whole glyphs and their top left corners.
+    map: Anchors<(Option<Pixmap>, f32, f32)>,
     bytes: usize,
+    /// Bitmap images decoded during this draw, kept up to
+    /// [`crate::text_prep::DECODED_BYTES`] so each is decoded once.
+    images: std::collections::HashMap<crate::text_prep::BitmapId, Option<Arc<Bitmap>>>,
+    image_bytes: usize,
 }
 
 /// Most bytes of rasterized color glyphs kept for reuse in one leaf draw.
 pub(crate) const RASTER_BYTES: usize = 32 << 20;
 
-/// What a raster depends on: the glyph, how it is drawn, the foreground color,
-/// the transform from font units to the raster (bits), and the raster size.
+/// What a raster depends on besides where it is drawn: the glyph, how it is
+/// drawn, the foreground color, and the linear part of its transform (bits).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct RasterKey {
+pub(crate) struct AnchorKey {
     font: u32,
     glyph: u16,
     kind: ColorKind,
     foreground: [u8; 4],
-    local: [u32; 6],
-    size: (u32, u32),
+    linear: [u32; 4],
+}
+
+impl AnchorKey {
+    pub(crate) fn new(
+        font: FontId,
+        glyph: u16,
+        kind: ColorKind,
+        foreground: [u8; 4],
+        ts: &Transform,
+    ) -> Self {
+        AnchorKey {
+            font: font.0,
+            glyph,
+            kind,
+            foreground,
+            linear: [ts.sx, ts.kx, ts.ky, ts.sy].map(f32::to_bits),
+        }
+    }
+}
+
+/// How far (pixels) from a whole-pixel offset of an earlier copy a glyph may
+/// be drawn and still reuse its raster. Copies the layout places at the same
+/// fraction of a pixel differ by rounding only (far less); the shift is
+/// invisible.
+const SNAP: f32 = 1.0 / 256.0;
+
+/// Rasters (or anything else) by the copy of a glyph they were made for:
+/// another copy reuses one when it lies a whole number of pixels away, up
+/// to [`SNAP`]. Drawing and the check made before it find copies alike.
+pub(crate) struct Anchors<T> {
+    map: std::collections::HashMap<AnchorKey, Vec<(f32, f32, T)>>,
+}
+
+impl<T> Default for Anchors<T> {
+    fn default() -> Self {
+        Anchors {
+            map: Default::default(),
+        }
+    }
+}
+
+impl<T> Anchors<T> {
+    /// What was kept for a copy of `key` a whole number of pixels from
+    /// (`tx`, `ty`), and that number on each axis.
+    pub(crate) fn find(&self, key: &AnchorKey, tx: f32, ty: f32) -> Option<(&T, f32, f32)> {
+        self.map.get(key)?.iter().find_map(|(ax, ay, t)| {
+            let (dx, dy) = (tx - ax, ty - ay);
+            let (nx, ny) = (dx.round(), dy.round());
+            ((dx - nx).abs() <= SNAP && (dy - ny).abs() <= SNAP).then_some((t, nx, ny))
+        })
+    }
+
+    pub(crate) fn insert(&mut self, key: AnchorKey, tx: f32, ty: f32, t: T) {
+        self.map.entry(key).or_default().push((tx, ty, t));
+    }
 }
 
 /// Draws the color glyph `glyph` of `font` with the transform `ts` (font units,
@@ -837,36 +1294,44 @@ pub(crate) fn draw(
         r[3].ceil() + 1.0,
     ];
     let (pw, ph) = (pm.width() as f32, pm.height() as f32);
-    let x0 = full[0].max(0.0);
-    let y0 = full[1].max(0.0);
-    let x1 = full[2].min(pw);
-    let y1 = full[3].min(ph);
-    if x1 <= x0 || y1 <= y0 {
+    if full[2].min(pw) <= full[0].max(0.0) || full[3].min(ph) <= full[1].max(0.0) {
         return;
     }
-    let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
-    let local = Transform::from_translate(-x0, -y0).pre_concat(ts);
-    let inside = full[0] >= 0.0 && full[1] >= 0.0 && full[2] <= pw && full[3] <= ph;
-    let key = RasterKey {
-        font: font.0,
-        glyph,
-        kind,
-        foreground,
-        local: [local.sx, local.kx, local.ky, local.sy, local.tx, local.ty].map(f32::to_bits),
-        size: (w, h),
+    // A glyph no larger than the canvas is rasterized whole, also when the
+    // target cuts it, so every copy at the same sub-pixel position reuses
+    // one raster; a larger one only where the target shows it.
+    let (cw, ch) = engine.canvas();
+    let whole = ((full[2] - full[0]) as f64) <= cw && ((full[3] - full[1]) as f64) <= ch;
+    let [x0, y0, x1, y1] = if whole {
+        full
+    } else {
+        [
+            full[0].max(0.0),
+            full[1].max(0.0),
+            full[2].min(pw),
+            full[3].min(ph),
+        ]
     };
+    let key = AnchorKey::new(font, glyph, kind, foreground, &ts);
     let fresh;
-    let raster: &Pixmap = match inside.then(|| rasters.map.get(&key)).flatten() {
-        Some(Some(p)) => p,
-        Some(None) => return,
+    let (raster, x0, y0): (&Pixmap, f32, f32) = match whole
+        .then(|| rasters.map.find(&key, ts.tx, ts.ty))
+        .flatten()
+    {
+        Some(((Some(p), ax, ay), dx, dy)) => (p, *ax + dx, *ay + dy),
+        Some(((None, ..), ..)) => return,
         None => {
-            fresh = rasterize(engine, font, glyph, kind, local, foreground, w, h);
-            if inside && rasters.bytes + (w * h * 4) as usize <= RASTER_BYTES {
+            let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+            let local = Transform::from_translate(-x0, -y0).pre_concat(ts);
+            fresh = rasterize(engine, font, glyph, kind, local, foreground, w, h, rasters);
+            if whole && rasters.bytes + (w * h * 4) as usize <= RASTER_BYTES {
                 rasters.bytes += (w * h * 4) as usize;
-                rasters.map.insert(key, fresh.clone());
+                rasters
+                    .map
+                    .insert(key, ts.tx, ts.ty, (fresh.clone(), x0, y0));
             }
             match &fresh {
-                Some(p) => p,
+                Some(p) => (p, x0, y0),
                 None => return,
             }
         }
@@ -897,6 +1362,7 @@ fn rasterize(
     foreground: [u8; 4],
     w: u32,
     h: u32,
+    rasters: &mut Rasters,
 ) -> Option<Pixmap> {
     let mut glyph_pm = Pixmap::new(w, h)?;
     match kind {
@@ -904,12 +1370,9 @@ fn rasterize(
         ColorKind::Colr0 | ColorKind::Colr1 => {
             let outline = |g: u16| engine.glyph(font, g).map(|p| p.into_owned());
             let info = engine.color_info(font, glyph, kind);
-            // Text checks its glyphs against the budgets before drawing.
-            if info.refused
-                || !info
-                    .estimate(&local.pre_concat(flip()), w as f64, h as f64)
-                    .fits()
-            {
+            // Text checks its glyphs against the budgets before drawing
+            // (and fails the frame rather than leave a glyph out).
+            if info.refused {
                 return None;
             }
             paint_colr(
@@ -923,9 +1386,15 @@ fn rasterize(
                 &mut glyph_pm,
             );
         }
-        ColorKind::Bitmap { strike_ppem } => {
-            draw_bitmap(engine, &mut glyph_pm, font, glyph, strike_ppem, local)
-        }
+        ColorKind::Bitmap { strike_ppem } => draw_bitmap(
+            engine,
+            &mut glyph_pm,
+            font,
+            glyph,
+            strike_ppem,
+            local,
+            rasters,
+        ),
     }
     Some(glyph_pm)
 }
@@ -994,14 +1463,27 @@ fn draw_bitmap(
     glyph: u16,
     strike: u16,
     ts: Transform,
+    rasters: &mut Rasters,
 ) {
     let upem = engine.units_per_em(font);
-    let b: Arc<Bitmap> = match engine.bitmap(font, glyph, strike) {
-        Some(b) => b,
-        None => match load_bitmap(&engine.db, font, glyph, strike) {
-            Some(b) => Arc::new(b),
-            None => return,
-        },
+    let Some((id, iw, ih)) = engine.bitmap_id(font, glyph, strike) else {
+        return;
+    };
+    let b: Arc<Bitmap> = match rasters.images.get(&id) {
+        Some(Some(b)) => b.clone(),
+        Some(None) => return,
+        None => {
+            let b = engine.bitmap(font, glyph, strike);
+            let bytes = 4 * iw as usize * ih as usize;
+            if rasters.image_bytes + bytes <= crate::text_prep::DECODED_BYTES {
+                rasters.image_bytes += bytes;
+                rasters.images.insert(id, b.clone());
+            }
+            match b {
+                Some(b) => b,
+                None => return,
+            }
+        }
     };
     let img = &b.image;
     let u = upem / b.ppem.max(1) as f32;
@@ -1874,6 +2356,96 @@ mod tests {
         );
     }
 
+    /// Far zoomed in, a glyph is much taller than the canvas: only the edges
+    /// that a band as tall as the canvas meets cross its rows. A 100 px smile
+    /// zoomed 1,000 times fits the budget.
+    #[test]
+    fn far_zoomed_glyphs_count_the_edges_the_canvas_shows() {
+        let (Some((_, near)), Some((info, far))) = (
+            cost_at("COLRv1", 3, 1000.0, 1080.0),
+            cost_at("COLRv1", 3, 100_000.0, 1080.0),
+        ) else {
+            return;
+        };
+        assert!(far.fits(), "{far:?}");
+        assert!(far.cost < 3.0 * near.cost, "{near:?} {far:?}");
+        // The body circle's 64 edges, against at most a few in any band.
+        let body = &info.plan.spans[0];
+        assert!(body.lows.len() >= 32, "{}", body.lows.len());
+        assert!(body.most_in_band(1.0) <= 4);
+        assert_eq!(body.most_in_band(1e6), body.lows.len() as u64);
+    }
+
+    /// A curve is flattened into more segments the more it bends on the
+    /// device, up to 64.
+    #[test]
+    fn curves_are_charged_for_their_segments() {
+        // 100 curves bending 4 font units each (a square root of 2).
+        let path = PathStats {
+            bbox: [0.0, 0.0, 1000.0, 1000.0],
+            points: 200,
+            edges: 200,
+            dx: 1000.0,
+            dy: 1000.0,
+            tangles: 0.0,
+            curves: 100,
+            bends: 200.0,
+        };
+        let spans = Spans::default();
+        let at = |p: &PathStats, k: f32| {
+            p.edge_cost(&spans, &Transform::from_scale(k, k), 4096.0, false)
+        };
+        let straight = PathStats {
+            curves: 0,
+            bends: 0.0,
+            ..path
+        };
+        let segments = |k: f32| (at(&path, k) - at(&straight, k)) / W_SEGMENT;
+        assert!(segments(0.01) >= 2.0 * path.curves as f64);
+        assert!(segments(4.0) > segments(1.0));
+        assert_eq!(segments(1e4), 64.0 * path.curves as f64);
+    }
+
+    /// Bounding any rotation bounds each angle.
+    #[test]
+    fn any_rotation_bounds_every_angle() {
+        for (name, glyph) in [("COLRv1", 3), ("COLRv1Gradients", 3), ("COLRv1Remask", 3)] {
+            let Some((db, font)) = fixture(name) else {
+                return;
+            };
+            let info = measure(&db, font, glyph, ColorKind::Colr1);
+            let Some(b) = info.bounds else {
+                continue;
+            };
+            for px in [40.0f32, 400.0, 1500.0] {
+                let k = px / db.units_per_em(font) as f32;
+                let d = libm::hypotf(b[2] - b[0], b[3] - b[1]) * k + 3.0;
+                let any =
+                    info.estimate_with(&Transform::from_scale(k, k), d as f64, d as f64, true);
+                for angle in [0.0f32, 1.0, 10.0, 30.0, 45.0, 60.0, 89.0, 90.0, 135.0] {
+                    let (cos, sin) = crate::layout::cos_sin(angle);
+                    let m = Transform::from_row(cos, sin, -sin, cos, 0.0, 0.0).pre_scale(k, k);
+                    let r = crate::layout::rect_bounds(
+                        &m.pre_concat(flip()),
+                        b[0],
+                        -b[3],
+                        b[2] - b[0],
+                        b[3] - b[1],
+                    );
+                    let e = info.estimate(
+                        &m.pre_concat(flip()),
+                        (r[2] - r[0]) as f64 + 3.0,
+                        (r[3] - r[1]) as f64 + 3.0,
+                    );
+                    assert!(
+                        e.cost <= any.cost * 1.0001 && e.bytes <= any.bytes * 1.0001,
+                        "{name} {px} {angle}: {e:?} > {any:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Paints under the same outer clip share one mask: the nested clip
     /// fixture builds the body mask once for its three paints.
     #[test]
@@ -2071,7 +2643,13 @@ mod cost_measure {
     ) -> (Transform, u32, u32) {
         let k = px / db.units_per_em(font) as f32;
         let b = info.bounds.unwrap_or([0.0; 4]);
-        let ts = Transform::from_row(k, 0.0, 0.0, k, 0.0, 0.0);
+        // `FASTFRAMES_COLR_ROTATE` turns the glyphs by that many degrees.
+        let turn: f32 = std::env::var("FASTFRAMES_COLR_ROTATE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        let (cos, sin) = crate::layout::cos_sin(turn);
+        let ts = Transform::from_row(cos * k, sin * k, -sin * k, cos * k, 0.0, 0.0);
         let r = crate::layout::rect_bounds(&ts, b[0], b[1], b[2] - b[0], b[3] - b[1]);
         let (x0, y0) = (r[0].floor() - 1.0, r[1].floor() - 1.0);
         let w = (r[2].ceil() + 1.0 - x0).clamp(0.0, side);
@@ -2195,6 +2773,18 @@ mod cost_measure {
             }
         }
         rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // `FASTFRAMES_COLR_ORDER=rate` lists the draws over 10 ms by time per
+        // cost unit instead of by time.
+        if std::env::var("FASTFRAMES_COLR_ORDER").is_ok_and(|v| v == "rate") {
+            let rate = |r: &(f64, f64, f64, String, u16, f32)| {
+                if r.2.is_finite() && r.0 > 0.01 {
+                    r.0 / r.2
+                } else {
+                    0.0
+                }
+            };
+            rows.sort_by(|a, b| rate(b).total_cmp(&rate(a)));
+        }
         let worst = rows
             .iter()
             .filter(|r| r.2.is_finite() && r.0 > 0.01)

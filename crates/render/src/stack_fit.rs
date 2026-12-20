@@ -401,11 +401,15 @@ fn refit(
     let Some((field, runs)) = texts.first() else {
         return;
     };
-    let d = Diags { node };
+    let reach = engine.reach(&node.id);
+    let d = Diags {
+        node,
+        reach: reach.clone(),
+    };
     let h = node.common.boxx.h;
     let mut failed = false;
     let mut shrunk = None;
-    let block = match fit_text(engine, runs, props, props.size, Some(w0), h) {
+    let block = match fit_text(engine, runs, props, props.size, Some(w0), h, &reach) {
         Fitted::Fits(b) => b,
         Fitted::Shrunk(b) => {
             shrunk = Some(b.size);
@@ -424,8 +428,12 @@ fn refit(
         }
     };
     let blocks = vec![block];
-    if !failed
-        && check_colors(
+    let mut color_cost = 0.0;
+    if !failed {
+        // Images were decoded to find damaged ones when the node was first
+        // prepared; the refit uses the same glyphs at the same sizes.
+        let mut images = Vec::new();
+        match check_colors(
             engine,
             &d,
             node,
@@ -437,9 +445,11 @@ fn refit(
             h,
             fps,
             diags,
-        )
-    {
-        failed = true;
+            &mut images,
+        ) {
+            Some(c) => color_cost = c,
+            None => failed = true,
+        }
     }
     let animated_h = node
         .common
@@ -500,6 +510,7 @@ fn refit(
             dynamic,
             width: Some(w0),
             natural,
+            color_cost,
         },
     );
 }

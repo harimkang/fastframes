@@ -25,6 +25,8 @@ Fonts (1000 units per em, ascender 800, descender -200, every emoji 1000 wide):
 - COLRv1Remask, COLRv1Tangled, COLRv1Gradients, COLRv1Nested: fonts built to be
   slow or memory-hungry to draw (rebuilt clip masks, self-crossing outlines,
   stacked radial gradients, nested layers), for the drawing-cost limits.
+- sbixLarge: 120 bitmap glyphs (U+1FA00 onwards) whose PNG headers declare
+  2,048 x 2,048 pixels without the pixel data, for the decoding cost.
 
 All fonts map U+1F600 smile, U+1F468 man, U+1F469 woman, U+1F467 girl,
 U+1F44D thumbs and U+1F3FD tone3; U+200D and U+FE0F map to an empty glyph of zero
@@ -186,24 +188,26 @@ def bitmap(name, size, body_rgb, detail_rgb):
 
 # --- Fonts ----------------------------------------------------------------------
 
-def base_font(family, color_layers):
+def base_font(family, color_layers, extra=()):
     """A font with the cmap, metrics and ccmp feature shared by every fixture.
 
     With `color_layers`, visible emoji have no outline of their own and `<name>.body`
     / `<name>.detail` layer glyphs are added; otherwise visible emoji are empty
     (bitmap fonts) when `color_layers` is False.
     """
-    order = [".notdef", "space", "zwj"] + VISIBLE
+    order = [".notdef", "space", "zwj"] + VISIBLE + [name for name, _ in extra]
     if color_layers:
         for n in VISIBLE:
             order += [n + ".body", n + ".detail"]
     fb = FontBuilder(UPEM, isTTF=True)
     fb.setupGlyphOrder(order)
     cmap = {0x20: "space", 0x200D: "zwj", 0xFE0F: "zwj"}
-    for name, cp in EMOJI:
+    for name, cp in list(EMOJI) + list(extra):
         cmap[cp] = name
     fb.setupCharacterMap(cmap)
     glyphs = {".notdef": draw([("rect", 100, 0, 500, 700)]), "space": empty(), "zwj": empty()}
+    for name, _ in extra:
+        glyphs[name] = empty()
     for n in VISIBLE:
         glyphs[n] = empty()
         if color_layers:
@@ -375,6 +379,43 @@ def build_sbix(path):
                 imageData=data,
             )
         sbix.strikes[ppem] = strike
+    font["sbix"] = sbix
+    fb.save(path)
+
+
+# Code points of the glyphs of the `sbixLarge` fixture.
+LARGE_GLYPHS = [0x1FA00 + i for i in range(120)]
+
+
+def build_sbix_large(path):
+    """120 glyphs (U+1FA00 to U+1FA77) whose PNGs declare 2,048 x 2,048
+    pixels, each different, but hold almost no pixel data: decoding one
+    fails. The renderer charges an image's decoding from its header, so text
+    with many of them is refused without decoding any."""
+    extra = [("large%d" % i, cp) for i, cp in enumerate(LARGE_GLYPHS)]
+    fb = base_font("FFTestEmoji sbixLarge", False, extra)
+    font = fb.font
+    sbix = newTable("sbix")
+    sbix.version = 1
+    sbix.flags = 1
+    strike = SbixStrike(ppem=64, resolution=72)
+
+    def chunk(kind, data):
+        c = struct.pack(">I", len(data)) + kind + data
+        return c + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    for i, (name, _) in enumerate(extra):
+        data = (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 2048, 2048, 8, 6, 0, 0, 0))
+            + chunk(b"tEXt", b"n\x00" + str(i).encode())
+            + chunk(b"IDAT", zlib.compress(bytes(8)))
+            + chunk(b"IEND", b"")
+        )
+        strike.glyphs[name] = SbixGlyph(
+            glyphName=name, graphicType="png ", originOffsetX=0, originOffsetY=-13, imageData=data
+        )
+    sbix.strikes[64] = strike
     font["sbix"] = sbix
     fb.save(path)
 
@@ -759,6 +800,7 @@ def main():
     build_colr0(os.path.join(here, "FFTestEmoji-COLRv0.ttf"))
     build_colr1(os.path.join(here, "FFTestEmoji-COLRv1.ttf"))
     build_sbix(os.path.join(here, "FFTestEmoji-sbix.ttf"))
+    build_sbix_large(os.path.join(here, "FFTestEmoji-sbixLarge.ttf"))
     build_cbdt(os.path.join(here, "FFTestEmoji-CBDT.ttf"))
     build_empty(os.path.join(here, "FFTestEmoji-Empty.ttf"))
     build_colr1_sweep(os.path.join(here, "FFTestEmoji-COLRv1Sweep.ttf"))

@@ -20,6 +20,7 @@ mod media_draw;
 mod motion;
 mod paint;
 mod raster;
+mod reach;
 mod repeat;
 mod stack;
 mod stroke;

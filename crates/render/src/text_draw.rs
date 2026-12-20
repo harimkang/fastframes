@@ -237,7 +237,39 @@ fn laid_block(
     let (_, runs) = pieces.get(index)?;
     Some(
         match engine.relayout(&node.id, index, runs, props, size, width, height) {
-            Ok(b) => (b, None),
+            Ok(b) => {
+                // A color glyph refused at this size that preparing drew:
+                // drawing it with another font would change the text's look
+                // on some frames only, so the frame fails instead.
+                let before = |c: char| {
+                    prepared.blocks.get(index).is_some_and(|p| {
+                        p.layout.warnings.iter().any(
+                            |w| matches!(w, fastframes_text::TextWarning::ColorFallback { ch, .. } if *ch == c),
+                        )
+                    })
+                };
+                let switched: Vec<(char, fastframes_text::ColorProblem)> = b
+                    .layout
+                    .warnings
+                    .iter()
+                    .filter_map(|w| match w {
+                        fastframes_text::TextWarning::ColorFallback { ch, problem, .. }
+                            if !before(*ch) =>
+                        {
+                            Some((*ch, *problem))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let failure = (!switched.is_empty()).then(|| {
+                    format!(
+                        "at {} px, {}",
+                        crate::text_prep::size_px(size),
+                        crate::text_prep::switch_reason(&switched)
+                    )
+                });
+                (b, failure)
+            }
             Err(e) => (
                 Block {
                     layout: std::sync::Arc::new(fastframes_text::TextLayout {
@@ -782,6 +814,10 @@ impl TextFrame {
                 what,
             });
         }
+        #[cfg(test)]
+        if engine.dry.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         draw_leaf(
             cache,
             target,
@@ -808,9 +844,19 @@ impl TextFrame {
         m: &Transform,
         t: IRect,
     ) -> Result<(), String> {
-        let mut seen = std::collections::HashSet::new();
+        use crate::color_glyph::{flip, raster_extent, Anchors, GUARD_SLACK, RASTER_BYTES};
+        let mut seen: Anchors<()> = Anchors::default();
         let mut kept = 0.0;
         let mut total = 0.0;
+        let canvas = engine.canvas();
+        let target = (t.w as f64, t.h as f64);
+        // The largest pixels per em the node's reach allows its text (of a
+        // single size).
+        #[cfg(test)]
+        fn reach_px(engine: &TextEngine, node: &SNode) -> f32 {
+            let r = engine.reach(&node.id);
+            props_of(node).map_or(f32::MAX, |p| p.size * r.grow.max(1.0) * r.norm)
+        }
         for g in self.glyphs.iter().filter(|g| g.kind != ColorKind::Outline) {
             let dev = m.pre_concat(g.ts);
             let Some(b) = engine.glyph_bounds(g.font, g.id, g.kind) else {
@@ -828,28 +874,30 @@ impl TextFrame {
             ];
             let (tx0, ty0) = (t.x as f32, t.y as f32);
             let (tx1, ty1) = (tx0 + t.w as f32, ty0 + t.h as f32);
-            let w = (full[2].min(tx1) - full[0].max(tx0)) as f64;
-            let h = (full[3].min(ty1) - full[1].max(ty0)) as f64;
-            if w <= 0.0 || h <= 0.0 {
+            if full[2].min(tx1) <= full[0].max(tx0) || full[3].min(ty1) <= full[1].max(ty0) {
                 continue;
             }
-            let inside = full[0] >= tx0 && full[1] >= ty0 && full[2] <= tx1 && full[3] <= ty1;
-            let fraction = |v: f32| (v - v.floor()).to_bits();
-            let key = (
-                g.font.0,
-                g.id,
-                g.kind,
-                g.color,
-                [dev.sx, dev.kx, dev.ky, dev.sy].map(f32::to_bits),
-                fraction(dev.tx),
-                fraction(dev.ty),
+            // As drawing does: a glyph no larger than the canvas is drawn
+            // whole and reused; a larger one where the target shows it.
+            let whole = ((full[2] - full[0]) as f64) <= canvas.0
+                && ((full[3] - full[1]) as f64) <= canvas.1;
+            let (w, h) = raster_extent(
+                (r[2] - r[0]) as f64,
+                (r[3] - r[1]) as f64,
+                if whole { canvas } else { target },
             );
-            if inside && seen.contains(&key) {
+            // A copy drawing reuses a raster of: the same glyph and transform
+            // a whole number of pixels away.
+            let key = crate::color_glyph::AnchorKey::new(g.font, g.id, g.kind, g.color, &dev);
+            if whole && seen.find(&key, dev.tx, dev.ty).is_some() {
                 continue;
             }
             let info = engine.color_info(g.font, g.id, g.kind);
-            let e = info.estimate(&dev.pre_concat(crate::color_glyph::flip()), w, h);
-            if info.refused || !e.fits() {
+            let e = info.estimate(&dev.pre_concat(flip()), w, h);
+            if info.refused
+                || e.cost > crate::color_glyph::GLYPH_BUDGET * GUARD_SLACK
+                || e.bytes > crate::color_glyph::MAX_GLYPH_BYTES
+            {
                 // Device pixels per em.
                 let scale = (dev.sx * dev.sy - dev.kx * dev.ky).abs().sqrt();
                 let px = crate::text_prep::size_px(scale * engine.units_per_em(g.font));
@@ -858,17 +906,19 @@ impl TextFrame {
                     self.describe_char(engine, node, g.byte)
                 ));
             }
+            #[cfg(test)]
+            engine.note_scale(&node.id, reach_px(engine, node), &dev, g.font);
             // Drawing keeps rasters for reuse up to a byte budget.
-            if inside && kept + 4.0 * w * h <= crate::color_glyph::RASTER_BYTES as f64 {
+            if whole && kept + 4.0 * w * h <= RASTER_BYTES as f64 {
                 kept += 4.0 * w * h;
-                seen.insert(key);
+                seen.insert(key, dev.tx, dev.ty, ());
             }
             total += e.cost;
         }
         if self.shadow.is_some() {
             total *= 2.0;
         }
-        if total > crate::color_glyph::NODE_BUDGET {
+        if total > crate::color_glyph::NODE_BUDGET * GUARD_SLACK {
             return Err(
                 "its color glyphs are too complex to draw together at this size and scale"
                     .to_string(),

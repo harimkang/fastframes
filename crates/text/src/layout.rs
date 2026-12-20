@@ -147,6 +147,16 @@ pub enum TextWarning {
         /// The first run where spacing was left out.
         run: u32,
     },
+    /// The color glyph a font has for `ch` was refused (`problem`, as the
+    /// caller's refusal gave it), and the character was drawn with a later
+    /// font of its run.
+    ColorFallback {
+        ch: char,
+        refused: FontId,
+        used: FontId,
+        problem: ColorProblem,
+        run: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -795,6 +805,33 @@ pub fn layout_runs_with(
             }
             banned.extend(bans);
         };
+        // Clusters drawn with a later font because a color glyph was refused.
+        for (start, problem) in &refused {
+            let Some(i) = clusters.iter().position(|c| c.start == *start) else {
+                continue;
+            };
+            let Some(used) = glyphs.iter().find(|g| g.grapheme == i).map(|g| g.font) else {
+                continue;
+            };
+            let Some(refused_font) = banned.iter().find(|b| b.0 == *start).map(|b| FontId(b.1))
+            else {
+                continue;
+            };
+            let c = &clusters[i];
+            let Some(ch) = para_text[c.start..c.end].chars().find(|c| !ignorable(*c)) else {
+                continue;
+            };
+            let w = TextWarning::ColorFallback {
+                ch,
+                refused: refused_font,
+                used,
+                problem: *problem,
+                run: c.run as u32,
+            };
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
         let first = clusters.first().map_or(0.0, |c: &Cluster| c.spacing);
         let uniform = clusters
             .iter()

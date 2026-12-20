@@ -1,7 +1,6 @@
 //! Color glyph budgets: the drawing cost of a color glyph is estimated at the
 //! size it is drawn at, and text over a budget is refused with a diagnostic
-//! when the document is checked (or a render error when only scaling makes
-//! it too large), never dropped silently.
+//! when the document is checked, never dropped silently.
 
 mod common;
 
@@ -11,7 +10,7 @@ use std::time::Instant;
 
 use common::{scene, test_fonts, NoMedia};
 use fastframes_doc::{Diagnostic, Report};
-use fastframes_render::{FrameCache, RenderError, Renderer};
+use fastframes_render::{FrameCache, Renderer};
 
 /// The generated color font `FFTestEmoji-<name>.ttf`, or `None` with a printed note.
 fn emoji_font(name: &str) -> Option<Arc<Vec<u8>>> {
@@ -199,30 +198,174 @@ fn an_animated_size_is_checked_at_its_largest() {
     assert!(d.message.contains("at 2000 px"), "{}", d.message);
 }
 
-/// Text checked at its own size can still be scaled up by its parents; the
-/// frame that would draw a glyph over the budget is a render error.
+/// Text is checked at the size its parents scale it to: a group scaling a
+/// 200 px glyph by 10 draws it at 2,000 px, and `check` says so.
 #[test]
-fn text_scaled_past_the_budget_is_a_render_error() {
+fn text_scaled_by_its_parents_is_checked_at_the_drawn_size() {
     let Some(font) = emoji_font("COLRv1Gradients") else {
         return;
     };
-    // The group scales about the canvas center, where the glyph is.
     let clip = format!(
         r#"{{"type": "group", "id": "g", "dur": 1, "transform": {{"scale": 10}},
             "children": [{{"type": "text", "id": "x", "dur": 1, "font": "emoji", "size": 200,
                 "box": {{"x": 924, "y": 904, "w": 300}}, "text": "{}"}}]}}"#,
         '\u{1F900}'
     );
-    let r = build(&doc(2048, &clip), font).unwrap_or_else(|r| panic!("{:#?}", r.diagnostics));
-    match r.render_frame(0, &NoMedia, &mut FrameCache::new(false)) {
-        Err(RenderError::MissingGlyph { id, what }) => {
-            assert_eq!(id, "x");
-            assert!(what.contains("U+1F900"), "{what}");
-            assert!(what.contains("at 2000 px"), "{what}");
-        }
-        Err(e) => panic!("{e}"),
-        Ok(_) => panic!("frame rendered"),
-    }
+    let (d, _) = refused(&doc(2048, &clip), font);
+    assert!(
+        d.message
+            .contains("too complex to draw at 2000 px after its group \"g\"'s scale 10"),
+        "{}",
+        d.message
+    );
+}
+
+fn heavy(report: &Report) -> &Diagnostic {
+    report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "color_glyphs_too_heavy")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics))
+}
+
+/// One gradient glyph at 1,300 px, near the most one glyph may cost, in a
+/// clip `id` from `start` for `dur` seconds.
+fn near_cap(id: &str, start: f64, dur: f64) -> String {
+    format!(
+        r#"{{"type": "text", "id": "{id}", "at": {start}, "dur": {dur}, "font": "emoji",
+             "size": 1300, "box": {{"x": 0, "y": 0, "w": 2048}}, "text": "{}"}}"#,
+        '\u{1F900}'
+    )
+}
+
+/// Each node fits its own budget, but the frame draws them all: forty
+/// copies of a repeat, or twelve nodes at once, are refused before any frame
+/// is drawn; the same nodes one after another are fine.
+#[test]
+fn color_glyphs_on_screen_together_are_bounded_per_frame() {
+    let Some(font) = emoji_font("COLRv1Gradients") else {
+        return;
+    };
+    let repeat = format!(
+        r#"{{"type": "repeat", "id": "r", "dur": 1, "count": 40,
+            "offset": {{"x": 0.37, "y": 0.11}}, "children": [{}]}}"#,
+        near_cap("x", 0.0, 1.0)
+    );
+    let report = build(&doc(2048, &repeat), font.clone())
+        .err()
+        .expect("refused");
+    let d = heavy(&report);
+    assert!(d.message.contains("at 0.00 s"), "{}", d.message);
+    assert!(d.message.contains("\"x\" (40 copies)"), "{}", d.message);
+    assert!(
+        d.next.iter().any(|n| n.contains("fewer copies")),
+        "{:?}",
+        d.next
+    );
+    let together: Vec<String> = (0..12)
+        .map(|i| near_cap(&format!("n{i}"), 0.5, 1.0))
+        .collect();
+    let group = |children: &[String]| {
+        format!(
+            r#"{{"type": "group", "id": "g", "dur": 13, "children": [{}]}}"#,
+            children.join(", ")
+        )
+    };
+    let report = build(&doc(2048, &group(&together)), font.clone())
+        .err()
+        .expect("refused");
+    let d = heavy(&report);
+    assert!(d.message.contains("at 0.50 s"), "{}", d.message);
+    // Each of many nodes has a small share; the heaviest together, more.
+    assert!(d.message.contains("8.3%"), "{}", d.message);
+    assert!(
+        d.message.contains("(these 3 of 12 nodes: 25%)"),
+        "{}",
+        d.message
+    );
+    let apart: Vec<String> = (0..12)
+        .map(|i| near_cap(&format!("n{i}"), i as f64, 1.0))
+        .collect();
+    assert!(build(&doc(2048, &group(&apart)), font).is_ok());
+}
+
+/// Copies of a repeat with a delay show at their own times: ten copies of a
+/// heavy glyph each shown for half a second, a second apart, are never on
+/// screen together; without the delay they are.
+#[test]
+fn delayed_repeat_copies_count_while_they_show() {
+    let Some(font) = emoji_font("COLRv1Gradients") else {
+        return;
+    };
+    let repeat = |delay: f64| {
+        format!(
+            r#"{{"type": "repeat", "id": "r", "dur": 11, "count": 10, "delay": {delay},
+                "offset": {{"x": 0.37}}, "children": [{}]}}"#,
+            near_cap("x", 0.0, 0.5)
+        )
+    };
+    assert!(build(&doc(2048, &repeat(1.0)), font.clone()).is_ok());
+    let report = build(&doc(2048, &repeat(0.02)), font)
+        .err()
+        .expect("refused");
+    heavy(&report);
+}
+
+/// Bitmap images are decoded (to find damaged ones) only once the frame
+/// budget is met: fifteen nodes of twenty different 2,048 x 2,048 images
+/// each are refused together from the images' headers, quickly.
+#[test]
+fn bitmap_images_are_not_decoded_for_a_refused_document() {
+    let Some(font) = emoji_font("sbixLarge") else {
+        return;
+    };
+    let nodes: Vec<String> = (0..15)
+        .map(|n| {
+            let line: String = (0..20)
+                .map(|i| char::from_u32(0x1FA00 + n * 4 + i).unwrap())
+                .collect();
+            text(r#"["emoji"]"#, 40, &line, "").replace(r#""id": "x""#, &format!(r#""id": "n{n}""#))
+        })
+        .collect();
+    let group = format!(
+        r#"{{"type": "group", "id": "g", "dur": 1, "children": [{}]}}"#,
+        nodes.join(", ")
+    );
+    let start = Instant::now();
+    let report = build(&doc(1080, &group), font).err().expect("refused");
+    let took = start.elapsed().as_secs_f64();
+    heavy(&report);
+    assert!(
+        !report.diagnostics.iter().any(|d| d.code == "missing_glyph"),
+        "{:#?}",
+        report.diagnostics
+    );
+    assert!(took < 1.0, "{took}");
+}
+
+/// Decoding a bitmap glyph costs as much as its PNG header says it holds:
+/// a hundred different 2,048 x 2,048 images in one node are too much even
+/// at 40 px, refused from their headers without decoding any. Two are
+/// within the budget, so they are decoded, and found damaged.
+#[test]
+fn bitmap_glyphs_are_charged_for_decoding() {
+    let Some(font) = emoji_font("sbixLarge") else {
+        return;
+    };
+    let line: String = (0..100)
+        .map(|i| char::from_u32(0x1FA00 + i).unwrap())
+        .collect();
+    let json = doc(1080, &text(r#"["emoji"]"#, 40, &line, ""));
+    let (d, took) = refused(&json, font.clone());
+    assert!(
+        d.message.contains("drawn together at 40 px"),
+        "{}",
+        d.message
+    );
+    assert!(took < 2.0, "{took}");
+    let json = doc(1080, &text(r#"["emoji"]"#, 40, "\u{1FA00}\u{1FA01}", ""));
+    let (d, _) = refused(&json, font);
+    assert!(d.message.contains("damaged"), "{}", d.message);
 }
 
 /// Wall-clock checks of the attacks above on this machine: an accepted frame
