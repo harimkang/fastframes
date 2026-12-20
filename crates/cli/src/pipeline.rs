@@ -1,18 +1,21 @@
 //! The frame pipeline shared by `render`, `frame`, `sheet` and `hash`.
 //!
-//! Frames are processed in batches of `workers * 2`. Before a batch, the
-//! coordinator asks the renderer which video frames the batch draws, lets the
-//! [`VideoPool`] decode exactly those (keeping decoders open across batches),
-//! and hands them to the assets. The batch is then rendered (in parallel with
+//! Frames are processed in batches of `workers` frames, in three stages that
+//! run at the same time on their own threads. The decode stage asks the
+//! renderer which video frames a batch draws and lets the [`VideoPool`]
+//! decode exactly those (keeping decoders open across batches). The render
+//! stage hands them to the assets and renders the batch (in parallel with
 //! rayon when there is more than one worker, each worker thread with its own
-//! [`FrameCache`]) and the frames are passed on in index order. At most one
-//! batch of rendered frames and the source frames that batch needs are held
-//! at any time, and the output never depends on the number of workers.
+//! [`FrameCache`]). The calling thread passes the frames on in index order.
+//! Stages hand batches over through rendezvous channels, so at most two
+//! batches of rendered frames and two of decoded source frames are held at
+//! any time (as many frames as one batch of `2 * workers`), and the output
+//! never depends on the number of workers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fastframes_doc::{SKind, SNode, Scene, Target, Ticks};
@@ -108,13 +111,21 @@ impl<'a> Pipeline<'a> {
 
     /// Frames per batch.
     pub fn batch_size(&self) -> usize {
-        self.workers * 2
+        self.workers
     }
 
     /// Renders `frames` and hands each to `on_frame` in the order given.
     /// `cancel` is checked between batches; when it is set the run stops with
     /// [`Failure::Interrupted`]. `on_batch` is called after every batch with
     /// the number of frames done so far.
+    ///
+    /// The three stages run at the same time on different threads: while
+    /// the calling thread hands batch `n` to `on_frame`, batch `n + 1` is
+    /// rendered and the video frames of batch `n + 2` are decoded. Each
+    /// stage holds at most one batch, and a finished stage waits for the
+    /// next one to take its batch, so at most two batches of rendered
+    /// frames and two of decoded video frames exist at once. `on_frame` and
+    /// `on_batch` are called on the calling thread, in frame order.
     pub fn run(
         &mut self,
         frames: &[u64],
@@ -123,67 +134,166 @@ impl<'a> Pipeline<'a> {
         mut on_batch: impl FnMut(usize),
     ) -> Result<(), Failure> {
         let size = self.batch_size();
-        let mut done = 0;
-        let result = (|| {
-            for batch in frames.chunks(size) {
-                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                    return Err(Failure::Interrupted);
-                }
-                if panicked() {
-                    return Err(Failure::Internal("a background thread panicked".into()));
-                }
-                self.stats.peak_batch = self.stats.peak_batch.max(batch.len());
-
-                let started = Instant::now();
-                let mut needed: Vec<(String, Ticks)> = Vec::new();
-                for &f in batch {
-                    needed.extend(self.renderer.required_video_frames(f));
-                }
-                // Release the previous batch's pictures before decoding.
-                self.assets.set_video_frames(VideoFrames::new());
-                let video = self.pool.load(&needed).map_err(|e| match e {
-                    PoolError::Failure(f) => f,
-                    PoolError::Short { src, index, info } => {
-                        short_video(self.renderer.scene(), batch, &src, index, &info)
+        let renderer = self.renderer;
+        let has_video = scene_has_video(renderer.scene());
+        let stopped = || cancel.is_some_and(|c| c.load(Ordering::SeqCst)) || panicked();
+        let Pipeline {
+            assets,
+            pool,
+            caches,
+            threads,
+            stats,
+            ..
+        } = &mut *self;
+        let workers = Workers {
+            renderer,
+            caches,
+            threads: threads.as_ref(),
+        };
+        let mut decode_time = Duration::ZERO;
+        let mut render_time = Duration::ZERO;
+        let result = std::thread::scope(|scope| {
+            // Decoding: the video frames of each batch, in batch order. A
+            // rendezvous channel: a decoded batch waits here until the
+            // renderer takes it.
+            let (to_render, decoded) = mpsc::sync_channel::<Result<VideoFrames, Failure>>(0);
+            let decode_time = &mut decode_time;
+            scope.spawn(move || {
+                for batch in frames.chunks(size) {
+                    if stopped() {
+                        return;
                     }
-                });
-                self.stats.decoder_opens = self.pool.opens;
-                let video = video?;
-                self.assets.set_video_frames(video);
-                self.stats.decode += started.elapsed();
+                    let started = Instant::now();
+                    let video = if has_video {
+                        let mut needed: Vec<(String, Ticks)> = Vec::new();
+                        for &f in batch {
+                            needed.extend(renderer.required_video_frames(f));
+                        }
+                        pool.load(&needed).map_err(|e| match e {
+                            PoolError::Failure(f) => f,
+                            PoolError::Short { src, index, info } => {
+                                short_video(renderer.scene(), batch, &src, index, &info)
+                            }
+                        })
+                    } else {
+                        Ok(VideoFrames::new())
+                    };
+                    *decode_time += started.elapsed();
+                    let failed = video.is_err();
+                    if to_render.send(video).is_err() || failed {
+                        return;
+                    }
+                }
+            });
 
-                let started = Instant::now();
-                let images = self.render_batch(batch);
-                self.stats.render += started.elapsed();
+            // Rendering: one batch at a time with every worker.
+            let (to_consume, rendered) = mpsc::sync_channel::<Rendered>(0);
+            let render_time = &mut render_time;
+            scope.spawn(move || {
+                for batch in frames.chunks(size) {
+                    let Ok(video) = decoded.recv() else {
+                        return;
+                    };
+                    let video = match video {
+                        Ok(video) => video,
+                        Err(e) => {
+                            let _ = to_consume.send(Rendered::Failed(e));
+                            return;
+                        }
+                    };
+                    assets.set_video_frames(video);
+                    let started = Instant::now();
+                    let images = workers.render_batch(assets, batch);
+                    *render_time += started.elapsed();
+                    // The pictures are not needed any more.
+                    assets.set_video_frames(VideoFrames::new());
+                    if to_consume.send(Rendered::Batch(images)).is_err() {
+                        return;
+                    }
+                }
+            });
 
+            // Consuming, on this thread.
+            let mut done = 0;
+            for batch in frames.chunks(size) {
+                if stopped() {
+                    return Err(interruption(cancel));
+                }
+                stats.peak_batch = stats.peak_batch.max(batch.len());
+                let images = match rendered.recv() {
+                    Ok(Rendered::Batch(images)) => images,
+                    Ok(Rendered::Failed(e)) => return Err(e),
+                    // A stage stopped early: cancelled, or a thread panicked.
+                    Err(_) => return Err(interruption(cancel)),
+                };
                 let started = Instant::now();
                 for (&f, image) in batch.iter().zip(images) {
                     let image = image.map_err(|e| render_failure(f, e))?;
                     on_frame(f, &image)?;
                 }
-                self.stats.consume += started.elapsed();
+                stats.consume += started.elapsed();
                 done += batch.len();
                 on_batch(done);
             }
             Ok(())
-        })();
+            // Leaving the scope drops the receivers, which stops the other
+            // stages at their next hand-over, and joins them.
+        });
+        self.stats.decode += decode_time;
+        self.stats.render += render_time;
         // Nothing is kept once the run is over.
         self.assets.set_video_frames(VideoFrames::new());
         self.stats.decoder_opens = self.pool.opens;
         self.pool.clear();
         result
     }
+}
 
-    fn render_batch(&self, batch: &[u64]) -> Vec<Result<Image, RenderError>> {
+/// What the render stage hands on.
+enum Rendered {
+    Batch(Vec<Result<Image, RenderError>>),
+    Failed(Failure),
+}
+
+/// The failure for a run that stopped between batches.
+fn interruption(cancel: Option<&AtomicBool>) -> Failure {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        Failure::Interrupted
+    } else {
+        Failure::Internal("a background thread panicked".into())
+    }
+}
+
+/// Whether any node of `scene` is a video.
+fn scene_has_video(scene: &Scene) -> bool {
+    let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
+    while let Some(node) = stack.pop() {
+        match &node.kind {
+            SKind::Video(_) => return true,
+            SKind::Group { children, .. } => stack.extend(children),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The render workers of a pipeline.
+struct Workers<'p> {
+    renderer: &'p Renderer,
+    caches: &'p [Mutex<FrameCache>],
+    threads: Option<&'p rayon::ThreadPool>,
+}
+
+impl Workers<'_> {
+    fn render_batch(&self, assets: &DiskAssets, batch: &[u64]) -> Vec<Result<Image, RenderError>> {
         let renderer = self.renderer;
-        let assets = &self.assets;
-        let caches = &self.caches;
+        let caches = self.caches;
         let render = |f: u64| {
             let i = rayon::current_thread_index().unwrap_or(0) % caches.len();
             let mut cache = caches[i].lock().unwrap_or_else(|e| e.into_inner());
             renderer.render_frame(f, assets, &mut cache)
         };
-        match &self.threads {
+        match self.threads {
             Some(pool) => pool.install(|| batch.par_iter().map(|&f| render(f)).collect()),
             None => batch.iter().map(|&f| render(f)).collect(),
         }
