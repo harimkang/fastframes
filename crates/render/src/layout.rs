@@ -5,6 +5,8 @@ use fastframes_doc::{Fps, SKind, SNode, Scene, Ticks, TICKS_PER_SECOND};
 use tiny_skia::Transform;
 
 use crate::eval::{node_state, NodeState};
+use crate::text_draw::text_state;
+use crate::text_prep::TextEngine;
 
 /// Where a node is at one frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,20 +23,27 @@ pub struct NodeBox {
     pub visible: bool,
     /// Effective opacity: the node's own times every ancestor's.
     pub opacity: f32,
-    /// `[x0, y0, x1, y1]` of the transformed box in canvas pixels.
+    /// `[x0, y0, x1, y1]` in canvas pixels of the transformed box, grown to
+    /// cover everything a text node draws (glyphs, stroke, shadow, plates,
+    /// stagger offsets). A text box without a height is as tall as its text.
     pub bounds: [f32; 4],
-    /// Text layout facts; filled in for text and captions by the text
-    /// renderer.
+    /// Text layout facts of text and captions; `None` for other nodes and
+    /// for captions without an active cue.
     pub text: Option<TextBox>,
 }
 
-/// Laid-out text facts of a text or captions node.
+/// Laid-out text facts of a text or captions node at one frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextBox {
+    /// Number of laid-out lines.
+    pub lines: u32,
     /// The font size used after any shrinking.
     pub size: f32,
-    /// Canvas-space bounds of each laid-out line.
-    pub lines: Vec<[f32; 4]>,
+    /// `[x0, y0, x1, y1]` in canvas pixels of the laid-out text block (the
+    /// bounding box of the block rectangle under the node transform).
+    pub content: [f32; 4],
+    /// The content exceeds the box; only possible with `overflow: "visible"`.
+    pub overflow: bool,
 }
 
 /// The document name of a node type.
@@ -133,7 +142,7 @@ pub(crate) fn rect_bounds(m: &Transform, x: f32, y: f32, w: f32, h: f32) -> [f32
 }
 
 /// Boxes of every node that is active at scene time `t`, in paint order.
-pub(crate) fn layout(scene: &Scene, t: Ticks) -> Vec<NodeBox> {
+pub(crate) fn layout(scene: &Scene, text: &TextEngine, t: Ticks) -> Vec<NodeBox> {
     let mut out = Vec::new();
     let canvas = [scene.canvas.width as f32, scene.canvas.height as f32];
     for (track, tr) in scene.tracks.iter().enumerate() {
@@ -145,7 +154,7 @@ pub(crate) fn layout(scene: &Scene, t: Ticks) -> Vec<NodeBox> {
             visible: true,
         };
         for node in &tr.nodes {
-            walk(node, t, &ctx, &mut out);
+            walk(node, text, t, &ctx, &mut out);
         }
     }
     out
@@ -159,22 +168,36 @@ struct Ctx {
     visible: bool,
 }
 
-fn walk(node: &SNode, t: Ticks, ctx: &Ctx, out: &mut Vec<NodeBox>) {
+fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<NodeBox>) {
     if !is_active(node, t) || matches!(node.kind, SKind::Audio(_)) {
         return;
     }
-    let s = node_state(node, t, ctx.size);
+    let (s, frame) = match node.kind {
+        SKind::Text(_) | SKind::Captions(_) => text_state(text, node, t, ctx.size),
+        _ => (node_state(node, t, ctx.size, None), None),
+    };
     let matrix = ctx.matrix.pre_concat(local_transform(&s));
     let opacity = ctx.opacity * s.opacity;
     let visible = ctx.visible && !s.is_degenerate() && is_finite(&matrix) && opacity > 0.0;
+    let mut bounds = rect_bounds(&matrix, 0.0, 0.0, s.w.max(0.0), s.h.max(0.0));
+    if let Some(ink) = frame.as_ref().and_then(|f| f.bounds(&matrix)) {
+        if ink.iter().all(|v| v.is_finite()) {
+            bounds = [
+                bounds[0].min(ink[0]),
+                bounds[1].min(ink[1]),
+                bounds[2].max(ink[2]),
+                bounds[3].max(ink[3]),
+            ];
+        }
+    }
     out.push(NodeBox {
         id: node.id.clone(),
         kind: kind_name(&node.kind),
         track: ctx.track,
         visible,
         opacity,
-        bounds: rect_bounds(&matrix, 0.0, 0.0, s.w.max(0.0), s.h.max(0.0)),
-        text: None,
+        bounds,
+        text: frame.map(|f| f.text_box(&matrix)),
     });
     if let SKind::Group { children, .. } = &node.kind {
         let inner = Ctx {
@@ -185,7 +208,7 @@ fn walk(node: &SNode, t: Ticks, ctx: &Ctx, out: &mut Vec<NodeBox>) {
             visible,
         };
         for child in children {
-            walk(child, t, &inner, out);
+            walk(child, text, t, &inner, out);
         }
     }
 }

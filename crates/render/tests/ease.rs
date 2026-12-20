@@ -184,3 +184,22 @@ fn colors_interpolate_per_channel_with_rounding() {
     // 127.5 -> 128, 64 -> 64, 0.5 -> 1 (half away from zero)
     assert_eq!(v, AnimValue::Color([128, 64, 1, 128]));
 }
+
+#[test]
+fn in_out_back_uses_the_standard_overshoot() {
+    // c2 = 1.70158 * 1.525: f(x) = (2x)^2 ((c2 + 1) 2x - c2) / 2 below 0.5.
+    let e = Easing::Ease(EaseDir::InOut, EaseFamily::Back);
+    let c2 = 1.70158f64 * 1.525;
+    let want = |x: f64| {
+        if x < 0.5 {
+            (2.0 * x).powi(2) * ((c2 + 1.0) * 2.0 * x - c2) / 2.0
+        } else {
+            ((2.0 * x - 2.0).powi(2) * ((c2 + 1.0) * (2.0 * x - 2.0) + c2) + 2.0) / 2.0
+        }
+    };
+    for x in [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9] {
+        let got = ease(&e, x as f32) as f64;
+        assert!((got - want(x)).abs() < 1e-5, "{x}: {got} vs {}", want(x));
+    }
+    assert!(ease(&e, 0.25) < -0.09);
+}

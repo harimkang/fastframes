@@ -292,19 +292,63 @@ fn layout_skips_inactive_nodes_and_marks_invisible_ones() {
 }
 
 #[test]
-fn text_is_laid_out_from_its_box_and_not_drawn_yet() {
+fn declared_fonts_must_be_supplied() {
     let json = r##"{"format": "fastframes", "version": 1,
         "canvas": {"width": 270, "height": 480, "fps": 30, "background": "#000000"},
         "assets": {"fonts": {"main": {"src": "fonts/main.ttf"}}},
         "tracks": [{"id": "t", "clips": [
             {"type": "text", "id": "title", "dur": 1, "text": "Hi", "font": "main", "size": 40,
              "box": {"x": 20, "y": 30, "w": 200}}]}]}"##;
-    let boxes = layout_json(json, 0);
-    assert_eq!(boxes.len(), 1);
-    assert_eq!(boxes[0].kind, "text");
-    assert!(boxes[0].visible);
-    assert_eq!(boxes[0].bounds, [20.0, 30.0, 220.0, 30.0]);
-    assert!(all_pixels(&render_json(json, 0), BLACK));
+    let report = match fastframes_render::Renderer::new(common::scene(json), Vec::new()) {
+        Ok(_) => panic!("a declared font was not supplied"),
+        Err(r) => r,
+    };
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "font_not_loaded"));
+}
+
+#[test]
+fn layered_group_inside_a_layered_group() {
+    // Outer 0.5 over inner 0.5: the red child ends at a quarter of its
+    // strength, and the overlap of the two inner rects is not darker.
+    let img = render_json(
+        &doc(
+            r##"{"type": "group", "id": "outer", "dur": 1, "opacity": 0.5, "children": [
+                {"type": "group", "id": "inner", "dur": 1, "opacity": 0.5, "children": [
+                    {"type": "rect", "id": "a", "dur": 1, "box": {"x": 0, "y": 0, "w": 150, "h": 100}, "fill": "#ff0000"},
+                    {"type": "rect", "id": "b", "dur": 1, "box": {"x": 100, "y": 0, "w": 150, "h": 100}, "fill": "#ff0000"}]},
+                {"type": "rect", "id": "c", "dur": 1, "box": {"x": 0, "y": 200, "w": 100, "h": 100}, "fill": "#00ff00"}]}"##,
+        ),
+        0,
+    );
+    assert_px_near(&img, 50, 50, [64, 0, 0, 255], 1);
+    assert_px_near(&img, 125, 50, [64, 0, 0, 255], 1);
+    assert_px_near(&img, 50, 250, [0, 128, 0, 255], 1);
+    assert_px_near(&img, 260, 50, BLACK, 0);
+}
+
+#[test]
+fn shadow_of_a_clipped_node_is_clipped() {
+    // The clip covers the left half of the box (and reaches below it); the
+    // shadow outside the clip is cut, the part below the box inside the clip
+    // remains.
+    let img = render_json(
+        &doc(
+            r##"{"type": "rect", "id": "r", "dur": 1, "box": {"x": 50, "y": 50, "w": 100, "h": 100},
+                "fill": "#ff0000", "clip": {"type": "rect", "x": 0, "y": 0, "w": 50, "h": 140},
+                "shadow": {"dx": 20, "dy": 20, "blur": 0, "color": "#ffffff"}}"##,
+        ),
+        0,
+    );
+    assert_px_near(&img, 75, 100, RED, 0);
+    assert_px_near(&img, 125, 100, BLACK, 0);
+    assert_px_near(&img, 160, 160, BLACK, 0);
+    assert_px_near(&img, 60, 160, BLACK, 0);
+    assert_px_near(&img, 85, 175, BLACK, 0);
+    // Below the box, inside the clip: shadow.
+    assert_px_near(&img, 85, 160, WHITE, 0);
 }
 
 #[test]

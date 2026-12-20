@@ -36,18 +36,33 @@ pub fn ease(e: &Easing, t: f32) -> f32 {
     }
 }
 
+/// Overshoot of the `back` curves.
+const BACK: f64 = 1.70158;
+/// The larger overshoot `in-out-back` uses, so that its halves overshoot by
+/// about 10 % like the single-sided curves.
+const BACK_IN_OUT: f64 = BACK * 1.525;
+
 fn directed(dir: EaseDir, fam: EaseFamily, t: f64) -> f64 {
     match dir {
         EaseDir::In => ease_in(fam, t),
         EaseDir::Out => 1.0 - ease_in(fam, 1.0 - t),
         EaseDir::InOut => {
+            let half = |u: f64| match fam {
+                EaseFamily::Back => back_in(BACK_IN_OUT, u),
+                _ => ease_in(fam, u),
+            };
             if t < 0.5 {
-                ease_in(fam, 2.0 * t) / 2.0
+                half(2.0 * t) / 2.0
             } else {
-                1.0 - ease_in(fam, 2.0 - 2.0 * t) / 2.0
+                1.0 - half(2.0 - 2.0 * t) / 2.0
             }
         }
     }
+}
+
+/// `in-back` with overshoot `c`.
+fn back_in(c: f64, t: f64) -> f64 {
+    (c + 1.0) * t * t * t - c * t * t
 }
 
 /// The `in` form of each family, for `t` in `0..=1`.
@@ -66,11 +81,7 @@ fn ease_in(fam: EaseFamily, t: f64) -> f64 {
             }
         }
         EaseFamily::Circ => 1.0 - libm::sqrt((1.0 - t * t).max(0.0)),
-        EaseFamily::Back => {
-            const C1: f64 = 1.70158;
-            const C3: f64 = C1 + 1.0;
-            C3 * t * t * t - C1 * t * t
-        }
+        EaseFamily::Back => back_in(BACK, t),
     }
 }
 
@@ -142,12 +153,23 @@ const LN_1000: f64 = 6.907_755_278_982_137;
 const CRITICAL_EPS: f64 = 1e-6;
 
 /// Unit step response of a mass-spring-damper starting at rest at 0 with
-/// target 1, sampled at `p` of its settling time.
+/// target 1, sampled at `p` of its settling time, so the whole response is
+/// stretched over the animation's duration.
 ///
-/// The settling time is when the decaying part falls below 0.001 for good:
-/// the envelope `exp(-zeta w0 t)` when underdamped, `(1 + w0 t) exp(-w0 t)`
-/// when critically damped, and the slower exponential `exp(r1 t)` when
-/// overdamped.
+/// With `w0 = sqrt(k / m)` and damping ratio `zeta = c / (2 sqrt(k m))`, the
+/// settling time `T` is when the decaying part of the response falls below
+/// 0.001 for good:
+///
+/// - underdamped (`zeta < 1`): the envelope `exp(-zeta w0 t)`, so
+///   `T = ln(1000) / (zeta w0)`;
+/// - critically damped: `(1 + w0 t) exp(-w0 t)`, so `T = u / w0` with
+///   `(1 + u) exp(-u) = 0.001` (u is about 9.23);
+/// - overdamped: the slower exponential `exp(r1 t)`, so `T = ln(1000) / -r1`.
+///
+/// Because the decaying terms differ, `T` jumps at `zeta = 1`: springs just
+/// below and just above critical damping settle on different time scales.
+/// The curve ends exactly at 1 because `ease` returns 1 at `p = 1`; the
+/// remaining error there is below 0.001.
 fn spring(k: f64, c: f64, m: f64, p: f64) -> f64 {
     if !(k > 0.0 && c > 0.0 && m > 0.0) {
         return p;

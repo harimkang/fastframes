@@ -8,9 +8,10 @@ rust-version.workspace = true
 
 [dependencies]
 fastframes-doc = { path = "../doc" }
+fastframes-text = { path = "../text" }
 tiny-skia.workspace = true
 libm.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 png.workspace = true

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fastframes_doc::{build_scene, BindInputs, Loader, Scene, Ticks};
+use fastframes_doc::{build_scene, BindInputs, Loader, Report, Scene, Ticks};
 use fastframes_render::{Assets, FrameCache, Image, NodeBox, Renderer};
 use serde_json::Value;
 
@@ -67,6 +67,63 @@ pub fn render_json(json: &str, frame: u64) -> Image {
 
 pub fn layout_json(json: &str, frame: u64) -> Vec<NodeBox> {
     renderer(json).layout_at(frame)
+}
+
+/// The bytes of a font file under `examples/assets/fonts`.
+pub fn font_bytes(file: &str) -> Arc<Vec<u8>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/assets/fonts")
+        .join(file);
+    Arc::new(std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())))
+}
+
+/// The fonts declared by [`text_doc`]: `bold` and `regular` Pretendard.
+pub fn test_fonts() -> Vec<(String, Arc<Vec<u8>>)> {
+    vec![
+        ("bold".to_string(), font_bytes("Pretendard-Bold.otf")),
+        ("regular".to_string(), font_bytes("Pretendard-Regular.otf")),
+    ]
+}
+
+/// A 270x480 document at `fps` with the given background, the fonts of
+/// [`test_fonts`] declared, and each clip on its own track.
+pub fn text_doc(fps: u32, background: &str, clips: &[&str]) -> String {
+    let tracks: Vec<String> = clips
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!(r#"{{"id": "t{i}", "clips": [{c}]}}"#))
+        .collect();
+    format!(
+        r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": 270, "height": 480, "fps": {fps}, "background": "{background}"}},
+            "assets": {{"fonts": {{"bold": {{"src": "fonts/Pretendard-Bold.otf"}},
+                                   "regular": {{"src": "fonts/Pretendard-Regular.otf"}}}}}},
+            "tracks": [{}]}}"##,
+        tracks.join(", ")
+    )
+}
+
+/// The renderer of `json` with the test fonts, panicking on a failed report.
+pub fn text_renderer(json: &str) -> (Renderer, Report) {
+    match Renderer::new(scene(json), test_fonts()) {
+        Ok(r) => r,
+        Err(report) => panic!("renderer failed: {:#?}", report.diagnostics),
+    }
+}
+
+/// The error report of a renderer that must fail to build.
+pub fn text_renderer_err(json: &str) -> Report {
+    match Renderer::new(scene(json), test_fonts()) {
+        Ok(_) => panic!("renderer built, expected errors"),
+        Err(report) => report,
+    }
+}
+
+pub fn render_text(json: &str, frame: u64) -> Image {
+    text_renderer(json)
+        .0
+        .render_frame(frame, &NoMedia, &mut FrameCache::new(false))
+        .expect("frame renders")
 }
 
 /// A 270x480, 30 fps document with a black background and the given clips on

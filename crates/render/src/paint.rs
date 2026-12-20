@@ -1,6 +1,8 @@
 //! Drawing the node tree: paint construction, layers, clipping and
 //! compositing.
 
+use std::cell::RefCell;
+
 use fastframes_doc::{Rgba, SFill, SKind, SNode, SShadow, SStroke, Ticks};
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Path, Pixmap, PixmapPaint, Point,
@@ -9,9 +11,12 @@ use tiny_skia::{
 
 use crate::assets::Assets;
 use crate::blur::{draw_shadow, spread, ShadowSpec};
+use crate::cache::{draw_leaf, Fnv, FrameCache};
 use crate::eval::{node_state, NodeState};
 use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
 use crate::raster::{clip_path, ellipse_path, rect_path, svg_path};
+use crate::text_draw::{text_state, TextFrame};
+use crate::text_prep::TextEngine;
 use crate::RenderError;
 
 /// Coordinates beyond this are clamped when rounding bounds to pixels; no
@@ -236,33 +241,55 @@ impl Shape {
         }
     }
 
-    fn draw(&self, target: &mut Target, m: Transform, opacity: f32) {
+    fn draw(&self, target: &mut Target, m: Transform, opacity: f32, cache: &RefCell<FrameCache>) {
         if let Some(sh) = &self.shadow {
+            // The shadow is a leaf of its own, blitted under the shape.
             let l = self.local_bounds();
             let offset = Transform::from_translate(sh.dx, sh.dy);
-            let spec = ShadowSpec {
-                bounds: grow(
-                    rect_bounds(&m.pre_concat(offset), l[0], l[1], l[2] - l[0], l[3] - l[1]),
+            let silhouette = |mf: &Transform| {
+                grow(
+                    rect_bounds(&mf.pre_concat(offset), l[0], l[1], l[2] - l[0], l[3] - l[1]),
                     1.0,
-                ),
-                sigma: Self::shadow_sigma(sh, &m),
-                color: sh.color,
+                )
+            };
+            draw_leaf(
+                cache,
+                target,
+                m,
                 opacity,
-                mask: None,
-            };
-            // The mask lives in the target; take it out for the call.
-            let mask = target.mask.take();
-            let spec = ShadowSpec {
-                mask: mask.as_ref(),
-                ..spec
-            };
-            draw_shadow(target, &spec, |pm, to_buf| {
-                self.paint(pm, to_buf.pre_concat(m).pre_concat(offset), 1.0, None);
-            });
-            target.mask = mask;
+                |mf| Some(grow(silhouette(mf), spread(Self::shadow_sigma(sh, mf)))),
+                |h| self.shadow_key(h, sh),
+                |leaf, mf| {
+                    let spec = ShadowSpec {
+                        bounds: silhouette(&mf),
+                        sigma: Self::shadow_sigma(sh, &mf),
+                        color: sh.color,
+                        opacity: 1.0,
+                        mask: None,
+                    };
+                    draw_shadow(leaf, &spec, |pm, to_buf| {
+                        self.paint(pm, to_buf.pre_concat(mf).pre_concat(offset), 1.0, None);
+                    });
+                },
+            );
         }
         let ts = target.local(m);
         self.paint(&mut target.pixmap, ts, opacity, target.mask.as_ref());
+    }
+
+    /// Everything besides the transform that affects the shadow's pixels.
+    fn shadow_key(&self, h: &mut Fnv, sh: &SShadow) {
+        h.str("shadow");
+        h.debug(&self.path.verbs());
+        for p in self.path.points() {
+            h.f32(p.x);
+            h.f32(p.y);
+        }
+        h.debug(&self.fill);
+        h.debug(&self.stroke);
+        h.debug(sh);
+        h.f32(self.w);
+        h.f32(self.h);
     }
 }
 
@@ -299,8 +326,10 @@ fn path_bounds(p: &Path, m: &Transform) -> [f32; 4] {
 /// Draws the scene's nodes at one time.
 pub(crate) struct Painter<'a> {
     pub t: Ticks,
-    #[allow(dead_code)] // read by the media and text drawing of later stages
+    #[allow(dead_code)] // read by the media drawing of a later stage
     pub assets: &'a dyn Assets,
+    pub text: &'a TextEngine,
+    pub cache: &'a RefCell<FrameCache>,
 }
 
 /// A node evaluated and placed, ready to draw.
@@ -310,6 +339,7 @@ struct Placed<'n> {
     m: Transform,
     clip: Option<Path>,
     shape: Option<Shape>,
+    text: Option<TextFrame>,
 }
 
 impl Painter<'_> {
@@ -325,7 +355,14 @@ impl Painter<'_> {
         if matches!(node.kind, SKind::Audio(_) | SKind::External { .. }) {
             return None;
         }
-        let s = node_state(node, self.t, psize);
+        let (s, text) = match node.kind {
+            SKind::Text(_) | SKind::Captions(_) => {
+                let (s, frame) = text_state(self.text, node, self.t, psize);
+                // No active cue or nothing laid out: nothing to draw.
+                (s, Some(frame?))
+            }
+            _ => (node_state(node, self.t, psize, None), None),
+        };
         if s.is_degenerate() {
             return None;
         }
@@ -351,6 +388,7 @@ impl Painter<'_> {
             m,
             clip,
             shape,
+            text,
         })
     }
 
@@ -369,10 +407,11 @@ impl Painter<'_> {
                 }
                 acc?
             }
-            _ => match &p.shape {
-                Some(shape) => shape.bounds(&p.m),
-                // Text, captions, images and video: their box.
-                None => grow(rect_bounds(&p.m, 0.0, 0.0, p.s.w, p.s.h), 1.0),
+            _ => match (&p.shape, &p.text) {
+                (Some(shape), _) => shape.bounds(&p.m),
+                (None, Some(text)) => text.bounds(&p.m)?,
+                // Images and video: their box.
+                (None, None) => grow(rect_bounds(&p.m, 0.0, 0.0, p.s.w, p.s.h), 1.0),
             },
         };
         Some(match &p.clip {
@@ -453,19 +492,19 @@ impl Painter<'_> {
             }
             SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. } => {
                 if let Some(shape) = &p.shape {
-                    shape.draw(target, p.m, opacity);
+                    shape.draw(target, p.m, opacity, self.cache);
                 }
             }
-            SKind::Text(_) | SKind::Captions(_) => draw_text(p.node, &p.s, p.m, opacity, target),
+            SKind::Text(_) | SKind::Captions(_) => {
+                if let Some(text) = &p.text {
+                    text.draw(self.text, self.cache, target, p.m, opacity);
+                }
+            }
             SKind::Image { .. } | SKind::Video(_) => draw_media(p.node, &p.s, p.m, opacity, target),
             SKind::Audio(_) | SKind::External { .. } => {}
         }
     }
 }
-
-/// Seam for the text renderer: draws a text or captions node whose box is
-/// placed by `m`. Text is not drawn yet.
-fn draw_text(_node: &SNode, _s: &NodeState, _m: Transform, _opacity: f32, _target: &mut Target) {}
 
 /// Seam for image and video drawing: fits the decoded frame into the box
 /// placed by `m`. Media is not drawn yet.

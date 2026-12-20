@@ -82,6 +82,7 @@ name = "fastframes-render"
 version = "0.1.0"
 dependencies = [
  "fastframes-doc",
+ "fastframes-text",
  "libm",
  "png",
  "serde_json",

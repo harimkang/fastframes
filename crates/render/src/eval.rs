@@ -116,7 +116,7 @@ pub(crate) struct NodeState {
     pub x: f32,
     pub y: f32,
     pub w: f32,
-    /// 0 for text without a height until the text stage lays it out.
+    /// For text without a box height, the height of the laid-out text.
     pub h: f32,
     /// The height comes from text layout rather than the box.
     pub auto_h: bool,
@@ -128,7 +128,7 @@ pub(crate) struct NodeState {
     /// Clamped to `0..=1`.
     pub opacity: f32,
     pub clip: Option<ClipShape>,
-    /// Shape fill; an animated fill is always solid.
+    /// Shape fill, or the text color; an animated fill is always solid.
     pub fill: Option<SFill>,
     pub radius: f32,
     pub shadow: Option<SShadow>,
@@ -151,9 +151,14 @@ impl NodeState {
 }
 
 /// Evaluates `node` at absolute scene time `t` inside a parent of size
-/// `parent`. Text nodes without a height get 0 (their height comes from
-/// layout).
-pub(crate) fn node_state(node: &SNode, t: Ticks, parent: [f32; 2]) -> NodeState {
+/// `parent`. Text nodes without a height get `text_h`, the height of their
+/// laid-out text, or 0 when it is not known yet.
+pub(crate) fn node_state(
+    node: &SNode,
+    t: Ticks,
+    parent: [f32; 2],
+    text_h: Option<f32>,
+) -> NodeState {
     let local = Ticks(t.0 - node.start.0);
     let c: &SCommon = &node.common;
     let anims = &c.anims;
@@ -163,7 +168,11 @@ pub(crate) fn node_state(node: &SNode, t: Ticks, parent: [f32; 2]) -> NodeState 
         && c.boxx.h.is_none()
         && !has_anim(anims, Prop::BoxH);
     let w0 = c.boxx.w.unwrap_or(parent[0]);
-    let h0 = c.boxx.h.unwrap_or(if auto_h { 0.0 } else { parent[1] });
+    let h0 = c.boxx.h.unwrap_or(if auto_h {
+        text_h.unwrap_or(0.0)
+    } else {
+        parent[1]
+    });
     let w = num(Prop::BoxW, w0);
     let h = num(Prop::BoxH, h0);
 
@@ -214,6 +223,16 @@ pub(crate) fn node_state(node: &SNode, t: Ticks, parent: [f32; 2]) -> NodeState 
             shape_shadow(anims, local, shadow),
         ),
         SKind::Image { radius, .. } => (None, num(Prop::Radius, *radius), None),
+        // Text: the fill is always a solid color.
+        SKind::Text(fastframes_doc::SText { props, .. })
+        | SKind::Captions(fastframes_doc::SCaptions { props, .. }) => (
+            Some(SFill::Solid(color(
+                value_at(anims, Prop::Fill, local, AnimValue::Color(props.fill)),
+                props.fill,
+            ))),
+            0.0,
+            shape_shadow(anims, local, &props.shadow),
+        ),
         _ => (None, 0.0, None),
     };
 
