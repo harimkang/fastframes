@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 320px; height: 180px; overflow: hidden; background: #111; }
+  #root { position: relative; width: 320px; height: 180px; }
+  video { position: absolute; left: 0; top: 0; width: 320px; height: 180px; object-fit: cover; }
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="2" data-width="320" data-height="180">
+  <!-- Sound: becomes an audio node with trim and volume. -->
+  <audio id="music" src="assets/tone.wav" data-start="0.5" data-duration="1.5"
+         data-media-start="0.25" data-volume="0.8" data-fade-in="1" data-fade-out="2"></audio>
+  <!-- An unmuted video whose file has sound: its sound becomes an audio node. -->
+  <video id="bg" src="./assets/clip.mp4" data-start="0" data-duration="2" playsinline></video>
+  <!-- An unmuted video without an audio stream: nothing to import. -->
+  <video id="silent" src="assets/silent.mp4" data-start="0" data-duration="2" playsinline></video>
+  <!-- A muted video: no sound by design. -->
+  <video id="quiet" src="assets/clip.mp4" data-start="1" data-duration="1" muted playsinline></video>
+</div>
+</body>
+</html>

@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 320px; height: 180px; overflow: hidden; background: #000; }
+  #root { position: relative; width: 320px; height: 180px; }
+  .clip { position: absolute; }
+  #plate { left: 0; top: 0; width: 320px; height: 180px; background: #0000ff; }
+  /* Shown from 1 s on: hidden by the clip timing before that. */
+  #late { left: 200px; top: 40px; width: 80px; height: 80px; background: #ff0000; }
+  /* A CSS animation, so the page has something to seek. */
+  #bar { left: 20px; top: 140px; width: 100px; height: 20px; background: #00ff00;
+         transform-origin: 0 50%; animation: grow 2s linear both; }
+  @keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+</style>
+</head>
+<body>
+<!-- <div data-composition-id="commented-out" data-width="1" data-height="1"> -->
+<div id="root" data-composition-id="main" data-start="0" data-duration="2" data-width="320" data-height="180">
+  <div id="plate" class="clip" data-start="0" data-duration="2" data-track-index="0"></div>
+  <div id="late" class="clip" data-start="1" data-duration="1" data-track-index="1"></div>
+  <div id="bar" class="clip" data-start="0" data-duration="2" data-track-index="2"></div>
+</div>
+<script>
+  // Markup inside a script is not an element: "<div data-composition-id='no'>"
+  window.__timelines = window.__timelines || {};
+</script>
+</body>
+</html>

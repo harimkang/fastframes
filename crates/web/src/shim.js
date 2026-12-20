@@ -315,6 +315,52 @@
     return settled;
   }
 
+  // Elements with a `data-start` inside a `[data-composition-id]` root
+  // (other than the root itself) are visible only in
+  // [data-start, data-start + data-duration); a missing or unreadable
+  // duration leaves them visible to the end. Hidden elements get an
+  // attribute matched by an `!important` rule in an adopted style sheet, so
+  // the page's own inline styles (a GSAP `autoAlpha`, say) are never
+  // overwritten and come back unchanged when the clip is shown again.
+  var hiddenAttr = "data-ff-hidden";
+  var hideSheetAdded = false;
+  function addHideSheet() {
+    if (hideSheetAdded) return;
+    hideSheetAdded = true;
+    var rule = "[" + hiddenAttr + "]{visibility:hidden!important}";
+    try {
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync(rule);
+      document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+    } catch (e) {
+      var style = document.createElement("style");
+      style.textContent = rule;
+      (document.head || document.documentElement).appendChild(style);
+    }
+  }
+  function clipVisibility(t) {
+    var roots = document.querySelectorAll("[data-composition-id]");
+    for (var r = 0; r < roots.length; r++) {
+      var clips = roots[r].querySelectorAll("[data-start]");
+      for (var c = 0; c < clips.length; c++) {
+        var el = clips[c];
+        // The top-level root is never hidden; nested roots are clips of
+        // their host composition.
+        if (el.hasAttribute("data-composition-id") && !el.parentElement.closest("[data-composition-id]")) continue;
+        var start = parseFloat(el.getAttribute("data-start"));
+        if (!isFinite(start)) continue;
+        var dur = parseFloat(el.getAttribute("data-duration"));
+        var shown = t >= start && (!isFinite(dur) || t < start + dur);
+        if (shown) {
+          if (el.hasAttribute(hiddenAttr)) el.removeAttribute(hiddenAttr);
+        } else if (!el.hasAttribute(hiddenAttr)) {
+          addHideSheet();
+          el.setAttribute(hiddenAttr, "");
+        }
+      }
+    }
+  }
+
   async function frame(t) {
     clock.set(t);
     var ff = window.__ff || {};
@@ -349,6 +395,8 @@
     var waits = [];
     for (var k = 0; k < media.length; k++) waits.push(seekMedia(media[k], t));
     await Promise.all(waits);
+    // 5. Clip visibility of HTML compositions.
+    clipVisibility(t);
     // 6. Let style, layout and paint settle.
     await twoFrames();
     return true;
