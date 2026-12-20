@@ -7,7 +7,7 @@
 //! rebuilt. Files are written to a temporary name and renamed.
 
 use crate::page::SeekMode;
-use crate::server::{hex, sha256_file};
+use crate::server::{hex, sha256_file, ABSENT};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -26,10 +26,14 @@ pub struct ChromeIdentity {
     pub path: PathBuf,
     pub len: u64,
     pub mtime_ns: u64,
+    /// Extra command-line flags the browser runs with (they can change
+    /// rendering, e.g. GPU or font flags).
+    pub args: Vec<String>,
 }
 
 impl ChromeIdentity {
-    /// Read the identity of the binary at `path`.
+    /// Read the identity of the binary at `path` (with no extra flags; set
+    /// `args` to the browser's extra flags).
     pub fn of(path: &Path) -> io::Result<ChromeIdentity> {
         let path = path.canonicalize()?;
         let meta = std::fs::metadata(&path)?;
@@ -43,6 +47,7 @@ impl ChromeIdentity {
             path,
             len: meta.len(),
             mtime_ns,
+            args: Vec::new(),
         })
     }
 }
@@ -100,6 +105,7 @@ impl CacheKey {
                 "path": self.chrome.path.to_string_lossy(),
                 "len": self.chrome.len,
                 "mtime_ns": self.chrome.mtime_ns,
+                "args": self.chrome.args,
             },
             "allow_network": self.allow_network,
             "map_url": map_url.iter().map(|(u, h)| json!([u, h])).collect::<Vec<_>>(),
@@ -194,7 +200,16 @@ impl HtmlCache {
         }
         let files = self.read_manifest()?;
         for (path, want) in &files {
-            let got = self.source_path(path).and_then(|p| sha256_file(&p).ok())?;
+            let source = self.source_path(path)?;
+            if want == ABSENT {
+                // Requested but missing when the frames were made: it must
+                // still be missing.
+                if std::fs::symlink_metadata(&source).is_ok() {
+                    return None;
+                }
+                continue;
+            }
+            let got = sha256_file(&source).ok()?;
             if &got != want {
                 return None;
             }
@@ -228,10 +243,12 @@ impl HtmlCache {
         format!("t{local_ticks}.png")
     }
 
-    /// The cached PNG for a local time, if any.
+    /// The cached PNG for a local time, if any. A file that does not decode
+    /// (truncated, corrupted) is a miss.
     pub fn get(&self, local_ticks: i64) -> Option<Vec<u8>> {
         let bytes = std::fs::read(self.dir.join(Self::frame_name(local_ticks))).ok()?;
-        bytes.starts_with(b"\x89PNG").then_some(bytes)
+        crate::decode_png_premultiplied(&bytes).ok()?;
+        Some(bytes)
     }
 
     /// Store the PNG for a local time.

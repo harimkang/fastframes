@@ -194,13 +194,19 @@ fn never_ready_page_is_a_load_timeout() {
     })
     .unwrap();
     let server = ProjectServer::start(&fixtures()).unwrap();
-    let mut page = browser
-        .open(&spec("ready-never.html", [100, 100]), &server)
-        .unwrap();
-    let started = std::time::Instant::now();
-    let err = page.wait_ready().unwrap_err();
+    // Under heavy load the navigation itself may already use up the load
+    // timeout; either way the result is a load timeout, and waiting for
+    // readiness never takes much longer than the load timeout.
+    let err = match browser.open(&spec("ready-never.html", [100, 100]), &server) {
+        Err(e) => e,
+        Ok(mut page) => {
+            let started = std::time::Instant::now();
+            let e = page.wait_ready().unwrap_err();
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            e
+        }
+    };
     assert!(matches!(err, WebError::LoadTimeout), "{err:?}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
 #[test]
@@ -430,4 +436,281 @@ fn drop_leaves_no_chrome() {
         matches!(err, WebError::BrowserExited(_) | WebError::PageCrashed),
         "{err:?}"
     );
+}
+
+/// A 2 s, 8 kHz, 8-bit mono WAV of silence.
+fn wav() -> Vec<u8> {
+    let data_len: u32 = 16000;
+    let mut v = Vec::new();
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(36 + data_len).to_le_bytes());
+    v.extend_from_slice(b"WAVEfmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    v.extend_from_slice(&1u16.to_le_bytes()); // mono
+    v.extend_from_slice(&8000u32.to_le_bytes());
+    v.extend_from_slice(&8000u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&8u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&data_len.to_le_bytes());
+    v.resize(v.len() + data_len as usize, 128);
+    v
+}
+
+fn launch_with(chrome: &Path, timeouts: Timeouts, allow_network: bool) -> Browser {
+    Browser::launch(&ChromeConfig {
+        path: chrome.to_path_buf(),
+        extra_args: fastframes_web::extra_args_from_env(),
+        allow_network,
+        timeouts,
+    })
+    .expect("Chrome launches")
+}
+
+#[test]
+fn media_without_metadata_never_stalls_frames() {
+    let Some(chrome) = common::chrome_or_skip("media_without_metadata_never_stalls_frames") else {
+        return;
+    };
+    let t = TempDir::new("chrome-media");
+    common::write(&t.path().join("a.wav"), &wav());
+    // A preload="none" local file (its seeks draw a bar as wide as
+    // currentTime * 100), a video whose source is blocked and one whose
+    // file is missing.
+    common::write(
+        &t.path().join("media.html"),
+        br#"<!doctype html><html><head><meta charset="utf-8">
+<style>html,body{margin:0;background:transparent}</style></head><body>
+<canvas id="c" width="300" height="20"></canvas>
+<audio id="a" data-start="0" preload="none" src="a.wav"></audio>
+<video data-start="0" src="https://example.invalid/v.mp4"></video>
+<video data-start="0.5"><source src="missing.mp4" type="video/mp4"></video>
+<script>
+const a = document.getElementById("a");
+const ctx = document.getElementById("c").getContext("2d");
+a.addEventListener("seeked", () => {
+  ctx.clearRect(0, 0, 300, 20);
+  ctx.fillStyle = "rgb(255,0,0)";
+  ctx.fillRect(0, 0, Math.round(a.currentTime * 100), 20);
+});
+</script></body></html>"#,
+    );
+    // Default timeouts: before the fix, these captures never finished.
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("media.html", [300, 20]), &server)
+        .unwrap();
+    let probe = page.wait_ready().unwrap();
+    assert_eq!(probe.media, 3, "{probe:?}");
+    // Seek to 0 first (the element is already at 0), then forward and back.
+    for (time, width) in [(0.0, 0u32), (1.5, 150), (0.25, 25), (0.0, 0)] {
+        let shot = page.capture(time);
+        let img = Image::decode(&shot.unwrap_or_else(|e| panic!("t={time}: {e:?}")));
+        match img.span(10, red) {
+            Some(span) => assert_near(span, (0, width), &format!("t={time}")),
+            None => assert!(width <= 2, "t={time}: no bar, want width {width}"),
+        }
+    }
+    let events = page.take_events();
+    assert!(
+        events.iter().any(
+            |e| matches!(e, PageEvent::NetworkBlocked(u) if u == "https://example.invalid/v.mp4")
+        ),
+        "{events:?}"
+    );
+    assert_eq!(
+        server.served().get("missing.mp4").map(String::as_str),
+        Some(fastframes_web::ABSENT)
+    );
+}
+
+/// Accepts connections on a loopback port and counts them.
+struct Listener {
+    port: u16,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn listener() -> Listener {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(s);
+        }
+    });
+    Listener { port, hits }
+}
+
+const NET_APIS_PAGE: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"></head><body>
+<script>
+const base = "127.0.0.1:" + window.__ff.vars.port;
+try { new WebSocket("ws://" + base + "/ws"); } catch (e) {}
+try { new EventSource("http://" + base + "/es"); } catch (e) {}
+try { navigator.sendBeacon("http://" + base + "/beacon", "x"); } catch (e) {}
+try { new RTCPeerConnection(); } catch (e) {}
+fetch("http://" + base + "/fetch").catch(() => {});
+const frame = document.createElement("iframe");
+document.body.appendChild(frame);
+try { new frame.contentWindow.WebSocket("ws://" + base + "/iframe-ws"); } catch (e) {}
+</script></body></html>"#;
+
+#[test]
+fn websockets_and_other_network_apis_are_blocked() {
+    let Some(chrome) = common::chrome_or_skip("websockets_and_other_network_apis_are_blocked")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-ws");
+    common::write(&t.path().join("net.html"), NET_APIS_PAGE);
+    let local = listener();
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("net.html", [50, 50]);
+    s.vars = serde_json::json!({"port": local.port});
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    page.capture(0.0).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        local.hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a request left the page"
+    );
+    let events = page.take_events();
+    let base = format!("127.0.0.1:{}", local.port);
+    for url in [
+        format!("ws://{base}/ws"),
+        format!("http://{base}/es"),
+        format!("http://{base}/beacon"),
+        "webrtc:RTCPeerConnection".to_string(),
+        format!("http://{base}/fetch"),
+        format!("ws://{base}/iframe-ws"),
+    ] {
+        assert!(
+            events.contains(&PageEvent::NetworkBlocked(url.clone())),
+            "{url} not reported in {events:?}"
+        );
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PageEvent::NetworkUsed(_))),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn websocket_use_is_reported_when_network_is_allowed() {
+    let Some(chrome) = common::chrome_or_skip("websocket_use_is_reported_when_network_is_allowed")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-ws-allow");
+    common::write(&t.path().join("net.html"), NET_APIS_PAGE);
+    let local = listener();
+    let browser = launch_with(&chrome, Timeouts::scaled(1.0), true);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("net.html", [50, 50]);
+    s.vars = serde_json::json!({"port": local.port});
+    s.network.allow = true;
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    let events = page.take_events();
+    let ws = format!("ws://127.0.0.1:{}/ws", local.port);
+    assert!(
+        events.contains(&PageEvent::NetworkUsed(ws.clone())),
+        "{ws} not reported in {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PageEvent::NetworkBlocked(_))),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn random_numbers_do_not_depend_on_capture_order() {
+    let Some(chrome) = common::chrome_or_skip("random_numbers_do_not_depend_on_capture_order")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-rand");
+    common::write(
+        &t.path().join("rand.html"),
+        br#"<!doctype html><html><head><meta charset="utf-8">
+<style>html,body{margin:0;background:transparent}</style></head><body>
+<canvas id="c" width="400" height="20"></canvas>
+<script>
+const ctx = document.getElementById("c").getContext("2d");
+window.__ff.seek = t => {
+  ctx.clearRect(0, 0, 400, 20);
+  ctx.fillStyle = "rgb(255,0,0)";
+  ctx.fillRect(0, 0, Math.round(Math.random() * 400), 10);
+  ctx.fillRect(0, 10, Math.round(Math.random() * 400), 10);
+};
+</script></body></html>"#,
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut a = browser
+        .open(&spec("rand.html", [400, 20]), &server)
+        .unwrap();
+    a.wait_ready().unwrap();
+    let mut b = browser
+        .open(&spec("rand.html", [400, 20]), &server)
+        .unwrap();
+    b.wait_ready().unwrap();
+    let a_frames = capture_all(&mut a, &[0.5, 1.0, 0.25]);
+    let b_frames = capture_all(&mut b, &[0.25, 1.0, 0.5, 0.5]);
+    assert!(
+        a_frames[0] == b_frames[2],
+        "t=0.5 depends on earlier frames"
+    );
+    assert!(a_frames[0] == b_frames[3], "t=0.5 differs when repeated");
+    assert!(a_frames[1] == b_frames[1], "t=1 depends on earlier frames");
+    assert!(
+        a_frames[2] == b_frames[0],
+        "t=0.25 depends on earlier frames"
+    );
+    assert!(
+        a_frames[0] != a_frames[1],
+        "different times should draw differently"
+    );
+}
+
+#[test]
+fn a_frame_timeout_makes_the_page_unusable() {
+    let Some(chrome) = common::chrome_or_skip("a_frame_timeout_makes_the_page_unusable") else {
+        return;
+    };
+    let t = TempDir::new("chrome-poison");
+    common::write(
+        &t.path().join("stuck.html"),
+        br#"<!doctype html><html><body><script>
+window.__ff.seek = t => t > 0.5 ? new Promise(() => {}) : undefined;
+</script></body></html>"#,
+    );
+    let timeouts = Timeouts {
+        frame: std::time::Duration::from_secs(1),
+        ..Timeouts::scaled(1.0)
+    };
+    let browser = launch_with(&chrome, timeouts, false);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("stuck.html", [50, 50]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    let err = page.capture(1.0).unwrap_err();
+    assert!(
+        matches!(err, WebError::Timeout { what: "frame", .. }),
+        "{err:?}"
+    );
+    let err = page.capture(0.0).unwrap_err();
+    assert!(err.to_string().contains("open a new page"), "{err}");
 }

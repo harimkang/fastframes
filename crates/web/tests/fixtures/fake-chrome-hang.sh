@@ -12,7 +12,9 @@ for arg in "$@"; do
 done
 for arg in "$@"; do
   case "$arg" in
-    --fake-profile-file=*) echo "$profile" > "${arg#--fake-profile-file=}" ;;
+    --fake-profile-file=*)
+      echo "$profile" > "${arg#--fake-profile-file=}"
+      ls -ld "$profile" | cut -c1-10 >> "${arg#--fake-profile-file=}" ;;
   esac
 done
 sleep 600 &

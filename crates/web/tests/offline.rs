@@ -357,7 +357,8 @@ fn server_serves_files_with_mime_and_ranges() {
     assert_eq!(served.get("sub/page.html").unwrap(), &sha_hex(b"<p>hi</p>"));
     assert_eq!(served.get("data.bin").unwrap(), &sha_hex(&body));
     assert_eq!(served.get("a b.txt").unwrap(), &sha_hex(b"space"));
-    assert!(!served.contains_key("missing.txt"));
+    // Missing files inside the root are recorded as absent.
+    assert_eq!(served.get("missing.txt").unwrap(), fastframes_web::ABSENT);
 }
 
 #[test]
@@ -514,6 +515,9 @@ fn cache_key_covers_every_input() {
     v.chrome.mtime_ns += 1;
     variants.push(("chrome mtime", v));
     let mut v = k.clone();
+    v.chrome.args = vec!["--disable-gpu".into()];
+    variants.push(("chrome args", v));
+    let mut v = k.clone();
     v.allow_network = true;
     variants.push(("allow_network", v));
     let mut v = k.clone();
@@ -557,13 +561,13 @@ fn html_cache_round_trips_and_resets_on_changed_files() {
     assert!(cache.dir().starts_with(doc.join(".fastframes/cache/html")));
     assert!(cache.dir().ends_with(key.hex()));
     assert!(cache.get(0).is_none());
-    cache.put(0, b"\x89PNG frame zero").unwrap();
-    cache.put(-3, b"\x89PNG negative").unwrap();
+    cache.put(0, &frame(0)).unwrap();
+    cache.put(-3, &frame(3)).unwrap();
     let mut files = BTreeMap::new();
     files.insert("style.css".to_string(), sha_hex(b"body{}"));
     cache.record_files(&files).unwrap();
-    assert_eq!(cache.get(0).unwrap(), b"\x89PNG frame zero");
-    assert_eq!(cache.get(-3).unwrap(), b"\x89PNG negative");
+    assert_eq!(cache.get(0).unwrap(), frame(0));
+    assert_eq!(cache.get(-3).unwrap(), frame(3));
     assert!(cache.get(1).is_none());
     let meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(cache.dir().join("meta.json")).unwrap()).unwrap();
@@ -574,7 +578,7 @@ fn html_cache_round_trips_and_resets_on_changed_files() {
 
     // Unchanged files: frames survive a reopen, with or without a product.
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
-    assert_eq!(cache.get(0).unwrap(), b"\x89PNG frame zero");
+    assert_eq!(cache.get(0).unwrap(), frame(0));
     // record_files merges with what is there.
     let mut more = BTreeMap::new();
     more.insert("page.html".to_string(), sha_hex(b"<html>"));
@@ -596,7 +600,7 @@ fn html_cache_round_trips_and_resets_on_changed_files() {
 
     // A deleted referenced file also resets.
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
-    cache.put(5, b"\x89PNG five").unwrap();
+    cache.put(5, &frame(5)).unwrap();
     let mut files = BTreeMap::new();
     files.insert("gone.js".to_string(), sha_hex(b"x"));
     write(&doc.join("gone.js"), b"x");
@@ -609,7 +613,7 @@ fn html_cache_round_trips_and_resets_on_changed_files() {
 
     // A different Chrome product resets as well.
     let cache = HtmlCache::open(&doc, &key, Some("HeadlessChrome/1")).unwrap();
-    cache.put(1, b"\x89PNG one").unwrap();
+    cache.put(1, &frame(1)).unwrap();
     cache.record_files(&BTreeMap::new()).unwrap();
     drop(cache);
     let cache = HtmlCache::open(&doc, &key, Some("HeadlessChrome/2")).unwrap();
@@ -623,7 +627,7 @@ fn html_cache_without_manifest_is_reset() {
     std::fs::create_dir_all(&doc).unwrap();
     let key = base_key(t.path());
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
-    cache.put(2, b"\x89PNG two").unwrap();
+    cache.put(2, &frame(2)).unwrap();
     drop(cache);
     // Frames written but no manifest recorded (interrupted batch): not trusted.
     let cache = HtmlCache::open(&doc, &key, None).unwrap();
@@ -659,6 +663,11 @@ fn timeouts_scale_from_env() {
 }
 
 // ---------------------------------------------------------------- png
+
+/// A small valid PNG that differs per `n`.
+fn frame(n: u8) -> Vec<u8> {
+    encode_png(1, 1, png::ColorType::Rgba, &[n, 0, 0, 255])
+}
 
 fn encode_png(w: u32, h: u32, color: png::ColorType, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -706,4 +715,54 @@ fn browser_is_send_sync_and_page_is_send() {
     send_sync::<ProjectServer>();
     send::<fastframes_web::Page>();
     send_sync::<HtmlCache>();
+}
+
+#[test]
+fn html_cache_treats_undecodable_frames_as_misses() {
+    let t = TempDir::new("cache-corrupt");
+    let doc = t.path().join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    let key = base_key(t.path());
+    let cache = HtmlCache::open(&doc, &key, None).unwrap();
+    let good = frame(9);
+    cache.put(0, &good[..good.len() - 10]).unwrap();
+    cache.put(1, b"\x89PNG\r\n\x1a\n not really").unwrap();
+    cache.put(2, &good).unwrap();
+    assert!(cache.get(0).is_none(), "truncated frame must be a miss");
+    assert!(cache.get(1).is_none(), "garbage frame must be a miss");
+    assert_eq!(cache.get(2).unwrap(), good);
+}
+
+#[test]
+fn html_cache_resets_when_a_missing_file_appears() {
+    let t = TempDir::new("cache-absent");
+    let doc = t.path().join("doc");
+    write(&doc.join("page.html"), b"<html>");
+    let key = base_key(t.path());
+    // The page asked for font.woff2 and sub/x.js, which did not exist.
+    let server = ProjectServer::start(&doc).unwrap();
+    let prefix = token_prefix(&server);
+    for f in ["page.html", "font.woff2", "sub/x.js"] {
+        let _ = http(&server, &format!("{prefix}{f}"), "");
+    }
+    let served = server.served();
+    assert_eq!(served.get("font.woff2").unwrap(), fastframes_web::ABSENT);
+    assert_eq!(served.get("sub/x.js").unwrap(), fastframes_web::ABSENT);
+    let cache = HtmlCache::open(&doc, &key, None).unwrap();
+    cache.put(0, &frame(1)).unwrap();
+    cache.record_files(&served).unwrap();
+    drop(cache);
+
+    // Still missing: frames are reused.
+    let cache = HtmlCache::open(&doc, &key, None).unwrap();
+    assert!(cache.get(0).is_some());
+    drop(cache);
+
+    // The font appears: the frames were made without it.
+    write(&doc.join("font.woff2"), b"font");
+    let cache = HtmlCache::open(&doc, &key, None).unwrap();
+    assert!(
+        cache.get(0).is_none(),
+        "stale frame survived a file that appeared"
+    );
 }

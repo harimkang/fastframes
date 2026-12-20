@@ -5,7 +5,9 @@
 mod common;
 
 use common::{fixtures, TempDir};
-use fastframes_web::{Browser, ChromeConfig, Timeouts, WebError};
+use fastframes_web::{
+    Browser, ChromeConfig, NetworkPolicy, PageSpec, ProjectServer, SeekMode, Timeouts, WebError,
+};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -93,8 +95,11 @@ fn no_profile_dirs_are_left_behind() {
             format!("--fake-profile-file={}", profile_file.display()),
         ],
     ));
-    let profile = std::fs::read_to_string(&profile_file).unwrap();
-    let profile = profile.trim();
+    let recorded = std::fs::read_to_string(&profile_file).unwrap();
+    let mut lines = recorded.lines();
+    let profile = lines.next().unwrap().trim();
+    // Private to the user while it existed.
+    assert_eq!(lines.next().unwrap().trim(), "drwx------", "profile mode");
     assert!(profile.contains("fastframes-chrome-"), "{profile}");
     assert!(
         !Path::new(profile).exists(),
@@ -111,5 +116,102 @@ fn missing_program_is_a_launch_error() {
     assert!(
         matches!(err, WebError::BrowserExited(_) | WebError::Launch(_)),
         "unexpected error {err:?}"
+    );
+}
+
+/// Not a test on its own: when `FF_FAKE_BROWSER` is set (by the wrapper
+/// script of `stalled_browser_cannot_block_open_or_drop`), this test binary
+/// plays a browser on the DevTools pipe (fd 3 in, fd 4 out). It answers the
+/// launch and tab commands, then stops reading in the middle of the large
+/// shim message and sleeps forever.
+#[test]
+fn fake_browser_entry() {
+    use std::io::{Read, Write};
+    if std::env::var_os("FF_FAKE_BROWSER").is_none() {
+        return;
+    }
+    let mut input = std::fs::File::open("/dev/fd/3").unwrap();
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/fd/4")
+        .unwrap();
+    let mut dec = fastframes_web::cdp::FrameDecoder::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let n = input.read(&mut buf).unwrap();
+        if n == 0 {
+            return;
+        }
+        if buf[..n].windows(19).any(|w| w == b"addScriptToEvaluate") {
+            // Stop reading mid-message.
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        for msg in dec.push(&buf[..n]).unwrap() {
+            let v: serde_json::Value = serde_json::from_slice(&msg).unwrap();
+            let result = match v["method"].as_str().unwrap_or("") {
+                "Browser.getVersion" => serde_json::json!({"product": "Fake/1"}),
+                "Target.createTarget" => serde_json::json!({"targetId": "T"}),
+                "Target.attachToTarget" => serde_json::json!({"sessionId": "S"}),
+                _ => serde_json::json!({}),
+            };
+            let mut out =
+                serde_json::to_vec(&serde_json::json!({"id": v["id"], "result": result})).unwrap();
+            out.push(0);
+            output.write_all(&out).unwrap();
+        }
+    }
+}
+
+#[test]
+fn stalled_browser_cannot_block_open_or_drop() {
+    let t = TempDir::new("fake-stall");
+    let exe = std::env::current_exe().unwrap();
+    let wrapper = t.path().join("stall-chrome.sh");
+    common::write_exe(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nFF_FAKE_BROWSER=1 exec '{}' fake_browser_entry --exact --nocapture --test-threads=1\n",
+            exe.display()
+        ),
+    );
+    let browser = Browser::launch(&config(&wrapper, vec![])).expect("the fake answers launch");
+    assert_eq!(browser.product(), "Fake/1");
+    let pgid = browser.pid().unwrap();
+    let doc = t.path().join("doc");
+    common::write(&doc.join("p.html"), b"<p>");
+    let server = ProjectServer::start(&doc).unwrap();
+    let spec = PageSpec {
+        entry: "p.html".into(),
+        viewport: [10, 10],
+        transparent: false,
+        // A 1 MiB shim message: far more than the pipe buffer holds.
+        vars: serde_json::json!({"big": "x".repeat(1 << 20)}),
+        seek: SeekMode::Auto,
+        network: NetworkPolicy::default(),
+    };
+    let started = Instant::now();
+    let err = browser.open(&spec, &server).err().expect("open must fail");
+    assert!(
+        matches!(err, WebError::Timeout { .. }),
+        "unexpected error {err:?}"
+    );
+    // start timeout is 1 s at scale 0.05
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    drop(browser);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "drop took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        common::wait_group_gone(pgid, 1.0),
+        "process group {pgid} still has members"
     );
 }

@@ -14,6 +14,9 @@ use std::time::Instant;
 /// The seek shim, completed with a configuration object at `__FF_CONFIG__`.
 const SHIM: &str = include_str!("shim.js");
 
+/// The DevTools binding the shim reports network use through.
+const REPORT_BINDING: &str = "__ffReport";
+
 /// Largest viewport side accepted.
 const MAX_VIEWPORT: u32 = 4096;
 /// Largest `--map-url` file fulfilled.
@@ -124,6 +127,8 @@ pub struct Page {
     timeouts: Timeouts,
     state: Arc<PageState>,
     nav_started: Instant,
+    /// A frame timed out: the page may still be busy with that seek.
+    poisoned: bool,
 }
 
 /// How an intercepted request is answered.
@@ -278,14 +283,30 @@ impl Page {
             timeouts,
             state,
             nav_started: Instant::now(),
+            poisoned: false,
         };
 
-        let config = json!({"vars": spec.vars, "mode": spec.seek.as_str()});
+        let config = json!({
+            "vars": spec.vars,
+            "mode": spec.seek.as_str(),
+            "network": spec.network.allow,
+            "base": base,
+        });
         let shim = SHIM.replace("__FF_CONFIG__", &config.to_string());
         let deadline = Instant::now() + budget;
         page.cmd("Page.enable", json!({}), deadline, "open")?;
         page.cmd("Runtime.enable", json!({}), deadline, "open")?;
         page.cmd("Log.enable", json!({}), deadline, "open")?;
+        // WebSockets bypass request interception; their creation is reported
+        // through the Network domain.
+        page.cmd("Network.enable", json!({}), deadline, "open")?;
+        // The shim reports refused or used network APIs through this binding.
+        page.cmd(
+            "Runtime.addBinding",
+            json!({"name": REPORT_BINDING}),
+            deadline,
+            "open",
+        )?;
         page.cmd(
             "Fetch.enable",
             json!({"patterns": [{"urlPattern": "*"}]}),
@@ -318,13 +339,17 @@ impl Page {
             deadline,
             "open",
         )?;
+        page.state.lock().loaded = false;
         page.nav_started = Instant::now();
-        let nav = page.cmd(
+        let nav = match page.cmd(
             "Page.navigate",
             json!({"url": entry_url(&base, &spec.entry)}),
             page.nav_started + timeouts.load,
             "load",
-        )?;
+        ) {
+            Err(WebError::Timeout { .. }) => return Err(WebError::LoadTimeout),
+            other => other?,
+        };
         if let Some(err) = nav.get("errorText").and_then(Value::as_str) {
             return Err(WebError::Protocol(format!(
                 "navigating to {}: {err}",
@@ -436,7 +461,18 @@ impl Page {
                     .0;
             }
         }
-        let v = match self.evaluate("window.__ffShim.ready()", deadline, "load") {
+        // Media metadata may take at most three quarters of what is left, so
+        // a stalled media file does not turn into a load timeout.
+        let media_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .saturating_mul(3)
+            / 4;
+        let v = match self.evaluate(
+            &format!("window.__ffShim.ready({media_ms})"),
+            deadline,
+            "load",
+        ) {
             Ok(Ok(v)) => v,
             Ok(Err(msg)) => {
                 return Err(WebError::SeekFailed(format!(
@@ -468,7 +504,23 @@ impl Page {
 
     /// Seek to `t_seconds` of local time and capture the viewport as PNG,
     /// within the frame timeout.
+    ///
+    /// After a frame timeout the page is unusable (it may still be working
+    /// on that seek), and every later capture fails: open a new page.
     pub fn capture(&mut self, t_seconds: f64) -> Result<Vec<u8>, WebError> {
+        if self.poisoned {
+            return Err(WebError::Protocol(
+                "this page timed out on an earlier frame; open a new page".into(),
+            ));
+        }
+        let r = self.capture_inner(t_seconds);
+        if matches!(r, Err(WebError::Timeout { .. })) {
+            self.poisoned = true;
+        }
+        r
+    }
+
+    fn capture_inner(&mut self, t_seconds: f64) -> Result<Vec<u8>, WebError> {
         if !t_seconds.is_finite() {
             return Err(WebError::SeekFailed(format!("invalid time {t_seconds}")));
         }
@@ -549,6 +601,30 @@ fn event_loop(
             "Page.loadEventFired" => {
                 state.lock().loaded = true;
                 state.changed.notify_all();
+            }
+            "Runtime.bindingCalled" if params["name"] == REPORT_BINDING => {
+                let report: Value = serde_json::from_str(params["payload"].as_str().unwrap_or(""))
+                    .unwrap_or_default();
+                let url = report["url"].as_str().unwrap_or("").to_string();
+                match report["kind"].as_str() {
+                    Some("blocked") => push_event(state, PageEvent::NetworkBlocked(url)),
+                    Some("used") => push_event(state, PageEvent::NetworkUsed(url)),
+                    _ => {}
+                }
+            }
+            "Network.webSocketCreated" => {
+                // The shim refuses sockets before they exist when the
+                // network is off; this catches any it could not guard (for
+                // example from a worker of this page).
+                let url = params["url"].as_str().unwrap_or("").to_string();
+                push_event(
+                    state,
+                    if policy.allow {
+                        PageEvent::NetworkUsed(url)
+                    } else {
+                        PageEvent::NetworkBlocked(url)
+                    },
+                );
             }
             "Runtime.exceptionThrown" => {
                 let d = &params["exceptionDetails"];

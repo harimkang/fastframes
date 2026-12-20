@@ -1,8 +1,11 @@
 // fastframes seek shim. Installed before any page script runs; the Rust side
-// appends the configuration object ({vars, mode}) as the call argument.
+// supplies the configuration object ({vars, mode, network, base}) as the call
+// argument.
 //
 // It virtualizes the clock (performance.now, Date.now and requestAnimationFrame
-// timestamps follow the seek time), seeds Math.random, exposes window.__ff and
+// timestamps follow the seek time), makes Math.random deterministic (seeded at
+// load and reseeded from the time on every seek), guards the network APIs
+// that request interception cannot see, exposes window.__ff and
 // window.__timelines, and provides the internal ready/frame entry points the
 // driver evaluates.
 (function (cfg) {
@@ -26,8 +29,16 @@
   } catch (e) {}
   Date.now = function () { return 946684800000 + seconds * 1000; };
 
-  // Deterministic random numbers: Mulberry32 seeded with 0x5EED.
+  // Deterministic random numbers: Mulberry32 seeded with 0x5EED at load, and
+  // reseeded from the seek time on every frame so a frame's pixels do not
+  // depend on which frames the page captured before.
   var seed = 0x5eed >>> 0;
+  function seedFor(t) {
+    var us = Math.round(t * 1e6);
+    var lo = us % 4294967296;
+    var hi = Math.floor(us / 4294967296);
+    return (0x5eed ^ Math.imul(lo | 0, 0x9e3779b1) ^ Math.imul(hi | 0, 0x85ebca6b)) >>> 0;
+  }
   Math.random = function () {
     seed = (seed + 0x6d2b79f5) >>> 0;
     var t = seed;
@@ -49,6 +60,65 @@
     counts.timer++;
     return origSetInterval.apply(window, arguments);
   };
+
+  // Network APIs that bypass request interception (WebSocket, WebTransport,
+  // WebRTC) or that should be reported where they are called (EventSource,
+  // sendBeacon). Without network access they refuse; with it they are
+  // reported as used. Reports go to the driver through a DevTools binding.
+  function report(kind, url) {
+    try {
+      var b = window.__ffReport;
+      if (typeof b === "function") b(JSON.stringify({ kind: kind, url: String(url) }));
+    } catch (e) {}
+  }
+  function absolute(url) {
+    try { return new URL(String(url), location.href).href; } catch (e) { return String(url); }
+  }
+  function inProject(url) {
+    return typeof cfg.base === "string" && url.indexOf(cfg.base) === 0;
+  }
+  function guard(name, urlOf) {
+    var Orig = window[name];
+    if (typeof Orig !== "function") return;
+    var Guarded = function () {
+      var url = urlOf(arguments);
+      if (!inProject(url)) {
+        if (!cfg.network) {
+          report("blocked", url);
+          throw new DOMException(
+            name + " to " + url + " is blocked: network access is off", "SecurityError");
+        }
+        report("used", url);
+      }
+      return Reflect.construct(Orig, arguments, new.target || Guarded);
+    };
+    Guarded.prototype = Orig.prototype;
+    try {
+      Object.defineProperty(window, name, { value: Guarded, configurable: true, writable: true });
+    } catch (e) {}
+  }
+  var firstUrl = function (args) { return absolute(args[0]); };
+  guard("WebSocket", firstUrl);
+  guard("WebTransport", firstUrl);
+  guard("EventSource", firstUrl);
+  guard("RTCPeerConnection", function () { return "webrtc:RTCPeerConnection"; });
+  guard("webkitRTCPeerConnection", function () { return "webrtc:RTCPeerConnection"; });
+  if (window.navigator && typeof navigator.sendBeacon === "function") {
+    var origBeacon = navigator.sendBeacon.bind(navigator);
+    try {
+      Object.defineProperty(navigator, "sendBeacon", {
+        configurable: true, writable: true,
+        value: function (url, data) {
+          var u = absolute(url);
+          if (!inProject(u)) {
+            if (!cfg.network) { report("blocked", u); return false; }
+            report("used", u);
+          }
+          return origBeacon(url, data);
+        }
+      });
+    } catch (e) {}
+  }
 
   window.__timelines = window.__timelines || {};
   window.__ff = { vars: cfg.vars };
@@ -94,7 +164,7 @@
       has_ff_seek: typeof ff.seek === "function",
       timelines: timelines.length,
       animations: document.getAnimations ? document.getAnimations().length : 0,
-      media: document.querySelectorAll("video[data-start], audio[data-start]").length,
+      media: mediaElements().length,
       raf_calls: counts.raf,
       timer_calls: counts.timer,
       unregistered_tweens: unregistered
@@ -129,11 +199,12 @@
     return anims;
   }
 
-  async function ready() {
+  async function ready(budgetMs) {
     await loaded();
     if (document.fonts && document.fonts.ready) await document.fonts.ready;
     var r = window.__ff && window.__ff.ready;
     if (r && typeof r.then === "function") await r;
+    await prepareMedia(budgetMs);
     var g = window.gsap;
     if (g && g.globalTimeline && typeof g.globalTimeline.pause === "function") {
       g.globalTimeline.pause();
@@ -141,21 +212,73 @@
     return probe();
   }
 
+  function mediaElements() {
+    return document.querySelectorAll("video[data-start], audio[data-start]");
+  }
+
+  // True when a media element can never seek: it failed or has no source.
+  function mediaDead(el) {
+    return !!el.error || el.networkState === 3; // NETWORK_NO_SOURCE
+  }
+
+  // Resolve on the first of `events` on `el` (capture phase, so errors of
+  // <source> children count), removing every listener.
+  function firstEvent(el, events) {
+    return new Promise(function (resolve) {
+      var done = function () {
+        for (var i = 0; i < events.length; i++) el.removeEventListener(events[i], done, true);
+        resolve();
+      };
+      for (var i = 0; i < events.length; i++) el.addEventListener(events[i], done, true);
+    });
+  }
+
+  function sleep(ms) {
+    return new Promise(function (r) { origSetTimeout(r, Math.max(0, ms)); });
+  }
+
+  // Make every timeline media element load its metadata (also with
+  // preload="none"), waiting at most `budgetMs`. Elements that fail or never
+  // load are skipped when seeking.
+  async function prepareMedia(budgetMs) {
+    var media = mediaElements();
+    var waits = [];
+    for (var i = 0; i < media.length; i++) {
+      var el = media[i];
+      if (el.readyState >= 1 || mediaDead(el)) continue;
+      waits.push(firstEvent(el, ["loadedmetadata", "error", "emptied"]));
+      // NETWORK_EMPTY or NETWORK_IDLE without metadata: nothing is loading.
+      if (el.preload === "none" || el.networkState === 0 || el.networkState === 1) {
+        el.preload = "auto";
+        el.load();
+      }
+    }
+    if (waits.length) await Promise.race([Promise.all(waits), sleep(budgetMs)]);
+  }
+
   function seekMedia(el, t) {
+    if (mediaDead(el) || el.readyState === 0) return Promise.resolve();
     var start = parseFloat(el.getAttribute("data-start"));
     if (!isFinite(start)) return Promise.resolve();
     var offset = parseFloat(el.getAttribute("data-media-start"));
     if (!isFinite(offset)) offset = 0;
     var target = Math.max(0, t - start + offset);
-    return new Promise(function (resolve) {
-      el.addEventListener("seeked", function () { resolve(); }, { once: true });
-      try { el.pause(); } catch (e) {}
-      el.currentTime = target;
-    });
+    try { el.pause(); } catch (e) {}
+    if (el.currentTime === target && !el.seeking) {
+      // Already there: only wait for the frame at this position to arrive.
+      if (el.readyState >= 2) return Promise.resolve();
+      return firstEvent(el, ["loadeddata", "error", "emptied"]);
+    }
+    var settled = firstEvent(el, ["seeked", "error", "emptied"]);
+    el.currentTime = target;
+    // A seek starts synchronously; if none started, no `seeked` will come.
+    if (!el.seeking) return Promise.resolve();
+    return settled;
   }
 
   async function frame(t) {
     seconds = t;
+    seed = seedFor(t);
     var ff = window.__ff || {};
     // 1. The page's own seek function.
     if (uses("function") && typeof ff.seek === "function") {
@@ -184,7 +307,7 @@
       }
     }
     // 4. Media elements placed on the timeline.
-    var media = document.querySelectorAll("video[data-start], audio[data-start]");
+    var media = mediaElements();
     var waits = [];
     for (var k = 0; k < media.length; k++) waits.push(seekMedia(media[k], t));
     await Promise.all(waits);

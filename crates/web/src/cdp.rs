@@ -1,7 +1,8 @@
 //! A minimal DevTools protocol client over `--remote-debugging-pipe`.
 //!
 //! Messages are JSON objects terminated by a NUL byte in both directions. One
-//! writer mutex serializes commands; one reader thread routes responses by
+//! writer thread, fed by a queue, writes commands, so a browser that stops
+//! reading never blocks a caller past its deadline; one reader thread routes responses by
 //! `id` to the waiting caller and events by `sessionId` to per-page queues.
 //! When the pipe closes, every waiter fails with `BrowserExited`.
 
@@ -59,7 +60,10 @@ struct Routes {
 
 /// A DevTools connection shared by the browser and its pages.
 pub(crate) struct Connection {
-    writer: Mutex<Box<dyn Write + Send>>,
+    /// Queue to the writer thread.
+    writer: Mutex<Sender<Vec<u8>>>,
+    /// When the write in progress started, if one is.
+    writing_since: Mutex<Option<Instant>>,
     next_id: AtomicU64,
     routes: Mutex<Routes>,
 }
@@ -76,8 +80,10 @@ impl Connection {
         reader: Box<dyn Read + Send>,
         writer: Box<dyn Write + Send>,
     ) -> Arc<Connection> {
+        let (wtx, wrx) = mpsc::channel::<Vec<u8>>();
         let conn = Arc::new(Connection {
-            writer: Mutex::new(writer),
+            writer: Mutex::new(wtx),
+            writing_since: Mutex::new(None),
             next_id: AtomicU64::new(1),
             routes: Mutex::new(Routes {
                 closed: None,
@@ -90,6 +96,11 @@ impl Connection {
             .name("fastframes-cdp-reader".into())
             .spawn(move || read_loop(reader, weak))
             .expect("spawn DevTools reader thread");
+        let weak = Arc::downgrade(&conn);
+        std::thread::Builder::new()
+            .name("fastframes-cdp-writer".into())
+            .spawn(move || write_loop(writer, wrx, weak))
+            .expect("spawn DevTools writer thread");
         conn
     }
 
@@ -161,13 +172,26 @@ impl Connection {
         self.write(&msg)
     }
 
+    /// Queue a message for the writer thread; never blocks on the pipe.
     fn write(&self, msg: &Value) -> Result<(), WebError> {
         let mut bytes = serde_json::to_vec(msg).map_err(|e| WebError::Protocol(e.to_string()))?;
         bytes.push(0);
-        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        w.write_all(&bytes)
-            .and_then(|_| w.flush())
-            .map_err(|e| WebError::BrowserExited(format!("writing to the DevTools pipe: {e}")))
+        let w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        w.send(bytes).map_err(|_| {
+            WebError::BrowserExited(
+                self.closed()
+                    .unwrap_or_else(|| "the DevTools pipe is closed".into()),
+            )
+        })
+    }
+
+    /// True when one write has been blocked on the pipe for longer than
+    /// `limit` (the browser stopped reading).
+    pub(crate) fn write_stalled(&self, limit: Duration) -> bool {
+        self.writing_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() > limit)
     }
 
     /// Wait for a response until `deadline`. `abort` is polled while waiting
@@ -273,6 +297,25 @@ impl Connection {
         }
         // Dropping the senders ends every page's event loop.
         r.sessions.clear();
+    }
+}
+
+fn write_loop(
+    mut writer: Box<dyn Write + Send>,
+    queue: Receiver<Vec<u8>>,
+    conn: std::sync::Weak<Connection>,
+) {
+    while let Ok(bytes) = queue.recv() {
+        if let Some(c) = conn.upgrade() {
+            *c.writing_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+        let result = writer.write_all(&bytes).and_then(|_| writer.flush());
+        let Some(c) = conn.upgrade() else { return };
+        *c.writing_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Err(e) = result {
+            c.close_all(format!("writing to the DevTools pipe: {e}"));
+            return;
+        }
     }
 }
 

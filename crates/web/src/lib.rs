@@ -34,7 +34,7 @@ pub use cache::{CacheKey, ChromeIdentity, HtmlCache};
 pub use discover::find_chrome;
 pub use launch::{extra_args_from_env, Browser, ChromeConfig};
 pub use page::{NetworkPolicy, Page, PageEvent, PageProbe, PageSpec, SeekMode};
-pub use server::ProjectServer;
+pub use server::{ProjectServer, ABSENT};
 
 /// The command that installs a Chrome fastframes can use.
 pub const INSTALL_HINT: &str = "npx @puppeteer/browsers install chrome-headless-shell@stable";

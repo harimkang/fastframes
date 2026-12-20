@@ -157,15 +157,17 @@ fn shutdown_process(
     graceful: bool,
 ) -> Result<String, WebError> {
     let started = Instant::now();
-    if graceful && conn.closed().is_none() {
+    // A browser that stopped reading would never see the close command.
+    let writable = !conn.write_stalled(Duration::from_millis(50));
+    if graceful && writable && conn.closed().is_none() {
         let _ = conn.call("Browser.close", json!({}), None, "close", close);
     }
-    while started.elapsed() < close {
-        match p.child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => break,
-        }
+    // Wait for the DevTools pipe to close (every process holding it has
+    // exited) without reaping the browser: until `wait()` below, its pid and
+    // so its process-group id cannot be reused, which makes the group kill
+    // safe even when the group is already empty.
+    while started.elapsed() < close && conn.closed().is_none() {
+        std::thread::sleep(Duration::from_millis(10));
     }
     // Kill whatever is left of the group (helpers included), then reap.
     kill_group(p.pid);
@@ -222,6 +224,35 @@ fn with_stderr(msg: String, tail: &str) -> String {
     }
 }
 
+/// A fresh, private (0700) profile directory under the temp dir. An existing
+/// directory of the same name is never reused: another name is tried.
+#[cfg(unix)]
+fn create_profile_dir() -> Result<PathBuf, WebError> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut last = None;
+    for _ in 0..100 {
+        let profile = std::env::temp_dir().join(format!(
+            "fastframes-chrome-{}-{}",
+            std::process::id(),
+            PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&profile) {
+            Ok(()) => return Ok(profile),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => {
+                return Err(WebError::Launch(format!(
+                    "creating {}: {e}",
+                    profile.display()
+                )))
+            }
+        }
+    }
+    Err(WebError::Launch(format!(
+        "could not create a fresh profile directory: {}",
+        last.map(|e| e.to_string()).unwrap_or_default()
+    )))
+}
+
 #[cfg(not(unix))]
 fn launch_impl(_cfg: &ChromeConfig) -> Result<Browser, WebError> {
     Err(WebError::Unsupported(
@@ -235,14 +266,7 @@ fn launch_impl(cfg: &ChromeConfig) -> Result<Browser, WebError> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let profile = std::env::temp_dir().join(format!(
-        "fastframes-chrome-{}-{}",
-        std::process::id(),
-        PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&profile);
-    std::fs::create_dir_all(&profile)
-        .map_err(|e| WebError::Launch(format!("creating {}: {e}", profile.display())))?;
+    let profile = create_profile_dir()?;
 
     // The shell moves our stdin/stdout pipes to fd 3/4, where Chrome expects
     // the DevTools pipe, and replaces itself with the browser.

@@ -18,8 +18,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
+/// The value [`ProjectServer::served`] gives a requested file that does not
+/// exist (inside the directory).
+pub const ABSENT: &str = "absent";
+
 /// Most connections handled at once.
 const MAX_CONNECTIONS: usize = 32;
+/// Longest time a client may take to send its request head.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest request head accepted.
 const MAX_HEAD: usize = 16 * 1024;
 
@@ -190,6 +196,8 @@ struct Request {
 fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     let mut head = Vec::new();
     let mut buf = [0u8; 2048];
+    // A total deadline: a client trickling bytes cannot hold a slot forever.
+    let deadline = std::time::Instant::now() + HEAD_TIMEOUT;
     loop {
         if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
             head.truncate(end);
@@ -198,6 +206,14 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         if head.len() > MAX_HEAD {
             return Ok(None);
         }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request head too slow",
+            ));
+        }
+        stream.set_read_timeout(Some(left))?;
         let n = stream.read(&mut buf)?;
         if n == 0 {
             return Ok(None);
@@ -247,11 +263,14 @@ fn respond_status(stream: &mut TcpStream, status: &str, extra: &str) -> io::Resu
 
 enum Refusal {
     NotFound,
+    /// Inside the root but not there (the served path); recorded as absent so
+    /// a cache built without it is invalidated when it appears.
+    Missing(String),
     Outside,
 }
 
 fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(HEAD_TIMEOUT))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     if sh.stop.load(Ordering::SeqCst) {
         return Ok(());
@@ -280,6 +299,12 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
         Ok(v) => v,
         Err(Refusal::Outside) => {
             lock(&sh.violations).push(req.target.clone());
+            return respond_status(&mut stream, "404 Not Found", "");
+        }
+        Err(Refusal::Missing(rel)) => {
+            lock(&sh.served)
+                .entry(rel)
+                .or_insert_with(|| ABSENT.to_string());
             return respond_status(&mut stream, "404 Not Found", "");
         }
         Err(Refusal::NotFound) => return respond_status(&mut stream, "404 Not Found", ""),
@@ -375,7 +400,7 @@ fn resolve(sh: &Shared, path: &str) -> Result<(PathBuf, String), Refusal> {
                     return Err(Refusal::Outside);
                 }
             }
-            return Err(Refusal::NotFound);
+            return Err(Refusal::Missing(parts.join("/")));
         }
     };
     if !canonical.starts_with(&sh.root) {
@@ -386,7 +411,15 @@ fn resolve(sh: &Shared, path: &str) -> Result<(PathBuf, String), Refusal> {
         match index.canonicalize() {
             Ok(c) if c.starts_with(&sh.root) => c,
             Ok(_) => return Err(Refusal::Outside),
-            Err(_) => return Err(Refusal::NotFound),
+            Err(_) => {
+                let dir = relative(&canonical, &sh.root).ok_or(Refusal::Outside)?;
+                let rel = if dir.is_empty() {
+                    "index.html".to_string()
+                } else {
+                    format!("{dir}/index.html")
+                };
+                return Err(Refusal::Missing(rel));
+            }
         }
     } else {
         canonical
@@ -394,14 +427,20 @@ fn resolve(sh: &Shared, path: &str) -> Result<(PathBuf, String), Refusal> {
     if !canonical.is_file() {
         return Err(Refusal::NotFound);
     }
-    let rel = canonical
-        .strip_prefix(&sh.root)
-        .map_err(|_| Refusal::Outside)?
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
+    let rel = relative(&canonical, &sh.root).ok_or(Refusal::Outside)?;
     Ok((canonical, rel))
+}
+
+/// `path` relative to `root` with `/` separators.
+fn relative(path: &Path, root: &Path) -> Option<String> {
+    Some(
+        path.strip_prefix(root)
+            .ok()?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
 }
 
 fn lexically_inside(p: &Path, root: &Path) -> bool {
