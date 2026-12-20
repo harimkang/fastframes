@@ -6,15 +6,10 @@
 use fastframes_doc::{EaseDir, EaseFamily, Easing};
 
 /// Evaluates `e` at progress `t`. `t` is clamped to `0..=1` (NaN counts as
-/// 0). Every curve except the wiggle returns exactly 0 at the start and
-/// exactly 1 at the end; curves such as `back` and underdamped springs may
-/// leave `0..=1` in between. The wiggle stays within `0..=1` and is 0.5
-/// wherever `t * cycles` is a whole number, the start included.
+/// 0). Every curve returns exactly 0 at the start and exactly 1 at the end;
+/// curves such as `back` and underdamped springs may leave `0..=1` in
+/// between.
 pub fn ease(e: &Easing, t: f32) -> f32 {
-    if let Easing::Wiggle { cycles, seed } = *e {
-        let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
-        return 0.5 + 0.5 * wiggle_noise(seed, t * cycles);
-    }
     if t.is_nan() || t <= 0.0 {
         return 0.0;
     }
@@ -34,7 +29,6 @@ pub fn ease(e: &Easing, t: f32) -> f32 {
             damping,
             mass,
         } => spring(stiffness as f64, damping as f64, mass as f64, t),
-        Easing::Wiggle { .. } => t,
     };
     if v.is_finite() {
         v as f32
@@ -52,18 +46,18 @@ fn splitmix32(x: u32) -> u32 {
 }
 
 /// The gradient at lattice point `i`, in `-1..=1`.
-fn gradient(seed: u32, i: u32) -> f32 {
+fn gradient(seed: u32, i: u32) -> f64 {
     let h = splitmix32(seed ^ i.wrapping_mul(0x9E37_79B9));
-    (h as f32 / 4_294_967_296.0) * 2.0 - 1.0
+    (f64::from(h) / 4_294_967_296.0) * 2.0 - 1.0
 }
 
 /// One-dimensional gradient noise in `-1..=1`: 0 at every whole `x`,
 /// smooth in between, and the same for the same `seed` everywhere.
-pub fn wiggle_noise(seed: u32, x: f32) -> f32 {
+pub fn wiggle_noise(seed: u32, x: f64) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
-    let floor = libm::floorf(x);
+    let floor = libm::floor(x);
     let u = x - floor;
     // Lattice indices wrap modulo 2^32, so the noise repeats only that far
     // apart.
@@ -71,7 +65,7 @@ pub fn wiggle_noise(seed: u32, x: f32) -> f32 {
     let (g0, g1) = (gradient(seed, i), gradient(seed, i.wrapping_add(1)));
     let fade = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
     let (a, b) = (g0 * u, g1 * (u - 1.0));
-    (2.0 * (a + (b - a) * fade)).clamp(-1.0, 1.0)
+    (2.0 * (a + (b - a) * fade)).clamp(-1.0, 1.0) as f32
 }
 
 /// Overshoot of the `back` curves.

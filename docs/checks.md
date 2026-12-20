@@ -54,6 +54,23 @@ reason "not visible at any sampled frame".
 Because the settled frame is the one that counts, an element that slides in
 from outside the canvas is fine as long as it has arrived by then.
 
+A wiggle can peak between the sampled frames, so for `off_canvas` and
+`outside_safe_zone` the bounds are grown by how far the wiggles of
+`box.*`, `transform.*` and `size` running at the sampled frame can move the
+node (and its groups) at their full amplitude: the amplitude of a position or
+size wiggle in canvas pixels, for rotation and scale the change their
+amplitude makes over the distance from the transform origin to the farthest
+corner of the node's bounds, and for a text or captions `size` the change it
+makes over the node's diagonal (text grows from where it is aligned, not
+from the origin). This is a conservative estimate,
+not the exact peak, so a node that shakes close to an edge can be reported
+although it never quite crosses it.
+
+Inside a repeat, the frames are taken from the child's own start and end, and
+every copy is checked at those frames. A copy with a `delay` runs behind
+them, so with a large delay a late copy may still be on its way in at the
+settled frame, or not have started yet, in which case it is not checked.
+
 ## Codes
 
 ### `off_canvas` (layout)
@@ -75,6 +92,11 @@ other node lies entirely outside the canvas.
   inside groups that move, scale or rotate their children.
 - Inside a repeat every copy is checked; the first copy that is outside is
   reported, named with its copy suffix (`dot#3`) in the message.
+- A node with a wiggle counts as outside when the wiggle can carry it there at
+  its peaks (see [Sampled frames](#sampled-frames)); the message says so,
+  and when only the peaks carry it out, it names the span the node's wiggles
+  run in rather than the sampled time. A
+  wiggle of the position counts as an animation, so no fix is offered.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
 
 ### `effects_cut_off` (layout)
@@ -88,6 +110,8 @@ carry onto the canvas is left out and the blur may end in a hard edge.
   shorter overshoot leaves out a tail too faint to show), and the node's bounds at the
   settled frame extend more than 750 px past a canvas edge while still lying
   within that reach of the canvas.
+- Inside a repeat every copy is checked; the first copy that is cut off is
+  named with its copy suffix (`dot#3`) in the message.
 - How to fix: reduce the blur or the node's scale, or keep what it draws
   within 750 px of the canvas.
 
@@ -136,7 +160,8 @@ The text color is too close to what is behind it.
   - the backdrop is an image, a video, an external layer, an ellipse, a path or
     a gradient;
   - the text overlaps other text that is painted earlier (`overlaps other
-    text`);
+    text`); earlier copies of the same text in a repeat are not other text, and
+    only their plates count as a backdrop;
   - it is a solid shape that only partly covers the text, is clipped or rotated,
     or is translucent (opacity or color alpha below 0.95);
   - the text itself is translucent (effective opacity below 0.95);
@@ -175,6 +200,18 @@ A caption cue or a text node does not stay long enough to be read.
   letter counts once); spaces do not count. A text node is visible for its
   whole duration, a cue for the time between its `start` and `end`.
 - How to fix: show the text for longer, shorten it, or split a cue.
+
+### `wiggle_aliases` (animation)
+
+A wiggle shakes faster than the frames can show.
+
+- Threshold: a wiggle's `freq` above half the frame rate (15 at 30 fps). Its
+  noise passes through the property's value at every whole wiggle, so at
+  `freq` equal to the frame rate every frame lands on the value and nothing
+  moves, and close to it the shake turns into a slow drift or a flicker.
+- Reported once per node, for its fastest such wiggle, at the frame the
+  wiggle starts.
+- How to fix: lower `freq` to at most half the frame rate.
 
 ### `outside_safe_zone` (safe_zone)
 

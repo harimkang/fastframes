@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="c" width="400" height="200"></canvas>
+<script>
+  // Draws a 50x50 green square whose left edge is at 100 px per second, plus
+  // the number of vars entries as a blue bar 10 px tall per entry at the bottom.
+  const ctx = document.getElementById("c").getContext("2d");
+  function draw(t) {
+    ctx.clearRect(0, 0, 400, 200);
+    ctx.fillStyle = "rgb(0, 255, 0)";
+    ctx.fillRect(Math.round(t * 100), 0, 50, 50);
+    const vars = window.__ff.vars || {};
+    ctx.fillStyle = "rgb(0, 0, 255)";
+    ctx.fillRect(0, 100, Number(vars.bar) || 0, 10);
+  }
+  window.__ff.seek = t => new Promise(r => { draw(t); r(); });
+</script>
+</body>
+</html>

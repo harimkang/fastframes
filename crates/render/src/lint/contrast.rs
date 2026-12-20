@@ -169,11 +169,13 @@ impl Cx<'_> {
                 _ => Err("backdrop is a gradient".to_string()),
             };
         }
+        let own = super::base_id(&view.boxes[idx].id);
         for b in view.boxes[..idx].iter().rev() {
             if !b.visible || !intersects(b.bounds, content) {
                 continue;
             }
-            let Some(&j) = self.by_id.get(super::base_id(&b.id)) else {
+            let base = super::base_id(&b.id);
+            let Some(&j) = self.by_id.get(base) else {
                 continue;
             };
             let info = &self.infos[j];
@@ -184,7 +186,9 @@ impl Cx<'_> {
                 // Containers draw nothing themselves.
                 SKind::Group { .. } | SKind::Repeat(_) | SKind::Audio(_) => {}
                 SKind::Text(_) | SKind::Captions(_) => {
-                    if let Some(color) = self.text_layer(b, info, content)? {
+                    // Another copy of the same text is not other text: its
+                    // glyphs are not taken for the backdrop, only its plate.
+                    if let Some(color) = self.text_layer(b, info, content, base == own)? {
                         return Ok(color);
                     }
                 }
@@ -240,17 +244,19 @@ impl Cx<'_> {
     /// An earlier text or captions node that touches `content`: `Ok(Some)`
     /// when its background plate is an opaque solid block that fully covers
     /// the content box, `Ok(None)` when it does not matter, `Err` with the
-    /// reason when the color behind the text cannot be known.
+    /// reason when the color behind the text cannot be known. The glyphs of
+    /// `copy`, another copy of the text being judged, do not count.
     fn text_layer(
         &self,
         b: &crate::NodeBox,
         info: &Info,
         content: [f32; 4],
+        copy: bool,
     ) -> Result<Option<[u8; 3]>, String> {
         let Some(tb) = &b.text else {
             return Ok(None);
         };
-        if intersects(tb.content, content) {
+        if !copy && intersects(tb.content, content) {
             return Err("overlaps other text".to_string());
         }
         let Some(bg) = text_props(info.node).and_then(|p| p.background.as_ref()) else {

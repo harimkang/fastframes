@@ -425,12 +425,6 @@ pub enum Easing {
         damping: f32,
         mass: f32,
     },
-    /// Gradient noise around 0.5: `cycles` is the wiggle frequency times
-    /// the segment's length in seconds.
-    Wiggle {
-        cycles: f32,
-        seed: u32,
-    },
 }
 
 /// One key of an animation.
@@ -453,12 +447,41 @@ pub struct SKey {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SAnim {
     pub prop: Prop,
+    /// Empty for a wiggle.
     pub keys: Vec<SKey>,
     /// Extra plays after the first; [`REPEAT_FOREVER`] for `"forever"`,
     /// `None` without `repeat`. Each play spans the first to the last key.
     pub repeat: Option<u32>,
     /// Odd-numbered plays run backwards.
     pub yoyo: bool,
+    /// A shake added to the value the keyed animations give; such an
+    /// animation has no keys.
+    pub wiggle: Option<SWiggle>,
+}
+
+impl SAnim {
+    /// Whether the animation changes its property at some time: it has keys
+    /// or it wiggles.
+    pub fn animates(&self) -> bool {
+        !self.keys.is_empty() || self.wiggle.is_some()
+    }
+}
+
+/// A resolved wiggle: `amp * n(tau * freq) * env(tau)` added to the value
+/// over `[start, start + dur)`, `tau` being seconds since `start`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SWiggle {
+    /// Ticks from the start of the node.
+    pub start: Ticks,
+    /// Above 0.
+    pub dur: Ticks,
+    /// In the property's units, above 0.
+    pub amp: f64,
+    /// Wiggles per second.
+    pub freq: f64,
+    pub seed: u32,
+    /// Seconds of fade at each end, at most half of `dur`.
+    pub fade: f64,
 }
 
 /// [`SAnim::repeat`] of an animation that repeats until its node ends.

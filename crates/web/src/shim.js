@@ -1,0 +1,363 @@
+// fastframes seek shim. Installed before any page script runs; the Rust side
+// supplies the configuration object ({vars, mode, network, base}) as the call
+// argument.
+//
+// It virtualizes the clock (performance.now, Date, Intl and Temporal "now",
+// requestAnimationFrame timestamps follow the seek time), makes Math.random
+// deterministic (seeded at load and reseeded from the time on every seek),
+// guards the network APIs that request interception cannot see, refuses
+// shared and service workers, exposes window.__ff and window.__timelines, and
+// provides the internal ready/frame entry points the driver evaluates.
+(function (cfg) {
+  "use strict";
+  if (window.__ffShim) return;
+
+  var mode = cfg.mode;
+  var counts = { raf: 0, timer: 0 };
+
+  var origRaf = window.requestAnimationFrame.bind(window);
+  var origSetTimeout = window.setTimeout.bind(window);
+  var origSetInterval = window.setInterval.bind(window);
+
+  // The virtual clock and deterministic Math.random (see clock.js); the time
+  // is the seek time, 0 until the first frame.
+  var clock = (__FF_CLOCK__)(window);
+
+  // Frame callbacks get the seek time; timers keep running but are counted.
+  window.requestAnimationFrame = function (cb) {
+    counts.raf++;
+    return origRaf(function () { cb(clock.seconds() * 1000); });
+  };
+  window.setTimeout = function () {
+    counts.timer++;
+    return origSetTimeout.apply(window, arguments);
+  };
+  window.setInterval = function () {
+    counts.timer++;
+    return origSetInterval.apply(window, arguments);
+  };
+
+  // Network APIs that bypass request interception (WebSocket, WebTransport,
+  // WebRTC) or that should be reported where they are called (EventSource,
+  // sendBeacon). Without network access they refuse; with it they are
+  // reported as used. Reports go to the driver through a DevTools binding.
+  // The binding is taken now, before any page script runs, and removed from
+  // the page's reach, so a page can neither silence nor forge reports.
+  var reportBinding = window.__ffReport;
+  try { delete window.__ffReport; } catch (e) {}
+  function report(kind, url) {
+    try {
+      if (typeof reportBinding === "function") {
+        reportBinding(JSON.stringify({ kind: kind, url: String(url) }));
+      }
+    } catch (e) {}
+  }
+  // The content security policy (sent with project files when the network is
+  // off) refuses connections, scripts and workers from elsewhere, also where
+  // the guards below cannot see; report those. With the network allowed
+  // there is no such policy, and a page's own policy is its business.
+  if (!cfg.network) {
+    window.addEventListener("securitypolicyviolation", function (e) {
+      var d = String(e.effectiveDirective || e.violatedDirective || "");
+      // Only refused URLs: `eval`, `inline` and the like are not requests.
+      var uri = String(e.blockedURI || "");
+      if (/^(connect-src|script-src|worker-src)/.test(d) && /^(https?|wss?):\/\//i.test(uri)) {
+        report("blocked", uri);
+      }
+    }, true);
+  }
+  function absolute(url) {
+    try { return new URL(String(url), location.href).href; } catch (e) { return String(url); }
+  }
+  function inProject(url) {
+    return typeof cfg.base === "string" && url.indexOf(cfg.base) === 0;
+  }
+  function guard(name, urlOf) {
+    var Orig = window[name];
+    if (typeof Orig !== "function") return;
+    var Guarded = function () {
+      if (!new.target) {
+        throw new TypeError("Failed to construct '" + name +
+          "': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      }
+      var url = urlOf(arguments);
+      if (!inProject(url)) {
+        if (!cfg.network) {
+          report("blocked", url);
+          throw new DOMException(
+            name + " to " + url + " is blocked: network access is off", "SecurityError");
+        }
+        report("used", url);
+      }
+      return Reflect.construct(Orig, arguments, new.target);
+    };
+    // Statics (WebSocket.OPEN, EventSource.CONNECTING, ...) through the
+    // prototype chain; `prototype.constructor` must not lead back to Orig.
+    Object.setPrototypeOf(Guarded, Orig);
+    try { Object.defineProperty(Guarded, "name", { value: name }); } catch (e) {}
+    Guarded.prototype = Orig.prototype;
+    try {
+      Object.defineProperty(Orig.prototype, "constructor", {
+        value: Guarded, configurable: true, writable: true
+      });
+    } catch (e) {}
+    try {
+      Object.defineProperty(window, name, { value: Guarded, configurable: true, writable: true });
+    } catch (e) {}
+  }
+  var firstUrl = function (args) { return absolute(args[0]); };
+  guard("WebSocket", firstUrl);
+  guard("WebTransport", firstUrl);
+  guard("EventSource", firstUrl);
+  guard("RTCPeerConnection", function () { return "webrtc:RTCPeerConnection"; });
+  guard("webkitRTCPeerConnection", function () { return "webrtc:RTCPeerConnection"; });
+  if (window.navigator && typeof navigator.sendBeacon === "function") {
+    var origBeacon = navigator.sendBeacon.bind(navigator);
+    try {
+      Object.defineProperty(navigator, "sendBeacon", {
+        configurable: true, writable: true,
+        value: function (url, data) {
+          var u = absolute(url);
+          if (!inProject(u)) {
+            if (!cfg.network) { report("blocked", u); return false; }
+            report("used", u);
+          }
+          return origBeacon(url, data);
+        }
+      });
+    } catch (e) {}
+  }
+
+  // Shared and service workers outlive a frame and cannot be made
+  // deterministic, so HTML layers do not support them, with or without
+  // network access: constructing a SharedWorker throws and registering a
+  // service worker rejects, with a NotSupportedError, and both are reported.
+  function unsupported(api) {
+    report("unsupported", api);
+    return new DOMException(
+      api + " is not supported in fastframes HTML layers", "NotSupportedError");
+  }
+  if (typeof window.SharedWorker === "function") {
+    var OrigShared = window.SharedWorker;
+    var Refused = function SharedWorker() { throw unsupported("SharedWorker"); };
+    Refused.prototype = OrigShared.prototype;
+    try {
+      Object.defineProperty(OrigShared.prototype, "constructor", {
+        value: Refused, configurable: true, writable: true
+      });
+    } catch (e) {}
+    try {
+      Object.defineProperty(window, "SharedWorker", { value: Refused, configurable: true, writable: true });
+    } catch (e) {}
+  }
+  if (typeof window.ServiceWorkerContainer === "function") {
+    try {
+      Object.defineProperty(ServiceWorkerContainer.prototype, "register", {
+        configurable: true, writable: true,
+        value: function register() { return Promise.reject(unsupported("ServiceWorker")); }
+      });
+    } catch (e) {}
+  }
+
+  window.__timelines = window.__timelines || {};
+  window.__ff = { vars: cfg.vars };
+
+  function uses(step) {
+    if (step === "function") return mode === "auto" || mode === "function";
+    if (step === "timelines") return mode === "auto" || mode === "timelines";
+    if (step === "animations") return mode === "auto" || mode === "animations";
+    return false;
+  }
+
+  function message(e) {
+    if (e && typeof e === "object" && "message" in e) return String(e.message);
+    return String(e);
+  }
+
+  function timelineValues() {
+    var tl = window.__timelines || {};
+    return Object.keys(tl).map(function (k) { return tl[k]; });
+  }
+
+  function loaded() {
+    if (document.readyState === "complete") return Promise.resolve();
+    return new Promise(function (r) {
+      window.addEventListener("load", function () { r(); }, { once: true });
+    });
+  }
+
+  function probe() {
+    var ff = window.__ff || {};
+    var timelines = timelineValues();
+    var unregistered = 0;
+    try {
+      var g = window.gsap;
+      if (g && g.globalTimeline && typeof g.globalTimeline.getChildren === "function") {
+        var kids = g.globalTimeline.getChildren(false, true, true);
+        for (var i = 0; i < kids.length; i++) {
+          if (timelines.indexOf(kids[i]) < 0) unregistered++;
+        }
+      }
+    } catch (e) {}
+    return {
+      has_ff_seek: typeof ff.seek === "function",
+      timelines: timelines.length,
+      animations: document.getAnimations ? document.getAnimations().length : 0,
+      media: mediaElements().length,
+      raf_calls: counts.raf,
+      timer_calls: counts.timer,
+      unregistered_tweens: unregistered
+    };
+  }
+
+  // Resolves after two animation frames, so changes made now are rendered.
+  function twoFrames() {
+    return new Promise(function (r) { origRaf(function () { origRaf(function () { r(); }); }); });
+  }
+
+  // Pause every animation that still plays, then wait for those pauses to
+  // settle: a pause takes effect at the next frame, and a time set while it
+  // is pending would drift by the frame delay. An animation that was running
+  // on the compositor also keeps showing the compositor's own paused time
+  // until the main thread sends a different one, so freshly paused
+  // animations are moved to `nudgeMs` for one frame first; the caller then
+  // sets the real time, which differs from it.
+  async function pauseAnimations(nudgeMs) {
+    var anims = document.getAnimations();
+    var fresh = [];
+    for (var j = 0; j < anims.length; j++) {
+      if (anims[j].playState !== "paused" || anims[j].pending) {
+        anims[j].pause();
+        fresh.push(anims[j]);
+      }
+    }
+    if (fresh.length === 0) return anims;
+    await Promise.all(fresh.map(function (a) { return a.ready.catch(function () {}); }));
+    for (var k = 0; k < fresh.length; k++) fresh[k].currentTime = nudgeMs;
+    await twoFrames();
+    return anims;
+  }
+
+  async function ready(budgetMs) {
+    await loaded();
+    if (document.fonts && document.fonts.ready) await document.fonts.ready;
+    var r = window.__ff && window.__ff.ready;
+    if (r && typeof r.then === "function") await r;
+    await prepareMedia(budgetMs);
+    var g = window.gsap;
+    if (g && g.globalTimeline && typeof g.globalTimeline.pause === "function") {
+      g.globalTimeline.pause();
+    }
+    return probe();
+  }
+
+  function mediaElements() {
+    return document.querySelectorAll("video[data-start], audio[data-start]");
+  }
+
+  // True when a media element can never seek: it failed or has no source.
+  function mediaDead(el) {
+    return !!el.error || el.networkState === 3; // NETWORK_NO_SOURCE
+  }
+
+  // Resolve on the first of `events` on `el` (capture phase, so errors of
+  // <source> children count), removing every listener.
+  function firstEvent(el, events) {
+    return new Promise(function (resolve) {
+      var done = function () {
+        for (var i = 0; i < events.length; i++) el.removeEventListener(events[i], done, true);
+        resolve();
+      };
+      for (var i = 0; i < events.length; i++) el.addEventListener(events[i], done, true);
+    });
+  }
+
+  function sleep(ms) {
+    return new Promise(function (r) { origSetTimeout(r, Math.max(0, ms)); });
+  }
+
+  // Make every timeline media element load its metadata (also with
+  // preload="none"), waiting at most `budgetMs`. Elements that fail or never
+  // load are skipped when seeking.
+  async function prepareMedia(budgetMs) {
+    var media = mediaElements();
+    var waits = [];
+    for (var i = 0; i < media.length; i++) {
+      var el = media[i];
+      if (el.readyState >= 1 || mediaDead(el)) continue;
+      waits.push(firstEvent(el, ["loadedmetadata", "error", "emptied"]));
+      // NETWORK_EMPTY or NETWORK_IDLE without metadata: nothing is loading.
+      if (el.preload === "none" || el.networkState === 0 || el.networkState === 1) {
+        el.preload = "auto";
+        el.load();
+      }
+    }
+    if (waits.length) await Promise.race([Promise.all(waits), sleep(budgetMs)]);
+  }
+
+  function seekMedia(el, t) {
+    if (mediaDead(el) || el.readyState === 0) return Promise.resolve();
+    var start = parseFloat(el.getAttribute("data-start"));
+    if (!isFinite(start)) return Promise.resolve();
+    var offset = parseFloat(el.getAttribute("data-media-start"));
+    if (!isFinite(offset)) offset = 0;
+    var target = Math.max(0, t - start + offset);
+    try { el.pause(); } catch (e) {}
+    if (el.currentTime === target && !el.seeking) {
+      // Already there: only wait for the frame at this position to arrive.
+      if (el.readyState >= 2) return Promise.resolve();
+      return Promise.race([firstEvent(el, ["loadeddata", "error", "emptied"]), sleep(1000)]);
+    }
+    var settled = firstEvent(el, ["seeked", "error", "emptied"]);
+    el.currentTime = target;
+    // A seek starts synchronously; if none started, no `seeked` will come.
+    if (!el.seeking) return Promise.resolve();
+    return settled;
+  }
+
+  async function frame(t) {
+    clock.set(t);
+    var ff = window.__ff || {};
+    // 1. The page's own seek function.
+    if (uses("function") && typeof ff.seek === "function") {
+      try {
+        await ff.seek(t);
+      } catch (e) {
+        throw new Error("window.__ff.seek(" + t + ") failed: " + message(e));
+      }
+    }
+    // 2. Registered timelines.
+    if (uses("timelines")) {
+      var timelines = timelineValues();
+      for (var i = 0; i < timelines.length; i++) {
+        var tl = timelines[i];
+        if (tl && typeof tl.pause === "function" && typeof tl.seek === "function") {
+          tl.pause();
+          tl.seek(t, false);
+        }
+      }
+    }
+    // 3. CSS animations and transitions, Web Animations.
+    if (uses("animations") && document.getAnimations) {
+      var anims = await pauseAnimations(t * 1000 + 1);
+      for (var m = 0; m < anims.length; m++) {
+        anims[m].currentTime = t * 1000;
+      }
+    }
+    // 4. Media elements placed on the timeline.
+    var media = mediaElements();
+    var waits = [];
+    for (var k = 0; k < media.length; k++) waits.push(seekMedia(media[k], t));
+    await Promise.all(waits);
+    // 6. Let style, layout and paint settle.
+    await twoFrames();
+    return true;
+  }
+
+  Object.defineProperty(window, "__ffShim", {
+    value: Object.freeze({ ready: ready, frame: frame, probe: probe }),
+    enumerable: false,
+    configurable: false,
+    writable: false
+  });
+})(__FF_CONFIG__);
