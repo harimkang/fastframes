@@ -86,7 +86,7 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
                     _ => text::BreakMode::Word,
                 },
             };
-            let (runs, para) = single(content, style);
+            let (runs, para) = single(content, style, !args.no_ligatures);
             (content.clone(), runs, para, args.width)
         }
         (None, None) => return Err(Failure::Usage("give --node or --text".to_string())),
@@ -136,7 +136,7 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
 type Runs = Vec<(String, RunStyle)>;
 
 /// One run of `content` in `style`.
-fn single(content: &str, style: TextStyle) -> (Runs, ParaStyle) {
+fn single(content: &str, style: TextStyle, ligatures: bool) -> (Runs, ParaStyle) {
     let para = ParaStyle {
         line_height: style.line_height,
         align: style.align,
@@ -147,7 +147,7 @@ fn single(content: &str, style: TextStyle) -> (Runs, ParaStyle) {
         fonts: style.fonts,
         size: style.size,
         letter_spacing: style.letter_spacing,
-        ligatures: true,
+        ligatures,
     };
     (vec![(content.to_string(), run)], para)
 }

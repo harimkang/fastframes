@@ -148,7 +148,14 @@ fn full() -> Value {
                 {"id": "aud", "type": "audio", "src": "a.wav", "trim": {"in": 0}, "speed": 1, "volume": 1,
                  "fade_in": 0.2, "fade_out": 0.3},
                 {"id": "c", "type": "component", "dur": 3, "use": "lower", "vars": {"name": "x"}},
-                {"id": "x", "type": "external", "dur": 3, "provider": "chart", "params": {"k": 1}}
+                {"id": "x", "type": "external", "dur": 3, "provider": "chart", "params": {"k": 1}},
+                {"id": "rich", "type": "text", "dur": 2, "font": ["brand", "cjk"], "size": 48,
+                 "underline": true, "strike": false, "highlight": "#ff0", "text_transform": "uppercase",
+                 "direction": "ltr", "ligatures": false,
+                 "spans": [{"text": "a->b ", "fill": "#f00", "font": "brand", "size": "1.5x",
+                            "underline": false, "strike": true, "highlight": "#00f",
+                            "letter_spacing": 2, "ligatures": true},
+                           {"text": "rest", "font": ["cjk", "brand"], "size": 30}]}
             ]},
             {"id": "t2", "clips": []}
         ]

@@ -629,6 +629,29 @@ fn a_ligature_across_spans_with_different_looks_warns() {
     }
 }
 
+#[test]
+fn a_ligature_between_inherited_and_explicit_equal_fills_warns_only_when_animated() {
+    let warns = |animate: &str| {
+        let json = text_doc(
+            30,
+            "#000000",
+            &[&format!(
+                r##"{{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 40,
+                    "fill": "#ffffff", "box": {{"x": 0, "y": 0, "w": 1000}}{animate},
+                    "spans": [{{"text": "x-"}}, {{"text": ">", "fill": "#ffffff"}}, {{"text": "y"}}]}}"##
+            )],
+        );
+        let (_, report) = text_renderer(&json);
+        codes(&report).contains(&"span_splits_ligature".to_string())
+    };
+    // The inherited fill resolves to the same white.
+    assert!(!warns(""));
+    // With the node fill animated, only the inheriting span changes color.
+    assert!(warns(
+        r##", "animate": [{"prop": "fill", "from": "#ffffff", "to": "#ff0000", "dur": 1}]"##
+    ));
+}
+
 /// `ligatures: false` keeps the characters as separate glyphs.
 #[test]
 fn ligatures_false_keeps_characters_apart() {
@@ -655,8 +678,42 @@ fn ligatures_false_keeps_characters_apart() {
 /// makes its character missing.
 #[test]
 fn damaged_or_huge_bitmaps_are_missing_glyph() {
-    smile_missing("CBDTCorrupt");
-    smile_missing("CBDTHuge");
+    // The hint names the reason, and only that one.
+    let hint = |name: &str, says: &str, not: &[&str]| {
+        if let Some(d) = smile_missing(name) {
+            assert!(d.next.iter().any(|n| n.contains(says)), "{:?}", d.next);
+            for n in not {
+                assert!(!d.next.iter().any(|h| h.contains(n)), "{:?}", d.next);
+            }
+        }
+    };
+    hint("CBDTCorrupt", "damaged", &["too complex", "larger than"]);
+    hint(
+        "CBDTHuge",
+        "larger than 2048 px",
+        &["too complex", "damaged"],
+    );
+    hint("COLRv1Fanout", "too complex", &["damaged", "larger than"]);
+}
+
+#[test]
+fn a_plain_missing_character_has_no_color_hint() {
+    let json = text_doc(
+        30,
+        "#000000",
+        &[&format!(
+            r##"{{"type": "text", "id": "t", "dur": 1, "font": "regular", "size": 40,
+                "box": {{"x": 0, "y": 0, "w": 270}}, "text": "A{}"}}"##,
+            '\u{10FFFD}'
+        )],
+    );
+    let report = common::text_renderer_err(&json);
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "missing_glyph")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert_eq!(d.next.len(), 1, "{:?}", d.next);
 }
 
 /// Spans that differ only in color are shaped together: kerning stays.
@@ -734,6 +791,113 @@ fn colr1_smile_draws_its_gradient_and_foreground() {
     // The eyes use the foreground color (the text fill, white). Left eye center:
     // (350, 420) font units.
     assert_px_near(&img, 55, 68, [255, 255, 255, 255], 2);
+}
+
+/// A 200 px smile of the sweep fixture with its box at (`x`, 100).
+fn sweep_smile(emoji: Arc<Vec<u8>>, x: i32) -> Image {
+    let json = emoji_doc(&[&format!(
+        r##"{{"type": "text", "id": "t", "dur": 1, "font": "emoji", "size": 200,
+            "box": {{"x": {x}, "y": 100, "w": 400}}, "text": "😀"}}"##
+    )]);
+    render(&emoji_renderer(&json, emoji).0, 0)
+}
+
+/// The sweep turns counterclockwise (font space) from red at 0 degrees to blue
+/// at 360, around the body's center.
+#[test]
+fn a_sweep_gradient_turns_around_its_center() {
+    let Some(emoji) = emoji_font("COLRv1Sweep") else {
+        return;
+    };
+    let img = sweep_smile(emoji, 35);
+    // The body circle (radius 420 units, 84 px) is centered on the sweep center.
+    let mut b = [u32::MAX, u32::MAX, 0, 0];
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if px(&img, x, y)[..3] != [0, 0, 0] {
+                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            }
+        }
+    }
+    let (cx, cy) = ((b[0] + b[2]) as i32 / 2, (b[1] + b[3]) as i32 / 2);
+    // The angle of each sample (screen y down) and the color at that angle.
+    for (dx, dy) in [(60, -10), (10, -60), (-60, -10), (-10, 60), (60, 10)] {
+        let angle = angle_of(-(dy as f32), dx as f32);
+        let t = angle / 360.0;
+        let p = px(&img, (cx + dx) as u32, (cy + dy) as u32);
+        let want = [255.0 * (1.0 - t), 0.0, 255.0 * t];
+        for c in [0, 2] {
+            assert!(
+                (p[c] as f32 - want[c]).abs() <= 12.0,
+                "({dx}, {dy}) at {angle} degrees: {p:?}, want {want:?}"
+            );
+        }
+        assert!(p[1] < 8, "{p:?}");
+    }
+}
+
+fn angle_of(y: f32, x: f32) -> f32 {
+    let a = y.atan2(x).to_degrees();
+    if a < 0.0 {
+        a + 360.0
+    } else {
+        a
+    }
+}
+
+/// The sweep is drawn only where it can show, and the same wherever the glyph
+/// is, partly off the canvas included.
+#[test]
+fn a_sweep_gradient_moves_with_its_glyph() {
+    let Some(emoji) = emoji_font("COLRv1Sweep") else {
+        return;
+    };
+    let at = sweep_smile(emoji.clone(), 35);
+    let left = sweep_smile(emoji, 35 - 80);
+    let mut lit = 0;
+    for y in 0..at.height {
+        for x in 80..at.width {
+            let (a, b) = (px(&at, x, y), px(&left, x - 80, y));
+            // A pixel on a wedge edge may take the neighboring wedge (1/64 of
+            // the red-to-blue turn, 4 levels).
+            for c in 0..4 {
+                assert!(
+                    (a[c] as i32 - b[c] as i32).abs() <= 5,
+                    "({x}, {y}): {a:?} vs {b:?}"
+                );
+            }
+            if a[..3] != [0, 0, 0] {
+                lit += 1;
+            }
+        }
+    }
+    assert!(lit > 1000, "{lit}");
+}
+
+/// A sweep counts 10 operations: 100 stacked sweeps are too complex.
+#[test]
+fn stacked_sweeps_are_too_complex() {
+    let Some(emoji) = emoji_font("COLRv1Sweep") else {
+        return;
+    };
+    let json = emoji_doc(&[r##"{"type": "text", "id": "t", "dur": 1, "font": "emoji",
+        "size": 40, "box": {"x": 0, "y": 0, "w": 270}, "text": "👨"}"##]);
+    let mut fonts = test_fonts();
+    fonts.push(("emoji".to_string(), emoji));
+    let report = match Renderer::new(scene(&json), fonts) {
+        Ok(_) => panic!("renderer built"),
+        Err(r) => r,
+    };
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "missing_glyph")
+        .unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+    assert!(
+        d.next.iter().any(|n| n.contains("too complex")),
+        "{:?}",
+        d.next
+    );
 }
 
 // --- lint ----------------------------------------------------------------------

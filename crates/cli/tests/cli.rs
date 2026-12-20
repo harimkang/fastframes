@@ -750,6 +750,29 @@ fn measure_wraps_to_the_width_and_char_breaks_differ() {
 }
 
 #[test]
+fn measure_text_can_turn_ligatures_off() {
+    let (p, _) = project_with_doc();
+    let width = |extra: &[&str]| {
+        let mut a = vec![
+            "measure",
+            "doc.ff.json",
+            "--text",
+            "a->b",
+            "--font",
+            "regular",
+            "--size",
+            "40",
+            "--json",
+        ];
+        a.extend_from_slice(extra);
+        json(&p.run(&a))["width"].as_f64().unwrap()
+    };
+    // Pretendard joins "->" into an arrow glyph.
+    let (joined, apart) = (width(&[]), width(&["--no-ligatures"]));
+    assert!((joined - apart).abs() > 0.5, "{joined} vs {apart}");
+}
+
+#[test]
 fn measure_rejects_an_undeclared_font_and_missing_arguments() {
     let (p, _) = project_with_doc();
     let o = p.run(&[

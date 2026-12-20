@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::color::{self, ColorKind};
+use crate::color::{self, ColorKind, ColorProblem};
 use crate::font::{FontDb, FontId};
 use crate::linebreak;
 use crate::script;
@@ -143,6 +143,9 @@ pub enum TextError {
     InvalidStyle(String),
     MissingGlyph {
         chars: Vec<char>,
+        /// Missing characters a font has color data for that cannot be drawn,
+        /// with the reason (the first font's, in the font list order).
+        unusable: Vec<(char, ColorProblem)>,
     },
     UnsupportedScript {
         script: String,
@@ -160,7 +163,7 @@ impl fmt::Display for TextError {
         match self {
             TextError::InvalidFont(m) => write!(f, "invalid font: {m}"),
             TextError::InvalidStyle(m) => write!(f, "invalid text style: {m}"),
-            TextError::MissingGlyph { chars } => {
+            TextError::MissingGlyph { chars, .. } => {
                 write!(f, "no declared font has glyphs for:")?;
                 for c in chars {
                     write!(f, " U+{:04X}", *c as u32)?;
@@ -439,8 +442,17 @@ pub fn layout_runs(
         })
     };
     // How each shaped glyph is drawn, per strike size.
-    let mut states: std::collections::BTreeMap<(u32, u16, u16), Result<ColorKind, ()>> =
+    let mut states: std::collections::BTreeMap<(u32, u16, u16), Result<ColorKind, ColorProblem>> =
         Default::default();
+    // Why the first of `fonts` that maps `c` cannot draw it from color data, if so.
+    let problem_of = |fonts: &[FontId], c: char, ppem: u16| -> Option<ColorProblem> {
+        fonts.iter().find_map(|f| {
+            let face = ttf_faces[f.0 as usize].as_ref()?;
+            let g = face.glyph_index(c)?;
+            color::glyph_state(face, g.0, ppem).err()
+        })
+    };
+    let mut unusable: Vec<(char, ColorProblem)> = Vec::new();
 
     let mut paras: Vec<Para> = Vec::new();
     let mut missing: Vec<char> = Vec::new();
@@ -471,18 +483,21 @@ pub fn layout_runs(
                     .find(|f| required.iter().all(|c| has_char(*f, *c, ppem)));
                 let Some(font) = font else {
                     let mut any = false;
+                    let mut found: Vec<char> = Vec::new();
                     for c in &required {
                         if !fonts.iter().any(|f| has_char(*f, *c, ppem)) {
                             any = true;
-                            if !missing.contains(c) {
-                                missing.push(*c);
-                            }
+                            found.push(*c);
                         }
                     }
                     if !any {
-                        for c in &required {
-                            if !missing.contains(c) {
-                                missing.push(*c);
+                        found = required;
+                    }
+                    for c in found {
+                        if !missing.contains(&c) {
+                            missing.push(c);
+                            if let Some(p) = problem_of(fonts, c, ppem) {
+                                unusable.push((c, p));
                             }
                         }
                     }
@@ -544,11 +559,12 @@ pub fn layout_runs(
             });
             match state {
                 Ok(k) => kinds.push(k),
-                Err(()) => {
+                Err(p) => {
                     kinds.push(ColorKind::Outline);
                     for ch in para_text[c.start..c.end].chars().filter(|c| !ignorable(*c)) {
                         if !missing.contains(&ch) {
                             missing.push(ch);
+                            unusable.push((ch, p));
                         }
                     }
                 }
@@ -582,7 +598,10 @@ pub fn layout_runs(
         offset += raw.len() + 1;
     }
     if !missing.is_empty() {
-        return Err(TextError::MissingGlyph { chars: missing });
+        return Err(TextError::MissingGlyph {
+            chars: missing,
+            unusable,
+        });
     }
 
     // Per-cluster glyph ranges and advances (one conversion per glyph).

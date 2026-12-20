@@ -107,7 +107,8 @@ fn missing_glyph_is_reported() {
     assert_eq!(
         err,
         TextError::MissingGlyph {
-            chars: vec!['\u{1F600}']
+            chars: vec!['\u{1F600}'],
+            unusable: vec![],
         }
     );
 }
@@ -207,7 +208,8 @@ fn fallback_font_is_used_per_cluster() {
     assert_eq!(
         err,
         TextError::MissingGlyph {
-            chars: vec!['\u{AC00}']
+            chars: vec!['\u{AC00}'],
+            unusable: vec![],
         }
     );
 }
@@ -228,7 +230,8 @@ fn emoji_zwj_sequence_is_missing_glyph() {
     assert_eq!(
         err,
         TextError::MissingGlyph {
-            chars: vec!['\u{1F468}', '\u{1F469}']
+            chars: vec!['\u{1F468}', '\u{1F469}'],
+            unusable: vec![],
         }
     );
 }

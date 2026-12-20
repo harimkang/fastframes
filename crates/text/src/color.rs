@@ -235,9 +235,10 @@ impl<'a> colr::Painter<'a> for Adapter<'_> {
             },
             colr::Paint::SweepGradient(g) => ColrPaint::Sweep {
                 center: [g.center_x, g.center_y],
-                // F2DOT14 in units of 180 degrees.
-                start_angle: g.start_angle * 180.0,
-                end_angle: g.end_angle * 180.0,
+                // F2DOT14 in units of 180 degrees, stored with a bias of -1.0
+                // so that 360 degrees fits.
+                start_angle: (g.start_angle + 1.0) * 180.0,
+                end_angle: (g.end_angle + 1.0) * 180.0,
                 extend: extend(g.extend),
                 stops: sorted(g.stops(0, &[])),
             },
@@ -358,6 +359,9 @@ pub const COLR_MAX_OPERATIONS: u32 = 1_000;
 /// What a `PaintComposite` counts toward [`COLR_MAX_OPERATIONS`]: it paints
 /// through two offscreen layers, each as large as what it covers.
 pub const COLR_COMPOSITE_COST: u32 = 10;
+/// What a sweep gradient counts toward [`COLR_MAX_OPERATIONS`]: it is drawn as
+/// wedges into an offscreen layer as large as what it fills.
+pub const COLR_SWEEP_COST: u32 = 10;
 /// Most paint records the complexity walk of one glyph looks at.
 const COLR_MAX_STEPS: u32 = 100_000;
 /// Deepest nesting of COLR version 1 paints.
@@ -382,6 +386,23 @@ struct Walk<'a> {
     /// `None` while a paint is being measured (a repeat visit is a cycle).
     memo: std::collections::BTreeMap<usize, Option<u32>>,
     steps: u32,
+    /// Set when the walk gave up because the glyph is too complex (rather
+    /// than unreadable).
+    over: bool,
+}
+
+/// Adds `c` operations to `total`, flagging `over` past the budget.
+fn add_cost(total: &mut u32, c: u32, over: &mut bool) -> Option<()> {
+    match total.checked_add(c) {
+        Some(t) if t < COLR_MAX_OPERATIONS => {
+            *total = t;
+            Some(())
+        }
+        _ => {
+            *over = true;
+            None
+        }
+    }
 }
 
 impl Walk<'_> {
@@ -412,6 +433,7 @@ impl Walk<'_> {
     fn cost(&mut self, at: usize, depth: u32) -> Option<u32> {
         self.steps += 1;
         if self.steps > COLR_MAX_STEPS || depth > COLR_MAX_DEPTH {
+            self.over = true;
             return None;
         }
         match self.memo.get(&at) {
@@ -421,10 +443,6 @@ impl Walk<'_> {
         }
         self.memo.insert(at, None);
         let mut total: u32 = 1;
-        let mut add = |c: u32| -> Option<()> {
-            total = total.checked_add(c)?;
-            (total < COLR_MAX_OPERATIONS).then_some(())
-        };
         let format = *self.data.get(at)?;
         match format {
             1 => {
@@ -443,25 +461,26 @@ impl Walk<'_> {
                         return None;
                     }
                     let c = self.cost(self.layers.checked_add(off)?, depth + 1)?;
-                    add(c)?;
+                    add_cost(&mut total, c, &mut self.over)?;
                 }
             }
-            2..=9 => {}
+            2..=7 => {}
+            8 | 9 => add_cost(&mut total, COLR_SWEEP_COST - 1, &mut self.over)?,
             10 | 12..=31 => {
                 let c = self.cost(self.child(at, 1)?, depth + 1)?;
-                add(c)?;
+                add_cost(&mut total, c, &mut self.over)?;
             }
             11 => {
                 let glyph = read_u16(self.data, at + 1)?;
                 let c = self.cost(self.base_paint(glyph)?, depth + 1)?;
-                add(c)?;
+                add_cost(&mut total, c, &mut self.over)?;
             }
             32 => {
-                add(COLR_COMPOSITE_COST - 1)?;
+                add_cost(&mut total, COLR_COMPOSITE_COST - 1, &mut self.over)?;
                 let a = self.cost(self.child(at, 1)?, depth + 1)?;
-                add(a)?;
+                add_cost(&mut total, a, &mut self.over)?;
                 let b = self.cost(self.child(at, 5)?, depth + 1)?;
-                add(b)?;
+                add_cost(&mut total, b, &mut self.over)?;
             }
             _ => return None,
         }
@@ -472,11 +491,12 @@ impl Walk<'_> {
 
 /// Whether the COLR paint of `glyph` stays within [`COLR_MAX_OPERATIONS`] and can
 /// be read.
-fn colr_ok(face: &ttf_parser::Face<'_>, glyph: u16) -> bool {
+fn colr_check(face: &ttf_parser::Face<'_>, glyph: u16) -> Result<(), ColorProblem> {
     let Some(data) = face.raw_face().table(Tag::from_bytes(b"COLR")) else {
-        return false;
+        return Err(ColorProblem::Damaged);
     };
-    let within = || -> Option<bool> {
+    // `None` when the table cannot be read.
+    let within = || -> Option<Result<(), ColorProblem>> {
         if colr_v1_has(face, glyph) {
             let list = read_u32(data, 14)? as usize;
             let layers = read_u32(data, 18)? as usize;
@@ -486,9 +506,14 @@ fn colr_ok(face: &ttf_parser::Face<'_>, glyph: u16) -> bool {
                 layers,
                 memo: Default::default(),
                 steps: 0,
+                over: false,
             };
             let root = w.base_paint(glyph)?;
-            return Some(w.cost(root, 0).is_some());
+            return match w.cost(root, 0) {
+                Some(_) => Some(Ok(())),
+                None if w.over => Some(Err(ColorProblem::TooComplex)),
+                None => None,
+            };
         }
         // Version 0: one record per base glyph, with a layer count.
         let count = read_u16(data, 2)? as usize;
@@ -501,17 +526,19 @@ fn colr_ok(face: &ttf_parser::Face<'_>, glyph: u16) -> bool {
             match g.cmp(&glyph) {
                 std::cmp::Ordering::Equal => {
                     let layers = read_u16(data, rec + 4)? as u32;
-                    return Some(1 + layers < COLR_MAX_OPERATIONS);
+                    return Some(if 1 + layers < COLR_MAX_OPERATIONS {
+                        Ok(())
+                    } else {
+                        Err(ColorProblem::TooComplex)
+                    });
                 }
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
             }
         }
-        Some(false)
+        None
     };
-    if within() != Some(true) {
-        return false;
-    }
+    within().unwrap_or(Err(ColorProblem::Damaged))?;
     // Within budget: a dry run tells whether the paint can be read.
     struct Nothing;
     impl colr::Painter<'_> for Nothing {
@@ -531,22 +558,22 @@ fn colr_ok(face: &ttf_parser::Face<'_>, glyph: u16) -> bool {
         ttf_parser::RgbaColor::new(0, 0, 0, 255),
         &mut Nothing,
     )
-    .is_some()
+    .ok_or(ColorProblem::Damaged)
 }
 
 /// Whether `png` starts like a PNG image of at most [`MAX_BITMAP_SIDE`] pixels
 /// per side (its pixel data is checked when it is decoded).
-pub(crate) fn png_header_ok(png: &[u8]) -> bool {
+pub(crate) fn png_check(png: &[u8]) -> Result<(), ColorProblem> {
     const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     if png.get(..8) != Some(&SIGNATURE[..]) || png.get(12..16) != Some(&b"IHDR"[..]) {
-        return false;
+        return Err(ColorProblem::Damaged);
     }
     let (Some(len), Some(w), Some(h)) = (read_u32(png, 8), read_u32(png, 16), read_u32(png, 20))
     else {
-        return false;
+        return Err(ColorProblem::Damaged);
     };
     let (Some(&depth), Some(&color)) = (png.get(24), png.get(25)) else {
-        return false;
+        return Err(ColorProblem::Damaged);
     };
     let depth_ok = match color {
         0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
@@ -554,24 +581,36 @@ pub(crate) fn png_header_ok(png: &[u8]) -> bool {
         2 | 4 | 6 => matches!(depth, 8 | 16),
         _ => false,
     };
-    len == 13
-        && depth_ok
-        && (1..=MAX_BITMAP_SIDE).contains(&w)
-        && (1..=MAX_BITMAP_SIDE).contains(&h)
+    if len != 13 || !depth_ok || w == 0 || h == 0 {
+        return Err(ColorProblem::Damaged);
+    }
+    if w > MAX_BITMAP_SIDE || h > MAX_BITMAP_SIDE {
+        return Err(ColorProblem::TooLarge);
+    }
+    Ok(())
 }
 
-/// How `glyph` is drawn at `ppem` pixels per em, or `Err` when it has color data
-/// that cannot be drawn: a COLR paint that is too complex or unreadable, or a
-/// bitmap that is not a valid PNG of a supported size.
+/// Why a glyph's color data cannot be drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ColorProblem {
+    /// A COLR paint graph of [`COLR_MAX_OPERATIONS`] operations or more.
+    TooComplex,
+    /// A bitmap larger than [`MAX_BITMAP_SIDE`] pixels on a side.
+    TooLarge,
+    /// Color data that cannot be read or decoded.
+    Damaged,
+}
+
+/// How `glyph` is drawn at `ppem` pixels per em, or why its color data cannot
+/// be drawn: a COLR paint that is too complex or unreadable, or a bitmap that
+/// is not a valid PNG of a supported size.
 pub(crate) fn glyph_state(
     face: &ttf_parser::Face<'_>,
     glyph: u16,
     ppem: u16,
-) -> Result<ColorKind, ()> {
+) -> Result<ColorKind, ColorProblem> {
     if face.is_color_glyph(GlyphId(glyph)) {
-        if !colr_ok(face, glyph) {
-            return Err(());
-        }
+        colr_check(face, glyph)?;
         return Ok(if colr_v1_has(face, glyph) {
             ColorKind::Colr1
         } else {
@@ -579,10 +618,12 @@ pub(crate) fn glyph_state(
         });
     }
     match bitmap_of(face, glyph, ppem) {
-        Some(b) if png_header_ok(&b.png) => Ok(ColorKind::Bitmap {
-            strike_ppem: b.ppem,
-        }),
-        Some(_) => Err(()),
+        Some(b) => {
+            png_check(&b.png)?;
+            Ok(ColorKind::Bitmap {
+                strike_ppem: b.ppem,
+            })
+        }
         None => Ok(ColorKind::Outline),
     }
 }
@@ -591,7 +632,7 @@ pub(crate) fn glyph_state(
 /// else an outline.
 pub(crate) fn drawable(face: &ttf_parser::Face<'_>, glyph: u16, ppem: u16) -> bool {
     match glyph_state(face, glyph, ppem) {
-        Err(()) => false,
+        Err(_) => false,
         Ok(ColorKind::Outline) => has_outline(face, glyph),
         Ok(_) => true,
     }
@@ -644,7 +685,7 @@ impl FontDb {
         let Some(face) = self.ttf_face(font) else {
             return false;
         };
-        if !face.is_color_glyph(GlyphId(glyph)) || !colr_ok(&face, glyph) {
+        if !face.is_color_glyph(GlyphId(glyph)) || colr_check(&face, glyph).is_err() {
             return false;
         }
         let fg =

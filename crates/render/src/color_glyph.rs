@@ -768,17 +768,54 @@ impl Canvas<'_> {
     /// `SWEEP_WEDGES` solid wedges around `center`, each the color at its middle
     /// angle.
     fn sweep(&mut self, center: [f32; 2], start: f32, end: f32, extend: Extend, stops: &[Stop]) {
-        let (_, _, w, h, live) = self.surface_rect();
+        let (sx, sy, w, h, live) = self.surface_rect();
         if !live {
             return;
         }
-        let ts = self
-            .to_surface()
-            .pre_concat(self.base)
-            .pre_concat(self.current());
-        let Some(mut layer) = Pixmap::new(w, h) else {
+        // The wedges only need to cover what the fill can reach: the surface,
+        // within the open clips and the outline's bounds (target pixels).
+        let Some(clip) = self.clip_rect() else {
             return;
         };
+        let surface = [
+            sx as f32,
+            sy as f32,
+            (sx + w as i32) as f32,
+            (sy + h as i32) as f32,
+        ];
+        let mut region = intersect(clip, surface);
+        match &self.outline {
+            Outline::Path(p, t, _) => {
+                let Some(d) = p.clone().transform(self.outline_ts(t)) else {
+                    return;
+                };
+                let b = d.bounds();
+                // One pixel more for anti-aliasing.
+                region = intersect(
+                    region,
+                    [
+                        b.left() - 1.0,
+                        b.top() - 1.0,
+                        b.right() + 1.0,
+                        b.bottom() + 1.0,
+                    ],
+                );
+            }
+            Outline::Empty => return,
+            Outline::Unset => {}
+        }
+        if is_empty(region) {
+            return;
+        }
+        // Whole pixels, so the wedges land on the same pixels as on the surface.
+        let (x0, y0) = (region[0].floor(), region[1].floor());
+        let (x1, y1) = (region[2].ceil(), region[3].ceil());
+        let Some(mut layer) = Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32) else {
+            return;
+        };
+        let ts = Transform::from_translate(-x0, -y0)
+            .pre_concat(self.base)
+            .pre_concat(self.current());
         let step = 360.0 / SWEEP_WEDGES as f32;
         let at = |a: f32| {
             let r = a.to_radians();
@@ -819,7 +856,7 @@ impl Canvas<'_> {
             SpreadMode::Pad,
             FilterQuality::Nearest,
             1.0,
-            Transform::identity(),
+            Transform::from_translate(x0 - sx as f32, y0 - sy as f32),
         );
         self.fill(pattern);
     }

@@ -14,8 +14,8 @@ use fastframes_doc::{
     TICKS_PER_SECOND,
 };
 use fastframes_text::{
-    layout_runs, Align, BreakMode, ColorKind, Direction, FontDb, FontId, OutlineSink, ParaStyle,
-    Run, RunStyle, TextError, TextLayout,
+    layout_runs, Align, BreakMode, ColorKind, ColorProblem, Direction, FontDb, FontId, OutlineSink,
+    ParaStyle, Run, RunStyle, TextError, TextLayout,
 };
 use serde_json::json;
 use tiny_skia::{Path, PathBuilder};
@@ -181,6 +181,12 @@ fn split_ligature(
     spans: &[fastframes_doc::SSpan],
     layout: &fastframes_text::TextLayout,
 ) -> Option<Diagnostic> {
+    let fill_animated = d
+        .node
+        .common
+        .anims
+        .iter()
+        .any(|a| a.prop == Prop::Fill && !a.keys.is_empty());
     let mut start = 0usize;
     let mut starts = Vec::with_capacity(spans.len());
     for s in spans {
@@ -207,8 +213,11 @@ fn split_ligature(
             continue;
         };
         let owner = &spans[(g.run as usize).min(spans.len() - 1)];
-        let same_look = owner.fill == span.fill
-            && owner.inherits_fill == span.inherits_fill
+        // Fills are resolved: a span that inherits the node fill and one that
+        // sets the same color look alike, unless the node fill is animated.
+        let same_fill = owner.fill == span.fill
+            && (owner.inherits_fill == span.inherits_fill || !fill_animated);
+        let same_look = same_fill
             && owner.highlight == span.highlight
             && owner.underline == span.underline
             && owner.strike == span.strike;
@@ -487,7 +496,14 @@ fn prepare_node(
             }
             if !bad.is_empty() {
                 failed = true;
-                let mut diag = d.text_error(&TextError::MissingGlyph { chars: bad }, field);
+                let unusable = bad.iter().map(|c| (*c, ColorProblem::Damaged)).collect();
+                let mut diag = d.text_error(
+                    &TextError::MissingGlyph {
+                        chars: bad,
+                        unusable,
+                    },
+                    field,
+                );
                 diag.at = cue_time(node, k);
                 diags.push(diag);
             }
@@ -901,23 +917,56 @@ impl Diags<'_> {
 
     fn text_error(&self, e: &TextError, field: &str) -> Diagnostic {
         match e {
-            TextError::MissingGlyph { chars } => self.make(
-                "missing_glyph",
-                Severity::Error,
-                field,
-                format!(
-                    "{} \"{}\" has characters no declared font can draw: {}",
-                    kind_word(self.node),
-                    self.node.id,
-                    describe_chars(chars)
-                ),
-                vec![
+            TextError::MissingGlyph { chars, unusable } => {
+                let mut next = vec![
                     "Remove the characters, or declare a font that has them and list it in `fallback`."
-                        .into(),
-                    "A color font whose glyph is too complex (1000 paint operations or more) or whose bitmap is damaged or larger than 2048 px counts as not having the glyph."
-                        .into(),
-                ],
-            ),
+                        .to_string(),
+                ];
+                for (problem, why) in [
+                    (
+                        ColorProblem::TooComplex,
+                        format!(
+                            "is too complex to draw ({} paint operations or more)",
+                            fastframes_text::COLR_MAX_OPERATIONS
+                        ),
+                    ),
+                    (
+                        ColorProblem::TooLarge,
+                        format!(
+                            "is a bitmap larger than {} px on a side",
+                            fastframes_text::MAX_BITMAP_SIDE
+                        ),
+                    ),
+                    (
+                        ColorProblem::Damaged,
+                        "is damaged and cannot be decoded".to_string(),
+                    ),
+                ] {
+                    let these: Vec<char> = unusable
+                        .iter()
+                        .filter(|(_, p)| *p == problem)
+                        .map(|(c, _)| *c)
+                        .collect();
+                    if !these.is_empty() {
+                        next.push(format!(
+                            "The font's color glyph for {} {why}, so it counts as missing; use another color font for it.",
+                            describe_chars(&these)
+                        ));
+                    }
+                }
+                self.make(
+                    "missing_glyph",
+                    Severity::Error,
+                    field,
+                    format!(
+                        "{} \"{}\" has characters no declared font can draw: {}",
+                        kind_word(self.node),
+                        self.node.id,
+                        describe_chars(chars)
+                    ),
+                    next,
+                )
+            }
             TextError::UnsupportedScript { script, chars } => self.make(
                 "unsupported_script",
                 Severity::Error,
@@ -940,9 +989,7 @@ impl Diags<'_> {
                     self.node.id,
                     describe_controls(chars)
                 ),
-                vec![
-                    "Remove the characters; use \"\\n\" for a line break.".into(),
-                ],
+                vec!["Remove the characters; use \"\\n\" for a line break.".into()],
             ),
             TextError::InvalidStyle(m) | TextError::InvalidFont(m) => self.make(
                 "invalid_value",

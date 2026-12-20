@@ -209,7 +209,9 @@ next, so the joined glyph is drawn in the style of the earlier span and the
 later span's fill, highlight or decorations do not show on it.
 
 - Reported once when the text is laid out (not per sampled frame), only when the
-  two spans look different (fill, highlight, underline or strikethrough).
+  two spans look different (fill, highlight, underline or strikethrough). Fills
+  are compared as resolved colors: a span that inherits the node's fill and one
+  that sets the same color look alike, unless the node's fill is animated.
 - How to fix: set `ligatures: false` on the spans (or the node) so the
   characters stay separate glyphs, or move the span boundary so the joined
   characters are in one span.

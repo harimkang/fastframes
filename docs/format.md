@@ -709,11 +709,15 @@ next font that can draw it. That covers a glyph with no outline, color layers
 or bitmap, and color data that is refused:
 
 - a `COLR` paint graph that expands to 1,000 paint operations or more (paints
-  shared by several layers count at every use, and a composite counts 10
-  because it paints through two offscreen layers), nests deeper than 64
-  levels, loops, or cannot be read. Real emoji glyphs use tens of operations;
+  shared by several layers count at every use; a composite counts 10 because
+  it paints through two offscreen layers, and so does a sweep gradient, which
+  is drawn into a layer of its own), nests deeper than 64 levels, loops, or
+  cannot be read. Real emoji glyphs use tens of operations;
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
   pixels on a side.
+
+The `missing_glyph` hints say which of these applies to each character: too
+complex, too large, or damaged.
 
 While a `COLR` glyph is drawn, at most 16 offscreen layers and 16 clips are
 open at once; each layer is only as large as what it paints (within its

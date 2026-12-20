@@ -16,6 +16,8 @@ Fonts (1000 units per em, ascender 800, descender -200, every emoji 1000 wide):
 - sbix: PNG strikes at 32 and 64 ppem.
 - CBDT: CBDT/CBLC with format 17 PNG bitmaps at 109 ppem, compiled from TTX XML.
 - Empty: U+1F600 maps to a glyph with no outline and no color data.
+- COLRv1Sweep: smile fills its body with one sweep gradient (red at 0 degrees
+  to blue at 360); man stacks 100 sweep layers, too complex to draw.
 
 All fonts map U+1F600 smile, U+1F468 man, U+1F469 woman, U+1F467 girl,
 U+1F44D thumbs and U+1F3FD tone3; U+200D and U+FE0F map to an empty glyph of zero
@@ -270,6 +272,51 @@ def build_colr1(path):
     fb.setupCOLR(glyphs, version=1)
     # Palette 0: gradient from #ff3060 at the bottom to #3060ff at the top.
     fb.setupCPAL([[(1.0, 0.1875, 0.375, 1.0), (0.1875, 0.375, 1.0, 1.0)]])
+    fb.save(path)
+
+
+def sweep_layer(n):
+    """`n.body` filled with a full-turn sweep gradient around the body center."""
+    return {
+        "Format": 10,  # PaintGlyph
+        "Glyph": n + ".body",
+        "Paint": {
+            "Format": 8,  # PaintSweepGradient
+            "ColorLine": {
+                "Extend": "pad",
+                "ColorStop": [
+                    {"StopOffset": 0.0, "PaletteIndex": 0, "Alpha": 1.0},
+                    {"StopOffset": 1.0, "PaletteIndex": 1, "Alpha": 1.0},
+                ],
+            },
+            "centerX": 500,
+            "centerY": 300,
+            "startAngle": 0.0,
+            "endAngle": 360.0,
+        },
+    }
+
+
+def build_colr1_sweep(path):
+    """smile: one sweep gradient body; man: 100 sweep layers (too complex)."""
+    fb = base_font("FFTestEmoji COLRv1Sweep", True)
+    glyphs = {}
+    for n in VISIBLE:
+        count = 100 if n == "man" else 1
+        glyphs[n] = {
+            "Format": 1,  # PaintColrLayers
+            "Layers": [sweep_layer(n) for _ in range(count)]
+            + [
+                {
+                    "Format": 10,  # PaintGlyph
+                    "Glyph": n + ".detail",
+                    "Paint": {"Format": 2, "PaletteIndex": 0xFFFF, "Alpha": 1.0},
+                },
+            ],
+        }
+    fb.setupCOLR(glyphs, version=1)
+    # Palette 0: #ff0000 at 0 degrees turning to #0000ff at 360 degrees.
+    fb.setupCPAL([[(1.0, 0.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0)]])
     fb.save(path)
 
 
@@ -569,6 +616,7 @@ def main():
     build_sbix(os.path.join(here, "FFTestEmoji-sbix.ttf"))
     build_cbdt(os.path.join(here, "FFTestEmoji-CBDT.ttf"))
     build_empty(os.path.join(here, "FFTestEmoji-Empty.ttf"))
+    build_colr1_sweep(os.path.join(here, "FFTestEmoji-COLRv1Sweep.ttf"))
     # Hostile fonts: color data that must be refused rather than drawn.
     build_colr_fanout(
         os.path.join(here, "FFTestEmoji-COLRv1.ttf"),

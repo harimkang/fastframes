@@ -188,7 +188,7 @@ $ fastframes sheet doc.ff.json -o s.png --json
 ```
 fastframes measure <doc> (--node <id> | --text <s> --font <name> --size <n>)
                    [--width <w>] [--break word|char] [--line-height 1.2]
-                   [--letter-spacing 0] [--json]
+                   [--letter-spacing 0] [--no-ligatures] [--json]
 ```
 
 Lays out text with the document's fonts and prints its size. `--node` uses a
@@ -196,6 +196,8 @@ Lays out text with the document's fonts and prints its size. `--node` uses a
 `box.w` (before any animation); `--text` measures a string with the font named
 by `--font`, which must be declared in the document's `assets.fonts`.
 `--width` wraps at that width and overrides the node's box width.
+`--no-ligatures` (with `--text`) keeps every character a glyph of its own, as
+`ligatures: false` does on a span; `--node` follows each span's own setting.
 
 ```
 $ fastframes measure doc.ff.json --text "Hello world" --font bold --size 72 --width 300 --json

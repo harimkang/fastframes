@@ -5,8 +5,8 @@ mod common;
 use std::sync::Arc;
 
 use fastframes_text::{
-    layout_runs, Align, BreakMode, ColorKind, ColrComposite, ColrPaint, ColrSink, Direction,
-    FontDb, FontId, ParaStyle, Run, RunStyle, TextError, TextLayout,
+    layout_runs, Align, BreakMode, ColorKind, ColorProblem, ColrComposite, ColrPaint, ColrSink,
+    Direction, FontDb, FontId, ParaStyle, Run, RunStyle, TextError, TextLayout,
 };
 
 fn para() -> ParaStyle {
@@ -142,7 +142,8 @@ fn empty_color_glyph_is_missing_glyph() {
     assert_eq!(
         err,
         TextError::MissingGlyph {
-            chars: vec!['\u{1F600}']
+            chars: vec!['\u{1F600}'],
+            unusable: vec![],
         }
     );
     assert!(err.to_string().contains("U+1F600"));
@@ -245,7 +246,8 @@ fn colr_paint_graph_over_budget_is_not_drawable() {
     assert_eq!(
         err,
         TextError::MissingGlyph {
-            chars: vec!['\u{1F600}']
+            chars: vec!['\u{1F600}'],
+            unusable: vec![('\u{1F600}', ColorProblem::TooComplex)],
         }
     );
     let l = lay(&db, vec![bomb, good], "\u{1F600}", 40.0).unwrap();
@@ -281,10 +283,13 @@ fn oversized_bitmap_is_not_drawable() {
     let mut db = FontDb::new();
     let huge = db.add("huge", huge).unwrap();
     let good = db.add("good", good).unwrap();
-    assert!(matches!(
-        lay(&db, vec![huge], "\u{1F600}", 40.0),
-        Err(TextError::MissingGlyph { .. })
-    ));
+    assert_eq!(
+        lay(&db, vec![huge], "\u{1F600}", 40.0).unwrap_err(),
+        TextError::MissingGlyph {
+            chars: vec!['\u{1F600}'],
+            unusable: vec![('\u{1F600}', ColorProblem::TooLarge)],
+        }
+    );
     let l = lay(&db, vec![huge, good], "\u{1F600}", 40.0).unwrap();
     assert_eq!(l.glyphs[0].font, good);
 }
