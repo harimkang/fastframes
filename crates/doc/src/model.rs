@@ -530,12 +530,49 @@ pub struct Shadow {
 
 pub use crate::prop::{EffectField, Prop};
 
-/// An animation: either a from/to tween or a keyframe list.
+/// An animation: a from/to tween, a keyframe list, or a wiggle that shakes
+/// the property around its value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Anim {
     Tween(Tween),
     Keyframes(KeyframeAnim),
+    Wiggle(WiggleAnim),
+}
+
+/// A smooth random shake added to a numeric property's value (from its
+/// static value and its other animations). It starts and ends at that value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WiggleAnim {
+    pub prop: Prop,
+    pub wiggle: Wiggle,
+    /// Seconds, `"start + n"` or `"end - n"`, relative to the node; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<AnimAt>,
+    /// Seconds above 0; default: until the node ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dur: Option<f64>,
+    /// Seconds over which the shake grows at its start and dies down at its
+    /// end, at most half of `dur`; default the shorter of `1 / freq` and
+    /// half of `dur`. 0 starts and stops at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade: Option<f64>,
+}
+
+/// How a wiggle shakes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Wiggle {
+    /// The largest distance from the value, in the property's own units
+    /// (pixels, degrees, ...); above 0 and at most 1e6.
+    pub amp: f64,
+    /// Wiggles per second, above 0 and at most 60.
+    pub freq: f64,
+    /// Picks the random shape; the same seed always shakes the same way.
+    /// Default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -621,25 +658,6 @@ pub enum AnimAt {
 pub enum Ease {
     Name(String),
     Spring(Spring),
-    Wiggle(Wiggle),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WiggleTag {
-    Wiggle,
-}
-
-/// A smooth random wobble around the middle of the segment's values.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Wiggle {
-    #[serde(rename = "type")]
-    pub kind: WiggleTag,
-    /// Wiggles per second, above 0 and at most 60.
-    pub freq: f64,
-    /// Picks the random shape; the same seed always wiggles the same way.
-    pub seed: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

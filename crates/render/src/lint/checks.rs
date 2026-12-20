@@ -111,10 +111,12 @@ impl Cx<'_> {
         let node = self.infos[i].node;
         let (w, h) = self.canvas();
         // The first box (of the first copy, inside a repeat) that is outside.
+        // A wiggle may carry the box that far at its peaks.
         let outside = view.boxes_of(&node.id).iter().find(|&&idx| {
             let b = &view.boxes[idx];
             let [x0, y0, x1, y1] = b.bounds;
-            b.visible && (x1 <= 0.0 || x0 >= w || y1 <= 0.0 || y0 >= h)
+            let r = b.wiggle_reach;
+            b.visible && (x1 - r <= 0.0 || x0 + r >= w || y1 - r <= 0.0 || y0 + r >= h)
         });
         let Some(&idx) = outside else {
             return;
@@ -127,8 +129,16 @@ impl Cx<'_> {
             node.id
         )];
         next.extend(fix_note(&fix));
+        let peaks = if b.wiggle_reach > 0.0 {
+            format!(
+                " at the peaks of its wiggle (which moves it up to {:.0} px)",
+                b.wiggle_reach
+            )
+        } else {
+            String::new()
+        };
         let msg = format!(
-            "{} \"{}\" lies entirely outside the {}x{} canvas at {:.2}s (x {:.0}..{:.0}, y {:.0}..{:.0}).",
+            "{} \"{}\" lies entirely outside the {}x{} canvas{peaks} at {:.2}s (x {:.0}..{:.0}, y {:.0}..{:.0}).",
             kind_label(node),
             b.id,
             w,
@@ -369,11 +379,13 @@ impl Cx<'_> {
         let zone = self.zone;
         let agg = &mut self.aggs[i];
 
+        // A wiggle may carry the text that much further at its peaks.
+        let r = nb.wiggle_reach;
         let over = [
-            -nb.bounds[0],
-            -nb.bounds[1],
-            nb.bounds[2] - cw,
-            nb.bounds[3] - ch,
+            r - nb.bounds[0],
+            r - nb.bounds[1],
+            nb.bounds[2] + r - cw,
+            nb.bounds[3] + r - ch,
         ];
         let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
         if worst_over > EDGE_PX {
@@ -400,10 +412,10 @@ impl Cx<'_> {
         if let Some(m) = zone {
             let c = tb.content;
             let over = [
-                m.top * ch - c[1],
-                c[3] - (ch - m.bottom * ch),
-                m.left * cw - c[0],
-                c[2] - (cw - m.right * cw),
+                m.top * ch - c[1] + r,
+                c[3] + r - (ch - m.bottom * ch),
+                m.left * cw - c[0] + r,
+                c[2] + r - (cw - m.right * cw),
             ];
             let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
             if worst_over > 0.01 {

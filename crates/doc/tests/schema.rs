@@ -319,10 +319,10 @@ fn unknown_field_is_reported_on_every_object() {
             "/tracks/0/clips/0/children/0/extra",
         ),
         (
-            "wiggle ease",
+            "wiggle",
             json!({"type": "rect", "id": "a", "dur": 1, "animate": [
-                {"prop": "opacity", "to": 1, "dur": 1, "ease": {"type": "wiggle", "freq": 2, "seed": 1, "extra": 1}}]}),
-            "/tracks/0/clips/0/animate/0/ease/extra",
+                {"prop": "opacity", "wiggle": {"amp": 0.1, "freq": 2, "extra": 1}}]}),
+            "/tracks/0/clips/0/animate/0/wiggle/extra",
         ),
     ];
     for (name, clip, ptr) in clip_cases {
@@ -792,7 +792,10 @@ fn repeats_and_loops_validate_structurally() {
         "children": [{"type": "rect", "id": "a", "dur": 2, "animate": [
             {"prop": "opacity", "from": 0, "to": 1, "dur": 1, "repeat": "forever", "yoyo": true},
             {"prop": "box.x", "repeat": 2, "keyframes": [{"t": 0, "value": 0},
-                {"t": 1, "value": 5, "ease": {"type": "wiggle", "freq": 4, "seed": 4294967295u32}}]}]}],
+                {"t": 1, "value": 5, "ease": "out-cubic"}]},
+            {"prop": "box.y", "wiggle": {"amp": 4, "freq": 4, "seed": 4294967295u32},
+                "at": "start + 0.5", "dur": 1, "fade": 0.25},
+            {"prop": "transform.rotate", "wiggle": {"amp": 3, "freq": 4}}]}],
         "animate": [{"prop": "offset.rotate", "from": 0, "to": 90, "dur": 2}]
     }));
     let diags = validate_structure(SchemaKind::Document, &ok);
@@ -815,6 +818,21 @@ fn repeats_and_loops_validate_structurally() {
             json!({"type": "rect", "id": "a", "dur": 1, "animate": [
                 {"prop": "opacity", "to": 1, "dur": 1, "yoyo": 1}]}),
             "/tracks/0/clips/0/animate/0/yoyo",
+        ),
+        (
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
+                {"prop": "opacity", "wiggle": {"amp": 1, "freq": 2}, "to": 1}]}),
+            "/tracks/0/clips/0/animate/0/to",
+        ),
+        (
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
+                {"prop": "opacity", "wiggle": {"amp": 1}}]}),
+            "/tracks/0/clips/0/animate/0/wiggle",
+        ),
+        (
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [
+                {"prop": "opacity", "to": 1, "dur": 1, "ease": {"type": "wiggle", "freq": 2, "seed": 1}}]}),
+            "/tracks/0/clips/0/animate/0/ease",
         ),
     ] {
         let diags = validate_structure(SchemaKind::Document, &doc_with_clip(clip));

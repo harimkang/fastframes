@@ -54,6 +54,15 @@ reason "not visible at any sampled frame".
 Because the settled frame is the one that counts, an element that slides in
 from outside the canvas is fine as long as it has arrived by then.
 
+A wiggle can peak between the sampled frames, so for `off_canvas` and
+`outside_safe_zone` the bounds are grown by how far the wiggles of
+`box.*`, `transform.*` and `size` running at the sampled frame can move the
+node (and its groups) at their full amplitude: the amplitude of a position or
+size wiggle in canvas pixels, and for rotation and scale the change their
+amplitude makes over the node's diagonal. This is a conservative estimate,
+not the exact peak, so a node that shakes close to an edge can be reported
+although it never quite crosses it.
+
 Inside a repeat, the frames are taken from the child's own start and end, and
 every copy is checked at those frames. A copy with a `delay` runs behind
 them, so with a large delay a late copy may still be on its way in at the
@@ -80,6 +89,9 @@ other node lies entirely outside the canvas.
   inside groups that move, scale or rotate their children.
 - Inside a repeat every copy is checked; the first copy that is outside is
   reported, named with its copy suffix (`dot#3`) in the message.
+- A node with a wiggle counts as outside when the wiggle can carry it there at
+  its peaks (see [Sampled frames](#sampled-frames)); the message says so. A
+  wiggle of the position counts as an animation, so no fix is offered.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
 
 ### `effects_cut_off` (layout)

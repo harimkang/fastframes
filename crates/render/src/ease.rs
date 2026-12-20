@@ -6,17 +6,10 @@
 use fastframes_doc::{EaseDir, EaseFamily, Easing};
 
 /// Evaluates `e` at progress `t`. `t` is clamped to `0..=1` (NaN counts as
-/// 0). Every curve except the wiggle returns exactly 0 at the start and
-/// exactly 1 at the end; curves such as `back` and underdamped springs may
-/// leave `0..=1` in between. The wiggle stays within `0..=1` and is 0.5
-/// wherever `t * cycles` is a whole number, the start included.
+/// 0). Every curve returns exactly 0 at the start and exactly 1 at the end;
+/// curves such as `back` and underdamped springs may leave `0..=1` in
+/// between.
 pub fn ease(e: &Easing, t: f32) -> f32 {
-    if let Easing::Wiggle { cycles, seed } = *e {
-        let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
-        // The phase is taken in f64: many cycles would leave f32 too few
-        // bits for the fraction.
-        return 0.5 + 0.5 * wiggle_noise(seed, f64::from(t) * f64::from(cycles));
-    }
     if t.is_nan() || t <= 0.0 {
         return 0.0;
     }
@@ -36,7 +29,6 @@ pub fn ease(e: &Easing, t: f32) -> f32 {
             damping,
             mass,
         } => spring(stiffness as f64, damping as f64, mass as f64, t),
-        Easing::Wiggle { .. } => t,
     };
     if v.is_finite() {
         v as f32

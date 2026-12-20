@@ -230,7 +230,7 @@ groups, repeats and components are listed too, with a `parent`. `features` holds
 node types in use plus `animation`, `transition`, `clip`, `stagger`,
 `component`, `gradient` and `shadow` when used, `svg` when an `image`
 shows an SVG file, `anim_repeat` when an animation has a `repeat`, and
-`wiggle` when one uses the wiggle easing (a `repeat` node shows up as the
+`wiggle` when one has a wiggle animation (a `repeat` node shows up as the
 node type `repeat`).
 
 `--layout` (default `--at 0`) adds `layout_at`, `layout_frame` and `layout`:

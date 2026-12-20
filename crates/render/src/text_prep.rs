@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use fastframes_doc::{
-    Align as DocAlign, AnimValue, BreakMode as DocBreak, Category, Diagnostic, Fps, Overflow, Prop,
-    SAnim, SKind, SNode, STextProps, Scene, Severity, Skipped, Target as DiagTarget, Ticks,
+    Align as DocAlign, BreakMode as DocBreak, Category, Diagnostic, Fps, Overflow, Prop, SAnim,
+    SKind, SNode, STextProps, Scene, Severity, Skipped, Target as DiagTarget, Ticks,
     TICKS_PER_SECOND,
 };
 use fastframes_text::{
@@ -237,7 +237,7 @@ fn prepare_node(
         .common
         .anims
         .iter()
-        .any(|a| matches!(a.prop, Prop::Size | Prop::BoxW) && !a.keys.is_empty());
+        .any(|a| matches!(a.prop, Prop::Size | Prop::BoxW) && a.animates());
     let mut blocks = Vec::new();
     let mut failed = false;
     let mut shrunk: Vec<(usize, f32)> = Vec::new();
@@ -276,7 +276,7 @@ fn prepare_node(
         .common
         .anims
         .iter()
-        .any(|a| a.prop == Prop::BoxH && !a.keys.is_empty());
+        .any(|a| a.prop == Prop::BoxH && a.animates());
     let check_frames = match props.overflow {
         Overflow::Visible => false,
         Overflow::Error => dynamic || animated_h,
@@ -354,10 +354,19 @@ fn prepare_node(
 /// every one.
 const PER_SEGMENT: u64 = 48;
 
-fn anim_num(anims: &[SAnim], prop: Prop, local: Ticks, v: f32) -> f32 {
-    match crate::eval::value_at(anims, prop, local, AnimValue::Number(v)) {
-        AnimValue::Number(n) if n.is_finite() => n,
-        _ => v,
+/// `prop` at `local` without its wiggles, moved by their full amplitude in
+/// direction `sign` (not below 0); the animated value without wiggles.
+fn worst(anims: &[SAnim], prop: Prop, local: Ticks, v: f32, sign: f32) -> f32 {
+    let (base, reach) = crate::eval::wiggle_span(anims, prop, local, v);
+    let n = if reach > 0.0 {
+        (base + sign * reach).max(0.0)
+    } else {
+        base
+    };
+    if n.is_finite() {
+        n
+    } else {
+        v
     }
 }
 
@@ -372,9 +381,10 @@ struct Samples {
 }
 
 /// Times, relative to the node's start, at which an animated text node is
-/// checked: every keyframe of `size`, `box.w` and `box.h`, and between two
-/// breakpoints (the node's ends and those keyframes) each frame, or
-/// [`PER_SEGMENT`] evenly spaced frames when there are more.
+/// checked: every keyframe and wiggle start of `size`, `box.w` and `box.h`,
+/// and between two breakpoints (the node's ends and those times) each frame,
+/// or [`PER_SEGMENT`] evenly spaced frames when there are more. Wiggles are
+/// taken at their full amplitude at each of these times.
 fn dynamic_samples(node: &SNode, fps: Fps) -> Samples {
     let (start, end) = (node.start, node.end);
     let len = end.0 - start.0;
@@ -385,6 +395,7 @@ fn dynamic_samples(node: &SNode, fps: Fps) -> Samples {
                 a.keys
                     .iter()
                     .map(|k| k.t.0)
+                    .chain(a.wiggle.iter().map(|w| w.start.0))
                     .filter(|t| (0..len).contains(t)),
             );
         }
@@ -453,9 +464,7 @@ fn dynamic_overflow(
     d: &Diags<'_>,
 ) -> Option<Diagnostic> {
     let anims = &node.common.anims;
-    let animated_h = anims
-        .iter()
-        .any(|a| a.prop == Prop::BoxH && !a.keys.is_empty());
+    let animated_h = anims.iter().any(|a| a.prop == Prop::BoxH && a.animates());
     let mut seen = std::collections::BTreeSet::new();
     for &local in samples {
         let (k, cue) = match &node.kind {
@@ -475,10 +484,13 @@ fn dynamic_overflow(
         let Some((_, text)) = texts.get(k) else {
             continue;
         };
-        let size = anim_num(anims, Prop::Size, local, props.size);
-        let w_t = anim_num(anims, Prop::BoxW, local, w);
+        // A wiggle can peak between the checked frames, so it is taken at
+        // its full amplitude in the direction that fits worse: the text as
+        // large and its box as small as the wiggles can make them.
+        let size = worst(anims, Prop::Size, local, props.size, 1.0);
+        let w_t = worst(anims, Prop::BoxW, local, w, -1.0);
         let h_t = if h.is_some() || animated_h {
-            Some(anim_num(anims, Prop::BoxH, local, h.unwrap_or(0.0)))
+            Some(worst(anims, Prop::BoxH, local, h.unwrap_or(0.0), -1.0))
         } else {
             None
         };

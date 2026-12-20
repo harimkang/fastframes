@@ -168,8 +168,11 @@ fn settled(node: &SNode) -> Ticks {
 
 /// When `a` stops changing, in clip time: its last key, or the end of its
 /// last play when it repeats (the clip's end, `len`, when it repeats
-/// forever).
+/// forever), or the end of a wiggle.
 fn anim_end(a: &SAnim, len: i64) -> Option<i64> {
+    if let Some(w) = &a.wiggle {
+        return Some(w.start.0.saturating_add(w.dur.0));
+    }
     let (first, last) = (a.keys.first()?.t.0, a.keys.last()?.t.0);
     let span = last - first;
     Some(match a.repeat {
@@ -303,6 +306,15 @@ mod tests {
         // More plays than fit also run to the end.
         let many = r#"{"prop": "box.x", "from": 0, "to": 10, "dur": 1, "repeat": 100}"#;
         assert_eq!(settled_at(many), 2.0);
+    }
+
+    #[test]
+    fn settled_waits_for_a_wiggle_to_end() {
+        let shake = r#"{"prop": "box.x", "wiggle": {"amp": 5, "freq": 3}, "dur": 3}"#;
+        assert_eq!(settled_at(shake), 3.5);
+        // Without `dur` it shakes until the clip ends.
+        let forever = r#"{"prop": "box.x", "wiggle": {"amp": 5, "freq": 3}, "at": 1}"#;
+        assert_eq!(settled_at(forever), 2.0);
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! Node geometry: local transforms, canvas-space bounds and the per-frame
 //! box list used by lint and inspection tools.
 
-use fastframes_doc::{Fps, SFill, SKind, SNode, Scene, Ticks, TICKS_PER_SECOND};
+use fastframes_doc::{Fps, Prop, SFill, SKind, SNode, Scene, Ticks, TICKS_PER_SECOND};
 use tiny_skia::Transform;
 
 use crate::effects::effects_spread;
-use crate::eval::{node_state, NodeState};
+use crate::eval::{node_state, wiggle_span, NodeState};
 use crate::repeat::{copy_shows, copy_time, copy_transform};
 use crate::text_draw::text_state;
 use crate::text_prep::TextEngine;
@@ -39,6 +39,11 @@ pub struct NodeBox {
     /// How far, in canvas pixels, the node's `effects` carry what it draws
     /// past its bounds (blurs and drop shadows together); 0 without effects.
     pub effects_reach: f32,
+    /// How far, in canvas pixels, the wiggles running at this frame on the
+    /// node's position, size, rotation or scale (and its groups') can carry
+    /// `bounds` at their peaks: an estimate from the wiggles' full
+    /// amplitudes; 0 without such wiggles.
+    pub wiggle_reach: f32,
 }
 
 /// Laid-out text facts of a text or captions node at one frame.
@@ -170,6 +175,7 @@ pub(crate) fn layout(scene: &Scene, text: &TextEngine, t: Ticks) -> Vec<NodeBox>
             opacity: 1.0,
             visible: true,
             suffix: String::new(),
+            reach: 0.0,
         };
         for node in &tr.nodes {
             walk(node, text, t, &ctx, &mut out);
@@ -187,6 +193,56 @@ struct Ctx {
     /// Appended to every id: `#<copy>` for each repeat the node is inside,
     /// outermost first.
     suffix: String,
+    /// The enclosing groups' wiggle reach, in canvas pixels.
+    reach: f32,
+}
+
+/// The largest factor by which `m` stretches a length.
+fn max_scale(m: &Transform) -> f32 {
+    let a = (m.sx * m.sx + m.ky * m.ky).sqrt();
+    let b = (m.kx * m.kx + m.sy * m.sy).sqrt();
+    a.max(b)
+}
+
+/// How far, in canvas pixels, the wiggles of `node` running at `t` can move
+/// what it draws, given its state `s`, its canvas `bounds` and the parent
+/// transform `parent`.
+fn wiggle_reach(
+    node: &SNode,
+    t: Ticks,
+    s: &NodeState,
+    bounds: [f32; 4],
+    parent: &Transform,
+) -> f32 {
+    let anims = &node.common.anims;
+    if !anims.iter().any(|a| a.wiggle.is_some()) {
+        return 0.0;
+    }
+    let local = Ticks(t.0 - node.start.0);
+    let amp = |prop: Prop| wiggle_span(anims, prop, local, 0.0).1;
+    let diag = ((bounds[2] - bounds[0]).powi(2) + (bounds[3] - bounds[1]).powi(2)).sqrt();
+    // Position and size move the box in parent space.
+    let moved = amp(Prop::BoxX).max(amp(Prop::BoxW))
+        + amp(Prop::BoxY).max(amp(Prop::BoxH))
+        + amp(Prop::TransformTranslateX)
+        + amp(Prop::TransformTranslateY);
+    let mut reach = moved * max_scale(parent);
+    // Turning by `a` degrees about a point of the box moves no point further
+    // than `a` radians times the box's diagonal.
+    reach += amp(Prop::TransformRotate).to_radians() * diag;
+    // Scaling by `a` more grows the box by `a / scale` of itself.
+    let scale = s.scale[0].abs().min(s.scale[1].abs()).max(0.05);
+    let scaled =
+        amp(Prop::TransformScale) + amp(Prop::TransformScaleX).max(amp(Prop::TransformScaleY));
+    reach += scaled / scale * diag;
+    if let SKind::Text(t) = &node.kind {
+        reach += amp(Prop::Size) / t.props.size.max(1.0) * diag;
+    }
+    if reach.is_finite() {
+        reach
+    } else {
+        f32::MAX
+    }
 }
 
 fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<NodeBox>) {
@@ -211,6 +267,7 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
             ];
         }
     }
+    let reach = ctx.reach + wiggle_reach(node, t, &s, bounds, &ctx.matrix);
     out.push(NodeBox {
         id: format!("{}{}", node.id, ctx.suffix),
         kind: kind_name(&node.kind),
@@ -221,6 +278,7 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
         fill: s.fill.clone(),
         text: frame.map(|f| f.text_box(&matrix)),
         effects_reach: effects_spread(&s.effects, &matrix),
+        wiggle_reach: reach,
     });
     match &node.kind {
         SKind::Group { children, .. } => {
@@ -231,6 +289,7 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
                 opacity,
                 visible,
                 suffix: ctx.suffix.clone(),
+                reach,
             };
             for child in children {
                 walk(child, text, t, &inner, out);
@@ -248,6 +307,7 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
                     opacity: opacity * copy_opacity,
                     visible: visible && copy_shows(copy_opacity) && is_finite(&m),
                     suffix: format!("{}#{i}", ctx.suffix),
+                    reach,
                 };
                 let ct = copy_time(t, r.delay, i);
                 for child in &r.children {

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fastframes_doc::{Easing, Fps, SAnim, SFill, SKind, SNode, Scene};
+use fastframes_doc::{Fps, SAnim, SFill, SKind, SNode, Scene};
 use fastframes_render::{frame_time, kind_name, NodeBox};
 use serde_json::{json, Value};
 
@@ -311,11 +311,7 @@ impl Walk {
             if a.repeat.is_some() {
                 self.features.insert("anim_repeat");
             }
-            if a.keys
-                .iter()
-                .skip(1)
-                .any(|k| matches!(k.ease, Easing::Wiggle { .. }))
-            {
+            if a.wiggle.is_some() {
                 self.features.insert("wiggle");
             }
         }
