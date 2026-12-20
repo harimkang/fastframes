@@ -197,7 +197,8 @@ impl Cx<'_> {
     /// `set box.x` / `set box.y` commands that move a node with canvas-space
     /// `bounds` to the nearest fully-inside position. They are only offered
     /// when applying them makes the node fully inside on both axes and the
-    /// change is safe to express: no animation of the node's position, no `/`
+    /// change is safe to express: no animation or motion path of the node's
+    /// position, no `/`
     /// in the id (component instance), no enclosing group that moves, scales
     /// or rotates its children.
     fn fix_inside(&self, i: usize, bounds: [f32; 4]) -> Fix {
@@ -205,13 +206,16 @@ impl Cx<'_> {
         let node = info.node;
         let (w, h) = self.canvas();
         let too_large = bounds[2] - bounds[0] > w || bounds[3] - bounds[1] > h;
+        // A motion path places the node, so `box.x`/`box.y` would not move it.
         let movable = !node.id.contains('/')
             && !moves(&node.common.anims)
+            && node.common.motion.is_none()
             && !info.ancestors.iter().any(|g| {
                 let t = &g.common.transform;
                 t.translate != [0.0, 0.0]
                     || t.scale != [1.0, 1.0]
                     || t.rotate != 0.0
+                    || g.common.motion.is_some()
                     || moves(&g.common.anims)
             });
         if too_large || !movable {

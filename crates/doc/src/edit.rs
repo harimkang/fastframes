@@ -347,10 +347,11 @@ fn collect_removed_ids(node: &Value, out: &mut std::collections::BTreeSet<String
     if let Some(id) = node.get("id").and_then(Value::as_str) {
         out.insert(id.to_string());
     }
-    for key in ["children", "clips"] {
-        if let Some(items) = node.get(key).and_then(Value::as_array) {
-            items.iter().for_each(|n| collect_removed_ids(n, out));
-        }
+    if let Some(items) = node.get("clips").and_then(Value::as_array) {
+        items.iter().for_each(|n| collect_removed_ids(n, out));
+    }
+    for (_, items) in crate::tree::child_lists(node) {
+        items.iter().for_each(|n| collect_removed_ids(n, out));
     }
 }
 
@@ -1194,8 +1195,8 @@ fn collect_ids(node: &Value, out: &mut Vec<String>) {
     if let Some(id) = node.get("id").and_then(Value::as_str) {
         out.push(id.to_string());
     }
-    if let Some(children) = node.get("children").and_then(Value::as_array) {
-        for c in children {
+    for (_, list) in crate::tree::child_lists(node) {
+        for c in list {
             collect_ids(c, out);
         }
     }

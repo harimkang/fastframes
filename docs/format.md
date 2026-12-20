@@ -42,6 +42,9 @@ and are checked by the test suite. They expect the two Pretendard fonts in a
 - [Images, video and audio](#images-video-and-audio)
 - [Groups and components](#groups-and-components)
 - [Effects, blend and backdrop](#effects-blend-and-backdrop)
+- [Masks](#masks)
+- [Stroke styling](#stroke-styling)
+- [Motion paths](#motion-paths)
 - [Inputs, tokens, styles and overrides](#inputs-tokens-styles-and-overrides)
 - [Jobs](#jobs)
 - [Edit commands](#edit-commands)
@@ -188,6 +191,8 @@ Every node has an `id` and a `type`. These fields are common to all types:
 | `effects` | array | none | Up to 8 filter effects, applied in order. See [Effects](#effects-blend-and-backdrop). |
 | `blend` | string | `"normal"` | How the node combines with what is below it. |
 | `backdrop` | object | none | Blurs what is behind a shape. `rect`, `ellipse` and `path` only. |
+| `mask` | object | none | Nodes whose alpha or luminance decides where the node shows. See [Masks](#masks). |
+| `motion` | object | none | Places the node along a path. See [Motion paths](#motion-paths). |
 
 **Box.** `x` and `y` default to 0 and are relative to the parent's box (the
 canvas for clips on a track). `w` and `h` default to the parent's size, except
@@ -213,7 +218,8 @@ node's transform (a node scaled to 2x casts a shadow with twice the offset and
 blur). A shadow is cast by what the node actually paints, so a fully
 transparent fill casts no shadow.
 
-**Stroke.** `{"color": <color>, "width": <px>}`.
+**Stroke.** `{"color": <color>, "width": <px>}`, plus optional `cap`, `join`,
+`dash`, `dash_offset` and `trim`; see [Stroke styling](#stroke-styling).
 
 ### Node types
 
@@ -386,10 +392,14 @@ backwards (`invalid_keyframes`).
 | `shadow.dx`, `shadow.dy`, `shadow.blur`, `shadow.color` | nodes with a `shadow` |
 | `backdrop.blur`, `backdrop.brightness`, `backdrop.saturate` | nodes with a `backdrop` |
 | `effects.<i>.<field>` | nodes whose effect `i` (0 to 7) has that field: `radius`, `amount`, `deg`, `dx`, `dy`, `blur` or `color` |
+| `stroke.width`, `stroke.color` | nodes with a `stroke` (shapes, text, captions) |
+| `stroke.dash_offset`, `stroke.trim.start`, `stroke.trim.end`, `stroke.trim.offset` | `rect`, `ellipse` and `path` with a `stroke` |
+| `motion.progress` | nodes with a `motion` |
 
-Effect and backdrop values must stay in the field's range in `from`, `to`
-and keyframes (`invalid_value`); a spring or `back` easing that overshoots
-the range is clamped to it while rendering.
+Effect, backdrop, trim and motion values must stay in the field's range in
+`from`, `to` and keyframes (`invalid_value`); a spring or `back` easing that
+overshoots the range is clamped to it while rendering. An animated stroke
+width below zero draws as zero.
 
 Animating a property the node does not have is `invalid_anim_prop`. Colors
 interpolate per channel in sRGB.
@@ -474,7 +484,7 @@ A clip on a track may enter over the clip before it:
 | `break` | `word`, `char` | `word` | Where lines may break. |
 | `overflow` | `error`, `shrink`, `visible` | `error` | What happens when the text does not fit. |
 | `min_size` | px | `size / 2` | The smallest size `shrink` may use. |
-| `stroke` | stroke | none | An outline. |
+| `stroke` | stroke | none | An outline; takes `cap` and `join`, not dashes or trims ([Stroke styling](#stroke-styling)). |
 | `shadow` | shadow | none | A drop shadow. |
 | `background` | object | none | A plate behind the text: `fill` (a fill), `padding` (px, default 0), `radius` (px, default 0), `mode` (`block` or `line`, default `block`). |
 | `stagger` | object | none | Per-character, word or line entrance animation (text only). |
@@ -864,12 +874,13 @@ backdrop near the edge of translucent content can make pixels there more or
 less transparent.
 
 **Order.** A node is drawn as: its content (with its own `shadow`), then the
-`effects` in order, then its `clip`, then it is combined with `opacity` and
-`blend` into what is below. The `backdrop` is drawn before all of that. A node
-with effects or a blend mode other than `normal` is drawn into a layer of its
-own first, which is also what isolates the children of a group: a group with
-`blend: "normal"`, no effects and opacity 1 is not a layer, and its children
-blend with what is below the group.
+`effects` in order, then its [`mask`](#masks), then its `clip`, then it is
+combined with `opacity` and `blend` into what is below. The `backdrop` is
+drawn before all of that. A node with effects, a mask or a blend mode other
+than `normal` is drawn into a layer of its own first, as is a group with an
+opacity below 1, which is also what isolates the children of a group: a group
+with `blend: "normal"`, no effects, no mask and opacity 1 is not a layer, and
+its children blend with what is below the group.
 
 Effects make a node draw outside its box; the extra area is not part of its
 `box` for layout or lint. A layer holds what the node draws up to 750 px past
@@ -880,6 +891,130 @@ warns with `effects_cut_off`. The bound applies to each layer, so in a blurred
 group inside another blurred group the inner blur already ends 750 px past
 the canvas, and the outer one then fades that toward the canvas edges: light
 near the edges is lower than one combined blur would give.
+
+## Masks
+
+A `mask` decides, pixel by pixel, how much of a node shows. It holds nodes of
+its own, drawn the way children are drawn, whose result becomes the node's
+coverage instead of reaching the canvas:
+
+```json
+{
+  "id": "photo", "type": "image", "src": "photo.jpg", "dur": 4,
+  "box": { "x": 140, "y": 400, "w": 800, "h": 800 },
+  "mask": {
+    "type": "alpha",
+    "nodes": [
+      { "id": "hole", "type": "ellipse", "dur": 4, "fill": "#ffffff",
+        "animate": [{ "prop": "transform.scale", "from": 0, "to": 1, "dur": 0.6, "ease": "out-cubic" }] }
+    ]
+  }
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `type` | | `alpha`: the coverage is the alpha of what the mask nodes draw. `luminance`: it is their brightness (0.2126 R + 0.7152 G + 0.0722 B of the sRGB color) times their alpha. |
+| `invert` | `false` | Use 1 minus the coverage, so the mask cuts a hole instead. |
+| `nodes` | | The mask's nodes; may be empty. |
+
+- Mask nodes are laid out in the masked node's **box space**: `box.x` and
+  `box.y` of 0 are its top-left corner, sizes default to its box, and the
+  masked node's transform (and its parents') applies to them, so the mask
+  moves, scales and turns with the node.
+- Their times work like a group's children: `at` is relative to the masked
+  node's start (an anchor such as `"title.end"` still names that absolute
+  time), they must lie within the masked node (`child_outside_parent`), they
+  need `dur` or `end`, and they may be animated.
+- Their ids are unique across the whole document like every other id;
+  overrides, styles and edit commands reach them by id.
+- Where no mask node draws, the coverage is 0: the node is hidden there (shown,
+  with `invert`). A mask with no nodes hides the node entirely.
+- Any visual node type may be in a mask, including groups, text, images and
+  video (a video in a mask is decoded for its pictures; its sound is not
+  played). `audio` is not allowed (`invalid_mask_node`). Mask nodes may have
+  masks of their own, up to 4 levels deep (`mask_depth`).
+- The mask is applied after `effects` and before `clip`, `opacity` and
+  `blend` (see [Order](#effects-blend-and-backdrop)), so a drop shadow
+  outside the mask is masked away too. A masked node is drawn through a
+  layer of its own.
+- Mask nodes do not appear in `inspect --layout` boxes or the design lint:
+  they draw nothing themselves.
+
+## Stroke styling
+
+Strokes on `rect`, `ellipse` and `path` take these optional fields besides
+`color` and `width`:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `cap` | `"butt"` | Ends of open lines and dashes: `butt`, `round` or `square`. |
+| `join` | `"miter"` | Corners: `miter` (with a miter limit of 4), `round` or `bevel`. |
+| `dash` | none | Dash and gap lengths in pixels, alternating: 1 to 16 numbers, none negative, adding up to more than 0 (`invalid_dash`). An odd list is repeated once, as in SVG, so `[10]` means 10 on, 10 off. |
+| `dash_offset` | `0` | Starts the dash pattern this many pixels into it. |
+| `trim` | none | `{"start"?: 0, "end"?: 1, "offset"?: 0}`: only the part of the stroke from `start` to `end` is drawn, as fractions (0 to 1) of its length. |
+
+```json
+{
+  "id": "underline", "type": "path", "dur": 2, "d": "M0 0 L600 0",
+  "box": { "x": 240, "y": 980 },
+  "stroke": { "color": "#ffffff", "width": 8, "cap": "round", "trim": { "end": 0 } },
+  "animate": [{ "prop": "stroke.trim.end", "to": 1, "dur": 0.5, "ease": "out-cubic" }]
+}
+```
+
+**Trim.** The length of a path is the sum of all its subpaths, in the order
+they are written. A `start` larger than `end` is swapped; `start` equal to
+`end` draws no stroke. `offset` moves both ends forward and wraps around at
+the end of the path, so the visible part may come in two pieces (for a closed
+outline, the line through its starting point). Animating `stroke.trim.end`
+from 0 to 1 draws a line on; animating `stroke.trim.offset` runs a fixed
+piece around a closed outline. A trim only shortens the stroke; the fill is
+always whole. A rectangle's outline starts at its top-left corner (after the
+corner radius) and runs clockwise; an ellipse's starts at its rightmost point
+and runs clockwise.
+
+**Dashes** run along what the trim leaves, from its start and across
+subpaths, shifted by `dash_offset` (animate it to make the dashes march).
+
+Curves are measured by cutting them into straight pieces no more than 0.1 px
+(in the node's own units) from the curve, so lengths are the same on every
+platform and at any scale. A trimmed or dashed stroke is drawn along those
+pieces. A dash pattern that would cut the stroke into more than 100,000
+pieces is drawn as a solid line.
+
+Text and captions keep their round outline strokes; they accept `cap` and
+`join` but not `dash`, `dash_offset` or `trim` (`unsupported_text_stroke`).
+
+## Motion paths
+
+`motion` moves a node along a path:
+
+```json
+{
+  "id": "plane", "type": "image", "src": "plane.png", "dur": 3,
+  "box": { "w": 120, "h": 80 },
+  "motion": { "path": "M80 1400 C300 900 800 1100 1000 300", "rotate": true },
+  "animate": [{ "prop": "motion.progress", "from": 0, "to": 1, "dur": 3, "ease": "in-out-sine" }]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `path` | | SVG path data in the parent's coordinates (where `box.x` and `box.y` are measured). |
+| `rotate` | `false` | Turn the node to follow the path's direction. |
+| `progress` | `0` | How far along the path, as a fraction (0 to 1) of its length. |
+
+The point of the node given by `transform.origin` (its center unless set) is
+placed on the path at `progress` of its length; `box.x` and `box.y` are
+ignored for placement, while `box.w`, `box.h`, `transform.translate`,
+`transform.scale` and `transform.rotate` still apply (translate as an extra
+offset from the path). With `rotate`, the path's direction at that point (in
+degrees, 0 pointing right, clockwise) is added to `transform.rotate`. A path
+with no length keeps the node at its first point. Lengths are measured as for
+[trims](#stroke-styling). Bad path data is `invalid_path_data`; a `progress`
+outside 0 to 1 is `invalid_value`. `inspect --layout` and the lint see the
+node where the path puts it.
 
 ## Inputs, tokens, styles and overrides
 
@@ -1094,6 +1229,7 @@ Codes by stage:
   `empty_scene` (warning).
 - **Values:** `invalid_color`, `invalid_path_data`, `invalid_anim_prop`,
   `invalid_keyframes`, `field_not_applicable`, `backdrop_needs_shape`,
+  `invalid_mask_node`, `mask_depth`, `invalid_dash`, `unsupported_text_stroke`,
   `unknown_font`, `invalid_cues`, `cues_not_found`, `caption_words_mismatch`,
   `cue_outside_node` (warning).
 - **Files and media:** `path_outside_project`, `asset_not_found`,

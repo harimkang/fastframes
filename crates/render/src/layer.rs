@@ -1,10 +1,12 @@
 //! The layered composite path: a node drawn into an offscreen layer, then
-//! effects, then composited into its target with clip, opacity and blend.
+//! effects, then composited into its target through its mask and clip with
+//! its opacity and blend mode.
 
 use fastframes_doc::Blend;
 use tiny_skia::{BlendMode, FilterQuality, Mask, PixmapPaint, Transform};
 
 use crate::effects::apply_effects;
+use crate::mask::{combine, render_mask};
 use crate::paint::{IRect, Painter, Placed, Target};
 use crate::RenderError;
 
@@ -39,8 +41,8 @@ thread_local! {
 
 /// Draws `p` through a layer covering `area` (target pixels, possibly beyond
 /// the target so effects see content past its edges): content, then effects,
-/// then the layer is composited into `target` through `clip` with the node's
-/// opacity and blend mode.
+/// then the layer is composited into `target` through the node's mask times
+/// `clip`, with the node's opacity and blend mode.
 pub(crate) fn draw_layered(
     painter: &Painter<'_>,
     p: &Placed<'_>,
@@ -58,6 +60,22 @@ pub(crate) fn draw_layered(
     PEAK_LAYER_BYTES.with(|c| c.set(c.get().max(layer.pixmap.data().len())));
     painter.draw_content(p, area, &mut layer, 1.0)?;
     apply_effects(&mut layer.pixmap, &p.s.effects, &p.m);
+    let masked = match &p.node.common.mask {
+        Some(mask) => {
+            let Some(coverage) = render_mask(painter, mask, [p.s.w, p.s.h], p.m, area)? else {
+                return Err(RenderError::Canvas {
+                    width: area.w as u32,
+                    height: area.h as u32,
+                });
+            };
+            let Some(m) = combine(&coverage, area, &target.rect(), clip) else {
+                return Ok(());
+            };
+            Some(m)
+        }
+        None => None,
+    };
+    let clip = masked.as_ref().or(clip);
     let paint = PixmapPaint {
         opacity: p.s.opacity,
         blend_mode: blend_mode(p.node.common.blend),

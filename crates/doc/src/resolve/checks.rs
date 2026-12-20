@@ -209,7 +209,8 @@ pub(crate) fn has_outline(node: &Node) -> bool {
 }
 
 /// Common fields that only mean something on some node types: `effects`,
-/// `blend` and `backdrop` draw nothing on `audio` (`field_not_applicable`),
+/// `blend`, `backdrop`, `mask` and `motion` mean nothing on `audio`
+/// (`field_not_applicable`),
 /// and `backdrop` needs a shape (`backdrop_needs_shape`). Returns whether the
 /// node's effect fields may be lowered.
 pub(crate) fn check_visual_fields(e: &Entry, diags: &mut Vec<Diagnostic>) -> bool {
@@ -219,6 +220,8 @@ pub(crate) fn check_visual_fields(e: &Entry, diags: &mut Vec<Diagnostic>) -> boo
             ("effects", c.effects.is_some()),
             ("blend", c.blend.is_some()),
             ("backdrop", c.backdrop.is_some()),
+            ("mask", c.mask.is_some()),
+            ("motion", c.motion.is_some()),
         ];
         for (field, _) in present.iter().filter(|(_, p)| *p) {
             let mut d = e.error(

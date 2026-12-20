@@ -12,6 +12,7 @@ pub mod schema;
 pub mod std_components;
 pub mod syntax;
 pub mod time;
+pub mod tree;
 
 pub use bind::{annotate_origins, bind, find_node_pointer, BindInputs, Bound};
 pub use diag::{Category, Diagnostic, Report, Severity, Skipped, Target};

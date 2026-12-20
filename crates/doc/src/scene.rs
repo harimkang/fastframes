@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::model::{
-    Align, BackgroundMode, Blend, BreakMode, Direction, Fit, InputDecl, Overflow, Prop,
-    StaggerUnit, TransitionKind, VAlign,
+    Align, BackgroundMode, Blend, BreakMode, Direction, Fit, InputDecl, MaskKind, Overflow, Prop,
+    StaggerUnit, StrokeCap, StrokeJoin, TransitionKind, VAlign,
 };
 use crate::prop::EffectField;
 use crate::time::{Fps, Ticks};
@@ -80,6 +80,39 @@ pub struct SCommon {
     pub blend: Blend,
     /// Only on shapes.
     pub backdrop: Option<SBackdrop>,
+    pub mask: Option<SMask>,
+    pub motion: Option<SMotion>,
+}
+
+/// A resolved mask. The nodes are drawn in the masked node's box space and
+/// carry absolute times like any other node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SMask {
+    pub kind: MaskKind,
+    pub invert: bool,
+    pub nodes: Vec<SNode>,
+}
+
+/// Motion along a path in parent space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SMotion {
+    /// SVG path data, syntax-checked.
+    pub path: String,
+    pub rotate: bool,
+    /// Fraction of the path length, `0..=1`.
+    pub progress: f32,
+}
+
+impl SNode {
+    /// The nodes this node holds: a group's children, then its mask's nodes.
+    pub fn sub_nodes(&self) -> impl Iterator<Item = &SNode> {
+        let children: &[SNode] = match &self.kind {
+            SKind::Group { children, .. } => children,
+            _ => &[],
+        };
+        let mask: &[SNode] = self.common.mask.as_ref().map_or(&[], |m| &m.nodes);
+        children.iter().chain(mask)
+    }
 }
 
 /// The largest size of an effect offset (`dx`, `dy`) or angle (`deg`).
@@ -268,10 +301,17 @@ pub struct SStop {
     pub color: Rgba,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A stroke with defaults filled in. `dash` is empty for a solid stroke;
+/// `trim` is `[start, end, offset]`, `[0, 1, 0]` when the stroke is whole.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SStroke {
     pub color: Rgba,
     pub width: f32,
+    pub cap: StrokeCap,
+    pub join: StrokeJoin,
+    pub dash: Vec<f32>,
+    pub dash_offset: f32,
+    pub trim: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

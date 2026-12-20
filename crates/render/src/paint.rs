@@ -18,6 +18,7 @@ use crate::layer::draw_layered;
 use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
 use crate::media_draw::{draw_media, video_request};
 use crate::raster::{clip_path, ellipse_path, rect_path, svg_path};
+use crate::stroke::styled_stroke;
 use crate::text_draw::{text_state, TextFrame};
 use crate::text_prep::TextEngine;
 use crate::RenderError;
@@ -165,6 +166,9 @@ pub(crate) struct Shape {
     pub path: Path,
     pub fill: Option<SFill>,
     pub stroke: Option<SStroke>,
+    /// What the stroke draws along, after trim and dash, with its style;
+    /// `None` when the stroke draws nothing.
+    stroke_path: Option<(Path, Stroke)>,
     pub shadow: Option<SShadow>,
     pub w: f32,
     pub h: f32,
@@ -172,16 +176,29 @@ pub(crate) struct Shape {
 
 impl Shape {
     fn of(node: &SNode, s: &NodeState) -> Option<Shape> {
-        let (path, stroke) = match &node.kind {
-            SKind::Rect { stroke, .. } => (rect_path(0.0, 0.0, s.w, s.h, s.radius), stroke),
-            SKind::Ellipse { stroke, .. } => (ellipse_path(0.0, 0.0, s.w, s.h), stroke),
-            SKind::Path { d, stroke, .. } => (svg_path(d), stroke),
+        let path = match &node.kind {
+            SKind::Rect { .. } => rect_path(0.0, 0.0, s.w, s.h, s.radius),
+            SKind::Ellipse { .. } => ellipse_path(0.0, 0.0, s.w, s.h),
+            SKind::Path { d, .. } => svg_path(d),
             _ => return None,
-        };
+        }?;
+        let stroke = s
+            .stroke
+            .clone()
+            .filter(|st| st.width > 0.0 && st.color[3] > 0);
+        let stroke_path = stroke
+            .as_ref()
+            .and_then(|st| match styled_stroke(&path, st) {
+                (Some(p), style) => Some((p, style)),
+                (None, _) => None,
+            });
+        // A stroke trimmed or dashed away draws nothing.
+        let stroke = stroke.filter(|_| stroke_path.is_some());
         Some(Shape {
-            path: path?,
+            path,
             fill: s.fill.clone(),
-            stroke: stroke.filter(|st| st.width > 0.0 && st.color[3] > 0),
+            stroke,
+            stroke_path,
             shadow: s.shadow.filter(|sh| sh.color[3] > 0),
             w: s.w,
             h: s.h,
@@ -197,7 +214,7 @@ impl Shape {
     /// The outline bounds in box space, grown to cover a mitered stroke.
     fn local_bounds(&self) -> [f32; 4] {
         let b = self.path.bounds();
-        let e = self.stroke.map_or(0.0, |st| st.width * 2.0);
+        let e = self.stroke.as_ref().map_or(0.0, |st| st.width * 2.0);
         [b.left() - e, b.top() - e, b.right() + e, b.bottom() + e]
     }
 
@@ -230,17 +247,13 @@ impl Shape {
                 pixmap.fill_path(&self.path, &paint, FillRule::Winding, ts, mask);
             }
         }
-        if let Some(st) = &self.stroke {
+        if let (Some(st), Some((path, stroke))) = (&self.stroke, &self.stroke_path) {
             let mut paint = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
             paint.set_color(color(st.color, opacity));
-            let stroke = Stroke {
-                width: st.width,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&self.path, &paint, &stroke, ts, mask);
+            pixmap.stroke_path(path, &paint, stroke, ts, mask);
         }
     }
 
@@ -449,7 +462,8 @@ impl Painter<'_> {
         let effects = !p.s.effects.is_empty();
         let layered = (p.s.opacity < 1.0 && (is_group || ops > 1))
             || effects
-            || p.node.common.blend != Blend::Normal;
+            || p.node.common.blend != Blend::Normal
+            || p.node.common.mask.is_some();
         // A layer with effects also holds what lies within their reach
         // outside `rect`, so a blur near an edge sees past it. Every layer
         // stays within the canvas grown by MAX_EFFECT_SPREAD (not the
@@ -611,6 +625,12 @@ impl Painter<'_> {
             SKind::Video(_) => out.extend(video_request(p.node, self.t)),
             _ => {}
         }
+        // Mask nodes are drawn over the layer, as `draw_layered` does.
+        if let Some(mask) = &p.node.common.mask {
+            for node in &mask.nodes {
+                self.needs(node, &p.m, [p.s.w, p.s.h], &layer, out);
+            }
+        }
     }
 }
 
@@ -644,6 +664,11 @@ pub(crate) fn find_external(nodes: &[SNode], t: Ticks) -> Option<RenderError> {
                 }
             }
             _ => {}
+        }
+        if let Some(m) = &node.common.mask {
+            if let Some(e) = find_external(&m.nodes, t) {
+                return Some(e);
+            }
         }
     }
     None

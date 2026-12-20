@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::diag::Diagnostic;
 use crate::model::{Anim, AnimAt, KeyframeAnim, Prop, Tween};
-use crate::scene::{AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, STextProps};
+use crate::scene::{AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, SStroke, STextProps};
 use crate::syntax::{parse_color, parse_easing};
 use crate::time::{parse_local_at, Fps, LocalAt, Ticks};
 
@@ -55,6 +55,23 @@ fn text_props(kind: &SKind) -> Option<&STextProps> {
         SKind::Captions(c) => Some(&c.props),
         _ => None,
     }
+}
+
+/// The node's stroke, on shapes and text.
+fn stroke_of(kind: &SKind) -> Option<&SStroke> {
+    match kind {
+        SKind::Rect { stroke, .. } | SKind::Ellipse { stroke, .. } | SKind::Path { stroke, .. } => {
+            stroke.as_ref()
+        }
+        _ => text_props(kind).and_then(|p| p.stroke.as_ref()),
+    }
+}
+
+fn is_shape(kind: &SKind) -> bool {
+    matches!(
+        kind,
+        SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. }
+    )
 }
 
 fn has_shadow(kind: &SKind) -> bool {
@@ -142,6 +159,28 @@ fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
                 Err(not_for("the node has no `backdrop`"))
             }
         }
+        Prop::StrokeWidth | Prop::StrokeColor => match stroke_of(kind) {
+            Some(_) => Ok(()),
+            None => Err(not_for("the node has no `stroke`")),
+        },
+        Prop::StrokeDashOffset
+        | Prop::StrokeTrimStart
+        | Prop::StrokeTrimEnd
+        | Prop::StrokeTrimOffset => {
+            if !is_shape(kind) {
+                Err(not_for(
+                    "dash and trim are only for rect, ellipse and path strokes",
+                ))
+            } else if stroke_of(kind).is_none() {
+                Err(not_for("the node has no `stroke`"))
+            } else {
+                Ok(())
+            }
+        }
+        Prop::MotionProgress => match common.motion {
+            Some(_) => Ok(()),
+            None => Err(not_for("the node has no `motion`")),
+        },
         Prop::Effect(i, field) => match common.effects.get(i as usize) {
             None => Err(not_for(&format!(
                 "the node has {} effect(s), so there is no effect {i}",
@@ -169,6 +208,13 @@ fn prop_range(target: &Target<'_>, prop: Prop) -> Option<(f32, f32)> {
             common.effects.get(i as usize)?.range(field)
         }
         (_, Prop::BackdropBlur) => Some((0.0, 250.0)),
+        (
+            _,
+            Prop::StrokeTrimStart
+            | Prop::StrokeTrimEnd
+            | Prop::StrokeTrimOffset
+            | Prop::MotionProgress,
+        ) => Some((0.0, 1.0)),
         (_, Prop::BackdropBrightness | Prop::BackdropSaturate) => Some((0.0, 10.0)),
         _ => None,
     }
@@ -252,6 +298,13 @@ fn static_value(target: &Target<'_>, prop: Prop) -> Option<AnimValue> {
         Prop::BackdropBlur => common.backdrop.and_then(|b| num(b.blur)),
         Prop::BackdropBrightness => common.backdrop.and_then(|b| num(b.brightness)),
         Prop::BackdropSaturate => common.backdrop.and_then(|b| num(b.saturate)),
+        Prop::StrokeWidth => stroke_of(kind).and_then(|s| num(s.width)),
+        Prop::StrokeColor => stroke_of(kind).map(|s| AnimValue::Color(s.color)),
+        Prop::StrokeDashOffset => stroke_of(kind).and_then(|s| num(s.dash_offset)),
+        Prop::StrokeTrimStart => stroke_of(kind).and_then(|s| num(s.trim[0])),
+        Prop::StrokeTrimEnd => stroke_of(kind).and_then(|s| num(s.trim[1])),
+        Prop::StrokeTrimOffset => stroke_of(kind).and_then(|s| num(s.trim[2])),
+        Prop::MotionProgress => common.motion.as_ref().and_then(|m| num(m.progress)),
         Prop::Effect(i, field) => common.effects.get(i as usize)?.value(field),
     }
 }

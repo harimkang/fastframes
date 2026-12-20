@@ -84,7 +84,7 @@ impl Lower<'_> {
             break_mode: p.break_.unwrap_or(BreakMode::Word),
             overflow: p.overflow.unwrap_or(Overflow::Error),
             min_size,
-            stroke: self.opt_stroke(e, &p.stroke),
+            stroke: self.opt_text_stroke(e, &p.stroke),
             shadow: self.opt_shadow(e, &p.shadow),
             background: p.background.as_ref().map(|b| self.background(e, b)),
         }

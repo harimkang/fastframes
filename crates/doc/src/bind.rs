@@ -70,8 +70,8 @@ pub fn annotate_origins(diags: &mut [Diagnostic], origins: &BTreeMap<String, Str
     }
 }
 
-/// The JSON pointer of the node with the given id, searching tracks, groups
-/// and a component file's `nodes`.
+/// The JSON pointer of the node with the given id, searching tracks, groups,
+/// masks and a component file's `nodes`.
 pub fn find_node_pointer(raw: &Value, id: &str) -> Option<String> {
     node_pointers(raw).into_iter().find(|ptr| {
         raw.pointer(ptr)
@@ -102,8 +102,8 @@ fn collect_nodes(nodes: &[Value], base: &str, out: &mut Vec<String>) {
     for (i, node) in nodes.iter().enumerate() {
         let ptr = format!("{base}/{i}");
         out.push(ptr.clone());
-        if let Some(children) = node.get("children").and_then(Value::as_array) {
-            collect_nodes(children, &format!("{ptr}/children"), out);
+        for (key, list) in crate::tree::child_lists(node) {
+            collect_nodes(list, &format!("{ptr}/{key}"), out);
         }
     }
 }

@@ -191,6 +191,16 @@ fn text_past_the_right_edge_is_off_canvas_and_the_fix_clears_it() {
 }
 
 #[test]
+fn text_on_a_motion_path_off_canvas_gets_no_box_fix() {
+    // `motion` places the node, so moving `box.x` would change nothing.
+    let t = r##"{"type": "text", "id": "t", "dur": 2, "text": "Hello", "font": "bold",
+        "size": 72, "box": {"x": 0, "y": 0, "w": 400}, "motion": {"path": "M1000 800 L1100 800"}}"##;
+    let report = lint_json(&doc(&[t]));
+    let d = find(&report, "off_canvas").expect("off_canvas reported");
+    assert!(d.fix.is_none(), "{:?}", d.fix);
+}
+
+#[test]
 fn text_past_the_top_left_gets_a_fix_for_both_axes() {
     let t = r##"{"type": "text", "id": "t", "dur": 2, "text": "Hello", "font": "bold",
         "size": 72, "box": {"x": -100, "y": -60, "w": 400}}"##;

@@ -213,15 +213,44 @@ impl Walk {
         if n.common.backdrop.is_some() {
             self.features.insert("backdrop");
         }
+        if n.common.motion.is_some() {
+            self.features.insert("motion");
+        }
         match &n.kind {
             SKind::Rect {
                 fill,
                 shadow,
-                stroke: _,
+                stroke,
                 radius: _,
-            } => self.paint(fill.as_ref(), shadow.is_some()),
-            SKind::Ellipse { fill, shadow, .. } | SKind::Path { fill, shadow, .. } => {
-                self.paint(fill.as_ref(), shadow.is_some())
+            }
+            | SKind::Ellipse {
+                fill,
+                shadow,
+                stroke,
+            }
+            | SKind::Path {
+                fill,
+                shadow,
+                stroke,
+                ..
+            } => {
+                self.paint(fill.as_ref(), shadow.is_some());
+                if let Some(st) = stroke {
+                    if !st.dash.is_empty() {
+                        self.features.insert("stroke_dash");
+                    }
+                    let trim_anim = n.common.anims.iter().any(|a| {
+                        matches!(
+                            a.prop,
+                            fastframes_doc::Prop::StrokeTrimStart
+                                | fastframes_doc::Prop::StrokeTrimEnd
+                                | fastframes_doc::Prop::StrokeTrimOffset
+                        )
+                    });
+                    if st.trim != [0.0, 1.0, 0.0] || trim_anim {
+                        self.features.insert("stroke_trim");
+                    }
+                }
             }
             SKind::Text(t) => {
                 if t.stagger.is_some() {
@@ -256,6 +285,12 @@ impl Walk {
                 }
             }
             SKind::External { .. } => {}
+        }
+        if let Some(mask) = &n.common.mask {
+            self.features.insert("mask");
+            for m in &mask.nodes {
+                self.node(m, track, Some(&n.id), depth + 1);
+            }
         }
     }
 

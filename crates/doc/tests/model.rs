@@ -417,7 +417,8 @@ fn prop_names_parse_and_round_trip() {
         assert_eq!(Prop::parse(bad), None, "{bad}");
     }
     let names = Prop::all_names();
-    assert_eq!(names.len(), 82);
+    // 26 named before stroke and motion, 7 for them, 56 effect fields.
+    assert_eq!(names.len(), 89);
     assert_eq!(
         names.iter().filter(|n| n.starts_with("effects.")).count(),
         56

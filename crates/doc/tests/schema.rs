@@ -722,7 +722,42 @@ fn prop_schema_lists_every_name() {
         .pointer("/$defs/Prop/enum")
         .and_then(Value::as_array)
         .expect("Prop enum");
-    assert_eq!(names.len(), 82);
+    assert_eq!(names.len(), 89);
     assert!(names.contains(&json!("effects.7.color")));
+    assert!(names.contains(&json!("stroke.trim.offset")));
+    assert!(names.contains(&json!("motion.progress")));
     assert!(names.contains(&json!("backdrop.saturate")));
+}
+
+#[test]
+fn schema_has_masks_stroke_styling_and_motion() {
+    let doc = json!({
+        "format": "fastframes", "version": 1,
+        "canvas": {"width": 100, "height": 100, "fps": 30},
+        "tracks": [{"id": "t", "clips": [
+            {"type": "path", "id": "p", "dur": 1, "d": "M0 0 L10 0",
+             "stroke": {"color": "#fff", "width": 2, "cap": "round", "join": "bevel",
+                        "dash": [4, 2], "dash_offset": 1, "trim": {"start": 0, "end": 0.5, "offset": 0.1}},
+             "motion": {"path": "M0 0 L10 10", "rotate": true, "progress": 0.5},
+             "mask": {"type": "luminance", "invert": true, "nodes": [
+                 {"type": "rect", "id": "m", "dur": 1, "fill": "#fff"}]}}
+        ]}]
+    });
+    assert!(validate_structure(SchemaKind::Document, &doc).is_empty());
+    let authoring = fastframes_doc::authoring_schema(SchemaKind::Document);
+    assert!(authoring.pointer("/$defs/MaskSpec").is_some());
+    assert!(authoring.pointer("/$defs/Motion").is_some());
+    for (ptr, bad) in [
+        ("/tracks/0/clips/0/stroke/cap", json!("arrow")),
+        ("/tracks/0/clips/0/mask/type", json!("stencil")),
+        ("/tracks/0/clips/0/motion/speed", json!(1)),
+    ] {
+        let mut d = doc.clone();
+        let (parent, key) = ptr.rsplit_once('/').unwrap();
+        d.pointer_mut(parent).unwrap()[key] = bad;
+        assert!(
+            !validate_structure(SchemaKind::Document, &d).is_empty(),
+            "{ptr} is rejected"
+        );
+    }
 }

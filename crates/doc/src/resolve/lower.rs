@@ -7,12 +7,13 @@ use serde_json::Value;
 
 use crate::diag::{Diagnostic, Severity};
 use crate::model::{
-    Backdrop, BoxSpec, Clip, ClipKind, Effect, Fill, Fit, Gradient, Node, ScaleSpec, Shadow,
-    Stroke, Transition, TransitionKind,
+    Backdrop, BoxSpec, Clip, ClipKind, Effect, Fill, Fit, Gradient, MaskSpec, Motion, Node,
+    ScaleSpec, Shadow, Stroke, StrokeCap, StrokeJoin, Transition, TransitionKind,
 };
 use crate::scene::{
     Rgba, SActive, SAudio, SBackdrop, SBox, SCaptions, SClip, SCommon, SEffect, SFill, SKind,
-    SNode, SShadow, SStop, SStroke, SText, STransform, STransition, SVideo, EFFECT_LIMIT,
+    SMask, SMotion, SNode, SShadow, SStop, SStroke, SText, STransform, STransition, SVideo,
+    EFFECT_LIMIT,
 };
 use crate::syntax::{parse_color, validate_path_data};
 use crate::time::{Fps, Ticks};
@@ -36,12 +37,12 @@ pub(crate) fn lower_all(l: &mut Lower<'_>) -> Vec<Option<SNode>> {
     // Children come after their parent in the arena, so walking backwards has
     // every child built before its parent.
     for i in (0..n).rev() {
-        let children: Vec<SNode> = l.entries[i]
-            .children
-            .iter()
-            .filter_map(|&c| built[c].take())
-            .collect();
-        built[i] = Some(l.node(i, children));
+        let mut take = |list: &[usize]| -> Vec<SNode> {
+            list.iter().filter_map(|&c| built[c].take()).collect()
+        };
+        let children = take(&l.entries[i].children);
+        let mask_nodes = take(&l.entries[i].mask_children);
+        built[i] = Some(l.node(i, children, mask_nodes));
     }
     built
 }
@@ -160,10 +161,144 @@ impl Lower<'_> {
         out
     }
 
-    fn stroke(&mut self, e: &Entry, field: &str, s: &Stroke) -> SStroke {
+    /// A shape stroke (`text: false`) or a text stroke, which takes no
+    /// dash or trim and is round by default.
+    fn stroke(&mut self, e: &Entry, field: &str, s: &Stroke, text: bool) -> SStroke {
+        let color = self.color(e, &format!("{field}/color"), &s.color);
+        let width = self.non_negative(e, &format!("{field}/width"), s.width, "stroke width");
+        if text {
+            for (name, present) in [
+                ("dash", s.dash.is_some()),
+                ("dash_offset", s.dash_offset.is_some()),
+                ("trim", s.trim.is_some()),
+            ] {
+                if present {
+                    let mut d = e.error(
+                        "unsupported_text_stroke",
+                        &format!("{field}/{name}"),
+                        format!(
+                            "`stroke.{name}` is not supported on text node \"{}\"; dashes and trims are for shapes",
+                            e.id
+                        ),
+                        format!("Remove `stroke.{name}` from \"{}\".", e.id),
+                    );
+                    if !e.from_component {
+                        d.fix = Some(vec![serde_json::json!({
+                            "op": "set", "id": e.id, "path": format!("stroke.{name}"), "value": null
+                        })]);
+                    }
+                    self.diags.push(d);
+                }
+            }
+        }
+        let dash = match &s.dash {
+            Some(dash) if !text => self.dash(e, &format!("{field}/dash"), dash),
+            _ => Vec::new(),
+        };
+        let dash_offset = match s.dash_offset {
+            Some(v) if !text => self.finite(e, &format!("{field}/dash_offset"), v, "dash offset"),
+            _ => 0.0,
+        };
+        let trim = match &s.trim {
+            Some(t) if !text => {
+                let mut part = |v: Option<f64>, name: &str, default: f32| {
+                    v.map_or(default, |v| {
+                        self.ranged(
+                            e,
+                            &format!("{field}/trim/{name}"),
+                            v,
+                            (0.0, 1.0),
+                            &format!("trim {name}"),
+                        )
+                    })
+                };
+                [
+                    part(t.start, "start", 0.0),
+                    part(t.end, "end", 1.0),
+                    part(t.offset, "offset", 0.0),
+                ]
+            }
+            _ => [0.0, 1.0, 0.0],
+        };
+        let (cap, join) = if text {
+            (StrokeCap::Round, StrokeJoin::Round)
+        } else {
+            (StrokeCap::Butt, StrokeJoin::Miter)
+        };
         SStroke {
-            color: self.color(e, &format!("{field}/color"), &s.color),
-            width: self.non_negative(e, &format!("{field}/width"), s.width, "stroke width"),
+            color,
+            width,
+            cap: s.cap.unwrap_or(cap),
+            join: s.join.unwrap_or(join),
+            dash,
+            dash_offset,
+            trim,
+        }
+    }
+
+    /// A dash pattern: 1..=16 finite non-negative lengths with a positive sum.
+    fn dash(&mut self, e: &Entry, field: &str, dash: &[f64]) -> Vec<f32> {
+        let limit = f64::from(EFFECT_LIMIT);
+        let why = if dash.is_empty() {
+            Some("is empty".to_string())
+        } else if dash.len() > 16 {
+            Some(format!(
+                "has {} entries; at most 16 are allowed",
+                dash.len()
+            ))
+        } else if let Some(v) = dash
+            .iter()
+            .find(|v| !(v.is_finite() && (0.0..=limit).contains(*v)))
+        {
+            Some(format!(
+                "has the length {}; lengths must be within 0..={}",
+                super::compact(*v),
+                super::compact(limit)
+            ))
+        } else if dash.iter().sum::<f64>() <= 0.0 {
+            Some("has no length: its entries add up to 0".to_string())
+        } else {
+            None
+        };
+        match why {
+            Some(why) => {
+                self.err(
+                    e,
+                    "invalid_dash",
+                    field,
+                    format!("the dash pattern of \"{}\" {why}", e.id),
+                    "Give 1 to 16 dash and gap lengths, at least one above zero, e.g. [12, 8].",
+                );
+                Vec::new()
+            }
+            None => dash.iter().map(|v| *v as f32).collect(),
+        }
+    }
+
+    fn mask(&mut self, m: &MaskSpec, nodes: Vec<SNode>) -> SMask {
+        SMask {
+            kind: m.kind,
+            invert: m.invert.unwrap_or(false),
+            nodes,
+        }
+    }
+
+    fn motion(&mut self, e: &Entry, m: &Motion) -> SMotion {
+        if let Err(why) = validate_path_data(&m.path) {
+            self.err(
+                e,
+                "invalid_path_data",
+                "/motion/path",
+                format!("motion path of \"{}\": {why}", e.id),
+                "Write valid SVG path data, e.g. \"M0 0 L100 0\".",
+            );
+        }
+        SMotion {
+            path: m.path.clone(),
+            rotate: m.rotate.unwrap_or(false),
+            progress: m.progress.map_or(0.0, |p| {
+                self.ranged(e, "/motion/progress", p, (0.0, 1.0), "motion progress")
+            }),
         }
     }
 
@@ -181,7 +316,11 @@ impl Lower<'_> {
     }
 
     pub(super) fn opt_stroke(&mut self, e: &Entry, f: &Option<Stroke>) -> Option<SStroke> {
-        f.as_ref().map(|s| self.stroke(e, "/stroke", s))
+        f.as_ref().map(|s| self.stroke(e, "/stroke", s, false))
+    }
+
+    pub(super) fn opt_text_stroke(&mut self, e: &Entry, f: &Option<Stroke>) -> Option<SStroke> {
+        f.as_ref().map(|s| self.stroke(e, "/stroke", s, true))
     }
 
     pub(super) fn opt_shadow(&mut self, e: &Entry, f: &Option<Shadow>) -> Option<SShadow> {
@@ -441,7 +580,7 @@ impl Lower<'_> {
 
     // --- nodes ------------------------------------------------------------
 
-    fn node(&mut self, i: usize, children: Vec<SNode>) -> SNode {
+    fn node(&mut self, i: usize, children: Vec<SNode>, mask_nodes: Vec<SNode>) -> SNode {
         let entries = self.entries;
         let e = &entries[i];
         let (start, end) = (self.times.start[i], self.times.end[i]);
@@ -461,7 +600,7 @@ impl Lower<'_> {
             );
         }
         let visual = super::checks::check_visual_fields(e, self.diags);
-        let (effects, blend, backdrop) = if visual {
+        let (effects, blend, backdrop, mask, motion) = if visual {
             let c = e.common();
             let effects = c
                 .effects
@@ -472,9 +611,11 @@ impl Lower<'_> {
                 .as_ref()
                 .filter(|_| super::checks::has_outline(&e.node))
                 .map(|b| self.backdrop(e, b));
-            (effects, c.blend.unwrap_or_default(), backdrop)
+            let mask = c.mask.as_ref().map(|m| self.mask(m, mask_nodes));
+            let motion = c.motion.as_ref().map(|m| self.motion(e, m));
+            (effects, c.blend.unwrap_or_default(), backdrop, mask, motion)
         } else {
-            (Vec::new(), Default::default(), None)
+            (Vec::new(), Default::default(), None, None, None)
         };
         let mut common = SCommon {
             boxx: self.boxx(e),
@@ -485,6 +626,8 @@ impl Lower<'_> {
             effects,
             blend,
             backdrop,
+            mask,
+            motion,
         };
         let kind = self.kind(e, i, children, duration);
 

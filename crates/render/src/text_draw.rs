@@ -9,9 +9,7 @@ use fastframes_doc::{
     STextProps, StaggerUnit, Ticks, VAlign,
 };
 use fastframes_text::FontId;
-use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Shader, Stroke, Transform,
-};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Shader, Stroke, Transform};
 
 use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
@@ -281,8 +279,12 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
         _ => None,
     };
 
-    let stroke = props.stroke.filter(|st| st.width > 0.0 && st.color[3] > 0);
-    let half_stroke = stroke.map_or(0.0, |st| st.width / 2.0);
+    // `stroke.width` and `stroke.color` may be animated.
+    let stroke = s
+        .stroke
+        .clone()
+        .filter(|st| st.width > 0.0 && st.color[3] > 0);
+    let half_stroke = stroke.as_ref().map_or(0.0, |st| st.width / 2.0);
     let mut glyphs = Vec::with_capacity(bases.len());
     let mut ink: Option<[f32; 4]> = None;
     for b in &bases {
@@ -602,8 +604,8 @@ impl TextFrame {
         paint.set_color(color(st.color, opacity));
         let stroke = Stroke {
             width: st.width * g.units_per_px,
-            line_join: LineJoin::Round,
-            line_cap: LineCap::Round,
+            line_join: crate::stroke::line_join(st.join),
+            line_cap: crate::stroke::line_cap(st.cap),
             ..Stroke::default()
         };
         pm.stroke_path(&path, &paint, &stroke, ts.pre_concat(g.ts), None);

@@ -225,6 +225,50 @@ pub struct Common {
     /// Blurs what is already drawn under the node's outline; shapes only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backdrop: Option<Backdrop>,
+    /// Nodes whose coverage masks what the node draws.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<MaskSpec>,
+    /// Places the node along a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<Motion>,
+}
+
+/// How mask nodes turn into coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskKind {
+    /// The mask content's alpha.
+    Alpha,
+    /// The mask content's luminance times its alpha.
+    Luminance,
+}
+
+/// A mask: nodes drawn in the masked node's box space whose alpha or
+/// luminance is the node's coverage. Times of the nodes are relative to the
+/// masked node's start.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MaskSpec {
+    #[serde(rename = "type")]
+    pub kind: MaskKind,
+    /// Default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invert: Option<bool>,
+    pub nodes: Vec<Node>,
+}
+
+/// Places the node's transform origin on a path in parent space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Motion {
+    /// SVG path data in parent space.
+    pub path: String,
+    /// Turn the node with the path's direction; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<bool>,
+    /// Fraction of the path's length, 0..=1; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
 }
 
 /// A filter effect. Lengths are node-local pixels.
@@ -423,6 +467,52 @@ pub struct GradientStop {
 pub struct Stroke {
     pub color: Color,
     pub width: f64,
+    /// Default `butt` on shapes, `round` on text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<StrokeCap>,
+    /// Default `miter` on shapes, `round` on text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<StrokeJoin>,
+    /// Dash and gap lengths in pixels; shapes only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<Vec<f64>>,
+    /// Shifts the dash pattern along the stroke; shapes only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash_offset: Option<f64>,
+    /// Draws only part of the stroke; shapes only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<Trim01>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeCap {
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// The part of a stroke to draw, as fractions of its length.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Trim01 {
+    /// Default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+    /// Default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<f64>,
+    /// Shifts start and end, wrapping around; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

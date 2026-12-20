@@ -1585,3 +1585,67 @@ fn css_references_in_an_svg_are_warned_about() {
         .to_string();
     assert!(m.contains("theme.css") && m.contains("other.svg#x"), "{m}");
 }
+
+#[test]
+fn an_image_inside_a_mask_is_scanned_for_escapes() {
+    let p = Project::new();
+    p.write(
+        "doc.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "rect", "id": "r", "dur": 1, "fill": "#fff",
+                 "mask": {"type": "alpha", "nodes": [
+                     {"type": "image", "id": "m", "dur": 1, "src": "../x.png"}]}}
+            ]}]}"##,
+    );
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    let v = json(&o);
+    let d = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "path_outside_project")
+        .unwrap_or_else(|| panic!("path_outside_project in {v}"));
+    assert_eq!(d["path"], "/tracks/0/clips/0/mask/nodes/0/src");
+}
+
+#[test]
+fn inspect_reports_masks_motion_dash_and_trim() {
+    let p = Project::new();
+    p.write(
+        "fx.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "path", "id": "a", "dur": 1, "d": "M0 0 L100 0",
+                 "stroke": {"color": "#fff", "width": 4, "dash": [4, 4]},
+                 "motion": {"path": "M0 0 L50 50"},
+                 "mask": {"type": "alpha", "nodes": [
+                     {"type": "rect", "id": "m", "dur": 1, "fill": "#fff"}]}},
+                {"type": "path", "id": "b", "at": 1, "dur": 1, "d": "M0 0 L100 0",
+                 "stroke": {"color": "#fff", "width": 4},
+                 "animate": [{"prop": "stroke.trim.end", "from": 0, "to": 1, "dur": 1}]}
+            ]}]}"##,
+    );
+    let o = p.run(&["inspect", "fx.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let features: Vec<&str> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    for f in ["mask", "motion", "stroke_dash", "stroke_trim"] {
+        assert!(features.contains(&f), "{f} in {features:?}");
+    }
+    let nodes: Vec<&str> = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert!(nodes.contains(&"m"), "{nodes:?}");
+}

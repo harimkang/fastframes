@@ -484,8 +484,8 @@ fn scan_nodes(nodes: &[Value], base: &str, out: &mut Vec<Diagnostic>) {
             }
             _ => {}
         }
-        if let Some(children) = node.get("children").and_then(Value::as_array) {
-            scan_nodes(children, &format!("{ptr}/children"), out);
+        for (key, list) in fastframes_doc::tree::child_lists(node) {
+            scan_nodes(list, &format!("{ptr}/{key}"), out);
         }
     }
 }
@@ -545,12 +545,10 @@ pub fn check_assets(scene: &Scene, loader: &FsLoader) -> Report {
             SKind::Image { src, .. } => Some(src),
             SKind::Video(v) => Some(&v.src),
             SKind::Audio(a) => Some(&a.src),
-            SKind::Group { children, .. } => {
-                stack.extend(children.iter().rev());
-                None
-            }
             _ => None,
         };
+        let subs: Vec<&SNode> = n.sub_nodes().collect();
+        stack.extend(subs.into_iter().rev());
         if let Some(src) = src {
             // Nodes of an expanded component carry the instance's pointer.
             let ptr = if n.id.contains('/') {

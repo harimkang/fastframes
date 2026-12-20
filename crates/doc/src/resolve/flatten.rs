@@ -21,6 +21,9 @@ pub(crate) const MAX_GROUP_DEPTH: usize = 32;
 /// The most nodes a document may expand to, counting component contents.
 pub(crate) const MAX_NODES: usize = 100_000;
 
+/// The deepest allowed nesting of masks inside mask nodes.
+pub(crate) const MAX_MASK_DEPTH: usize = 4;
+
 pub(crate) struct Entry {
     /// Full id: `<instance id>/<node id>` inside components.
     pub id: String,
@@ -33,6 +36,9 @@ pub(crate) struct Entry {
     pub from_component: bool,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
+    /// The nodes of the node's `mask`, moved out like `children`. Their
+    /// parent is this node: times and containment work as for children.
+    pub mask_children: Vec<usize>,
     /// Prefix of the ids visible to this node's time expressions.
     pub scope_prefix: String,
     /// What `self` means in this node's time expressions.
@@ -99,8 +105,12 @@ struct Work {
     track: usize,
     ptr: String,
     from_component: bool,
-    /// Number of group levels above this node.
+    /// Number of group levels above this node (mask levels count too).
     depth: usize,
+    /// The node is one of its parent's mask nodes rather than a child.
+    in_mask: bool,
+    /// Number of masks this node is inside.
+    mask_depth: usize,
     /// Components being expanded, outermost first.
     chain: Vec<String>,
     id_prefix: String,
@@ -161,6 +171,8 @@ pub(crate) fn flatten(
                 ptr: format!("{track_ptr}/clips/{ci}"),
                 from_component: false,
                 depth: 0,
+                in_mask: false,
+                mask_depth: 0,
                 chain: Vec::new(),
                 id_prefix: String::new(),
                 scope_prefix: String::new(),
@@ -185,6 +197,7 @@ pub(crate) fn flatten(
         let id = format!("{}{}", w.id_prefix, local_id);
         common_mut(&mut w.node).id = id.clone();
         match w.parent {
+            Some(p) if w.in_mask => entries[p].mask_children.push(idx),
             Some(p) => entries[p].children.push(idx),
             None => tracks[w.track].nodes.push(idx),
         }
@@ -196,6 +209,7 @@ pub(crate) fn flatten(
             from_component: w.from_component,
             parent: w.parent,
             children: Vec::new(),
+            mask_children: Vec::new(),
             scope_prefix: w.scope_prefix.clone(),
             scope_owner: w.scope_owner,
             component: None,
@@ -208,6 +222,43 @@ pub(crate) fn flatten(
         let mut kid_prefix = (w.id_prefix.clone(), w.scope_prefix.clone(), w.scope_owner);
         let mut kid_chain = w.chain.clone();
         let mut kid_from_component = w.from_component;
+
+        // Mask nodes belong to the node as written, so they keep its id
+        // scope even when the node is a component instance.
+        let mut mask_kids: Vec<Node> = common_mut(&mut entry.node)
+            .mask
+            .as_mut()
+            .map(|m| std::mem::take(&mut m.nodes))
+            .unwrap_or_default();
+        if w.mask_depth > 0 && matches!(entry.node, Node::Audio(_)) {
+            let mut d = entry.error(
+                "invalid_mask_node",
+                "",
+                format!(
+                    "audio node \"{}\" is inside a mask; mask nodes only give coverage and cannot play sound",
+                    entry.id
+                ),
+                "Move the audio node onto a track or into a group.",
+            );
+            if !entry.from_component {
+                d.fix = Some(vec![
+                    serde_json::json!({"op": "remove_node", "id": entry.id}),
+                ]);
+            }
+            diags.push(d);
+        }
+        if !mask_kids.is_empty() && w.mask_depth >= MAX_MASK_DEPTH {
+            diags.push(entry.error(
+                "mask_depth",
+                "/mask",
+                format!(
+                    "masks are nested more than {MAX_MASK_DEPTH} deep at \"{}\"",
+                    entry.id
+                ),
+                "Flatten the masks: a mask node may hold a mask only up to 4 levels deep.",
+            ));
+            mask_kids.clear();
+        }
 
         let mut instance: Option<(String, Option<Value>)> = None;
         let mut captions: Option<Cues> = None;
@@ -271,6 +322,7 @@ pub(crate) fn flatten(
                 "Flatten the group structure.",
             ));
             kids.clear();
+            mask_kids.clear();
         }
 
         let ptr_of = |i: usize| {
@@ -281,7 +333,7 @@ pub(crate) fn flatten(
             }
         };
         let child_depth = w.depth + 1;
-        let works: Vec<Work> = kids
+        let mut works: Vec<Work> = kids
             .into_iter()
             .enumerate()
             .map(|(i, node)| Work {
@@ -291,12 +343,32 @@ pub(crate) fn flatten(
                 ptr: ptr_of(i),
                 from_component: kid_from_component,
                 depth: child_depth,
+                in_mask: false,
+                mask_depth: w.mask_depth,
                 chain: kid_chain.clone(),
                 id_prefix: kid_prefix.0.clone(),
                 scope_prefix: kid_prefix.1.clone(),
                 scope_owner: kid_prefix.2,
             })
             .collect();
+        works.extend(mask_kids.into_iter().enumerate().map(|(i, node)| Work {
+            node,
+            parent: Some(idx),
+            track: w.track,
+            ptr: if w.from_component {
+                entry.ptr.clone()
+            } else {
+                format!("{}/mask/nodes/{i}", entry.ptr)
+            },
+            from_component: w.from_component,
+            depth: child_depth,
+            in_mask: true,
+            mask_depth: w.mask_depth + 1,
+            chain: w.chain.clone(),
+            id_prefix: w.id_prefix.clone(),
+            scope_prefix: w.scope_prefix.clone(),
+            scope_owner: w.scope_owner,
+        }));
         entries.push(entry);
         stack.extend(works.into_iter().rev());
     }

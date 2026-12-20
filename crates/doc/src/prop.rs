@@ -85,12 +85,19 @@ pub enum Prop {
     BackdropBlur,
     BackdropBrightness,
     BackdropSaturate,
+    StrokeWidth,
+    StrokeColor,
+    StrokeDashOffset,
+    StrokeTrimStart,
+    StrokeTrimEnd,
+    StrokeTrimOffset,
+    MotionProgress,
     /// Field of the effect at an index below [`MAX_EFFECTS`].
     Effect(u8, EffectField),
 }
 
 /// Every property without an index, with its name, in documentation order.
-const NAMED: [(Prop, &str); 26] = [
+const NAMED: [(Prop, &str); 33] = [
     (Prop::Opacity, "opacity"),
     (Prop::BoxX, "box.x"),
     (Prop::BoxY, "box.y"),
@@ -117,6 +124,13 @@ const NAMED: [(Prop, &str); 26] = [
     (Prop::BackdropBlur, "backdrop.blur"),
     (Prop::BackdropBrightness, "backdrop.brightness"),
     (Prop::BackdropSaturate, "backdrop.saturate"),
+    (Prop::StrokeWidth, "stroke.width"),
+    (Prop::StrokeColor, "stroke.color"),
+    (Prop::StrokeDashOffset, "stroke.dash_offset"),
+    (Prop::StrokeTrimStart, "stroke.trim.start"),
+    (Prop::StrokeTrimEnd, "stroke.trim.end"),
+    (Prop::StrokeTrimOffset, "stroke.trim.offset"),
+    (Prop::MotionProgress, "motion.progress"),
 ];
 
 impl Prop {
@@ -166,7 +180,10 @@ impl Prop {
     pub fn is_color(self) -> bool {
         matches!(
             self,
-            Prop::Fill | Prop::ShadowColor | Prop::Effect(_, EffectField::Color)
+            Prop::Fill
+                | Prop::ShadowColor
+                | Prop::StrokeColor
+                | Prop::Effect(_, EffectField::Color)
         )
     }
 }
