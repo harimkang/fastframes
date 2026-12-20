@@ -130,7 +130,7 @@ pub fn apply_edits(
             Err(e) => diags.push(ed(
                 i,
                 "edit_invalid_command",
-                None,
+                raw_target(c).as_ref().map(|(k, id)| (*k, id.as_str())),
                 format!("command {i} is not a valid edit command: {e}"),
                 vec![
                     "Use an `op` of set, add_node, remove_node, move_node, set_timing, \
@@ -149,24 +149,24 @@ pub fn apply_edits(
         changes: Vec::new(),
     };
     for (i, cmd) in parsed.iter().enumerate() {
-        if let Err(d) = edit.apply(i, cmd) {
+        if let Err(d) = edit.apply(i, cmd, commands.get(i).unwrap_or(&Value::Null)) {
             return Err(report_of(vec![*d]));
         }
     }
 
     let (_, before) = build_scene(raw, extra, loader);
     let (_, after) = build_scene(&edit.doc, extra, loader);
-    let before_keys = keys(&before, false);
-    let added_error = keys(&after, true)
-        .into_iter()
-        .any(|k| !before_keys.contains(&k));
+    let before_errors = counts(&before, true);
+    let added_error = counts(&after, true)
+        .iter()
+        .any(|(k, n)| *n > before_errors.get(k).copied().unwrap_or(0));
     if added_error {
         return Err(after);
     }
-    let all_before = keys(&before, false);
-    let all_after = keys(&after, false);
-    let new_codes = distinct_codes(all_after.iter().filter(|k| !all_before.contains(k)));
-    let resolved_codes = distinct_codes(all_before.iter().filter(|k| !all_after.contains(k)));
+    let all_before = counts(&before, false);
+    let all_after = counts(&after, false);
+    let new_codes = changed_codes(&all_after, &all_before);
+    let resolved_codes = changed_codes(&all_before, &all_after);
     let changed = edit.changed_pointers();
     Ok(EditOutcome {
         document: edit.doc,
@@ -177,6 +177,16 @@ pub fn apply_edits(
     })
 }
 
+/// The target a raw command names by a string `id`, if it has one.
+fn raw_target(c: &Value) -> Option<(&'static str, String)> {
+    let id = c.get("id")?.as_str()?;
+    let kind = match c.get("op").and_then(Value::as_str) {
+        Some("add_track" | "remove_track") => "track",
+        _ => "node",
+    };
+    Some((kind, id.to_string()))
+}
+
 fn report_of(diagnostics: Vec<Diagnostic>) -> Report {
     Report {
         diagnostics,
@@ -184,23 +194,34 @@ fn report_of(diagnostics: Vec<Diagnostic>) -> Report {
     }
 }
 
-/// `(code, target id)` of every diagnostic, or only of errors.
-fn keys(report: &Report, errors_only: bool) -> Vec<(String, String)> {
-    report
+type Counts = std::collections::BTreeMap<(String, String), usize>;
+
+/// How many diagnostics each `(code, target id)` has, or only errors. Counting
+/// instead of keying by path keeps an unrelated, already existing error from
+/// looking new when an insertion shifts array indices.
+fn counts(report: &Report, errors_only: bool) -> Counts {
+    let mut out = Counts::new();
+    for d in report
         .diagnostics
         .iter()
         .filter(|d| !errors_only || d.severity == Severity::Error)
-        .map(|d| {
-            (
-                d.code.clone(),
-                d.target.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
-            )
-        })
-        .collect()
+    {
+        let key = (
+            d.code.clone(),
+            d.target.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
+        );
+        *out.entry(key).or_default() += 1;
+    }
+    out
 }
 
-fn distinct_codes<'a>(keys: impl Iterator<Item = &'a (String, String)>) -> Vec<String> {
-    let mut codes: Vec<String> = keys.map(|k| k.0.clone()).collect();
+/// Codes whose count is higher in `more` than in `less`, sorted.
+fn changed_codes(more: &Counts, less: &Counts) -> Vec<String> {
+    let mut codes: Vec<String> = more
+        .iter()
+        .filter(|(k, n)| **n > less.get(*k).copied().unwrap_or(0))
+        .map(|(k, _)| k.0.clone())
+        .collect();
     codes.sort();
     codes.dedup();
     codes
@@ -271,7 +292,7 @@ impl Editing {
         out
     }
 
-    fn apply(&mut self, i: usize, cmd: &EditCommand) -> Result<(), Fail> {
+    fn apply(&mut self, i: usize, cmd: &EditCommand, raw: &Value) -> Result<(), Fail> {
         match cmd {
             EditCommand::Set { id, path, value } => self.set(i, id, path, value),
             EditCommand::AddNode {
@@ -288,15 +309,15 @@ impl Editing {
                 index,
             } => self.move_node(i, id, track.as_deref(), parent.as_deref(), *index),
             EditCommand::SetTiming { id, at, dur, end } => {
-                self.set_timing(i, id, at.as_ref(), dur.as_ref(), end.as_ref())
+                self.set_timing(i, id, [at.is_some(), dur.is_some(), end.is_some()], raw)
             }
             EditCommand::SetKeyframes { id, prop, animate } => {
                 self.set_keyframes(i, id, prop, animate.as_deref())
             }
             EditCommand::AddTrack { id, index } => self.add_track(i, id, *index),
             EditCommand::RemoveTrack { id } => self.remove_track(i, id),
-            EditCommand::SetMarker { name, time, ripple } => {
-                self.set_marker(i, name, time, ripple.unwrap_or(false))
+            EditCommand::SetMarker { name, ripple, .. } => {
+                self.set_marker(i, name, raw.get("time"), ripple.unwrap_or(false))
             }
         }
     }
@@ -340,17 +361,31 @@ impl Editing {
     }
 
     /// The pointer of the array a node can be inserted into: a track's
-    /// `clips` or a group's `children`.
+    /// `clips` or a group's `children`. `who` is the node being placed, named
+    /// when exactly one of `track` and `parent` is not given.
     fn container_ptr(
         &self,
         i: usize,
         track: Option<&str>,
         parent: Option<&str>,
+        who: Option<&str>,
     ) -> Result<String, Fail> {
         match (track, parent) {
-            (Some(t), None) => track_pointer(&self.doc, t)
-                .map(|p| format!("{p}/clips"))
-                .ok_or_else(|| self.unknown_track(i, t)),
+            (Some(t), None) => {
+                let ptr = track_pointer(&self.doc, t).ok_or_else(|| self.unknown_track(i, t))?;
+                let clips = format!("{ptr}/clips");
+                if self.doc.pointer(&clips).is_some_and(Value::is_array) {
+                    Ok(clips)
+                } else {
+                    Err(Box::new(ed(
+                        i,
+                        "edit_invalid_command",
+                        Some(("track", t)),
+                        format!("track \"{t}\" has no `clips` array"),
+                        vec!["Fix the track's JSON first: `clips` must be an array.".into()],
+                    )))
+                }
+            }
             (None, Some(p)) => {
                 let ptr = self.node_ptr(i, p)?;
                 let node = self.doc.pointer(&ptr);
@@ -372,18 +407,26 @@ impl Editing {
             _ => Err(Box::new(ed(
                 i,
                 "edit_invalid_command",
-                None,
+                who.map(|w| ("node", w)),
                 "give exactly one of `track` and `parent`".into(),
                 vec!["Name the track or the group the node goes into.".into()],
             ))),
         }
     }
 
-    fn array_mut(&mut self, ptr: &str) -> &mut Vec<Value> {
+    fn array_mut(&mut self, i: usize, ptr: &str) -> Result<&mut Vec<Value>, Fail> {
         self.doc
             .pointer_mut(ptr)
             .and_then(Value::as_array_mut)
-            .expect("container pointers are checked before use")
+            .ok_or_else(|| {
+                Box::new(ed(
+                    i,
+                    "edit_invalid_command",
+                    None,
+                    format!("{ptr} is not an array"),
+                    vec!["Fix the document's JSON first.".into()],
+                ))
+            })
     }
 
     fn insert_at(
@@ -392,14 +435,15 @@ impl Editing {
         container: &str,
         index: Option<usize>,
         value: Value,
+        target: Option<(&str, &str)>,
     ) -> Result<usize, Fail> {
-        let items = self.array_mut(container);
+        let items = self.array_mut(i, container)?;
         let at = index.unwrap_or(items.len());
         if at > items.len() {
             return Err(Box::new(ed(
                 i,
                 "edit_index_out_of_range",
-                None,
+                target,
                 format!("index {at} is beyond the end ({} items)", items.len()),
                 vec![format!("Use an index from 0 to {}.", items.len())],
             )));
@@ -423,15 +467,13 @@ impl Editing {
                 vec!["Write a dotted path such as `box.x`.".into()],
             )));
         }
-        if ["id", "type", "children"].contains(&segments[0]) {
+        let first_segment = segments.first().copied().unwrap_or("");
+        if ["id", "type", "children"].contains(&first_segment) {
             return Err(Box::new(ed(
                 i,
                 "edit_forbidden_path",
                 target,
-                format!(
-                    "\"{}\" is structural and cannot be set on \"{id}\"",
-                    segments[0]
-                ),
+                format!("\"{first_segment}\" is structural and cannot be set on \"{id}\""),
                 vec!["Use add_node, remove_node or move_node to change the structure.".into()],
             )));
         }
@@ -445,11 +487,10 @@ impl Editing {
                 vec!["Use a path that exists on this node type.".into()],
             ))
         };
-        let mut cur = self
-            .doc
-            .pointer_mut(&node_ptr)
-            .expect("the node pointer was just found");
-        let last = segments.len() - 1;
+        let Some(mut cur) = self.doc.pointer_mut(&node_ptr) else {
+            return Err(bad("the node disappeared".into()));
+        };
+        let last = segments.len().saturating_sub(1);
         let mut changed = false;
         for (n, seg) in segments.iter().enumerate() {
             match cur {
@@ -478,29 +519,29 @@ impl Editing {
                     let idx: usize = seg
                         .parse()
                         .map_err(|_| bad(format!("\"{seg}\" is not an array index")))?;
-                    if idx >= items.len() {
+                    let len = items.len();
+                    if n == last && removing && idx < len {
+                        items.remove(idx);
+                        changed = true;
+                        break;
+                    }
+                    let Some(slot) = items.get_mut(idx) else {
                         return Err(Box::new(ed(
                             i,
                             "edit_index_out_of_range",
                             target,
                             format!(
-                                "cannot set \"{path}\" on \"{id}\": index {idx} is out of range (length {})",
-                                items.len()
+                                "cannot set \"{path}\" on \"{id}\": index {idx} is out of range (length {len})"
                             ),
-                            vec![format!("Use an index below {}.", items.len())],
+                            vec![format!("Use an index below {len}.")],
                         )));
-                    }
+                    };
                     if n == last {
-                        if removing {
-                            items.remove(idx);
-                        } else {
-                            changed = items[idx] != *value;
-                            items[idx] = value.clone();
-                        }
-                        changed |= removing;
+                        changed = *slot != *value;
+                        *slot = value.clone();
                         break;
                     }
-                    cur = &mut items[idx];
+                    cur = slot;
                 }
                 other => {
                     let kind = match other {
@@ -533,7 +574,8 @@ impl Editing {
         index: Option<usize>,
         node: &Value,
     ) -> Result<(), Fail> {
-        let container = self.container_ptr(i, track, parent)?;
+        let who = node.get("id").and_then(Value::as_str);
+        let container = self.container_ptr(i, track, parent, who)?;
         let mut ids = Vec::new();
         collect_ids(node, &mut ids);
         let Some(first) = node.get("id").and_then(Value::as_str) else {
@@ -546,7 +588,7 @@ impl Editing {
             )));
         };
         for (n, id) in ids.iter().enumerate() {
-            if find_node_pointer(&self.doc, id).is_some() || ids[..n].contains(id) {
+            if find_node_pointer(&self.doc, id).is_some() || ids.iter().take(n).any(|o| o == id) {
                 return Err(Box::new(ed(
                     i,
                     "edit_duplicate_id",
@@ -557,7 +599,13 @@ impl Editing {
             }
         }
         let first = first.to_string();
-        let at = self.insert_at(i, &container, index, node.clone())?;
+        let at = self.insert_at(
+            i,
+            &container,
+            index,
+            node.clone(),
+            container_target(track, parent),
+        )?;
         self.changes.push(Change::Node {
             id: first,
             suffix: Vec::new(),
@@ -568,8 +616,11 @@ impl Editing {
 
     fn remove_node(&mut self, i: usize, id: &str) -> Result<(), Fail> {
         let ptr = self.node_ptr(i, id)?;
-        let (container, idx) = split_last(&ptr);
-        self.array_mut(&container).remove(idx);
+        let (container, idx) = split_last(i, &ptr)?;
+        let items = self.array_mut(i, &container)?;
+        if idx < items.len() {
+            items.remove(idx);
+        }
         self.changes.push(Change::Pointer(ptr));
         Ok(())
     }
@@ -582,8 +633,26 @@ impl Editing {
         parent: Option<&str>,
         index: Option<usize>,
     ) -> Result<(), Fail> {
+        // The document is restored on failure so a rejected move never leaves
+        // the node half-removed.
+        let saved = self.doc.clone();
+        let result = self.move_node_inner(i, id, track, parent, index);
+        if result.is_err() {
+            self.doc = saved;
+        }
+        result
+    }
+
+    fn move_node_inner(
+        &mut self,
+        i: usize,
+        id: &str,
+        track: Option<&str>,
+        parent: Option<&str>,
+        index: Option<usize>,
+    ) -> Result<(), Fail> {
         let ptr = self.node_ptr(i, id)?;
-        let (old_container, old_idx) = split_last(&ptr);
+        let (old_container, old_idx) = split_last(i, &ptr)?;
         let same_container = track.is_none() && parent.is_none();
         if same_container && index.is_none() {
             return Err(Box::new(ed(
@@ -606,13 +675,32 @@ impl Editing {
                 )));
             }
         }
-        let node = self.array_mut(&old_container).remove(old_idx);
+        if !same_container {
+            // Validate the destination before touching anything.
+            self.container_ptr(i, track, parent, Some(id))?;
+        }
+        let items = self.array_mut(i, &old_container)?;
+        if old_idx >= items.len() {
+            return Err(Box::new(ed(
+                i,
+                "edit_invalid_command",
+                Some(("node", id)),
+                format!("\"{id}\" could not be located"),
+                vec!["Fix the document's JSON first.".into()],
+            )));
+        }
+        let node = items.remove(old_idx);
         let container = if same_container {
             old_container
         } else {
-            self.container_ptr(i, track, parent)?
+            self.container_ptr(i, track, parent, Some(id))?
         };
-        let at = self.insert_at(i, &container, index, node)?;
+        let target = if same_container {
+            None
+        } else {
+            container_target(track, parent)
+        };
+        let at = self.insert_at(i, &container, index, node, target)?;
         self.changes.push(Change::Node {
             id: id.to_string(),
             suffix: Vec::new(),
@@ -625,13 +713,13 @@ impl Editing {
         &mut self,
         i: usize,
         id: &str,
-        at: Option<&Time>,
-        dur: Option<&Time>,
-        end: Option<&Time>,
+        given: [bool; 3],
+        raw: &Value,
     ) -> Result<(), Fail> {
         let ptr = self.node_ptr(i, id)?;
         let target = Some(("node", id));
-        if at.is_none() && dur.is_none() && end.is_none() {
+        let [has_at, has_dur, has_end] = given;
+        if !has_at && !has_dur && !has_end {
             return Err(Box::new(ed(
                 i,
                 "edit_invalid_command",
@@ -640,7 +728,7 @@ impl Editing {
                 vec!["Give the timing fields to change.".into()],
             )));
         }
-        if dur.is_some() && end.is_some() {
+        if has_dur && has_end {
             return Err(Box::new(ed(
                 i,
                 "edit_invalid_command",
@@ -649,19 +737,11 @@ impl Editing {
                 vec!["Give only one of `dur` and `end`.".into()],
             )));
         }
+        // The caller's own JSON values are stored, so `3` stays `3`.
         let mut writes = Vec::new();
-        for (key, t) in [("at", at), ("dur", dur), ("end", end)] {
-            if let Some(t) = t {
-                let v = time_value(t).map_err(|why| {
-                    Box::new(ed(
-                        i,
-                        "edit_invalid_command",
-                        target,
-                        format!("`{key}`: {why}"),
-                        vec!["Use a finite number of seconds or a time expression.".into()],
-                    ))
-                })?;
-                writes.push((key, v));
+        for (key, present) in [("at", has_at), ("dur", has_dur), ("end", has_end)] {
+            if let (true, Some(v)) = (present, raw.get(key)) {
+                writes.push((key, v.clone()));
             }
         }
         let Some(map) = self.doc.pointer_mut(&ptr).and_then(Value::as_object_mut) else {
@@ -675,8 +755,10 @@ impl Editing {
         };
         let mut touched: Vec<&str> = Vec::new();
         for (key, v) in writes {
+            if map.get(key) != Some(&v) {
+                touched.push(key);
+            }
             map.insert(key.to_string(), v);
-            touched.push(key);
             let other = match key {
                 "dur" => Some("end"),
                 "end" => Some("dur"),
@@ -822,13 +904,22 @@ impl Editing {
         let Some(ptr) = track_pointer(&self.doc, id) else {
             return Err(self.unknown_track(i, id));
         };
-        let (_, idx) = split_last(&ptr);
-        self.tracks_mut(i)?.remove(idx);
+        let (_, idx) = split_last(i, &ptr)?;
+        let tracks = self.tracks_mut(i)?;
+        if idx < tracks.len() {
+            tracks.remove(idx);
+        }
         self.changes.push(Change::Pointer(ptr));
         Ok(())
     }
 
-    fn set_marker(&mut self, i: usize, name: &str, time: &Time, ripple: bool) -> Result<(), Fail> {
+    fn set_marker(
+        &mut self,
+        i: usize,
+        name: &str,
+        time: Option<&Value>,
+        ripple: bool,
+    ) -> Result<(), Fail> {
         let target = Some(("marker", name));
         let fail = |why: String, next: &str| {
             Box::new(ed(
@@ -839,12 +930,12 @@ impl Editing {
                 vec![next.to_string()],
             ))
         };
-        let new_value = time_value(time).map_err(|why| {
-            fail(
-                format!("`time`: {why}"),
-                "Use a finite number of seconds or a time expression.",
-            )
-        })?;
+        let Some(new_value) = time.cloned() else {
+            return Err(fail(
+                "the command has no `time`".into(),
+                "Give the marker's time.",
+            ));
+        };
         let Some(root) = self.doc.as_object_mut() else {
             return Err(fail(
                 "the document is not an object".into(),
@@ -865,15 +956,17 @@ impl Editing {
         };
         let old = markers.get(name).cloned();
         let mut shifted: Vec<String> = Vec::new();
-        if ripple {
-            if let Some(old) = &old {
-                let (Some(old_s), Some(new_s)) = (old.as_f64(), new_value.as_f64()) else {
-                    return Err(fail(
-                        format!("ripple needs numeric times, but marker \"{name}\" or its new time is an expression"),
-                        "Give plain seconds, or set `ripple` to false.",
-                    ));
-                };
-                let delta = new_s - old_s;
+        if let (true, Some(old)) = (ripple, &old) {
+            let (Some(old_s), Some(new_s)) = (old.as_f64(), new_value.as_f64()) else {
+                return Err(fail(
+                    format!(
+                        "ripple needs numeric times, but marker \"{name}\" or its new time is an expression"
+                    ),
+                    "Give plain seconds, or set `ripple` to false.",
+                ));
+            };
+            let delta = new_s - old_s;
+            if delta != 0.0 {
                 for (key, v) in markers.iter_mut() {
                     if key == name {
                         continue;
@@ -882,7 +975,12 @@ impl Editing {
                         continue;
                     };
                     let moved = ((s + delta) * 1e9).round() / 1e9;
-                    if let Some(n) = serde_json::Number::from_f64(moved) {
+                    let number = if v.is_i64() && moved.fract() == 0.0 && moved.abs() < 1e15 {
+                        Some(serde_json::Number::from(moved as i64))
+                    } else {
+                        serde_json::Number::from_f64(moved)
+                    };
+                    if let Some(n) = number {
                         *v = Value::Number(n);
                         shifted.push(key.clone());
                     }
@@ -911,9 +1009,26 @@ fn track_pointer(doc: &Value, id: &str) -> Option<String> {
 }
 
 /// Splits `/a/b/3` into (`/a/b`, 3).
-fn split_last(ptr: &str) -> (String, usize) {
-    let (head, last) = ptr.rsplit_once('/').unwrap_or(("", ptr));
-    (head.to_string(), last.parse().unwrap_or(0))
+fn split_last(i: usize, ptr: &str) -> Result<(String, usize), Fail> {
+    ptr.rsplit_once('/')
+        .and_then(|(head, last)| Some((head.to_string(), last.parse().ok()?)))
+        .ok_or_else(|| {
+            Box::new(ed(
+                i,
+                "edit_invalid_command",
+                None,
+                format!("{ptr} is not an array position"),
+                vec!["Fix the document's JSON first.".into()],
+            ))
+        })
+}
+
+/// The track or group a node is placed in, as a diagnostic target.
+fn container_target<'a>(
+    track: Option<&'a str>,
+    parent: Option<&'a str>,
+) -> Option<(&'static str, &'a str)> {
+    track.map(|t| ("track", t)).or(parent.map(|p| ("node", p)))
 }
 
 /// The ids of a node and of everything below it.
@@ -925,14 +1040,5 @@ fn collect_ids(node: &Value, out: &mut Vec<String>) {
         for c in children {
             collect_ids(c, out);
         }
-    }
-}
-
-fn time_value(t: &Time) -> Result<Value, String> {
-    match t {
-        Time::Seconds(s) => serde_json::Number::from_f64(*s)
-            .map(Value::Number)
-            .ok_or_else(|| "the time is not a finite number".to_string()),
-        Time::Expr(e) => Ok(Value::String(e.clone())),
     }
 }

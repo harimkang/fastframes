@@ -241,7 +241,7 @@ fn set_timing_dur_and_end_are_exclusive() {
     ]);
     let out = run(&raw, vec![json!({"op": "set_timing", "id": "a", "dur": 3})]).unwrap();
     let node = out.document.pointer("/tracks/0/clips/0").unwrap();
-    assert_eq!(node.get("dur"), Some(&json!(3.0)));
+    assert_eq!(node.get("dur"), Some(&json!(3)));
     assert!(node.get("end").is_none());
     assert_eq!(
         out.changed,
@@ -255,7 +255,7 @@ fn set_timing_dur_and_end_are_exclusive() {
     .unwrap();
     let node = out.document.pointer("/tracks/0/clips/0").unwrap();
     assert!(node.get("dur").is_none());
-    assert_eq!(node.get("end"), Some(&json!(5.0)));
+    assert_eq!(node.get("end"), Some(&json!(5)));
 
     let c = err_codes(run(
         &raw,
@@ -482,20 +482,13 @@ fn new_and_resolved_codes_compare_before_and_after() {
 }
 
 #[test]
-fn a_diagnostic_fix_array_applies_through_apply_edits() {
-    let raw = doc1(vec![rect("a", json!(0), 2.0), rect("b", json!(3), 1.0)]);
-    let broken = run(&raw, vec![json!({"op": "set_timing", "id": "b", "at": 1})]).unwrap_err();
-    assert!(codes(&broken).contains(&"clip_overlap".to_string()));
-
-    // A fix as a diagnostic would carry it.
-    let mut diagnostic = broken.diagnostics[0].clone();
-    diagnostic.fix = Some(vec![json!({"op": "set_timing", "id": "b", "at": 2})]);
-    let fixed_doc = {
-        let mut d = raw.clone();
-        d["tracks"][0]["clips"][1]["at"] = json!(1);
-        d
-    };
-    let out = run(&fixed_doc, diagnostic.fix.clone().unwrap()).unwrap();
+fn a_hand_built_fix_array_in_edit_command_shape_applies() {
+    let fix = vec![json!({"op": "set_timing", "id": "b", "at": 3})];
+    for entry in &fix {
+        assert!(serde_json::from_value::<fastframes_doc::EditCommand>(entry.clone()).is_ok());
+    }
+    let overlapping = doc1(vec![rect("a", json!(0), 2.0), rect("b", json!(1), 1.0)]);
+    let out = run(&overlapping, fix).unwrap();
     assert!(out.report.ok());
     assert_eq!(out.resolved_codes, vec!["clip_overlap"]);
 }
@@ -533,4 +526,136 @@ fn the_command_schema_describes_every_op() {
     ] {
         assert!(text.contains(&format!("\"{op}\"")), "missing {op}");
     }
+}
+
+#[test]
+fn a_track_without_usable_clips_is_an_error_not_a_panic() {
+    for broken in [json!({"id": "bad"}), json!({"id": "bad", "clips": "no"})] {
+        let mut raw = base();
+        raw["tracks"].as_array_mut().unwrap().push(broken);
+        let add = json!({"op": "add_node", "track": "bad", "node": rect("n", json!(0), 1.0)});
+        let report = run(&raw, vec![add]).unwrap_err();
+        assert_eq!(codes(&report), vec!["edit_invalid_command"]);
+        assert_eq!(report.diagnostics[0].target.as_ref().unwrap().id, "bad");
+
+        let mv = json!({"op": "move_node", "id": "r1", "track": "bad"});
+        let report = run(&raw, vec![mv]).unwrap_err();
+        assert_eq!(codes(&report), vec!["edit_invalid_command"]);
+    }
+}
+
+#[test]
+fn removing_an_anchored_node_is_an_error() {
+    let raw = doc1(vec![
+        rect("a", json!(0), 1.0),
+        json!({"type": "rect", "id": "b", "at": "a.end", "dur": 1, "fill": "#fff"}),
+    ]);
+    let report = run(&raw, vec![json!({"op": "remove_node", "id": "a"})]).unwrap_err();
+    assert!(!report.ok());
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|d| d.target.as_ref().is_some_and(|t| t.id == "b")));
+}
+
+#[test]
+fn move_node_into_itself_names_the_node() {
+    let raw = doc1(vec![
+        json!({"type": "group", "id": "g", "at": 0, "dur": 4, "children": []}),
+    ]);
+    let report = run(
+        &raw,
+        vec![json!({"op": "move_node", "id": "g", "parent": "g"})],
+    )
+    .unwrap_err();
+    let d = common::diag(&report, "edit_invalid_command");
+    assert_eq!(d.target.as_ref().unwrap().id, "g");
+}
+
+#[test]
+fn move_node_index_out_of_range_has_a_target_and_changes_nothing() {
+    let raw = doc(vec![rect("r1", json!(0), 1.0), rect("r2", json!(2), 1.0)]);
+    let report = run(
+        &raw,
+        vec![json!({"op": "move_node", "id": "r2", "track": "track-0", "index": 7})],
+    )
+    .unwrap_err();
+    let d = common::diag(&report, "edit_index_out_of_range");
+    assert_eq!(d.target.as_ref().unwrap().id, "track-0");
+    assert_eq!(d.path, "/commands/0");
+}
+
+#[test]
+fn marker_names_are_escaped_in_changed_pointers() {
+    let raw = doc1(vec![rect("a", json!(0), 1.0)]);
+    let out = run(
+        &raw,
+        vec![json!({"op": "set_marker", "name": "a/b~c", "time": 1.5})],
+    )
+    .unwrap();
+    assert_eq!(out.changed, vec!["/markers/a~1b~0c"]);
+    assert_eq!(out.document.pointer("/markers/a~1b~0c"), Some(&json!(1.5)));
+}
+
+#[test]
+fn add_node_with_a_duplicate_nested_id_is_rejected() {
+    let raw = base();
+    let group = json!({"type": "group", "id": "g", "at": 3, "dur": 1,
+        "children": [rect("r1", json!(0), 1.0)]});
+    let report = run(
+        &raw,
+        vec![json!({"op": "add_node", "track": "track-0", "node": group})],
+    )
+    .unwrap_err();
+    let d = common::diag(&report, "edit_duplicate_id");
+    assert_eq!(d.target.as_ref().unwrap().id, "r1");
+}
+
+#[test]
+fn ripple_by_zero_changes_nothing_and_integers_stay_integers() {
+    let mut raw = doc1(vec![rect("a", json!(0), 1.0)]);
+    raw["markers"] = json!({"x": 2, "y": 5});
+    let out = run(
+        &raw,
+        vec![json!({"op": "set_marker", "name": "x", "time": 2, "ripple": true})],
+    )
+    .unwrap();
+    assert!(out.changed.is_empty());
+
+    let out = run(
+        &raw,
+        vec![json!({"op": "set_marker", "name": "x", "time": 3, "ripple": true})],
+    )
+    .unwrap();
+    assert_eq!(out.document["markers"]["x"], json!(3));
+    assert_eq!(out.document["markers"]["y"], json!(6));
+
+    let out = run(
+        &doc1(vec![rect("a", json!(0), 1.0)]),
+        vec![json!({"op": "set_timing", "id": "a", "dur": 3})],
+    )
+    .unwrap();
+    assert_eq!(
+        out.document.pointer("/tracks/0/clips/0/dur"),
+        Some(&json!(3))
+    );
+}
+
+#[test]
+fn parse_errors_name_the_target_when_the_command_has_an_id() {
+    let raw = base();
+    let report = run(&raw, vec![json!({"op": "set", "id": "t1", "path": "size"})]).unwrap_err();
+    assert_eq!(report.diagnostics[0].target.as_ref().unwrap().id, "t1");
+}
+
+#[test]
+fn a_new_error_in_an_already_broken_document_is_rejected() {
+    let broken = doc1(vec![
+        json!({"type": "rect", "id": "b", "at": "ghost.end", "dur": 1, "fill": "#fff"}),
+    ]);
+    let report = run(
+        &broken,
+        vec![json!({"op": "set", "id": "b", "path": "opacity", "value": 7})],
+    );
+    assert!(report.is_err());
 }
