@@ -1,0 +1,496 @@
+//! Drawing the node tree: paint construction, layers, clipping and
+//! compositing.
+
+use fastframes_doc::{Rgba, SFill, SKind, SNode, SShadow, SStroke, Ticks};
+use tiny_skia::{
+    Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Path, Pixmap, PixmapPaint, Point,
+    RadialGradient, Shader, SpreadMode, Stroke, Transform,
+};
+
+use crate::assets::Assets;
+use crate::blur::{draw_shadow, spread, ShadowSpec};
+use crate::eval::{node_state, NodeState};
+use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
+use crate::raster::{clip_path, ellipse_path, rect_path, svg_path};
+use crate::RenderError;
+
+/// Coordinates beyond this are clamped when rounding bounds to pixels; no
+/// canvas or layer comes close.
+const COORD_LIMIT: f32 = (1 << 28) as f32;
+
+/// An integer pixel rectangle with a positive size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl IRect {
+    /// The smallest pixel rectangle covering `[x0, y0, x1, y1]`; `None` when it
+    /// is empty or not a number.
+    pub fn round_out(b: [f32; 4]) -> Option<IRect> {
+        if b.iter().any(|v| v.is_nan()) {
+            return None;
+        }
+        let c = |v: f32| v.clamp(-COORD_LIMIT, COORD_LIMIT);
+        let x0 = c(b[0]).floor() as i32;
+        let y0 = c(b[1]).floor() as i32;
+        let x1 = c(b[2]).ceil() as i32;
+        let y1 = c(b[3]).ceil() as i32;
+        (x1 > x0 && y1 > y0).then_some(IRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
+    }
+
+    pub fn intersect(&self, o: &IRect) -> Option<IRect> {
+        let x0 = self.x.max(o.x);
+        let y0 = self.y.max(o.y);
+        let x1 = (self.x + self.w).min(o.x + o.w);
+        let y1 = (self.y + self.h).min(o.y + o.h);
+        (x1 > x0 && y1 > y0).then_some(IRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
+    }
+
+    /// Grows every side by `r` pixels (rounded up).
+    pub fn grow(&self, r: f32) -> IRect {
+        let r = r.clamp(0.0, COORD_LIMIT).ceil() as i32;
+        let lim = COORD_LIMIT as i32;
+        let x0 = (self.x - r).max(-lim);
+        let y0 = (self.y - r).max(-lim);
+        let x1 = (self.x + self.w + r).min(lim);
+        let y1 = (self.y + self.h + r).min(lim);
+        IRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
+    }
+}
+
+/// A pixmap placed at `(x, y)` in canvas pixels, with the clip in effect
+/// for drawing into it.
+pub(crate) struct Target {
+    pub pixmap: Pixmap,
+    pub x: i32,
+    pub y: i32,
+    /// Same size as `pixmap`.
+    pub mask: Option<Mask>,
+}
+
+impl Target {
+    pub fn new(area: IRect) -> Option<Target> {
+        Some(Target {
+            pixmap: Pixmap::new(area.w as u32, area.h as u32)?,
+            x: area.x,
+            y: area.y,
+            mask: None,
+        })
+    }
+
+    pub fn rect(&self) -> IRect {
+        IRect {
+            x: self.x,
+            y: self.y,
+            w: self.pixmap.width() as i32,
+            h: self.pixmap.height() as i32,
+        }
+    }
+
+    /// Canvas-space transform `m` as a transform into this pixmap.
+    pub fn local(&self, m: Transform) -> Transform {
+        m.post_translate(-(self.x as f32), -(self.y as f32))
+    }
+}
+
+pub(crate) fn color(c: Rgba, opacity: f32) -> Color {
+    let mut col = Color::from_rgba8(c[0], c[1], c[2], c[3]);
+    col.apply_opacity(opacity);
+    col
+}
+
+/// The shader of `fill` for a `w` x `h` box: gradient coordinates are
+/// fractions of the box. A degenerate gradient paints its last stop.
+pub(crate) fn shader(fill: &SFill, w: f32, h: f32) -> Option<Shader<'static>> {
+    let stops = |stops: &[fastframes_doc::SStop]| -> Vec<GradientStop> {
+        stops
+            .iter()
+            .map(|s| GradientStop::new(s.offset, color(s.color, 1.0)))
+            .collect()
+    };
+    let last =
+        |s: &[fastframes_doc::SStop]| s.last().map(|s| Shader::SolidColor(color(s.color, 1.0)));
+    let unit = Transform::from_scale(w, h);
+    match fill {
+        SFill::Solid(c) => Some(Shader::SolidColor(color(*c, 1.0))),
+        SFill::Linear { from, to, stops: s } => LinearGradient::new(
+            Point::from_xy(from[0], from[1]),
+            Point::from_xy(to[0], to[1]),
+            stops(s),
+            SpreadMode::Pad,
+            unit,
+        )
+        .or_else(|| last(s)),
+        SFill::Radial {
+            center,
+            radius,
+            stops: s,
+        } => {
+            let c = Point::from_xy(center[0], center[1]);
+            RadialGradient::new(c, 0.0, c, *radius, stops(s), SpreadMode::Pad, unit)
+                .or_else(|| last(s))
+        }
+    }
+}
+
+/// A shape node ready to draw: its outline in box-relative pixels and paint.
+pub(crate) struct Shape {
+    pub path: Path,
+    pub fill: Option<SFill>,
+    pub stroke: Option<SStroke>,
+    pub shadow: Option<SShadow>,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Shape {
+    fn of(node: &SNode, s: &NodeState) -> Option<Shape> {
+        let (path, stroke) = match &node.kind {
+            SKind::Rect { stroke, .. } => (rect_path(0.0, 0.0, s.w, s.h, s.radius), stroke),
+            SKind::Ellipse { stroke, .. } => (ellipse_path(0.0, 0.0, s.w, s.h), stroke),
+            SKind::Path { d, stroke, .. } => (svg_path(d), stroke),
+            _ => return None,
+        };
+        Some(Shape {
+            path: path?,
+            fill: s.fill.clone(),
+            stroke: stroke.filter(|st| st.width > 0.0 && st.color[3] > 0),
+            shadow: s.shadow.filter(|sh| sh.color[3] > 0),
+            w: s.w,
+            h: s.h,
+        })
+    }
+
+    fn draw_ops(&self) -> usize {
+        self.fill.is_some() as usize
+            + self.stroke.is_some() as usize
+            + self.shadow.is_some() as usize
+    }
+
+    /// The outline bounds in box space, grown to cover a mitered stroke.
+    fn local_bounds(&self) -> [f32; 4] {
+        let b = self.path.bounds();
+        let e = self.stroke.map_or(0.0, |st| st.width * 2.0);
+        [b.left() - e, b.top() - e, b.right() + e, b.bottom() + e]
+    }
+
+    fn shadow_sigma(sh: &SShadow, m: &Transform) -> f32 {
+        let det = (m.sx * m.sy - m.kx * m.ky).abs();
+        sh.blur / 2.0 * det.sqrt()
+    }
+
+    /// Canvas-space bounds of everything the shape draws under `m`.
+    fn bounds(&self, m: &Transform) -> [f32; 4] {
+        let l = self.local_bounds();
+        let mut b = grow(rect_bounds(m, l[0], l[1], l[2] - l[0], l[3] - l[1]), 1.0);
+        if let Some(sh) = &self.shadow {
+            let o = rect_bounds(m, l[0] + sh.dx, l[1] + sh.dy, l[2] - l[0], l[3] - l[1]);
+            b = union(b, grow(o, spread(Self::shadow_sigma(sh, m)) + 1.0));
+        }
+        b
+    }
+
+    /// Fill then stroke into `pixmap` with transform `ts`.
+    fn paint(&self, pixmap: &mut Pixmap, ts: Transform, opacity: f32, mask: Option<&Mask>) {
+        if let Some(fill) = &self.fill {
+            if let Some(mut sh) = shader(fill, self.w, self.h) {
+                sh.apply_opacity(opacity);
+                let paint = Paint {
+                    shader: sh,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                pixmap.fill_path(&self.path, &paint, FillRule::Winding, ts, mask);
+            }
+        }
+        if let Some(st) = &self.stroke {
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            paint.set_color(color(st.color, opacity));
+            let stroke = Stroke {
+                width: st.width,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&self.path, &paint, &stroke, ts, mask);
+        }
+    }
+
+    fn draw(&self, target: &mut Target, m: Transform, opacity: f32) {
+        if let Some(sh) = &self.shadow {
+            let l = self.local_bounds();
+            let offset = Transform::from_translate(sh.dx, sh.dy);
+            let spec = ShadowSpec {
+                bounds: grow(
+                    rect_bounds(&m.pre_concat(offset), l[0], l[1], l[2] - l[0], l[3] - l[1]),
+                    1.0,
+                ),
+                sigma: Self::shadow_sigma(sh, &m),
+                color: sh.color,
+                opacity,
+                mask: None,
+            };
+            // The mask lives in the target; take it out for the call.
+            let mask = target.mask.take();
+            let spec = ShadowSpec {
+                mask: mask.as_ref(),
+                ..spec
+            };
+            draw_shadow(target, &spec, |pm, to_buf| {
+                self.paint(pm, to_buf.pre_concat(m).pre_concat(offset), 1.0, None);
+            });
+            target.mask = mask;
+        }
+        let ts = target.local(m);
+        self.paint(&mut target.pixmap, ts, opacity, target.mask.as_ref());
+    }
+}
+
+fn grow(b: [f32; 4], r: f32) -> [f32; 4] {
+    [b[0] - r, b[1] - r, b[2] + r, b[3] + r]
+}
+
+fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
+}
+
+fn path_bounds(p: &Path, m: &Transform) -> [f32; 4] {
+    let b = p.bounds();
+    grow(
+        rect_bounds(m, b.left(), b.top(), b.width(), b.height()),
+        1.0,
+    )
+}
+
+/// Draws the scene's nodes at one time.
+pub(crate) struct Painter<'a> {
+    pub t: Ticks,
+    #[allow(dead_code)] // read by the media and text drawing of later stages
+    pub assets: &'a dyn Assets,
+}
+
+/// A node evaluated and placed, ready to draw.
+struct Placed<'n> {
+    node: &'n SNode,
+    s: NodeState,
+    m: Transform,
+    clip: Option<Path>,
+    shape: Option<Shape>,
+}
+
+impl Painter<'_> {
+    fn place<'n>(
+        &self,
+        node: &'n SNode,
+        parent: &Transform,
+        psize: [f32; 2],
+    ) -> Option<Placed<'n>> {
+        if !is_active(node, self.t) {
+            return None;
+        }
+        if matches!(node.kind, SKind::Audio(_) | SKind::External { .. }) {
+            return None;
+        }
+        let s = node_state(node, self.t, psize);
+        if s.is_degenerate() {
+            return None;
+        }
+        let m = parent.pre_concat(local_transform(&s));
+        if !is_finite(&m) {
+            return None;
+        }
+        let clip = match &s.clip {
+            Some(c) => Some(clip_path(c)?),
+            None => None,
+        };
+        let shape = Shape::of(node, &s);
+        let is_shape = matches!(
+            node.kind,
+            SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. }
+        );
+        if is_shape && shape.is_none() {
+            return None;
+        }
+        Some(Placed {
+            node,
+            s,
+            m,
+            clip,
+            shape,
+        })
+    }
+
+    /// Canvas-space bounds of everything `p` draws, or `None` when it draws
+    /// nothing.
+    fn bounds(&self, p: &Placed<'_>) -> Option<[f32; 4]> {
+        let b = match &p.node.kind {
+            SKind::Group { children, .. } => {
+                let mut acc: Option<[f32; 4]> = None;
+                for child in children {
+                    if let Some(cp) = self.place(child, &p.m, [p.s.w, p.s.h]) {
+                        if let Some(cb) = self.bounds(&cp) {
+                            acc = Some(acc.map_or(cb, |a| union(a, cb)));
+                        }
+                    }
+                }
+                acc?
+            }
+            _ => match &p.shape {
+                Some(shape) => shape.bounds(&p.m),
+                // Text, captions, images and video: their box.
+                None => grow(rect_bounds(&p.m, 0.0, 0.0, p.s.w, p.s.h), 1.0),
+            },
+        };
+        Some(match &p.clip {
+            Some(c) => intersect(b, path_bounds(c, &p.m)),
+            None => b,
+        })
+    }
+
+    pub fn draw(&self, node: &SNode, parent: &Transform, psize: [f32; 2], target: &mut Target) {
+        let Some(p) = self.place(node, parent, psize) else {
+            return;
+        };
+        let Some(area) = self
+            .bounds(&p)
+            .and_then(IRect::round_out)
+            .and_then(|b| b.intersect(&target.rect()))
+        else {
+            return;
+        };
+        // The clip in effect for this node: the target's, narrowed by its own.
+        let mask = match &p.clip {
+            Some(c) => {
+                let ts = target.local(p.m);
+                let mut mask = match &target.mask {
+                    Some(m) => m.clone(),
+                    None => match Mask::new(target.pixmap.width(), target.pixmap.height()) {
+                        Some(mut m) => {
+                            m.data_mut().fill(255);
+                            m
+                        }
+                        None => return,
+                    },
+                };
+                mask.intersect_path(c, FillRule::Winding, true, ts);
+                Some(mask)
+            }
+            None => None,
+        };
+        let is_group = matches!(p.node.kind, SKind::Group { .. });
+        let ops = p.shape.as_ref().map_or(1, Shape::draw_ops);
+        let layered = p.s.opacity < 1.0 && (is_group || ops > 1);
+        if layered {
+            let Some(mut layer) = Target::new(area) else {
+                return;
+            };
+            self.draw_content(&p, &mut layer, 1.0);
+            let paint = PixmapPaint {
+                opacity: p.s.opacity,
+                ..PixmapPaint::default()
+            };
+            let mask = mask.as_ref().or(target.mask.as_ref());
+            let (dx, dy) = (layer.x - target.x, layer.y - target.y);
+            target.pixmap.draw_pixmap(
+                dx,
+                dy,
+                layer.pixmap.as_ref(),
+                &paint,
+                Transform::identity(),
+                mask,
+            );
+        } else if mask.is_some() {
+            let saved = std::mem::replace(&mut target.mask, mask);
+            self.draw_content(&p, target, p.s.opacity);
+            target.mask = saved;
+        } else {
+            self.draw_content(&p, target, p.s.opacity);
+        }
+    }
+
+    /// Draws the node's own content with `opacity` (1 for groups, which only
+    /// get here with full opacity or inside a layer).
+    fn draw_content(&self, p: &Placed<'_>, target: &mut Target, opacity: f32) {
+        match &p.node.kind {
+            SKind::Group { children, .. } => {
+                for child in children {
+                    self.draw(child, &p.m, [p.s.w, p.s.h], target);
+                }
+            }
+            SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. } => {
+                if let Some(shape) = &p.shape {
+                    shape.draw(target, p.m, opacity);
+                }
+            }
+            SKind::Text(_) | SKind::Captions(_) => draw_text(p.node, &p.s, p.m, opacity, target),
+            SKind::Image { .. } | SKind::Video(_) => draw_media(p.node, &p.s, p.m, opacity, target),
+            SKind::Audio(_) | SKind::External { .. } => {}
+        }
+    }
+}
+
+/// Seam for the text renderer: draws a text or captions node whose box is
+/// placed by `m`. Text is not drawn yet.
+fn draw_text(_node: &SNode, _s: &NodeState, _m: Transform, _opacity: f32, _target: &mut Target) {}
+
+/// Seam for image and video drawing: fits the decoded frame into the box
+/// placed by `m`. Media is not drawn yet.
+fn draw_media(_node: &SNode, _s: &NodeState, _m: Transform, _opacity: f32, _target: &mut Target) {}
+
+/// The first `external` node active at `t`, depth first in paint order.
+pub(crate) fn find_external(nodes: &[SNode], t: Ticks) -> Option<RenderError> {
+    for node in nodes {
+        if !is_active(node, t) {
+            continue;
+        }
+        match &node.kind {
+            SKind::External { provider, .. } => {
+                return Some(RenderError::Unsupported {
+                    id: node.id.clone(),
+                    what: format!("external node with provider \"{provider}\""),
+                })
+            }
+            SKind::Group { children, .. } => {
+                if let Some(e) = find_external(children, t) {
+                    return Some(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}

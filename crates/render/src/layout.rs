@@ -1,0 +1,191 @@
+//! Node geometry: local transforms, canvas-space bounds and the per-frame
+//! box list used by lint and inspection tools.
+
+use fastframes_doc::{Fps, SKind, SNode, Scene, Ticks, TICKS_PER_SECOND};
+use tiny_skia::Transform;
+
+use crate::eval::{node_state, NodeState};
+
+/// Where a node is at one frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeBox {
+    pub id: String,
+    /// The node type as written in documents (`rect`, `group`, ...).
+    pub kind: &'static str,
+    /// Index of the track the node (or its top-level ancestor) is on.
+    pub track: usize,
+    /// Whether the node can put pixels on the canvas: its effective opacity is
+    /// above zero and neither it nor an ancestor has a zero size or scale.
+    /// Being outside the canvas does not make a node invisible; compare
+    /// `bounds` with the canvas for that.
+    pub visible: bool,
+    /// Effective opacity: the node's own times every ancestor's.
+    pub opacity: f32,
+    /// `[x0, y0, x1, y1]` of the transformed box in canvas pixels.
+    pub bounds: [f32; 4],
+    /// Text layout facts; filled in for text and captions by the text
+    /// renderer.
+    pub text: Option<TextBox>,
+}
+
+/// Laid-out text facts of a text or captions node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextBox {
+    /// The font size used after any shrinking.
+    pub size: f32,
+    /// Canvas-space bounds of each laid-out line.
+    pub lines: Vec<[f32; 4]>,
+}
+
+/// The document name of a node type.
+pub fn kind_name(kind: &SKind) -> &'static str {
+    match kind {
+        SKind::Rect { .. } => "rect",
+        SKind::Ellipse { .. } => "ellipse",
+        SKind::Path { .. } => "path",
+        SKind::Text(_) => "text",
+        SKind::Captions(_) => "captions",
+        SKind::Image { .. } => "image",
+        SKind::Video(_) => "video",
+        SKind::Audio(_) => "audio",
+        SKind::Group { .. } => "group",
+        SKind::External { .. } => "external",
+    }
+}
+
+/// Scene time sampled by `frame`: `frame * den / num` seconds in exact
+/// integer tick math (floored when a frame is not a whole number of ticks).
+pub fn frame_time(fps: Fps, frame: u64) -> Ticks {
+    if fps.num == 0 {
+        return Ticks(0);
+    }
+    let t = frame as i128 * fps.den as i128 * TICKS_PER_SECOND as i128 / fps.num as i128;
+    Ticks(t.min(i64::MAX as i128) as i64)
+}
+
+/// Whether `node` is on screen at scene time `t`: `start <= t < end`.
+pub fn is_active(node: &SNode, t: Ticks) -> bool {
+    node.start <= t && t < node.end
+}
+
+/// `(cos, sin)` of `degrees`, exact at multiples of 90.
+fn cos_sin(degrees: f32) -> (f32, f32) {
+    let d = (degrees as f64) % 360.0;
+    let d = if d < 0.0 { d + 360.0 } else { d };
+    if d == 0.0 {
+        return (1.0, 0.0);
+    }
+    if d == 90.0 {
+        return (0.0, 1.0);
+    }
+    if d == 180.0 {
+        return (-1.0, 0.0);
+    }
+    if d == 270.0 {
+        return (0.0, -1.0);
+    }
+    let r = d.to_radians();
+    (libm::cos(r) as f32, libm::sin(r) as f32)
+}
+
+/// The node's transform relative to its parent's content origin:
+/// `translate(box.x + tx, box.y + ty) . [origin] rotate . scale [-origin]`.
+pub(crate) fn local_transform(s: &NodeState) -> Transform {
+    let (ox, oy) = (s.origin[0] * s.w, s.origin[1] * s.h);
+    let (cos, sin) = cos_sin(s.rotate);
+    let (sx, sy) = (s.scale[0], s.scale[1]);
+    // R . S as a 2x2 matrix [[a, c], [b, d]].
+    let (a, b, c, d) = (cos * sx, sin * sx, -sin * sy, cos * sy);
+    // The origin maps to itself: t = origin - (R S) origin.
+    let tx = s.x + s.translate[0] + ox - (a * ox + c * oy);
+    let ty = s.y + s.translate[1] + oy - (b * ox + d * oy);
+    Transform::from_row(a, b, c, d, tx, ty)
+}
+
+pub(crate) fn is_finite(t: &Transform) -> bool {
+    [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty]
+        .iter()
+        .all(|v| v.is_finite())
+}
+
+/// Canvas-space bounds of the rectangle `x, y, w, h` under `m`; all zero when
+/// the result would not be finite.
+pub(crate) fn rect_bounds(m: &Transform, x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
+    let mut b = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for (px, py) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+        let cx = m.sx * px + m.kx * py + m.tx;
+        let cy = m.ky * px + m.sy * py + m.ty;
+        b[0] = b[0].min(cx);
+        b[1] = b[1].min(cy);
+        b[2] = b[2].max(cx);
+        b[3] = b[3].max(cy);
+    }
+    if b.iter().all(|v| v.is_finite()) {
+        b
+    } else {
+        [0.0; 4]
+    }
+}
+
+/// Boxes of every node that is active at scene time `t`, in paint order.
+pub(crate) fn layout(scene: &Scene, t: Ticks) -> Vec<NodeBox> {
+    let mut out = Vec::new();
+    let canvas = [scene.canvas.width as f32, scene.canvas.height as f32];
+    for (track, tr) in scene.tracks.iter().enumerate() {
+        let ctx = Ctx {
+            track,
+            matrix: Transform::identity(),
+            size: canvas,
+            opacity: 1.0,
+            visible: true,
+        };
+        for node in &tr.nodes {
+            walk(node, t, &ctx, &mut out);
+        }
+    }
+    out
+}
+
+struct Ctx {
+    track: usize,
+    matrix: Transform,
+    size: [f32; 2],
+    opacity: f32,
+    visible: bool,
+}
+
+fn walk(node: &SNode, t: Ticks, ctx: &Ctx, out: &mut Vec<NodeBox>) {
+    if !is_active(node, t) || matches!(node.kind, SKind::Audio(_)) {
+        return;
+    }
+    let s = node_state(node, t, ctx.size);
+    let matrix = ctx.matrix.pre_concat(local_transform(&s));
+    let opacity = ctx.opacity * s.opacity;
+    let visible = ctx.visible && !s.is_degenerate() && is_finite(&matrix) && opacity > 0.0;
+    out.push(NodeBox {
+        id: node.id.clone(),
+        kind: kind_name(&node.kind),
+        track: ctx.track,
+        visible,
+        opacity,
+        bounds: rect_bounds(&matrix, 0.0, 0.0, s.w.max(0.0), s.h.max(0.0)),
+        text: None,
+    });
+    if let SKind::Group { children, .. } = &node.kind {
+        let inner = Ctx {
+            track: ctx.track,
+            matrix,
+            size: [s.w, s.h],
+            opacity,
+            visible,
+        };
+        for child in children {
+            walk(child, t, &inner, out);
+        }
+    }
+}

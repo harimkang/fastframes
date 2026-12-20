@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/doc", "crates/text"]
+members = ["crates/doc", "crates/text", "crates/render"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +17,9 @@ rustybuzz = { version = "0.20", default-features = false, features = ["std"] }
 unicode-linebreak = "0.1"
 unicode-segmentation = "1"
 unicode-script = "0.5"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+libm = "0.2"
+png = "0.18"
 
 [profile.release]
 opt-level = 3

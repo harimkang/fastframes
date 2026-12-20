@@ -1,0 +1,271 @@
+//! Evaluating animated properties at a point in time.
+
+use fastframes_doc::{
+    AnimValue, Prop, Rgba, SAnim, SClip, SCommon, SFill, SKind, SNode, SShadow, Ticks,
+};
+
+use crate::ease::ease;
+
+/// The value of `prop` at `local` ticks from the node start.
+///
+/// Among the animations of `prop`, the last one whose first key is at or
+/// before `local` decides; before any has started, the first one's first
+/// value holds. Without animations of `prop` the static value is returned.
+pub fn value_at(anims: &[SAnim], prop: Prop, local: Ticks, static_value: AnimValue) -> AnimValue {
+    let mut first: Option<&SAnim> = None;
+    let mut current: Option<&SAnim> = None;
+    for a in anims
+        .iter()
+        .filter(|a| a.prop == prop && !a.keys.is_empty())
+    {
+        first.get_or_insert(a);
+        if a.keys[0].t <= local {
+            current = Some(a);
+        }
+    }
+    match (current, first) {
+        (Some(a), _) => sample(a, local),
+        (None, Some(a)) => a.keys[0].value,
+        (None, None) => static_value,
+    }
+}
+
+/// Samples one animation that has started; past its last key it holds.
+fn sample(a: &SAnim, local: Ticks) -> AnimValue {
+    let keys = &a.keys;
+    // The first key after `local`; the segment ends there.
+    let Some(i) = keys.iter().position(|k| k.t > local) else {
+        return keys[keys.len() - 1].value;
+    };
+    if i == 0 {
+        return keys[0].value;
+    }
+    let (k0, k1) = (&keys[i - 1], &keys[i]);
+    let span = (k1.t.0 - k0.t.0) as f64;
+    let p = if span > 0.0 {
+        ((local.0 - k0.t.0) as f64 / span) as f32
+    } else {
+        1.0
+    };
+    lerp(k0.value, k1.value, ease(&k1.ease, p))
+}
+
+fn lerp(a: AnimValue, b: AnimValue, p: f32) -> AnimValue {
+    match (a, b) {
+        (AnimValue::Number(a), AnimValue::Number(b)) => AnimValue::Number(a + (b - a) * p),
+        (AnimValue::Color(a), AnimValue::Color(b)) => AnimValue::Color(lerp_color(a, b, p)),
+        // Mixed kinds cannot come out of the resolver; switch at the end.
+        _ => {
+            if p >= 1.0 {
+                b
+            } else {
+                a
+            }
+        }
+    }
+}
+
+/// Per-channel interpolation of non-premultiplied sRGB bytes, rounding half
+/// away from zero and clamping overshoot.
+fn lerp_color(a: Rgba, b: Rgba, p: f32) -> Rgba {
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        let (x, y) = (a[c] as f32, b[c] as f32);
+        out[c] = (x + (y - x) * p).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+fn number(v: AnimValue, fallback: f32) -> f32 {
+    match v {
+        AnimValue::Number(n) if n.is_finite() => n,
+        _ => fallback,
+    }
+}
+
+fn color(v: AnimValue, fallback: Rgba) -> Rgba {
+    match v {
+        AnimValue::Color(c) => c,
+        AnimValue::Number(_) => fallback,
+    }
+}
+
+/// A clip shape with every value resolved.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ClipShape {
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+    },
+    Ellipse {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    Path(String),
+}
+
+/// Every geometric and paint property of a node at one time, with animations
+/// applied. Sizes are resolved against the parent.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NodeState {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    /// 0 for text without a height until the text stage lays it out.
+    pub h: f32,
+    /// The height comes from text layout rather than the box.
+    pub auto_h: bool,
+    pub translate: [f32; 2],
+    pub scale: [f32; 2],
+    /// Degrees, clockwise.
+    pub rotate: f32,
+    pub origin: [f32; 2],
+    /// Clamped to `0..=1`.
+    pub opacity: f32,
+    pub clip: Option<ClipShape>,
+    /// Shape fill; an animated fill is always solid.
+    pub fill: Option<SFill>,
+    pub radius: f32,
+    pub shadow: Option<SShadow>,
+}
+
+impl NodeState {
+    /// Whether the node can put any pixel on screen at all.
+    pub fn is_degenerate(&self) -> bool {
+        !(self.w > 0.0 && (self.h > 0.0 || self.auto_h))
+            || self.scale[0] == 0.0
+            || self.scale[1] == 0.0
+            || self.opacity <= 0.0
+            || match &self.clip {
+                Some(ClipShape::Rect { w, h, .. } | ClipShape::Ellipse { w, h, .. }) => {
+                    !(*w > 0.0 && *h > 0.0)
+                }
+                _ => false,
+            }
+    }
+}
+
+/// Evaluates `node` at absolute scene time `t` inside a parent of size
+/// `parent`. Text nodes without a height get 0 (their height comes from
+/// layout).
+pub(crate) fn node_state(node: &SNode, t: Ticks, parent: [f32; 2]) -> NodeState {
+    let local = Ticks(t.0 - node.start.0);
+    let c: &SCommon = &node.common;
+    let anims = &c.anims;
+    let num = |prop: Prop, v: f32| number(value_at(anims, prop, local, AnimValue::Number(v)), v);
+
+    let auto_h = matches!(node.kind, SKind::Text(_) | SKind::Captions(_))
+        && c.boxx.h.is_none()
+        && !has_anim(anims, Prop::BoxH);
+    let w0 = c.boxx.w.unwrap_or(parent[0]);
+    let h0 = c.boxx.h.unwrap_or(if auto_h { 0.0 } else { parent[1] });
+    let w = num(Prop::BoxW, w0);
+    let h = num(Prop::BoxH, h0);
+
+    let sx = num(Prop::TransformScale, c.transform.scale[0]);
+    let sy = num(Prop::TransformScale, c.transform.scale[1]);
+    let scale = [
+        num(Prop::TransformScaleX, sx),
+        num(Prop::TransformScaleY, sy),
+    ];
+
+    let clip = c.clip.as_ref().map(|clip| match clip {
+        SClip::Rect {
+            x,
+            y,
+            w: cw,
+            h: ch,
+            radius,
+        } => ClipShape::Rect {
+            x: num(Prop::ClipX, *x),
+            y: num(Prop::ClipY, *y),
+            w: num(Prop::ClipW, cw.unwrap_or(w)),
+            h: num(Prop::ClipH, ch.unwrap_or(h)),
+            radius: num(Prop::ClipRadius, *radius).max(0.0),
+        },
+        SClip::Ellipse { x, y, w: cw, h: ch } => ClipShape::Ellipse {
+            x: num(Prop::ClipX, *x),
+            y: num(Prop::ClipY, *y),
+            w: num(Prop::ClipW, cw.unwrap_or(w)),
+            h: num(Prop::ClipH, ch.unwrap_or(h)),
+        },
+        SClip::Path { d } => ClipShape::Path(d.clone()),
+    });
+
+    let (fill, radius, shadow) = match &node.kind {
+        SKind::Rect {
+            fill,
+            radius,
+            shadow,
+            ..
+        } => (
+            shape_fill(anims, local, fill),
+            num(Prop::Radius, *radius),
+            shape_shadow(anims, local, shadow),
+        ),
+        SKind::Ellipse { fill, shadow, .. } | SKind::Path { fill, shadow, .. } => (
+            shape_fill(anims, local, fill),
+            0.0,
+            shape_shadow(anims, local, shadow),
+        ),
+        SKind::Image { radius, .. } => (None, num(Prop::Radius, *radius), None),
+        _ => (None, 0.0, None),
+    };
+
+    NodeState {
+        x: num(Prop::BoxX, c.boxx.x),
+        y: num(Prop::BoxY, c.boxx.y),
+        w,
+        h,
+        auto_h,
+        translate: [
+            num(Prop::TransformTranslateX, c.transform.translate[0]),
+            num(Prop::TransformTranslateY, c.transform.translate[1]),
+        ],
+        scale,
+        rotate: num(Prop::TransformRotate, c.transform.rotate),
+        origin: c.transform.origin,
+        opacity: num(Prop::Opacity, c.opacity).clamp(0.0, 1.0),
+        clip,
+        fill,
+        radius: radius.max(0.0),
+        shadow,
+    }
+}
+
+fn has_anim(anims: &[SAnim], prop: Prop) -> bool {
+    anims.iter().any(|a| a.prop == prop && !a.keys.is_empty())
+}
+
+fn shape_fill(anims: &[SAnim], local: Ticks, fill: &Option<SFill>) -> Option<SFill> {
+    if !has_anim(anims, Prop::Fill) {
+        return fill.clone();
+    }
+    let base = match fill {
+        Some(SFill::Solid(c)) => *c,
+        _ => [0, 0, 0, 0],
+    };
+    Some(SFill::Solid(color(
+        value_at(anims, Prop::Fill, local, AnimValue::Color(base)),
+        base,
+    )))
+}
+
+fn shape_shadow(anims: &[SAnim], local: Ticks, shadow: &Option<SShadow>) -> Option<SShadow> {
+    let s = (*shadow)?;
+    let num = |prop: Prop, v: f32| number(value_at(anims, prop, local, AnimValue::Number(v)), v);
+    Some(SShadow {
+        dx: num(Prop::ShadowDx, s.dx),
+        dy: num(Prop::ShadowDy, s.dy),
+        blur: num(Prop::ShadowBlur, s.blur).max(0.0),
+        color: color(
+            value_at(anims, Prop::ShadowColor, local, AnimValue::Color(s.color)),
+            s.color,
+        ),
+    })
+}

@@ -1,0 +1,16 @@
+[package]
+name = "fastframes-render"
+description = "Frame evaluation and CPU rasterization for the fastframes video engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fastframes-doc = { path = "../doc" }
+tiny-skia.workspace = true
+libm.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+png.workspace = true
