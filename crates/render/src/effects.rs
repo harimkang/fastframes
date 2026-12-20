@@ -426,6 +426,25 @@ fn upscale(small: &[u16], sw: usize, sh: usize, k: usize, w: usize, h: usize) ->
     out
 }
 
+/// Blurs one channel held in 8.8 fixed point (`plane`, which it uses as
+/// scratch) with `sigma` device pixels and returns it as 8-bit values;
+/// downscaled by an integer factor when `sigma` is above [`FULL_RES_SIGMA`].
+fn blur_channel(plane: &mut [u16], w: usize, h: usize, sigma: f32, edge: Edge) -> Vec<u8> {
+    let (k, s) = blur_plan(sigma);
+    let sizes = box_sizes(s);
+    if k == 1 {
+        blur_plane(plane, w, h, sizes, edge);
+        plane
+            .iter()
+            .map(|v| ((u32::from(*v) + 128) >> 8).min(255) as u8)
+            .collect()
+    } else {
+        let (mut small, sw, sh) = downscale(plane, w, h, k, edge);
+        blur_plane(&mut small, sw, sh, sizes, edge);
+        upscale(&small, sw, sh, k, w, h)
+    }
+}
+
 /// Gaussian blur of a premultiplied pixmap with `sigma` device pixels:
 /// three box passes on each channel, on a copy downscaled by an integer
 /// factor when `sigma` is above [`FULL_RES_SIGMA`].
@@ -442,17 +461,7 @@ pub(crate) fn blur_rgba(pm: &mut Pixmap, sigma: f32, edge: Edge) {
         for (p, px) in plane.iter_mut().zip(pm.data().chunks_exact(4)) {
             *p = u16::from(px[c]) << 8;
         }
-        *dst = if k == 1 {
-            blur_plane(&mut plane, w, h, sizes, edge);
-            plane
-                .iter()
-                .map(|v| ((u32::from(*v) + 128) >> 8).min(255) as u8)
-                .collect()
-        } else {
-            let (mut small, sw, sh) = downscale(&plane, w, h, k, edge);
-            blur_plane(&mut small, sw, sh, sizes, edge);
-            upscale(&small, sw, sh, k, w, h)
-        };
+        *dst = blur_channel(&mut plane, w, h, sigma, edge);
     }
     for (i, px) in pm.data_mut().chunks_exact_mut(4).enumerate() {
         let a = out[3][i];
@@ -490,10 +499,17 @@ fn drop_shadow(pm: &mut Pixmap, s: &SShadow, m: &Transform) {
         Transform::from_translate(ox, oy),
         None,
     );
-    blur_rgba(&mut shadow, sigma, Edge::Transparent);
+    // Only the alpha matters for the shadow.
+    let (w, h) = (shadow.width() as usize, shadow.height() as usize);
+    let mut plane: Vec<u16> = shadow
+        .data()
+        .chunks_exact(4)
+        .map(|p| u16::from(p[3]) << 8)
+        .collect();
+    let alpha = blur_channel(&mut plane, w, h, sigma, Edge::Transparent);
     let [cr, cg, cb, ca] = s.color;
-    for px in shadow.data_mut().chunks_exact_mut(4) {
-        let a = u32::from(px[3]);
+    for (px, a) in shadow.data_mut().chunks_exact_mut(4).zip(alpha) {
+        let a = u32::from(a);
         let a_out = (u32::from(ca) * a + 127) / 255;
         let pre = |c: u8| ((u32::from(c) * a_out + 127) / 255) as u8;
         px.copy_from_slice(&[pre(cr), pre(cg), pre(cb), a_out as u8]);
@@ -532,9 +548,10 @@ pub(crate) fn apply_effects(layer: &mut Pixmap, effects: &[SEffect], m: &Transfo
 ///
 /// The blur repeats the target's edge pixels past its edge, so a backdrop
 /// at the edge of the canvas (or of a layer) does not fade toward
-/// transparent. The blurred copy is laid over the pixel it replaces, so a
-/// pixel never becomes more transparent than it was: an opaque canvas stays
-/// opaque.
+/// transparent: where the target is opaque, the result is opaque. The
+/// blurred copy replaces what is under the outline (mixed by coverage), so
+/// translucent content keeps its alpha where it is flat and spreads with the
+/// blur at its edges.
 pub(crate) fn draw_backdrop(
     target: &mut Target,
     outline: &Path,
@@ -611,13 +628,10 @@ pub(crate) fn draw_backdrop(
             let si = ((cy - src.y as usize) * src.w as usize + (cx - src.x as usize)) * 4;
             let s = &sample.data()[si..si + 4];
             let d = &mut data[ti * 4..ti * 4 + 4];
-            // The blurred copy over the current pixel, then mixed in by
-            // coverage: alpha can only grow.
-            let under = 1.0 - s[3] as f32 / 255.0;
+            // The blurred copy replaces the pixel, mixed in by coverage.
             for ch in 0..4 {
-                let dv = d[ch] as f32;
-                let over = s[ch] as f32 + dv * under;
-                d[ch] = (dv + (over - dv) * f + 0.5).clamp(0.0, 255.0) as u8;
+                let (sv, dv) = (s[ch] as f32, d[ch] as f32);
+                d[ch] = (dv + (sv - dv) * f + 0.5).clamp(0.0, 255.0) as u8;
             }
             // Keep the pixel premultiplied.
             for ch in 0..3 {

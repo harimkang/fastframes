@@ -894,4 +894,19 @@ fn a_blur_reaching_past_the_effect_bound_is_cut_off() {
         &lint_json(&doc_of(1080, 1920, &[near, small])),
         "effects_cut_off"
     ));
+    // An unscaled blur of 250 reaches just past the bound; what it leaves
+    // out does not show, so a huge blurred background does not warn.
+    let backdrop = r##"{"type": "rect", "id": "bg", "dur": 2, "fill": "#ffffff",
+        "box": {"x": -20000, "y": -20000, "w": 40000, "h": 40000},
+        "effects": [{"type": "blur", "radius": 250}]}"##;
+    assert!(!has(
+        &lint_json(&doc_of(1080, 1920, &[backdrop])),
+        "effects_cut_off"
+    ));
+    // Scaled by 1.2 it reaches about 900 px, well past the bound: it warns.
+    let scaled = backdrop.replace(r#""effects""#, r#""transform": {"scale": 1.2}, "effects""#);
+    assert!(has(
+        &lint_json(&doc_of(1080, 1920, &[&scaled])),
+        "effects_cut_off"
+    ));
 }

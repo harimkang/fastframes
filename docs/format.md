@@ -857,8 +857,11 @@ fill then goes on top, so a translucent `fill` gives frosted glass. Only
 a group that is drawn as one layer (because of its opacity, effects or blend),
 the backdrop sees only what that group has drawn so far. Past the edge of the
 canvas (or of that layer) the blur repeats the edge pixels, as browsers do for
-`backdrop-filter`, and the blurred copy is laid over what it replaces, so the
-backdrop never makes a pixel more transparent: an opaque canvas stays opaque.
+`backdrop-filter`, so a backdrop on an opaque canvas stays opaque up to the
+edge. The blurred copy replaces what is under the outline: translucent content
+keeps its alpha where it is flat, and its edges spread with the blur, so a
+backdrop near the edge of translucent content can make pixels there more or
+less transparent.
 
 **Order.** A node is drawn as: its content (with its own `shadow`), then the
 `effects` in order, then its `clip`, then it is combined with `opacity` and
@@ -872,8 +875,11 @@ Effects make a node draw outside its box; the extra area is not part of its
 `box` for layout or lint. A layer holds what the node draws up to 750 px past
 the canvas on each side, however deeply groups with effects nest; content
 further out does not reach the canvas through a blur. When a blur reaches
-further than that and the node has content out there, `check` warns with
-`effects_cut_off`.
+more than 10% further than that and the node has content out there, `check`
+warns with `effects_cut_off`. The bound applies to each layer, so in a blurred
+group inside another blurred group the inner blur already ends 750 px past
+the canvas, and the outer one then fades that toward the canvas edges: light
+near the edges is lower than one combined blur would give.
 
 ## Inputs, tokens, styles and overrides
 

@@ -158,7 +158,9 @@ impl Cx<'_> {
         };
         let b = &view.boxes[idx];
         let reach = b.effects_reach;
-        if !b.visible || reach <= MAX_EFFECT_SPREAD {
+        // A blur that reaches only a little past the bound loses a tail too
+        // faint to show; warn when it reaches 10% further than the bound.
+        if !b.visible || reach <= MAX_EFFECT_SPREAD * 1.1 {
             return;
         }
         let (w, h) = self.canvas();

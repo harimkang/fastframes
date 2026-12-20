@@ -464,23 +464,22 @@ fn backdrop_at_the_canvas_edges_keeps_the_canvas_opaque() {
 }
 
 #[test]
-fn backdrop_at_a_layer_edge_keeps_the_layer_opaque() {
-    // The group is a layer (opacity 0.5) that holds a white rect; the glass
-    // sits on the layer's edge. Its blur repeats the layer's edge pixels,
-    // so the edge stays like the middle.
-    let json = doc(
-        r##"{"type": "group", "id": "g", "dur": 1, "opacity": 0.5, "box": {"x": 35, "y": 140, "w": 200, "h": 200},
+fn backdrop_in_a_layer_at_the_canvas_edge_keeps_the_layer_opaque() {
+    // The group is a layer (opacity 0.5) whose white rect covers the canvas
+    // and more, so the layer ends at the canvas edge; the glass sits on that
+    // edge. Its blur repeats the layer's edge pixels, so the edge stays like
+    // the middle.
+    let json = doc(r##"{"type": "group", "id": "g", "dur": 1, "opacity": 0.5,
             "children": [
-                {"type": "rect", "id": "w", "dur": 1, "fill": "#ffffff"},
-                {"type": "rect", "id": "glass", "dur": 1, "box": {"x": 0, "y": 0, "w": 200, "h": 40},
+                {"type": "rect", "id": "w", "dur": 1, "fill": "#ffffff",
+                 "box": {"x": -20, "y": -20, "w": 310, "h": 520}},
+                {"type": "rect", "id": "glass", "dur": 1, "box": {"x": 0, "y": 0, "w": 270, "h": 40},
                  "backdrop": {"blur": 15}}
-            ]}"##,
-    );
+            ]}"##);
     let img = render_json(&json, 0);
-    let middle = px(&img, 135, 240);
     assert_px_near(&img, 135, 240, [128, 128, 128, 255], 1);
-    for (x, y) in [(35, 140), (234, 140), (135, 140), (35, 160)] {
-        assert_px_near(&img, x, y, middle, 2);
+    for (x, y) in [(0, 0), (269, 0), (135, 0), (0, 20)] {
+        assert_px_near(&img, x, y, [128, 128, 128, 255], 2);
     }
 }
 
@@ -504,4 +503,29 @@ fn large_scaled_blur_falls_off_smoothly() {
         );
     }
     assert!(*col.last().unwrap() <= 2, "{:?}", col.last());
+}
+
+#[test]
+fn backdrop_over_translucent_content_keeps_its_value() {
+    // A half-transparent white rect inside a layer (opacity 0.99); a glass
+    // without fill over its flat interior must leave it as it is.
+    let group = |glass: &str| {
+        doc(&format!(
+            r##"{{"type": "group", "id": "g", "dur": 1, "opacity": 0.99,
+                "box": {{"x": 35, "y": 140, "w": 200, "h": 200}},
+                "children": [{{"type": "rect", "id": "w", "dur": 1, "fill": "#ffffff80"}}{glass}]}}"##
+        ))
+    };
+    let plain = render_json(&group(""), 0);
+    let glass = render_json(
+        &group(
+            r##", {"type": "rect", "id": "glass", "dur": 1, "box": {"x": 50, "y": 50, "w": 100, "h": 100},
+                 "backdrop": {"blur": 4}}"##,
+        ),
+        0,
+    );
+    let want = px(&plain, 135, 240);
+    for (x, y) in [(135, 240), (110, 215), (160, 265)] {
+        assert_px_near(&glass, x, y, want, 2);
+    }
 }

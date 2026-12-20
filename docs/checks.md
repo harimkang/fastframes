@@ -82,7 +82,8 @@ canvas, and the node has content out there, so part of what its blur would
 carry onto the canvas is left out and the blur may end in a hard edge.
 
 - Threshold: the reach of the node's blurs and drop shadows (in canvas pixels,
-  after its transform) is more than 750 px, and the node's bounds at the
+  after its transform) is more than 825 px (10% past the 750 px bound; a
+  shorter overshoot leaves out a tail too faint to show), and the node's bounds at the
   settled frame extend more than 750 px past a canvas edge while still lying
   within that reach of the canvas.
 - How to fix: reduce the blur or the node's scale, or keep what it draws
