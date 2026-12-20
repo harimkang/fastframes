@@ -3,7 +3,8 @@
 //! Frames are processed in batches of `workers` frames, in three stages that
 //! run at the same time on their own threads. The decode stage asks the
 //! renderer which video frames a batch draws and lets the [`VideoPool`]
-//! decode exactly those (keeping decoders open across batches). The render
+//! decode exactly those (keeping decoders open across batches); likewise it
+//! asks for the html captures and lets the [`HtmlPool`] provide them. The render
 //! stage hands them to the assets and renders the batch (in parallel with
 //! rayon when there is more than one worker, each worker thread with its own
 //! [`FrameCache`]). The calling thread passes the frames on in index order.
@@ -24,6 +25,7 @@ use fastframes_render::{frame_time, video_source_time, FrameCache, Image, Render
 use rayon::prelude::*;
 
 use crate::assets::{premultiply, DiskAssets, VideoFrames};
+use crate::html::{HtmlFrames, HtmlOptions, HtmlPool};
 use crate::load::FsLoader;
 use crate::output::{error_diag, panicked, Failure};
 
@@ -54,9 +56,10 @@ pub struct Stats {
     /// to the consumer (counted from the end of a batch's rendering until
     /// each frame has been consumed and dropped).
     pub peak_rendered: usize,
-    /// The most decoded video pictures handed on to rendering at once: from
-    /// the end of a batch's decoding until the render stage releases them
-    /// (a picture shown in two batches counts in both).
+    /// The most decoded video pictures and html captures handed on to
+    /// rendering at once: from the end of a batch's decoding until the
+    /// render stage releases them (a picture shown in two batches counts in
+    /// both).
     pub peak_decoded: usize,
     /// FFmpeg video decoders started (first opens and seeks).
     pub decoder_opens: u64,
@@ -67,6 +70,7 @@ pub struct Pipeline<'a> {
     renderer: &'a Renderer,
     assets: DiskAssets,
     pool: VideoPool<'a>,
+    html: HtmlPool<'a>,
     workers: usize,
     /// One cache per worker thread, indexed by the rayon thread index (a
     /// worker only ever locks its own).
@@ -78,16 +82,20 @@ pub struct Pipeline<'a> {
 impl<'a> Pipeline<'a> {
     /// Loads the scene's images and prepares `workers` render threads (none
     /// for one worker: frames are then rendered on the render stage's own
-    /// thread, see [`Pipeline::run`]).
+    /// thread, see [`Pipeline::run`]). A scene with html nodes needs a
+    /// Chrome (see [`HtmlPool::new`]); it is started only when a capture is
+    /// not in the cache.
     pub fn new(
         renderer: &'a Renderer,
         loader: &'a FsLoader,
         workers: usize,
         cache: bool,
+        html: HtmlOptions,
     ) -> Result<Pipeline<'a>, Failure> {
         let workers = workers.max(1);
         let mut assets = DiskAssets::new();
         assets.load_images(renderer.scene(), loader)?;
+        let html = HtmlPool::new(renderer, loader, html)?;
         let budget = CACHE_BUDGET / workers;
         let caches = (0..workers)
             .map(|_| Mutex::new(FrameCache::with_budget(cache, budget)))
@@ -109,6 +117,7 @@ impl<'a> Pipeline<'a> {
             renderer,
             assets,
             pool: VideoPool::new(loader),
+            html,
             workers,
             caches,
             threads,
@@ -124,6 +133,31 @@ impl<'a> Pipeline<'a> {
     /// to draw and decoding and encoding carry on meanwhile.
     pub fn batch_size(&self) -> usize {
         self.workers
+    }
+
+    /// Browsers started for html layers so far.
+    pub fn html_launches(&self) -> u32 {
+        self.html.launches()
+    }
+
+    /// Warnings the html pages produced so far (each once).
+    pub fn take_html_warnings(&mut self) -> Vec<fastframes_doc::Diagnostic> {
+        self.html.take_warnings()
+    }
+
+    /// Prints the html pages' warnings to stderr (not under `--json`, whose
+    /// stdout carries one document and whose stderr stays quiet).
+    pub fn print_html_warnings(&mut self, json: bool) {
+        let diagnostics = self.take_html_warnings();
+        if !json && !diagnostics.is_empty() {
+            crate::output::write_stderr(&crate::output::format_report(
+                &fastframes_doc::Report {
+                    diagnostics,
+                    skipped: Vec::new(),
+                },
+                false,
+            ));
+        }
     }
 
     /// Renders `frames` and hands each to `on_frame` in the order given.
@@ -148,10 +182,12 @@ impl<'a> Pipeline<'a> {
         let size = self.batch_size();
         let renderer = self.renderer;
         let has_video = scene_has_video(renderer.scene());
+        let has_html = !renderer.html_nodes().is_empty();
         let stopped = || cancel.is_some_and(|c| c.load(Ordering::SeqCst)) || panicked();
         let Pipeline {
             assets,
             pool,
+            html,
             caches,
             threads,
             stats,
@@ -171,7 +207,8 @@ impl<'a> Pipeline<'a> {
             // Decoding: the video frames of each batch, in batch order. A
             // rendezvous channel: a decoded batch waits here until the
             // renderer takes it.
-            let (to_render, decoded) = mpsc::sync_channel::<Result<VideoFrames, Failure>>(0);
+            let (to_render, decoded) =
+                mpsc::sync_channel::<Result<(VideoFrames, HtmlFrames), Failure>>(0);
             let decode_time = &mut decode_time;
             scope.spawn(move || {
                 for batch in frames.chunks(size) {
@@ -193,12 +230,22 @@ impl<'a> Pipeline<'a> {
                     } else {
                         Ok(VideoFrames::new())
                     };
+                    let both = video.and_then(|video| {
+                        if !has_html {
+                            return Ok((video, HtmlFrames::new()));
+                        }
+                        let mut needed: Vec<(String, Ticks)> = Vec::new();
+                        for &f in batch {
+                            needed.extend(renderer.required_html_frames(f));
+                        }
+                        Ok((video, html.load(&needed, cancel)?))
+                    });
                     *decode_time += started.elapsed();
-                    if let Ok(video) = &video {
-                        decoded_held.add(pictures(video));
+                    if let Ok((video, captures)) = &both {
+                        decoded_held.add(pictures(video) + captures_held(captures));
                     }
-                    let failed = video.is_err();
-                    if to_render.send(video).is_err() || failed {
+                    let failed = both.is_err();
+                    if to_render.send(both).is_err() || failed {
                         return;
                     }
                 }
@@ -212,20 +259,22 @@ impl<'a> Pipeline<'a> {
                     let Ok(video) = decoded.recv() else {
                         return;
                     };
-                    let video = match video {
-                        Ok(video) => video,
+                    let (video, captures) = match video {
+                        Ok(both) => both,
                         Err(e) => {
                             let _ = to_consume.send(Rendered::Failed(e));
                             return;
                         }
                     };
-                    let held = pictures(&video);
+                    let held = pictures(&video) + captures_held(&captures);
                     assets.set_video_frames(video);
+                    assets.set_html_frames(captures);
                     let started = Instant::now();
                     let images = workers.render_batch(assets, batch);
                     *render_time += started.elapsed();
                     // The pictures are not needed any more.
                     assets.set_video_frames(VideoFrames::new());
+                    assets.set_html_frames(HtmlFrames::new());
                     decoded_held.sub(held);
                     rendered_held.add(images.iter().filter(|i| i.is_ok()).count());
                     if to_consume.send(Rendered::Batch(images)).is_err() {
@@ -268,6 +317,7 @@ impl<'a> Pipeline<'a> {
         self.stats.render += render_time;
         // Nothing is kept once the run is over.
         self.assets.set_video_frames(VideoFrames::new());
+        self.assets.set_html_frames(HtmlFrames::new());
         self.stats.decoder_opens = self.pool.opens;
         self.pool.clear();
         result
@@ -307,6 +357,11 @@ fn pictures(video: &VideoFrames) -> usize {
             seen.len()
         })
         .sum()
+}
+
+/// Html captures in `frames` (each a picture of its own).
+fn captures_held(frames: &HtmlFrames) -> usize {
+    frames.values().map(BTreeMap::len).sum()
 }
 
 /// What the render stage hands on.

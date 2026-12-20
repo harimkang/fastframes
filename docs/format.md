@@ -48,6 +48,7 @@ and are checked by the test suite. They expect the two Pretendard fonts in a
 - [Stroke styling](#stroke-styling)
 - [Motion paths](#motion-paths)
 - [Repeaters](#repeaters)
+- [HTML layers](#html-layers)
 - [Inputs, tokens, styles and overrides](#inputs-tokens-styles-and-overrides)
 - [Jobs](#jobs)
 - [Edit commands](#edit-commands)
@@ -236,6 +237,7 @@ transparent fill casts no shadow.
 | `image` | `src`, `fit?`, `radius?` |
 | `video` | `src`, `fit?`, `trim?`, `speed?`, `volume?`, `muted?` |
 | `audio` | `src`, `trim?`, `speed?`, `volume?`, `fade_in?`, `fade_out?` |
+| `html` | `src`, `vars?`, `viewport?`, `transparent?`, `seek?`, `fit?`: a web page captured by headless Chrome; see [HTML layers](#html-layers) |
 | `group` | `children` (nodes) |
 | `repeat` | `count`, `offset?`, `delay?`, `children`: draws its children several times; see [Repeaters](#repeaters) |
 | `component` | `use` (an alias from `components`), `vars?` (object) |
@@ -1265,6 +1267,134 @@ together.
   nodes a document expands to counts every copy: nested repeats of 1,000
   copies each quickly pass the 100,000-node limit (`scene_too_large`).
 
+## HTML layers
+
+An `html` node shows a web page from the project, captured by a headless
+Chrome at every frame and drawn like a video frame. It is the way to use
+anything the native nodes cannot draw: a canvas or WebGL scene, a chart
+library, CSS animations, an existing HTML composition.
+
+```json
+{
+  "id": "chart", "type": "html", "src": "chart/", "dur": 4,
+  "box": { "x": 0, "y": 600, "w": 1080, "h": 720 },
+  "vars": { "title": "Q3 revenue", "values": [12, 18, 27] }
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `src` | | The page, relative to the document: a file ending in `.html` or `.htm`, or a directory ending in `/` (its `index.html`). Anything else is `invalid_value`; a path outside the project is `path_outside_project`, a missing file `asset_not_found`. |
+| `vars` | `{}` | An object handed to the page as `window.__ff.vars`. It may hold [bindings](#bindings). |
+| `viewport` | box size | `{"w", "h"}`, the page size in CSS pixels, each 1 to 4,096. Without it, the node's box size at its start, rounded (and kept within 1 to 4,096). |
+| `transparent` | `true` | Keep the page background transparent, so what is below the node shows through. With `false` the page's own (usually white) background is captured. |
+| `seek` | `"auto"` | What follows the frame time: `"function"`, `"timelines"`, `"animations"` or `"auto"` (all three); see below. |
+| `fit` | `"fill"` | How the captured page fills the box: `"fill"`, `"cover"` or `"contain"`, as for [images](#images-video-and-audio). |
+
+An `html` node needs `dur` or `end` (`missing_duration`). It takes every
+common field: it can be moved, animated, clipped, masked, blended, given
+effects and repeated, like a video. Inside a `repeat` with a `delay`, each
+copy shows the page at its own, delayed time.
+
+### How a page follows the frame time
+
+Before any script of the page runs, fastframes installs a small shim:
+
+- `window.__ff` holds `vars`. A page assigns `window.__ff.seek` and, if it
+  needs to load something first, `window.__ff.ready` (a promise); it never
+  replaces `window.__ff` itself. `window.__timelines` is an object a page
+  registers its timelines in (anything with `pause()` and `seek(t)`, such as
+  a GSAP timeline).
+- The clock is virtual: `performance.now()` is the local time in
+  milliseconds, `Date.now()` is 2000-01-01T00:00:00Z plus that time,
+  `requestAnimationFrame` callbacks receive it, and `Math.random` is a seeded
+  generator (reseeded from the time at every frame), so a frame looks the
+  same however often and in whatever order it is captured. Timers and
+  animation frames still run, but they are not advanced by the frame time.
+
+The page is ready when it has loaded, its fonts are ready and
+`window.__ff.ready` (if set) has resolved; a global GSAP timeline is then
+paused. For each frame, at local time `t` seconds (time since the node's
+start), fastframes then:
+
+1. awaits `window.__ff.seek(t)` if it is a function (`seek` `auto` or
+   `function`);
+2. pauses every timeline in `window.__timelines` and seeks it to `t`
+   (`auto` or `timelines`);
+3. pauses every CSS and Web Animation of the document and sets it to `t`
+   (`auto` or `animations`);
+4. sets every `<video>` and `<audio>` with a `data-start` attribute to
+   `t - data-start` (plus `data-media-start`, if present) and waits until it
+   has seeked;
+5. waits for two animation frames and captures the viewport.
+
+A page that animates only from `requestAnimationFrame` or timers does not
+follow the frame time; `check` warns about it (`html_no_seek_target`).
+Shared workers and service workers are refused. A dedicated worker's clock is
+the frame time at which it started and does not move afterwards; pass the
+time from the page if a worker needs it.
+
+### Files and the network
+
+The page is served over a loopback address from the document's directory and
+may load any file below it. A request for anything outside it (`..`, an
+absolute path, a symbolic link that leads out, a `file://` URL) is refused
+and is an error (`html_path_outside_project`).
+
+There is no network access by default. A request to any other host is
+refused and reported as a warning (`html_network_blocked`). Two command-line
+options open it up (see [cli.md](cli.md)):
+
+- `--map-url <URL>=<FILE>` answers requests for exactly that URL with a
+  local file, for instance a library a page loads from a CDN;
+- `--allow-network` lets the page use the network.
+
+### Frame cache
+
+Captured frames are kept in `.fastframes/cache/html/` next to the document,
+one directory per page and set of inputs: the entry page, `vars`, viewport,
+`transparent`, `seek`, the Chrome program and its extra flags, the network
+options and the mapped files. Each directory also lists every file the page
+loaded with its hash; when one of them changes (a stylesheet, a script, an
+image), the directory is discarded and the frames are captured again. Frames
+are stored by local time, so changing the frame rate or rendering another
+range reuses what matches. A page that used the network (`--allow-network`)
+is never cached. A render whose frames are all cached does not start Chrome
+at all. `--no-cache` turns the cache off.
+
+### Requirements and determinism
+
+HTML layers need Chrome, Chromium or chrome-headless-shell (`npx
+@puppeteer/browsers install chrome-headless-shell@stable` installs one);
+`--chrome-path` and `FASTFRAMES_CHROME` choose it. Without one, `check`
+lists the html nodes as skipped and the rendering commands fail with exit
+code 3. HTML layers are not supported on Windows in this version. Documents
+without `html` nodes never look for Chrome.
+
+The pixels of an html layer depend on the Chrome build and the platform:
+another Chrome version may draw text or anti-aliasing slightly differently.
+With one Chrome on one machine they are the same for any `--workers` and
+`--html-pages`, and with the cache on or off.
+
+### Diagnostics
+
+| Code | Severity | When |
+| --- | --- | --- |
+| `html_load_timeout` | error | The page was not ready within the load time limit (30 s). |
+| `html_frame_timeout` | error | Seeking and capturing one frame took longer than the frame limit (10 s), including media seeks. |
+| `html_seek_failed` | error | `window.__ff.seek` threw or rejected (or `window.__ff.ready` rejected); the message has the error. |
+| `html_path_outside_project` | error | The page requested a file outside the document's directory, or a `file://` URL. |
+| `html_network_blocked` | warning | A network request was refused; the message names the URL. |
+| `html_script_error` | warning | An uncaught exception in the page, or a refused shared or service worker. |
+| `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move; the message counts its animation frame and timer calls. |
+| `html_unregistered_tweens` | warning | (`check`) GSAP tweens run outside `window.__timelines`. |
+
+`check` opens each page once, waits until it is ready and captures it at
+60 % of its duration to find these; `render`, `hash`, `frame` and `sheet`
+stop with exit code 2 on the errors and print the warnings. The time limits
+are multiplied by the environment variable `FASTFRAMES_HTML_TIMEOUT_SCALE`
+(default 1).
+
 ## Inputs, tokens, styles and overrides
 
 These are applied to the document before anything else, in this order:
@@ -1491,6 +1621,10 @@ Codes by stage:
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,
   `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
   `text_shrunk` (warning), `span_splits_ligature` (warning).
+- **HTML layers** (see [HTML layers](#html-layers)): `html_load_timeout`,
+  `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
+  `html_network_blocked` (warning), `html_script_error` (warning),
+  `html_no_seek_target` (warning), `html_unregistered_tweens` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `dash_too_dense`, `text_overlap`, `low_contrast`, `small_text`,
   `reading_speed`, `outside_safe_zone`.
@@ -1510,7 +1644,8 @@ promised on one platform: rasterization may round differently on another CPU
 architecture.
 
 Video frames are decoded by FFmpeg, so the pixels of video layers depend on the
-FFmpeg build. Everything else in a frame does not.
+FFmpeg build, and [HTML layers](#html-layers) are drawn by Chrome, so their
+pixels depend on the Chrome build. Everything else in a frame does not.
 
 ## Limitations
 

@@ -793,6 +793,7 @@ impl Lower<'_> {
                 component: e.component.clone(),
             },
             Node::Repeat(n) => SKind::Repeat(self.repeat(e, n, children)),
+            Node::Html(n) => SKind::Html(self.html(e, n)),
             Node::External(n) => SKind::External {
                 provider: n.provider.clone(),
                 params: n.params.clone().unwrap_or(Value::Null),

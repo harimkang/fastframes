@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::args::SheetArgs;
 use crate::cmd_frame::{check_frame, ensure_frames, frame_at, save_png, visible_ids};
+use crate::html::HtmlOptions;
 use crate::load;
 use crate::output::{round3, Failure, Outcome};
 use crate::pipeline::Pipeline;
@@ -66,9 +67,10 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
         *px = image::Rgba([BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 255]);
     }
 
-    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, true)?;
+    let html = HtmlOptions::from_args(&args.html, 1, true)?;
+    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, true, html)?;
     let mut cell = 0u32;
-    pipeline.run(
+    let run = pipeline.run(
         &frames,
         None,
         |_, shot| {
@@ -94,7 +96,9 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
             Ok(())
         },
         |_| {},
-    )?;
+    );
+    pipeline.print_html_warnings(args.json);
+    run?;
     save_png(&args.output, &sheet)?;
 
     let fps = scene.canvas.fps;

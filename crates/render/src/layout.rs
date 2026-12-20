@@ -73,6 +73,7 @@ pub fn kind_name(kind: &SKind) -> &'static str {
         SKind::Image { .. } => "image",
         SKind::Video(_) => "video",
         SKind::Audio(_) => "audio",
+        SKind::Html(_) => "html",
         SKind::Group { .. } => "group",
         SKind::Repeat(_) => "repeat",
         SKind::External { .. } => "external",

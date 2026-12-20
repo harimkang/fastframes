@@ -13,8 +13,9 @@ use std::sync::{Arc, PoisonError, RwLock};
 use serde_json::Value;
 
 use crate::model::{
-    Align, BackgroundMode, Blend, BreakMode, Direction, Fit, InputDecl, MaskKind, Overflow, Prop,
-    StaggerUnit, StrokeCap, StrokeJoin, TextDirection, TextTransform, TransitionKind, VAlign,
+    Align, BackgroundMode, Blend, BreakMode, Direction, Fit, HtmlSeek, InputDecl, MaskKind,
+    Overflow, Prop, StaggerUnit, StrokeCap, StrokeJoin, TextDirection, TextTransform,
+    TransitionKind, VAlign,
 };
 use crate::prop::EffectField;
 use crate::time::{Fps, Ticks};
@@ -495,6 +496,7 @@ pub enum SKind {
     },
     Video(SVideo),
     Audio(SAudio),
+    Html(SHtml),
     Group {
         children: Vec<SNode>,
         /// `<name>@<revision>` when the group is an expanded component instance.
@@ -640,6 +642,21 @@ pub struct SVideo {
     pub muted: bool,
     /// Length of the source file when the loader knows it.
     pub source_duration: Option<Ticks>,
+}
+
+/// A resolved `html` node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SHtml {
+    /// The entry file relative to the document; a `dir/` source is
+    /// `dir/index.html` here.
+    pub src: String,
+    /// An object; `{}` when the document gives none.
+    pub vars: Value,
+    /// `None`: the node's box size at its start.
+    pub viewport: Option<[u32; 2]>,
+    pub transparent: bool,
+    pub seek: HtmlSeek,
+    pub fit: Fit,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -14,6 +14,7 @@ use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
 use crate::effects::{draw_backdrop, effects_spread, MAX_EFFECT_SPREAD};
 use crate::eval::{node_state, NodeState};
+use crate::html_draw::{draw_html, html_request};
 use crate::layer::draw_layered;
 use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
 use crate::media_draw::{draw_media, video_request};
@@ -27,6 +28,15 @@ use crate::RenderError;
 /// Coordinates beyond this are clamped when rounding bounds to pixels; no
 /// canvas or layer comes close.
 const COORD_LIMIT: f32 = (1 << 28) as f32;
+
+/// A source picture a draw asks the assets for.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Need {
+    /// `(src, source time)` of a video.
+    Video(String, Ticks),
+    /// `(node id, local time)` of an html node.
+    Html(String, Ticks),
+}
 
 /// An integer pixel rectangle with a positive size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -612,12 +622,15 @@ impl Painter<'_> {
                     self.cache,
                 )?;
             }
+            SKind::Html(_) => {
+                draw_html(p.node, &p.s, self.t, p.m, opacity, target, self.assets)?;
+            }
             SKind::Audio(_) | SKind::External { .. } => {}
         }
         Ok(())
     }
 
-    /// Appends the video frames `node` needs to `out` without drawing: the
+    /// Appends the pictures `node` needs to `out` without drawing: the
     /// same traversal as [`Painter::draw`], through the same planning, with
     /// the same culling.
     pub fn needs(
@@ -626,7 +639,7 @@ impl Painter<'_> {
         parent: &Transform,
         psize: [f32; 2],
         rect: &IRect,
-        out: &mut Vec<(String, Ticks)>,
+        out: &mut Vec<Need>,
     ) {
         let Some(Plan {
             p,
@@ -654,7 +667,12 @@ impl Painter<'_> {
                     }
                 }
             }
-            SKind::Video(_) => out.extend(video_request(p.node, self.t)),
+            SKind::Video(_) => {
+                out.extend(video_request(p.node, self.t).map(|(s, t)| Need::Video(s, t)))
+            }
+            SKind::Html(_) => {
+                out.extend(html_request(p.node, self.t).map(|(s, t)| Need::Html(s, t)))
+            }
             _ => {}
         }
         // Mask nodes are drawn over the layer, as `draw_layered` does.

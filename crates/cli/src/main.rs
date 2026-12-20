@@ -15,6 +15,7 @@ mod cmd_measure;
 mod cmd_render;
 mod cmd_schema;
 mod cmd_sheet;
+mod html;
 mod load;
 mod output;
 mod pipeline;

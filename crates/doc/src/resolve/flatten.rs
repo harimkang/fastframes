@@ -133,6 +133,7 @@ fn common_mut(node: &mut Node) -> &mut Common {
         Node::Image(n) => &mut n.common,
         Node::Video(n) => &mut n.common,
         Node::Audio(n) => &mut n.common,
+        Node::Html(n) => &mut n.common,
         Node::Group(n) => &mut n.common,
         Node::Repeat(n) => &mut n.common,
         Node::Component(n) => &mut n.common,

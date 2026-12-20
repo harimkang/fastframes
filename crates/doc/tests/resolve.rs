@@ -1500,3 +1500,100 @@ fn effect_offsets_and_angles_are_bounded() {
     ok(&fx(json!({"effects": [{"type": "hue_rotate", "deg": 0}],
                   "animate": [{"prop": "effects.0.deg", "to": 720, "dur": 1}]})));
 }
+
+// --- html layers -------------------------------------------------------------------
+
+fn html(extra: Value) -> Value {
+    let mut node = json!({"type": "html", "id": "page", "dur": 2, "src": "page.html",
+                          "box": {"x": 0, "y": 0, "w": 1080, "h": 1920}});
+    for (k, v) in extra.as_object().unwrap() {
+        node[k] = v.clone();
+    }
+    doc(vec![node])
+}
+
+#[test]
+fn html_nodes_lower_with_defaults() {
+    use fastframes_doc::{Fit, HtmlSeek};
+    let scene = ok(&html(json!({})));
+    let SKind::Html(h) = &scene.tracks[0].nodes[0].kind else {
+        panic!("html")
+    };
+    assert_eq!(h.src, "page.html");
+    assert_eq!(h.vars, json!({}));
+    assert_eq!(h.viewport, None);
+    assert!(h.transparent);
+    assert_eq!(h.seek, HtmlSeek::Auto);
+    assert_eq!(h.fit, Fit::Fill);
+
+    let scene = ok(&html(
+        json!({"src": "intro/", "viewport": {"w": 4096, "h": 1},
+        "transparent": false, "seek": "function", "fit": "cover", "vars": {"a": [1, 2]}}),
+    ));
+    let SKind::Html(h) = &scene.tracks[0].nodes[0].kind else {
+        panic!("html")
+    };
+    assert_eq!(h.src, "intro/index.html");
+    assert_eq!(h.viewport, Some([4096, 1]));
+    assert!(!h.transparent);
+    assert_eq!(h.seek, HtmlSeek::Function);
+    assert_eq!(h.fit, Fit::Cover);
+    assert_eq!(h.vars, json!({"a": [1, 2]}));
+    for src in ["a.HTM", "b.Html", "c/d.htm"] {
+        ok(&html(json!({"src": src})));
+    }
+}
+
+#[test]
+fn html_needs_a_duration() {
+    let mut raw = html(json!({}));
+    raw["tracks"][0]["clips"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("dur");
+    let d = fails(&raw, "missing_duration");
+    assert!(!d.next.is_empty());
+}
+
+#[test]
+fn html_src_must_be_an_html_file_or_a_directory() {
+    for src in ["page.txt", "page.html.png", "", "page"] {
+        let d = fails(&html(json!({"src": src})), "invalid_value");
+        assert_eq!(d.path, "/tracks/0/clips/0/src", "{src}");
+        assert!(d.message.contains(".html"), "{}", d.message);
+        assert!(!d.next.is_empty());
+    }
+}
+
+#[test]
+fn html_viewport_and_vars_are_checked() {
+    for (w, h) in [(0, 10), (10, 0), (4097, 10), (10, 5000)] {
+        let d = fails(
+            &html(json!({"viewport": {"w": w, "h": h}})),
+            "invalid_value",
+        );
+        assert!(
+            d.path.starts_with("/tracks/0/clips/0/viewport/"),
+            "{}",
+            d.path
+        );
+    }
+    fails(&html(json!({"viewport": {"w": 10}})), "missing_field");
+    fails(&html(json!({"vars": [1, 2]})), "wrong_type");
+    fails(&html(json!({"seek": "gsap"})), "invalid_value");
+}
+
+#[test]
+fn html_vars_may_hold_bindings() {
+    let mut raw = html(json!({"vars": {"title": "$title", "nested": {"c": "$tokens.accent"}}}));
+    raw["inputs"] = json!({"title": {"type": "text", "default": "Hello"}});
+    raw["tokens"] = json!({"accent": "#ff0000"});
+    let scene = ok(&raw);
+    let SKind::Html(h) = &scene.tracks[0].nodes[0].kind else {
+        panic!("html")
+    };
+    assert_eq!(
+        h.vars,
+        json!({"title": "Hello", "nested": {"c": "#ff0000"}})
+    );
+}

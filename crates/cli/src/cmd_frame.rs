@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::args::FrameArgs;
 use crate::assets::unpremultiply;
+use crate::html::HtmlOptions;
 use crate::load::{self, write_atomic};
 use crate::output::{round3, Failure, Outcome};
 use crate::pipeline::Pipeline;
@@ -28,13 +29,16 @@ pub fn run(args: &FrameArgs) -> Result<Outcome, Failure> {
     };
     check_frame(renderer, frame)?;
 
-    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, false)?;
-    pipeline.run(
+    let html = HtmlOptions::from_args(&args.html, 1, true)?;
+    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, false, html)?;
+    let run = pipeline.run(
         &[frame],
         None,
         |_, image| write_png(&args.output, image),
         |_| {},
-    )?;
+    );
+    pipeline.print_html_warnings(args.json);
+    run?;
 
     let time = round3(frame_time(renderer.scene().canvas.fps, frame).seconds());
     let visible = visible_ids(renderer, frame);

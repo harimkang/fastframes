@@ -19,6 +19,7 @@ use serde_json::json;
 use crate::args::RenderArgs;
 use crate::cmd_frame::ensure_frames;
 use crate::cmd_hash::parse_range;
+use crate::html::{default_pages, HtmlOptions};
 use crate::load::{self, FsLoader};
 use crate::output::{error_diag, format_report, panicked, round3, write_stderr, Failure, Outcome};
 use crate::pipeline::Pipeline;
@@ -40,11 +41,11 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     )?;
     loaded.loader.set_tools(tools.clone());
 
-    let (report, renderer) = load::check_all(&loaded, None)?;
+    let (report, renderer) = load::check_all(&loaded, None, load::HtmlCheck::Off)?;
     let Some(renderer) = renderer else {
         return Err(Failure::Document(report));
     };
-    let warnings = Report {
+    let mut warnings = Report {
         diagnostics: report
             .diagnostics
             .into_iter()
@@ -84,7 +85,11 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
         None => default_workers(std::thread::available_parallelism().map_or(1, |n| n.get())),
     };
     let frames: Vec<u64> = (from..to).collect();
-    let mut pipeline = Pipeline::new(&renderer, &loaded.loader, workers, !args.no_cache)?;
+    let pages = args
+        .html_pages
+        .map_or(default_pages(workers), |n| n as usize);
+    let html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    let mut pipeline = Pipeline::new(&renderer, &loaded.loader, workers, !args.no_cache, html)?;
 
     let partial = partial_path(&args.output);
     if std::fs::symlink_metadata(&partial).is_ok() {
@@ -146,6 +151,15 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
             Ok(())
         }
     });
+    // Page warnings are reported whether or not the render succeeded.
+    let page_warnings = Report {
+        diagnostics: pipeline.take_html_warnings(),
+        skipped: Vec::new(),
+    };
+    if !json_mode && !page_warnings.diagnostics.is_empty() {
+        write_stderr(&format_report(&page_warnings, false));
+    }
+    warnings.diagnostics.extend(page_warnings.diagnostics);
     if let Err(e) = result {
         encoder.abort();
         return Err(interrupted_or(e));
@@ -194,6 +208,7 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
             obj.insert("peak_batch_frames".into(), json!(stats.peak_rendered));
             obj.insert("peak_decoded_frames".into(), json!(stats.peak_decoded));
             obj.insert("decoder_opens".into(), json!(stats.decoder_opens));
+            obj.insert("html_browsers".into(), json!(pipeline.html_launches()));
         }
         // The video is done; a stats file that cannot be written is only
         // worth a warning.

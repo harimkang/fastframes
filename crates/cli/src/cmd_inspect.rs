@@ -327,6 +327,7 @@ impl Walk {
             }
             SKind::Video(v) => self.source(&v.src, "video", &n.id),
             SKind::Audio(a) => self.source(&a.src, "audio", &n.id),
+            SKind::Html(h) => self.source(&h.src, "html", &n.id),
             SKind::Group {
                 children,
                 component,

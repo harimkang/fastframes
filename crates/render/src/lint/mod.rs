@@ -438,6 +438,7 @@ fn kind_label(node: &SNode) -> &'static str {
         SKind::Image { .. } => "Image",
         SKind::Video(_) => "Video",
         SKind::Audio(_) => "Audio",
+        SKind::Html(_) => "HTML layer",
         SKind::Group { .. } => "Group",
         SKind::Repeat(_) => "Repeat",
         SKind::External { .. } => "External node",

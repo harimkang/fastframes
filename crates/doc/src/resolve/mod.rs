@@ -10,6 +10,8 @@ mod checks;
 mod flatten;
 mod lower;
 pub use lower::media_runs_out;
+mod lower_html;
+pub use lower_html::html_entry;
 mod lower_text;
 mod times;
 

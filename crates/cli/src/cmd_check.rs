@@ -5,7 +5,8 @@ use fastframes_render::SafeZone;
 use serde_json::{json, Value};
 
 use crate::args::{CheckArgs, SafeZoneArg};
-use crate::load::{self, Loaded};
+use crate::html::HtmlOptions;
+use crate::load::{self, HtmlCheck, Loaded};
 use crate::output::{format_report, ExitCode, Failure, Outcome};
 
 pub fn run(args: &CheckArgs) -> Result<Outcome, Failure> {
@@ -20,7 +21,13 @@ pub fn run(args: &CheckArgs) -> Result<Outcome, Failure> {
         SafeZoneArg::Reels => SafeZone::Reels,
         SafeZoneArg::Tiktok => SafeZone::Tiktok,
     });
-    let mut report = check(&loaded, zone)?;
+    let html = HtmlOptions::from_args(&args.html, 1, false)?;
+    let stage = if args.skip_html {
+        HtmlCheck::Skip("--skip-html")
+    } else {
+        HtmlCheck::Run(&html)
+    };
+    let mut report = check(&loaded, zone, stage)?;
 
     let mut fixed: Option<Value> = None;
     let mut preface = String::new();
@@ -53,7 +60,7 @@ pub fn run(args: &CheckArgs) -> Result<Outcome, Failure> {
                 "resolved_codes": outcome.resolved_codes,
             }));
             loaded.raw = outcome.document;
-            report = check(&loaded, zone)?;
+            report = check(&loaded, zone, stage)?;
         }
     }
 
@@ -75,8 +82,8 @@ pub fn run(args: &CheckArgs) -> Result<Outcome, Failure> {
     })
 }
 
-fn check(loaded: &Loaded, zone: Option<SafeZone>) -> Result<Report, Failure> {
-    load::check_all(loaded, zone).map(|(report, _)| report)
+fn check(loaded: &Loaded, zone: Option<SafeZone>, html: HtmlCheck<'_>) -> Result<Report, Failure> {
+    load::check_all(loaded, zone, html).map(|(report, _)| report)
 }
 
 /// Every distinct edit command the diagnostics offer, in report order.
