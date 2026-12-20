@@ -14,6 +14,7 @@ use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
 use crate::eval::{node_state, NodeState};
 use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
+use crate::media_draw::{draw_media, video_request};
 use crate::raster::{clip_path, ellipse_path, rect_path, svg_path};
 use crate::text_draw::{text_state, TextFrame};
 use crate::text_prep::TextEngine;
@@ -326,7 +327,6 @@ fn path_bounds(p: &Path, m: &Transform) -> [f32; 4] {
 /// Draws the scene's nodes at one time.
 pub(crate) struct Painter<'a> {
     pub t: Ticks,
-    #[allow(dead_code)] // read by the media drawing of a later stage
     pub assets: &'a dyn Assets,
     pub text: &'a TextEngine,
     pub cache: &'a RefCell<FrameCache>,
@@ -420,16 +420,39 @@ impl Painter<'_> {
         })
     }
 
-    pub fn draw(&self, node: &SNode, parent: &Transform, psize: [f32; 2], target: &mut Target) {
-        let Some(p) = self.place(node, parent, psize) else {
-            return;
-        };
-        let Some(area) = self
+    /// Places `node` and decides whether it is drawn at all: it must be
+    /// active, not degenerate, and have pixels inside `rect`. Drawing and
+    /// the list of needed video frames both go through here.
+    fn plan<'n>(
+        &self,
+        node: &'n SNode,
+        parent: &Transform,
+        psize: [f32; 2],
+        rect: &IRect,
+    ) -> Option<Plan<'n>> {
+        let p = self.place(node, parent, psize)?;
+        let area = self
             .bounds(&p)
             .and_then(IRect::round_out)
-            .and_then(|b| b.intersect(&target.rect()))
-        else {
-            return;
+            .and_then(|b| b.intersect(rect))?;
+        let is_group = matches!(p.node.kind, SKind::Group { .. });
+        let ops = p.shape.as_ref().map_or(1, Shape::draw_ops);
+        let layered = p.s.opacity < 1.0 && (is_group || ops > 1);
+        Some(Plan { p, area, layered })
+    }
+
+    /// Draws `node` (and its children) into `target`; `rect` is the part of
+    /// the canvas that can still receive pixels.
+    pub fn draw(
+        &self,
+        node: &SNode,
+        parent: &Transform,
+        psize: [f32; 2],
+        rect: &IRect,
+        target: &mut Target,
+    ) -> Result<(), RenderError> {
+        let Some(Plan { p, area, layered }) = self.plan(node, parent, psize, rect) else {
+            return Ok(());
         };
         // The clip in effect for this node: the target's, narrowed by its own.
         let mask = match &p.clip {
@@ -442,7 +465,7 @@ impl Painter<'_> {
                             m.data_mut().fill(255);
                             m
                         }
-                        None => return,
+                        None => return Ok(()),
                     },
                 };
                 mask.intersect_path(c, FillRule::Winding, true, ts);
@@ -450,14 +473,14 @@ impl Painter<'_> {
             }
             None => None,
         };
-        let is_group = matches!(p.node.kind, SKind::Group { .. });
-        let ops = p.shape.as_ref().map_or(1, Shape::draw_ops);
-        let layered = p.s.opacity < 1.0 && (is_group || ops > 1);
         if layered {
             let Some(mut layer) = Target::new(area) else {
-                return;
+                return Err(RenderError::Canvas {
+                    width: area.w as u32,
+                    height: area.h as u32,
+                });
             };
-            self.draw_content(&p, &mut layer, 1.0);
+            self.draw_content(&p, &area, &mut layer, 1.0)?;
             let paint = PixmapPaint {
                 opacity: p.s.opacity,
                 ..PixmapPaint::default()
@@ -472,22 +495,31 @@ impl Painter<'_> {
                 Transform::identity(),
                 mask,
             );
+            Ok(())
         } else if mask.is_some() {
             let saved = std::mem::replace(&mut target.mask, mask);
-            self.draw_content(&p, target, p.s.opacity);
+            let r = self.draw_content(&p, &area, target, p.s.opacity);
             target.mask = saved;
+            r
         } else {
-            self.draw_content(&p, target, p.s.opacity);
+            self.draw_content(&p, &area, target, p.s.opacity)
         }
     }
 
     /// Draws the node's own content with `opacity` (1 for groups, which only
-    /// get here with full opacity or inside a layer).
-    fn draw_content(&self, p: &Placed<'_>, target: &mut Target, opacity: f32) {
+    /// get here with full opacity or inside a layer). Children are culled
+    /// against `area`, the part of the node that can show.
+    fn draw_content(
+        &self,
+        p: &Placed<'_>,
+        area: &IRect,
+        target: &mut Target,
+        opacity: f32,
+    ) -> Result<(), RenderError> {
         match &p.node.kind {
             SKind::Group { children, .. } => {
                 for child in children {
-                    self.draw(child, &p.m, [p.s.w, p.s.h], target);
+                    self.draw(child, &p.m, [p.s.w, p.s.h], area, target)?;
                 }
             }
             SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. } => {
@@ -500,15 +532,47 @@ impl Painter<'_> {
                     text.draw(self.text, self.cache, target, p.m, opacity);
                 }
             }
-            SKind::Image { .. } | SKind::Video(_) => draw_media(p.node, &p.s, p.m, opacity, target),
+            SKind::Image { .. } | SKind::Video(_) => {
+                draw_media(p.node, &p.s, self.t, p.m, opacity, target, self.assets)?;
+            }
             SKind::Audio(_) | SKind::External { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Appends the video frames `node` needs to `out` without drawing: the
+    /// same traversal as [`Painter::draw`], through the same planning, with
+    /// the same culling.
+    pub fn needs(
+        &self,
+        node: &SNode,
+        parent: &Transform,
+        psize: [f32; 2],
+        rect: &IRect,
+        out: &mut Vec<(String, Ticks)>,
+    ) {
+        let Some(Plan { p, area, .. }) = self.plan(node, parent, psize, rect) else {
+            return;
+        };
+        match &p.node.kind {
+            SKind::Group { children, .. } => {
+                for child in children {
+                    self.needs(child, &p.m, [p.s.w, p.s.h], &area, out);
+                }
+            }
+            SKind::Video(_) => out.extend(video_request(p.node, self.t)),
+            _ => {}
         }
     }
 }
 
-/// Seam for image and video drawing: fits the decoded frame into the box
-/// placed by `m`. Media is not drawn yet.
-fn draw_media(_node: &SNode, _s: &NodeState, _m: Transform, _opacity: f32, _target: &mut Target) {}
+/// A placed node that is drawn: its pixel area inside the target and whether
+/// it needs an offscreen layer.
+struct Plan<'n> {
+    p: Placed<'n>,
+    area: IRect,
+    layered: bool,
+}
 
 /// The first `external` node active at `t`, depth first in paint order.
 pub(crate) fn find_external(nodes: &[SNode], t: Ticks) -> Option<RenderError> {

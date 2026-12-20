@@ -77,7 +77,7 @@ pub(crate) fn check_timing(
             }
             if e.common().transition.is_some() {
                 diags.push(e.error(
-                    "invalid_value",
+                    "transition_not_top_level",
                     "/transition",
                     format!("\"{}\" is inside a group; transitions only apply to clips directly on a track", e.id),
                     "Remove the transition or move the node onto a track.",

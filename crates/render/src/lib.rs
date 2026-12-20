@@ -10,25 +10,28 @@ mod cache;
 pub mod ease;
 pub mod eval;
 pub mod layout;
+mod media_draw;
 mod paint;
 mod raster;
 mod text_draw;
 mod text_prep;
+mod transition;
 
 use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 
-use fastframes_doc::{Report, Scene, Severity};
-use tiny_skia::{Pixmap, Transform};
+use fastframes_doc::{Report, Scene, Severity, Ticks};
+use tiny_skia::Pixmap;
 
 pub use assets::{Assets, Image, NoAssets};
 pub use cache::{FrameCache, DEFAULT_CACHE_BYTES};
 pub use ease::ease;
 pub use eval::value_at;
 pub use layout::{frame_time, kind_name, NodeBox, TextBox};
+pub use media_draw::video_source_time;
 
-use paint::{color, find_external, Painter, Target};
+use paint::{color, find_external, IRect, Painter, Target};
 use text_prep::TextEngine;
 
 /// Why a frame could not be rendered.
@@ -141,20 +144,53 @@ impl Renderer {
             text: &self.text,
             cache: &cell,
         };
-        let size = [width as f32, height as f32];
-        // Transitions between clips of a track are applied by a later stage;
-        // for now every active clip is drawn in order.
-        for track in &self.scene.tracks {
-            for node in &track.nodes {
-                painter.draw(node, &Transform::identity(), size, &mut target);
-            }
-        }
+        // Tracks draw bottom to top; a track with a running transition is
+        // combined first and then composited over the ones below.
+        let result = self
+            .scene
+            .tracks
+            .iter()
+            .try_for_each(|track| painter.draw_track(&track.nodes, &mut target));
         *cache = cell.into_inner();
+        result?;
         Ok(Image {
             width,
             height,
             rgba: target.pixmap.take(),
         })
+    }
+
+    /// The video frames `render_frame(frame, ..)` will ask the assets for, as
+    /// `(src, source time)` in draw order, each pair once.
+    ///
+    /// This runs the same planning as drawing (activity, degenerate and
+    /// off-canvas culling, transitions) without touching pixels, so it lists
+    /// exactly the frames a draw needs: a video node that is not drawn at
+    /// this frame (outside its time, fully transparent, empty, off canvas,
+    /// clipped away, or not yet or no longer visible inside a transition) is
+    /// not listed and is not requested.
+    pub fn required_video_frames(&self, frame: u64) -> Vec<(String, Ticks)> {
+        let canvas = &self.scene.canvas;
+        let cell = RefCell::new(FrameCache::new(false));
+        let painter = Painter {
+            t: frame_time(canvas.fps, frame),
+            assets: &NoAssets,
+            text: &self.text,
+            cache: &cell,
+        };
+        let rect = IRect {
+            x: 0,
+            y: 0,
+            w: canvas.width as i32,
+            h: canvas.height as i32,
+        };
+        let mut out = Vec::new();
+        for track in &self.scene.tracks {
+            painter.needs_track(&track.nodes, &rect, &mut out);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        out.retain(|r| seen.insert(r.clone()));
+        out
     }
 
     /// Boxes of the nodes active at `frame`, in paint order.

@@ -402,8 +402,8 @@ impl Diags<'_> {
         next.push("Shorten the text, or enlarge `box.w` / `box.h`.".to_string());
         let field = match cue {
             Some(k) if shrinking => format!("/cues/{k}/text"),
-            _ if shrinking => "/min_size".to_string(),
-            _ => "/overflow".to_string(),
+            // The node itself: `overflow` and `min_size` may be absent.
+            _ => String::new(),
         };
         let mut d = self.make("text_overflow", Severity::Error, &field, message, next);
         if !shrinking && !self.in_component() {
@@ -536,8 +536,12 @@ pub(crate) fn fit_text(
         return Fitted::Overflows(full);
     }
     let min = props.min_size.unwrap_or(size / 2.0).min(size);
+    // Centipixel search range; the lower bound never exceeds `size`.
     let hi = (size * 100.0).floor() as i64;
-    let lo = ((min * 100.0).ceil() as i64).min(hi).max(1);
+    if hi < 1 {
+        return Fitted::Overflows(full);
+    }
+    let lo = ((min * 100.0).ceil() as i64).clamp(1, hi);
     let smallest = match at(lo as f32 / 100.0) {
         Ok(b) => b,
         Err(e) => return Fitted::Failed(e),

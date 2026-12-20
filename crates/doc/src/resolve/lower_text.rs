@@ -212,6 +212,30 @@ impl Lower<'_> {
                     end: super::ticks(w.end),
                 });
             }
+            // The renderer matches words to the whitespace-separated words of
+            // the cue text by index, so the two lists must agree.
+            if !words.is_empty() {
+                let tokens: Vec<&str> = c.text.split_whitespace().collect();
+                let same = tokens.len() == words.len()
+                    && tokens.iter().zip(&words).all(|(t, w)| *t == w.text);
+                if !same {
+                    self.err(
+                        e,
+                        "caption_words_mismatch",
+                        &at,
+                        format!(
+                            "the words of cue {k} ({}) do not match its text \"{}\" split at whitespace",
+                            words
+                                .iter()
+                                .map(|w| format!("\"{}\"", w.text))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            c.text
+                        ),
+                        "Make `words` list the whitespace-separated words of `text`, in order, with the same spelling.",
+                    );
+                }
+            }
             if !warned && duration.is_some_and(|d| super::ticks(c.end) > d) {
                 warned = true;
                 let mut d = e.error(

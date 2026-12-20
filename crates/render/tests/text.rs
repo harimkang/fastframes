@@ -124,7 +124,8 @@ fn overflow_is_an_error_whose_fix_shrinks_the_text() {
     let report = text_renderer_err(&raw.to_string());
     let d = find(&report, "text_overflow");
     assert_eq!(d.severity, Severity::Error);
-    assert_eq!(d.path, "/tracks/0/clips/0/overflow");
+    // the node itself: `overflow` is not necessarily in the document
+    assert_eq!(d.path, "/tracks/0/clips/0");
     let fix = d.fix.clone().expect("text_overflow has a fix");
     assert_eq!(
         Value::Array(fix.clone()),
@@ -163,7 +164,10 @@ fn shrink_that_cannot_fit_is_an_overflow_error() {
         ],
     );
     let report = text_renderer_err(&json);
-    assert_eq!(find(&report, "text_overflow").severity, Severity::Error);
+    let d = find(&report, "text_overflow");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(d.path, "/tracks/0/clips/0");
+    assert!(d.fix.is_none());
 }
 
 #[test]
@@ -500,4 +504,43 @@ fn cache_on_and_off_give_identical_frames() {
     }
     assert!(!on.is_empty());
     assert_eq!(off.len(), 0);
+}
+
+#[test]
+fn valign_middle_centers_a_short_block_in_a_tall_box() {
+    let json = text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "text": "가나", "font": "bold", "size": 40,
+             "valign": "middle", "box": {"x": 20, "y": 30, "w": 200, "h": 200}}"##,
+        ],
+    );
+    let tb = text_renderer(&json).0.layout_at(0)[0].text.clone().unwrap();
+    // One line of 40 px text with the default 1.2 line height is 48 px tall.
+    assert!((tb.content[1] - 106.0).abs() < 0.01, "{:?}", tb.content);
+    assert!((tb.content[3] - 154.0).abs() < 0.01, "{:?}", tb.content);
+}
+
+#[test]
+fn captions_with_the_cache_match_across_an_active_word_change() {
+    // Frames 6..14 cross the end of the first word (0.3 s = frame 9) and the
+    // start of the second.
+    let (r, _) = text_renderer(&captions_doc());
+    let mut on = FrameCache::new(true);
+    let mut off = FrameCache::new(false);
+    let mut frames = Vec::new();
+    for f in 6..14 {
+        let a = r.render_frame(f, &NoMedia, &mut on).unwrap();
+        let b = r.render_frame(f, &NoMedia, &mut off).unwrap();
+        assert!(a == b, "frame {f} differs with the cache");
+        frames.push(a);
+    }
+    assert!(frames[0] != frames[7], "the active word must change");
+    assert!(!on.is_empty());
+    // A second pass is served from the cache and still matches.
+    for (i, want) in frames.iter().enumerate() {
+        let a = r.render_frame(6 + i as u64, &NoMedia, &mut on).unwrap();
+        assert!(&a == want, "cached frame {} differs", 6 + i);
+    }
 }

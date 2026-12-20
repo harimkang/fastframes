@@ -384,6 +384,46 @@ fn transitions_must_match_the_overlap_in_ticks() {
 }
 
 #[test]
+fn transitions_are_only_allowed_on_track_clips() {
+    let mut child = json!({"type": "rect", "id": "a", "at": 0, "dur": 1, "fill": "#fff"});
+    child["transition"] = json!({"type": "crossfade", "dur": 0.5});
+    let raw = doc(vec![json!({
+        "type": "group", "id": "g", "at": 0, "dur": 2, "children": [child]
+    })]);
+    let d = fails(&raw, "transition_not_top_level");
+    assert_eq!(d.target.as_ref().unwrap().id, "a");
+    assert!(d.path.ends_with("/transition"), "{}", d.path);
+}
+
+#[test]
+fn caption_words_must_match_the_cue_text() {
+    let caps = |text: &str, words: Value| {
+        doc(vec![
+            json!({"type": "captions", "id": "c", "dur": 3, "font": "main", "size": 40,
+            "cues": [{"text": text, "start": 0, "end": 2, "words": words}]}),
+        ])
+    };
+    let two =
+        json!([{"text": "one", "start": 0, "end": 0.5}, {"text": "two", "start": 0.5, "end": 1}]);
+    // matching words, also across extra whitespace
+    ok(&caps("one two", two.clone()));
+    ok(&caps("  one \n two ", two.clone()));
+    // different spelling, count or order
+    let d = fails(&caps("one too", two.clone()), "caption_words_mismatch");
+    assert_eq!(d.path, "/tracks/0/clips/0/cues/0");
+    assert_eq!(d.target.as_ref().unwrap().id, "c");
+    assert!(!d.next.is_empty());
+    fails(
+        &caps("one two three", two.clone()),
+        "caption_words_mismatch",
+    );
+    fails(&caps("one", two.clone()), "caption_words_mismatch");
+    fails(&caps("two one", two), "caption_words_mismatch");
+    // a cue without words is not checked
+    ok(&caps("anything at all", json!(null)));
+}
+
+#[test]
 fn children_may_not_extend_past_the_parent() {
     let raw = doc(vec![json!({
         "type": "group", "id": "g", "at": 1, "dur": 2, "children": [
