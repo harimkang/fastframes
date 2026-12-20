@@ -63,19 +63,15 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
         None => (0, total),
     };
     let canvas = &scene.canvas;
-    if canvas.width % 2 != 0 || canvas.height % 2 != 0 {
-        return Err(Failure::document_error(
-            "canvas_not_encodable",
-            "/canvas",
-            format!(
-                "the canvas is {}x{}, but H.264 video (yuv420p) needs an even width and height",
-                canvas.width, canvas.height
-            ),
-            &["Make `canvas.width` and `canvas.height` even."],
-        ));
+    if let Some(d) = crate::load::canvas_not_encodable(scene) {
+        return Err(Failure::Document(Report {
+            diagnostics: vec![d],
+            skipped: Vec::new(),
+        }));
     }
     let audio = plan_media(scene, &loaded.loader, from, to)?;
 
+    check_output_path(&args.output)?;
     if std::fs::symlink_metadata(&args.output).is_ok() && !args.force {
         return Err(Failure::Environment(format!(
             "{} already exists; pass --force to replace it",
@@ -110,7 +106,8 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     let audio_clips = cfg.audio.len();
 
     // Without a handler Ctrl-C simply ends the process; with one the
-    // encoder is stopped and the partial file removed first.
+    // encoder is stopped and the partial file removed first. The `ctrlc`
+    // `termination` feature routes SIGTERM and SIGHUP here too.
     let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst));
     let started = Instant::now();
     let mut encoder = Encoder::start(&tools, &cfg).map_err(|e| encode_failure(&e))?;
@@ -252,6 +249,29 @@ fn encode_failure(e: &MediaError) -> Failure {
 /// `out.mp4` -> `out.partial-<pid>.mp4` (the extension stays last so FFmpeg
 /// still picks the container from it; the process id keeps two renders to
 /// the same output apart).
+/// Refuses an output that cannot be written before any frame is rendered:
+/// one whose directory does not exist, and one that is a directory.
+fn check_output_path(out: &Path) -> Result<(), Failure> {
+    if out.is_dir() {
+        return Err(Failure::Environment(format!(
+            "{} is a directory; give a file name with -o",
+            out.display()
+        )));
+    }
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.is_dir() {
+        return Err(Failure::Environment(format!(
+            "cannot write {}: the directory {} does not exist",
+            out.display(),
+            parent.display()
+        )));
+    }
+    Ok(())
+}
+
 fn partial_path(out: &Path) -> PathBuf {
     let stem = out
         .file_stem()

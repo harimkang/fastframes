@@ -16,6 +16,10 @@ const CELL_WIDTH: u32 = 360;
 const GUTTER: u32 = 8;
 /// Most cells one sheet may hold.
 const MAX_CELLS: usize = 1000;
+/// Largest sheet side, in pixels.
+const MAX_SHEET_SIDE: u64 = 32768;
+/// Largest sheet area, in pixels (400 MiB of RGBA).
+const MAX_SHEET_PIXELS: u64 = 100_000_000;
 /// Sheet background, `#111111`.
 const BACKGROUND: [u8; 3] = [0x11, 0x11, 0x11];
 
@@ -55,8 +59,7 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
     let cell_h = ((CELL_WIDTH as u64 * sh as u64 + sw as u64 / 2) / sw as u64).max(1) as u32;
     let columns = args.columns;
     let rows = (frames.len() as u32).div_ceil(columns).max(1);
-    let width = columns * cell_w + (columns + 1) * GUTTER;
-    let height = rows * cell_h + (rows + 1) * GUTTER;
+    let (width, height) = sheet_size(columns, rows, cell_w, cell_h)?;
 
     let mut sheet = image::RgbaImage::new(width, height);
     for px in sheet.pixels_mut() {
@@ -177,6 +180,20 @@ fn thin(frames: Vec<u64>, count: usize) -> Vec<u64> {
     (0..count)
         .map(|i| frames[(i * (n - 1) + (count - 1) / 2) / (count - 1)])
         .collect()
+}
+
+/// The sheet's size in pixels, refused (a usage error) when a side is above
+/// [`MAX_SHEET_SIDE`] or the area above [`MAX_SHEET_PIXELS`].
+fn sheet_size(columns: u32, rows: u32, cell_w: u32, cell_h: u32) -> Result<(u32, u32), Failure> {
+    let side = |n: u32, cell: u32| n as u64 * cell as u64 + (n as u64 + 1) * GUTTER as u64;
+    let (width, height) = (side(columns, cell_w), side(rows, cell_h));
+    if width > MAX_SHEET_SIDE || height > MAX_SHEET_SIDE || width * height > MAX_SHEET_PIXELS {
+        return Err(Failure::Usage(format!(
+            "the sheet would be {width}x{height} pixels; at most {MAX_SHEET_SIDE} per side and \
+             {MAX_SHEET_PIXELS} in all are supported: use fewer cells (--count, --at) or more --columns"
+        )));
+    }
+    Ok((width as u32, height as u32))
 }
 
 /// Scales premultiplied RGBA8 to `dw` x `dh` by averaging the source pixels

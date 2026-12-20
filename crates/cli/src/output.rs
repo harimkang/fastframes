@@ -45,7 +45,7 @@ pub enum Failure {
     Environment(String),
     /// A bug (exit 1).
     Internal(String),
-    /// Stopped by Ctrl-C (exit 130).
+    /// Stopped by Ctrl-C, SIGTERM or SIGHUP (exit 130).
     Interrupted,
 }
 

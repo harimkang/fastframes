@@ -613,6 +613,18 @@ fn an_encoder_that_dies_mid_render_leaves_nothing_behind() {
 #[cfg(unix)]
 #[test]
 fn ctrl_c_stops_the_render_and_removes_the_partial_file() {
+    stop_with_signal("INT");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_and_sighup_clean_up_like_ctrl_c() {
+    stop_with_signal("TERM");
+    stop_with_signal("HUP");
+}
+
+#[cfg(unix)]
+fn stop_with_signal(signal: &str) {
     if !have_ffmpeg() {
         return;
     }
@@ -635,17 +647,28 @@ fn ctrl_c_stops_the_render_and_removes_the_partial_file() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(!p.partial_files().is_empty(), "encoding never started");
+    let partial = p.partial_files()[0].clone();
     std::thread::sleep(std::time::Duration::from_millis(300));
     let killed = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
+        .args([&format!("-{signal}"), &child.id().to_string()])
         .status()
         .unwrap();
     assert!(killed.success());
     let o = child.wait_with_output().unwrap();
-    assert_eq!(code(&o), 130, "{}", stderr(&o));
+    assert_eq!(code(&o), 130, "SIG{signal}: {}", stderr(&o));
     assert!(stderr(&o).contains("interrupted"), "{}", stderr(&o));
     assert!(!p.exists("out.mp4"));
     assert!(p.partial_files().is_empty(), "{:?}", p.partial_files());
+    // No encoder is left writing the partial file.
+    let left = Command::new("pgrep")
+        .args(["-f", &partial])
+        .output()
+        .unwrap();
+    assert!(
+        left.stdout.is_empty(),
+        "SIG{signal}: still running: {}",
+        String::from_utf8_lossy(&left.stdout)
+    );
 }
 
 // --- review fixes ------------------------------------------------------------
@@ -914,4 +937,193 @@ fn an_unwritable_stats_file_is_only_a_warning() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(stderr(&o).contains("warning"), "{}", stderr(&o));
     assert!(p.exists("out.mp4"));
+}
+
+// --- final review: media checks ---------------------------------------------
+
+#[test]
+fn check_without_ffprobe_says_media_was_not_checked() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x288:rate=30:duration=1",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "clip.mp4",
+    ]);
+    // Far longer than the 1 s file: `video_too_short` with FFmpeg.
+    p.write("doc.ff.json", &video_doc(40.0));
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert!(codes(&json(&o)).contains(&"video_too_short".to_string()));
+
+    // Without FFmpeg on the PATH the length cannot be checked, and the
+    // report must say so rather than look clean.
+    std::fs::create_dir_all(p.path("empty-bin")).unwrap();
+    let o = p
+        .command(&["check", "doc.ff.json", "--json"])
+        .env("PATH", p.path("empty-bin"))
+        .output()
+        .unwrap();
+    let v = json(&o);
+    let skipped = v["skipped"].as_array().cloned().unwrap_or_default();
+    let media: Vec<&Value> = skipped.iter().filter(|s| s["check"] == "media").collect();
+    assert_eq!(media.len(), 1, "{v}");
+    assert_eq!(media[0]["target"]["id"], "vid", "{v}");
+    assert!(
+        media[0]["reason"].as_str().unwrap().contains("ffprobe"),
+        "{v}"
+    );
+    let o = p
+        .command(&["check", "doc.ff.json"])
+        .env("PATH", p.path("empty-bin"))
+        .output()
+        .unwrap();
+    assert!(stdout(&o).contains("1 skipped"), "{}", stdout(&o));
+}
+
+#[test]
+fn check_flags_a_video_node_without_a_video_stream_and_unreadable_media() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=2",
+        "-c:a",
+        "aac",
+        "a.m4a",
+    ]);
+    p.write("doc.ff.json", &video_doc(1.0).replace("clip.mp4", "a.m4a"));
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    let v = json(&o);
+    assert!(codes(&v).contains(&"no_video_stream".to_string()), "{v}");
+    assert_eq!(v["diagnostics"][0]["target"]["id"], "vid", "{v}");
+    // `render` stops on the same document error.
+    let o = p.run(&["render", "doc.ff.json", "-o", "out.mp4", "--json"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+
+    p.write("clip.mp4", "this is not a video");
+    p.write("doc.ff.json", &video_doc(1.0));
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    assert!(codes(&json(&o)).contains(&"invalid_media".to_string()));
+}
+
+#[test]
+fn a_playlist_cannot_make_ffmpeg_read_outside_the_project() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    std::fs::create_dir_all(p.path("proj")).unwrap();
+    std::fs::create_dir_all(p.path("outside")).unwrap();
+    p.ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x288:rate=30:duration=2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "mpegts",
+        "outside/secret.ts",
+    ]);
+    // An HLS playlist and a concat script inside the project, both naming a
+    // file outside it.
+    p.write(
+        "proj/v.m3u8",
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n../outside/secret.ts\n#EXT-X-ENDLIST\n",
+    );
+    p.write(
+        "proj/c.ffconcat",
+        "ffconcat version 1.0\nfile 'secret.ts'\n",
+    );
+    std::fs::copy(p.path("outside/secret.ts"), p.path("proj/secret.ts")).unwrap();
+    for src in ["v.m3u8", "c.ffconcat"] {
+        p.write("proj/doc.ff.json", &video_doc(1.0).replace("clip.mp4", src));
+        let o = p.run(&["check", "proj/doc.ff.json", "--json"]);
+        assert_eq!(code(&o), 2, "{src}: {}", stdout(&o));
+        let v = json(&o);
+        assert!(
+            codes(&v).contains(&"unsupported_media_format".to_string()),
+            "{src}: {v}"
+        );
+        let o = p.run(&["frame", "proj/doc.ff.json", "--at", "0.5", "-o", "f.png"]);
+        assert_ne!(code(&o), 0, "{src}");
+        assert!(!p.exists("f.png"), "{src}");
+    }
+    // A plain MPEG-TS file inside the project still works.
+    p.write(
+        "proj/doc.ff.json",
+        &video_doc(1.0).replace("clip.mp4", "secret.ts"),
+    );
+    let o = p.run(&["check", "proj/doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stdout(&o));
+}
+
+#[test]
+fn output_paths_are_checked_before_rendering_and_any_extension_is_mp4() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.write("doc.ff.json", DOC);
+    // No extension: still an MP4 file.
+    let o = p.run(&["render", "doc.ff.json", "-o", "out", "--json"]);
+    assert_eq!(code(&o), 0, "{} {}", stdout(&o), stderr(&o));
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=format_name",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(p.path("out"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&probe.stdout).contains("mp4"));
+
+    // A missing directory and a directory are refused up front, by name.
+    let o = p.run(&[
+        "render",
+        "doc.ff.json",
+        "-o",
+        "no/such/dir/out.mp4",
+        "--json",
+    ]);
+    assert_eq!(code(&o), 3, "{}", stdout(&o));
+    let msg = json(&o)["error"]["message"].as_str().unwrap().to_string();
+    assert!(msg.contains("no/such/dir"), "{msg}");
+    assert!(!msg.contains("ffmpeg"), "{msg}");
+    std::fs::create_dir_all(p.path("adir.mp4")).unwrap();
+    let o = p.run(&[
+        "render",
+        "doc.ff.json",
+        "-o",
+        "adir.mp4",
+        "--force",
+        "--json",
+    ]);
+    assert_eq!(code(&o), 3, "{}", stdout(&o));
+    let msg = json(&o)["error"]["message"].as_str().unwrap().to_string();
+    assert!(msg.contains("is a directory"), "{msg}");
 }

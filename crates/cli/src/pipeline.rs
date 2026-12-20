@@ -743,6 +743,7 @@ mod tests {
                 fps_num: 30,
                 fps_den: 1,
                 duration: 0.1,
+                indexed: false,
             },
             decoders: Vec::new(),
             frames: BTreeMap::new(),

@@ -9,7 +9,7 @@ use fastframes_doc::{
     bind, build_scene, validate_structure, BindInputs, Diagnostic, JobFile, Loader, MediaKind,
     Override, Report, SKind, SNode, Scene, SchemaKind, Severity, Skipped, Target,
 };
-use fastframes_media::{probe, MediaInfo, Tools};
+use fastframes_media::{probe, MediaError, MediaInfo, Tools};
 use fastframes_render::{lint, LintOptions, Renderer, SafeZone};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -24,7 +24,16 @@ pub struct FsLoader {
     root: PathBuf,
     tools: Option<Tools>,
     /// ffprobe results by `src`, so every media file is probed once.
-    probes: Mutex<BTreeMap<String, Result<MediaInfo, String>>>,
+    probes: Mutex<BTreeMap<String, Result<MediaInfo, ProbeFailure>>>,
+}
+
+/// Why a media file could not be probed.
+#[derive(Clone, Debug)]
+pub struct ProbeFailure {
+    /// The format is not one media inputs may use (see
+    /// `fastframes_media::INPUT_FORMATS`), e.g. a playlist.
+    pub unsupported_format: bool,
+    pub message: String,
 }
 
 impl FsLoader {
@@ -50,18 +59,32 @@ impl FsLoader {
     /// remembered). FFmpeg missing, a path outside the project and a file
     /// ffprobe cannot read are environment failures.
     pub fn probe(&self, src: &str) -> Result<MediaInfo, Failure> {
+        self.probe_outcome(src)
+            .map_err(|e| Failure::Environment(e.message))
+    }
+
+    /// [`FsLoader::probe`] with the reason for a failure kept apart.
+    pub fn probe_outcome(&self, src: &str) -> Result<MediaInfo, ProbeFailure> {
         let Some(tools) = self.tools.as_ref() else {
-            return Err(Failure::Environment(tools_missing()));
+            return Err(ProbeFailure {
+                unsupported_format: false,
+                message: tools_missing(),
+            });
         };
         let mut probes = self.probes.lock().unwrap_or_else(|e| e.into_inner());
-        let result = probes
+        probes
             .entry(src.to_string())
             .or_insert_with(|| {
-                let path = self.resolve(src)?;
-                probe(tools, &path).map_err(|e| format!("cannot read media \"{src}\": {e}"))
+                let path = self.resolve(src).map_err(|message| ProbeFailure {
+                    unsupported_format: false,
+                    message,
+                })?;
+                probe(tools, &path).map_err(|e| ProbeFailure {
+                    unsupported_format: matches!(e, MediaError::UnsupportedFormat(_)),
+                    message: format!("cannot read media \"{src}\": {e}"),
+                })
             })
-            .clone();
-        result.map_err(Failure::Environment)
+            .clone()
     }
 
     pub fn root(&self) -> &Path {
@@ -492,6 +515,8 @@ fn escape(s: &str) -> String {
 /// names, so a missing file is a document error found before rendering.
 pub fn check_assets(scene: &Scene, loader: &FsLoader) -> Report {
     let mut diagnostics = Vec::new();
+    let mut skipped_checks = Vec::new();
+    let mut decoded_images = std::collections::BTreeMap::new();
     check_fonts(scene, loader, &mut diagnostics);
     let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
     stack.reverse();
@@ -530,14 +555,125 @@ pub fn check_assets(scene: &Scene, loader: &FsLoader) -> Report {
             } else {
                 format!("{}/src", n.pointer)
             };
+            let before = diagnostics.len();
             check_file(src, &ptr, "node", &n.id, loader, &mut diagnostics);
+            let is_video = matches!(n.kind, SKind::Video(_));
+            if diagnostics.len() == before && (is_video || matches!(n.kind, SKind::Audio(_))) {
+                check_media(
+                    src,
+                    &ptr,
+                    n,
+                    is_video,
+                    loader,
+                    &mut diagnostics,
+                    &mut skipped_checks,
+                );
+            }
+            if diagnostics.len() == before && matches!(n.kind, SKind::Image { .. }) {
+                check_image(
+                    src,
+                    &ptr,
+                    &n.id,
+                    loader,
+                    &mut decoded_images,
+                    &mut diagnostics,
+                );
+            }
         }
     }
     let mut seen = std::collections::BTreeSet::new();
     diagnostics.retain(|d| seen.insert((d.code.clone(), d.path.clone(), d.message.clone())));
     Report {
         diagnostics,
-        skipped: Vec::new(),
+        skipped: skipped_checks,
+    }
+}
+
+/// Decodes an `image` node's file once per `src` (as `render` will), so a
+/// file that is not a readable PNG, JPEG or WebP is `invalid_media` here
+/// rather than a failure halfway through a render.
+fn check_image(
+    src: &str,
+    ptr: &str,
+    id: &str,
+    loader: &FsLoader,
+    decoded: &mut BTreeMap<String, Result<(), String>>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let result = decoded.entry(src.to_string()).or_insert_with(|| {
+        let path = loader.resolve(src)?;
+        crate::assets::decode_image(&path).map(|_| ())
+    });
+    if let Err(e) = result {
+        out.push(error_diag(
+            "invalid_media",
+            ptr,
+            format!("\"{src}\" cannot be decoded as an image: {e}"),
+            &["Use a PNG, JPEG or WebP file."],
+            Some(Target {
+                kind: "node".to_string(),
+                id: id.to_string(),
+            }),
+        ));
+    }
+}
+
+/// Probes the media file of a `video` or `audio` node: a file ffprobe cannot
+/// read is `invalid_media`, a `video` node's file without a video stream
+/// `no_video_stream`. Without ffprobe nothing can be known, which the report
+/// says under `skipped` (the stream lengths the resolver checks were not
+/// checked either).
+fn check_media(
+    src: &str,
+    ptr: &str,
+    n: &SNode,
+    is_video: bool,
+    loader: &FsLoader,
+    out: &mut Vec<Diagnostic>,
+    skipped_out: &mut Vec<Skipped>,
+) {
+    let target = || Target {
+        kind: "node".to_string(),
+        id: n.id.clone(),
+    };
+    if loader.tools().is_none() {
+        skipped_out.push(Skipped {
+            check: "media".to_string(),
+            target: Some(target()),
+            reason: format!(
+                "ffprobe was not found, so \"{src}\" was not probed: its length and streams were not checked"
+            ),
+        });
+        return;
+    }
+    match loader.probe_outcome(src) {
+        Err(e) if e.unsupported_format => out.push(error_diag(
+            "unsupported_media_format",
+            ptr,
+            format!(
+                "\"{src}\" is not a single media file: playlists (HLS, DASH), concat scripts, image sequences and other formats that refer to further files are refused"
+            ),
+            &["Point `src` at a video or audio file such as MP4, MOV, MKV, WebM, MPEG-TS, M4A, MP3 or WAV."],
+            Some(target()),
+        )),
+        Err(e) => out.push(error_diag(
+            "invalid_media",
+            ptr,
+            format!("\"{src}\" cannot be read as media: {}", e.message),
+            &["Use a video or audio file FFmpeg can read (for example MP4, MOV, WebM, MKV, M4A, WAV)."],
+            Some(target()),
+        )),
+        Ok(info) if is_video && info.video.is_none() => out.push(error_diag(
+            "no_video_stream",
+            ptr,
+            format!(
+                "\"{src}\" has no video stream, so video node \"{}\" has nothing to show",
+                n.id
+            ),
+            &["Use an `audio` node for a sound-only file, or point `src` at a video."],
+            Some(target()),
+        )),
+        Ok(_) => {}
     }
 }
 
@@ -632,6 +768,14 @@ pub fn check_all(
     };
 
     report.merge(check_assets(&scene, &loaded.loader));
+    if let Some(d) = canvas_not_encodable(&scene) {
+        let mut d = d;
+        d.severity = Severity::Warning;
+        d.next.push(
+            "`frame`, `sheet` and `hash` work, but `render` refuses this canvas.".to_string(),
+        );
+        report.diagnostics.push(d);
+    }
     if !report.ok() {
         for check in ["layout", "lint"] {
             report.skipped.push(skipped(check, blocked));
@@ -652,6 +796,25 @@ pub fn check_all(
             Ok((report, None))
         }
     }
+}
+
+/// `canvas_not_encodable` (an error) when H.264 output cannot hold the
+/// canvas: yuv420p needs an even width and height. `render` stops on it;
+/// `check` reports it as a warning.
+pub fn canvas_not_encodable(scene: &Scene) -> Option<Diagnostic> {
+    let canvas = &scene.canvas;
+    (!canvas.width.is_multiple_of(2) || !canvas.height.is_multiple_of(2)).then(|| {
+        error_diag(
+            "canvas_not_encodable",
+            "/canvas",
+            format!(
+                "the canvas is {}x{}, but H.264 video (yuv420p) needs an even width and height",
+                canvas.width, canvas.height
+            ),
+            &["Make `canvas.width` and `canvas.height` even."],
+            None,
+        )
+    })
 }
 
 /// Runs structure, asset and layout stages; any error becomes

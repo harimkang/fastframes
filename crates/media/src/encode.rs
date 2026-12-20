@@ -134,6 +134,7 @@ pub fn encode_args(cfg: &EncodeConfig) -> Vec<String> {
     push(&["-r", &format!("{}/{}", cfg.fps.num, cfg.fps.den)]);
     push(&["-i", "-"]);
     for clip in &cfg.audio {
+        a.extend(crate::input_format_args().iter().map(|s| s.to_string()));
         a.push("-i".to_string());
         a.push(clip.path.to_string_lossy().into_owned());
     }
@@ -162,7 +163,15 @@ pub fn encode_args(cfg: &EncodeConfig) -> Vec<String> {
         "-crf",
         &cfg.crf.to_string(),
     ]);
-    push(&["-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+    // The container is MP4 whatever the file name says.
+    push(&[
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+    ]);
     push(&[
         "-color_range",
         "tv",

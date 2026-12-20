@@ -240,6 +240,7 @@ fn partial_frame_is_a_decode_error() {
         fps_num: 30,
         fps_den: 1,
         duration: 10.0,
+        indexed: false,
     };
     let mut dec = VideoDecoder::open(&t, Path::new("x.mp4"), &info, 0).unwrap();
     assert!(matches!(dec.read(), Err(MediaError::Decode(_))));
@@ -253,6 +254,7 @@ fn source_frame_index_is_exact() {
         fps_num: 30,
         fps_den: 1,
         duration: 10.0,
+        indexed: false,
     };
     assert_eq!(source_frame_index(&info, Ticks(TICKS_PER_SECOND)), 30);
     assert_eq!(source_frame_index(&info, Ticks(TICKS_PER_SECOND - 1)), 29);
@@ -533,6 +535,55 @@ fn seeking_is_exact_in_mpeg_ts_with_b_frames() {
         ],
     );
     assert_seeks_match(&t, &ts, &[3, 37, 121, 200, 333]);
+}
+
+#[test]
+fn seeking_is_exact_in_mpeg_ts_with_keyframes_further_apart_than_the_margin() {
+    // One keyframe every 30 s: an input seek in a container without an index
+    // lands past the wanted frame, at the next keyframe.
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let ts = dir.path("gop.ts");
+    run_ffmpeg(
+        &t,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x36:rate=30:duration=40",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "900",
+            "-keyint_min",
+            "900",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mpegts",
+            ts.to_str().unwrap(),
+        ],
+    );
+    assert_seeks_match(&t, &ts, &[450, 700, 880, 1000]);
+    // Indexed containers seek to the keyframe before the wanted frame.
+    for name in ["gop.mp4", "gop.mkv"] {
+        let out = dir.path(name);
+        run_ffmpeg(
+            &t,
+            &[
+                "-i",
+                ts.to_str().unwrap(),
+                "-c",
+                "copy",
+                out.to_str().unwrap(),
+            ],
+        );
+        assert_seeks_match(&t, &out, &[450, 1000]);
+    }
 }
 
 #[test]

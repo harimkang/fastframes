@@ -39,8 +39,31 @@ pub enum MediaError {
     Decode(String),
     /// Encoding failed or its configuration is invalid.
     Encode(String),
+    /// The file is in a format that is not on [`INPUT_FORMATS`], typically
+    /// one that refers to other files (a playlist or a concat script).
+    UnsupportedFormat(String),
     /// A process or file operation failed.
     Io(std::io::Error),
+}
+
+/// The FFmpeg demuxers an input file may use: single-file containers and raw
+/// streams. Every ffprobe and ffmpeg input gets them as `-format_whitelist`,
+/// so formats that read other files or URLs (HLS and DASH playlists, concat
+/// scripts, image sequences, SDP, IMF and the like) are refused before they
+/// can reach outside the project directory. A name matches FFmpeg's demuxer
+/// name, so `mov` covers MP4, MOV and M4A and `matroska` covers MKV and WebM.
+pub const INPUT_FORMATS: &str = "mov,matroska,avi,mpegts,mpeg,flv,ogg,asf,mxf,gif,ivf,m4v,\
+h264,hevc,wav,w64,aiff,caf,mp3,aac,flac,ac3,eac3";
+
+/// The input options that apply [`INPUT_FORMATS`]; they go before `-i`.
+pub(crate) fn input_format_args() -> [&'static str; 2] {
+    ["-format_whitelist", INPUT_FORMATS]
+}
+
+/// Whether FFmpeg's error text says the input's format was refused by
+/// [`INPUT_FORMATS`].
+pub(crate) fn refused_format(stderr: &str) -> bool {
+    stderr.contains("not on whitelist")
 }
 
 impl std::fmt::Display for MediaError {
@@ -52,6 +75,7 @@ impl std::fmt::Display for MediaError {
             MediaError::Probe(m) => write!(f, "probe failed: {m}"),
             MediaError::Decode(m) => write!(f, "decode failed: {m}"),
             MediaError::Encode(m) => write!(f, "encode failed: {m}"),
+            MediaError::UnsupportedFormat(m) => write!(f, "unsupported media format: {m}"),
             MediaError::Io(e) => write!(f, "i/o error: {e}"),
         }
     }

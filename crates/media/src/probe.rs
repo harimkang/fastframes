@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::{safe_path, MediaError, Tools};
+use crate::{input_format_args, refused_format, safe_path, MediaError, Tools};
 
 /// The primary video stream of a file.
 ///
@@ -24,7 +24,20 @@ pub struct VideoInfo {
     /// `duration`, else `nb_frames / frame rate`, else the container's. A
     /// file's video can end before its audio (or the container) does.
     pub duration: f64,
+    /// Whether the container has an index FFmpeg seeks with, landing on the
+    /// keyframe before the wanted time (MP4/MOV, Matroska/WebM, AVI, ASF,
+    /// MXF). Other containers, such as MPEG-TS, can land after it when
+    /// keyframes are far apart, so [`crate::VideoDecoder`] decodes them from
+    /// the start instead of seeking.
+    pub indexed: bool,
 }
+
+/// The highest source frame rate a video may report.
+const MAX_SOURCE_FPS: u64 = 1000;
+
+/// Demuxers whose seeks go through an index to the keyframe at or before
+/// the target.
+const INDEXED_DEMUXERS: [&str; 5] = ["mov", "matroska", "avi", "asf", "mxf"];
 
 /// What `ffprobe` knows about a media file.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,13 +63,21 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, MediaError> {
             "json",
             "-show_format",
             "-show_streams",
-            "-i",
         ])
+        .args(input_format_args())
+        .arg("-i")
         .arg(safe_path(path))
         .stdin(Stdio::null())
         .output()?;
     if !output.status.success() {
         let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if refused_format(&msg) {
+            return Err(MediaError::UnsupportedFormat(
+                "the file is a playlist, script or other format that refers to further files, \
+                 or a format that is not supported as a media input"
+                    .to_string(),
+            ));
+        }
         return Err(MediaError::Probe(if msg.is_empty() {
             format!("ffprobe exited with {}", output.status)
         } else {
@@ -86,7 +107,13 @@ fn parse(json: &Value) -> Result<MediaInfo, MediaError> {
                 .reduce(f64::max)
         })
         .ok_or_else(|| MediaError::Probe("the file has no known duration".to_string()))?;
-    let video = video_stream.map(|s| parse_video(s, duration)).transpose()?;
+    let indexed = json["format"]["format_name"]
+        .as_str()
+        .and_then(|f| f.split(',').next())
+        .is_some_and(|f| INDEXED_DEMUXERS.contains(&f));
+    let video = video_stream
+        .map(|s| parse_video(s, duration, indexed))
+        .transpose()?;
     let audio_duration = audio_stream.map(|s| stream_duration(s, None).unwrap_or(duration));
     Ok(MediaInfo {
         duration,
@@ -110,7 +137,7 @@ fn stream_duration(stream: &Value, rate: Option<(u32, u32)>) -> Option<f64> {
         })
 }
 
-fn parse_video(stream: &Value, container: f64) -> Result<VideoInfo, MediaError> {
+fn parse_video(stream: &Value, container: f64, indexed: bool) -> Result<VideoInfo, MediaError> {
     let width = stream["width"].as_u64().unwrap_or(0) as u32;
     let height = stream["height"].as_u64().unwrap_or(0) as u32;
     if width == 0 || height == 0 {
@@ -123,6 +150,13 @@ fn parse_video(stream: &Value, container: f64) -> Result<VideoInfo, MediaError> 
         .filter_map(|k| stream[*k].as_str().and_then(parse_rate))
         .next()
         .ok_or_else(|| MediaError::Probe("video stream has no frame rate".to_string()))?;
+    // A rate this high is a timebase that ffprobe reported for a stream
+    // without a real rate; decoding at it would produce millions of frames.
+    if fps_num as u64 > MAX_SOURCE_FPS * fps_den as u64 {
+        return Err(MediaError::Probe(format!(
+            "video stream reports {fps_num}/{fps_den} frames per second, above the supported {MAX_SOURCE_FPS}"
+        )));
+    }
     let (width, height) = if rotation(stream).rem_euclid(180) == 90 {
         (height, width)
     } else {
@@ -135,6 +169,7 @@ fn parse_video(stream: &Value, container: f64) -> Result<VideoInfo, MediaError> 
         fps_num,
         fps_den,
         duration,
+        indexed,
     })
 }
 
@@ -195,6 +230,25 @@ mod tests {
         .unwrap();
         let v = parse(&json).unwrap().video.unwrap();
         assert_eq!((v.fps_num, v.fps_den), (24, 1));
+    }
+
+    #[test]
+    fn a_timebase_like_frame_rate_is_refused() {
+        let json: Value = serde_json::from_str(
+            r#"{"streams":[{"codec_type":"video","width":4,"height":4,
+                "avg_frame_rate":"0/0","r_frame_rate":"90000/1"}],
+                "format":{"duration":"1"}}"#,
+        )
+        .unwrap();
+        let err = parse(&json).unwrap_err().to_string();
+        assert!(err.contains("90000"), "{err}");
+        // 1000 fps is still accepted.
+        let json: Value = serde_json::from_str(
+            r#"{"streams":[{"codec_type":"video","width":4,"height":4,
+                "avg_frame_rate":"1000/1"}],"format":{"duration":"1"}}"#,
+        )
+        .unwrap();
+        assert!(parse(&json).is_ok());
     }
 
     #[test]

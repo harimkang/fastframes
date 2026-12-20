@@ -99,7 +99,7 @@ The video is as long as its last clip ends: here 3 seconds, 90 frames.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `width`, `height` | integer | 1 to 16384 pixels. `render` additionally needs both to be even (`canvas_not_encodable`). |
+| `width`, `height` | integer | 1 to 16384 pixels. `render` additionally needs both to be even (`canvas_not_encodable`; a warning in `check`). |
 | `fps` | number or `{"num", "den"}` | Frames per second. |
 | `background` | color | Default `#000000`. |
 
@@ -651,10 +651,13 @@ not report per-stream durations (Matroska, for example) are therefore checked
 against the container length, so a video stream that is shorter than its file
 is only found during `render`, which then stops with `video_too_short`.
 
-Video is decoded with FFmpeg. To start reading in the middle of a file, the
-decoder seeks to up to 10 seconds before the wanted frame and decodes forward,
-which gives exact frames as long as the file has a keyframe at least every 10
-seconds. Images and video frames are scaled with a bilinear filter.
+Video is decoded with FFmpeg. A video stream that reports more than 1000
+frames per second (usually a timebase standing in for a missing rate) is
+refused as `invalid_media`. To start reading in the middle of a file, the
+decoder seeks through the container's index to a keyframe before the wanted
+frame and decodes forward; a container without an index (MPEG-TS, for
+example) is decoded from its start. Either way the frames are exactly those
+of a sequential decode. Images and video frames are scaled with a bilinear filter.
 
 ## Groups and components
 
@@ -937,6 +940,7 @@ Codes by stage:
   `invalid_keyframes`, `unknown_font`, `invalid_cues`, `cues_not_found`,
   `caption_words_mismatch`, `cue_outside_node` (warning).
 - **Files and media:** `path_outside_project`, `asset_not_found`,
+  `invalid_media`, `no_video_stream`, `unsupported_media_format`,
   `trim_out_of_range`, `video_too_short`, `audio_shorter_than_clip` (warning),
   `unsupported_node`.
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,

@@ -2,7 +2,7 @@
 //!
 //! Exit codes: 0 success, 1 internal error (including panics), 2 document or
 //! usage error, 3 environment error (FFmpeg missing, file not found or
-//! unwritable), 130 interrupted by Ctrl-C (`render`).
+//! unwritable), 130 interrupted by Ctrl-C, SIGTERM or SIGHUP (`render`).
 
 mod args;
 mod assets;
@@ -29,7 +29,10 @@ static JSON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 fn main() -> std::process::ExitCode {
     install_panic_hook();
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => return usage_error(e),
+    };
     let json = cli.command.json();
     JSON_MODE.store(json, std::sync::atomic::Ordering::Relaxed);
     // A panic on this thread (or a render worker, which rayon re-raises
@@ -44,6 +47,28 @@ fn main() -> std::process::ExitCode {
         Err(_) => output::ExitCode::Internal as u8,
     };
     std::process::ExitCode::from(code)
+}
+
+/// A command line clap refused. Under `--json` the error is the usual JSON
+/// failure document (kind `usage`, exit 2) instead of clap's text; `--help`
+/// and `--version` print as always.
+fn usage_error(e: clap::Error) -> std::process::ExitCode {
+    use clap::error::ErrorKind;
+    let wants_json = std::env::args_os().skip(1).any(|a| a == "--json");
+    let informational = matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion);
+    if !wants_json || informational {
+        e.exit();
+    }
+    let text = e.render().to_string();
+    let message = text
+        .split("\n\n")
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("error: ")
+        .to_string();
+    emit(Err(Failure::Usage(message)), true);
+    std::process::ExitCode::from(output::ExitCode::Document as u8)
 }
 
 fn run(command: Command) -> Result<Outcome, Failure> {

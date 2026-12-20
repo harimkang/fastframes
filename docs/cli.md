@@ -30,6 +30,13 @@ path in a document (fonts, images, video, audio, cue files, components) is
 relative to it and confined to it: absolute paths and paths that leave the
 root, with `..` or through a symbolic link, are the document error
 `path_outside_project`. A file that does not exist is `asset_not_found`.
+Because some media formats name further files themselves, FFmpeg may only
+open video and audio sources as single-file containers or raw streams
+(MP4/MOV/M4A, MKV/WebM, AVI, MPEG-TS, MPEG-PS, FLV, Ogg, ASF, MXF, GIF, IVF,
+raw H.264/HEVC, WAV, W64, AIFF, CAF, MP3, AAC, FLAC, AC-3 and E-AC-3).
+Playlists (HLS `.m3u8`, DASH), concat scripts, image sequences and similar
+formats are refused before anything they name is read:
+`unsupported_media_format`.
 
 **Binding flags.** These flags are accepted by every command that opens a
 document and are merged over the job's own values:
@@ -60,7 +67,11 @@ When a command fails before it has a result, the JSON is
 ```
 
 with `kind` one of `usage`, `environment`, `internal` or `interrupted`; a failing document
-prints its report (see `check`).
+prints its report (see `check`). This holds for a command line that cannot be
+parsed too (an unknown flag, a missing argument): with `--json` anywhere on it
+the error is printed as `{"ok": false, "error": {"kind": "usage", ...}}` with
+exit 2; without it the usage text goes to stderr. `--help` and `--version`
+print their text as usual.
 
 **Exit codes.**
 
@@ -70,7 +81,7 @@ prints its report (see `check`).
 | 1 | Internal error, including a panic (one line `internal error: ...` on stderr). |
 | 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). |
 | 3 | Environment error: FFmpeg missing when the scene needs video frames (always for `render`), a file not found or undecodable, an output that cannot be written or already exists (`render` without `--force`), FFmpeg failing while encoding. |
-| 130 | `render` was interrupted with Ctrl-C. |
+| 130 | `render` was interrupted with Ctrl-C, SIGTERM or SIGHUP. |
 
 **Pixels.** Frames are rendered as premultiplied RGBA8; PNG files are written
 with straight alpha. `hash` hashes the premultiplied buffer.
@@ -83,7 +94,7 @@ fastframes check <doc> [--inputs f] [--overrides f] [--tokens f]
 ```
 
 Runs, in order: load and bind, structure and semantics (`build_scene`), asset
-existence, text layout (`Renderer::new`), and the design lint (see
+existence and media probing, text layout (`Renderer::new`), and the design lint (see
 [checks.md](checks.md); `--safe-zone` adds the platform margin check on 9:16
 canvases). When a stage reports errors, the later stages do not run and are
 listed under `skipped` with the reason `document has errors`.
@@ -113,9 +124,24 @@ $ fastframes check doc.ff.json --safe-zone shorts --json
 }
 ```
 
+Every `image` file is decoded, and every `video` and `audio` file is probed
+with ffprobe: a file that cannot be read is `invalid_media`, and a `video`
+node whose file has no video stream is `no_video_stream`. The same asset
+checks run before `frame`, `sheet`, `hash` and `render` draw anything, so
+these are document errors (exit 2) there too. When ffprobe is not found (it is looked up on `PATH`), the
+media files cannot be probed, so neither these checks nor the length checks
+(`video_too_short`, `trim_out_of_range`) run; each such node is then listed
+under `skipped` with `"check": "media"` and a reason naming ffprobe, and
+`check` still exits 0 if nothing else is wrong.
+
+A canvas with an odd width or height is the warning `canvas_not_encodable`:
+`frame`, `sheet` and `hash` work, but `render` refuses it with the same code
+as an error.
+
 `fixed` and `job_sha256_updated` are only present with `--fix`. A document with
 an `external` node is an error (`unsupported_node`): external layers are not
-supported by this version, so a clean `check` means the document renders. Exit 0 when there are no errors
+supported by this version, so a clean `check` with nothing skipped means the
+document renders. Exit 0 when there are no errors
 (warnings do not fail), 2 otherwise.
 
 ## frame
@@ -127,7 +153,8 @@ fastframes frame <doc> (--at <seconds> | --frame <n>) -o out.png [--json]
 Renders one frame to a PNG of the canvas size. `--at` selects the frame shown
 at that time. Prints the frame, its time and the ids of the nodes that put
 pixels on the canvas at that frame. A frame outside `0..frames` is a usage
-error. The document must have no errors.
+error. The document must have no errors. An existing file at `-o` is
+replaced (unlike `render`, which needs `--force`).
 
 ```
 $ fastframes frame doc.ff.json --at 1.5 -o f.png --json
@@ -146,7 +173,9 @@ the end of the clip), deduplicated by frame, in time order, and evenly thinned
 to `--count`. Cells are scaled to 360 px wide (box filter) and placed on a
 `#111111` background with an 8 px gutter around and between them, so the sheet
 is `columns * 360 + (columns + 1) * 8` pixels wide. No labels are drawn; the
-printed list maps cells to times.
+printed list maps cells to times. A sheet larger than 32768 pixels on a side
+or 100 million pixels in all (a very tall canvas, or many cells in few
+columns) is a usage error. An existing file at `-o` is replaced.
 
 ```
 $ fastframes sheet doc.ff.json -o s.png --json
@@ -293,7 +322,7 @@ and, when the scene has sound, an AAC stereo track at 48 kHz.
 
 | Flag | Meaning |
 | --- | --- |
-| `-o, --output <file>` | The file to write. |
+| `-o, --output <file>` | The file to write. It is an MP4 file whatever its extension. Its directory must exist and it must not be a directory; both are checked before rendering (exit 3). |
 | `--workers <n>` | Frames rendered in parallel, at least 1. Default: half the CPUs, at least 1 and at most 8 (the encoder and any video decoder use the rest). The output does not depend on it. |
 | `--range <a..b>` | Render only frames `a` to `b - 1` (half-open; `10..`, `..30` work too). The file has `b - a` frames and its sound is cut to the same span. |
 | `--crf <n>` | x264 constant rate factor, `0` (lossless) to `51`. Default `20`. |
@@ -338,8 +367,10 @@ What happens, in order:
    the old output is moved aside first and put back if the new one cannot
    take its place. On any failure, or Ctrl-C (checked between batches and
    once more before the file is finished), FFmpeg is stopped, the partial
-   file is removed and the output path is left as it was. Ctrl-C exits with
-   code 130.
+   file is removed and the output path is left as it was. SIGTERM and SIGHUP
+   (`timeout`, `docker stop`, a cancelled CI job, a closed terminal) are
+   handled exactly like Ctrl-C (SIGINT). All three exit with code 130, not
+   the shell's usual 128 + signal number.
 
 **Sound.** Every `audio` node is mixed in, and so is the sound of every
 `video` node that is not `muted`, has a `volume` above zero and whose file has
@@ -353,11 +384,15 @@ decoded video frames of two batches are held (`2 * workers` frames of each).
 Each video file keeps one decoder per place it is read at (up to 16 per file;
 a file used by several clips at once gets several) open between batches,
 reading forward; a decoder is opened with a seek only when no open one is at
-or at most 60 frames before the wanted frame. A seek starts decoding up to 10
-seconds earlier and drops the frames in between, so it gives exactly the
-frames a sequential decode would, also in containers without an index
-(MPEG-TS) and with B-frames, provided the file has a keyframe at least every
-10 seconds. The frame caches of all workers share a 512 MiB budget.
+or at most 60 frames before the wanted frame. In a container with an index
+(MP4/MOV, MKV/WebM, AVI, ASF, MXF) a seek starts decoding at the keyframe
+before a point up to 10 seconds earlier and drops the frames in between, so
+it gives exactly the frames a sequential decode would, with B-frames and
+however far apart the keyframes are. A container without an index (MPEG-TS,
+MPEG-PS, FLV, Ogg, raw streams, ...) is decoded from its start and the frames
+before the wanted one are dropped: exact, but slow for long files, so remux
+such sources to MP4 or MKV (`ffmpeg -i in.ts -c copy out.mp4`) when they are
+long. The frame caches of all workers share a 512 MiB budget.
 
 **Progress** goes to stderr, at most two lines a second, and is not printed
 with `--json`:

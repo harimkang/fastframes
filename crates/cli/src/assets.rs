@@ -74,7 +74,9 @@ impl Assets for DiskAssets {
     }
 }
 
-fn decode_image(path: &Path) -> Result<Image, String> {
+/// Decodes the image file at `path` as `render` will (PNG, JPEG or WebP),
+/// premultiplied.
+pub(crate) fn decode_image(path: &Path) -> Result<Image, String> {
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()

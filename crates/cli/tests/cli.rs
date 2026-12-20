@@ -441,6 +441,69 @@ fn a_missing_image_is_a_document_error_pointing_at_src() {
     );
 }
 
+#[test]
+fn an_image_that_is_not_an_image_is_a_document_error_in_check() {
+    let p = Project::new();
+    std::fs::create_dir_all(p.path("img")).unwrap();
+    std::fs::write(p.path("img/bad.png"), b"not a picture at all").unwrap();
+    let doc = DOC.replace(
+        r##""tracks": ["##,
+        r##""tracks": [{"id": "pic", "clips": [{"id": "pic1", "type": "image", "dur": 1, "src": "img/bad.png"}]},"##,
+    );
+    p.write("doc.ff.json", &doc);
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    let v = json(&o);
+    let d = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "invalid_media")
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(d["path"], "/tracks/0/clips/0/src");
+    assert_eq!(d["target"]["id"], "pic1");
+}
+
+#[test]
+fn a_usage_error_under_json_prints_one_json_document() {
+    let (p, _) = project_with_doc();
+    let o = p.run(&["check", "doc.ff.json", "--json", "--bogus"]);
+    assert_eq!(code(&o), 2);
+    let v = json(&o);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["kind"], "usage");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("--bogus"),
+        "{v}"
+    );
+    // Without --json clap's own text goes to stderr.
+    let o = p.run(&["check", "doc.ff.json", "--bogus"]);
+    assert_eq!(code(&o), 2);
+    assert!(stdout(&o).is_empty());
+    assert!(stderr(&o).contains("--bogus"));
+    // --help is not an error.
+    let o = p.run(&["check", "--help", "--json"]);
+    assert_eq!(code(&o), 0);
+}
+
+#[test]
+fn check_warns_about_an_odd_canvas_that_render_cannot_encode() {
+    let p = Project::new();
+    p.write(
+        "doc.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 321, "height": 180, "fps": 30},
+            "tracks": [{"id": "t", "clips": [{"id": "r", "type": "rect", "dur": 1, "fill": "#ff0000"}]}]}"##,
+    );
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stdout(&o));
+    let v = json(&o);
+    let d = &v["diagnostics"][0];
+    assert_eq!(d["code"], "canvas_not_encodable", "{v}");
+    assert_eq!(d["severity"], "warning");
+    assert_eq!(d["path"], "/canvas");
+}
+
 // --- frame ------------------------------------------------------------------
 
 fn png_size(bytes: &[u8]) -> (u32, u32) {
@@ -598,6 +661,38 @@ fn sheet_honours_at_columns_and_count() {
 }
 
 // --- measure ----------------------------------------------------------------
+
+#[test]
+fn a_sheet_too_large_to_hold_is_a_usage_error() {
+    let p = Project::new();
+    p.write(
+        "doc.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 2, "height": 8000, "fps": 30},
+            "tracks": [{"id": "t", "clips": [{"id": "r", "type": "rect", "dur": 1, "fill": "#ff0000"}]}]}"##,
+    );
+    let o = p.run(&["sheet", "doc.ff.json", "-o", "s.png", "--json"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    let v = json(&o);
+    assert_eq!(v["error"]["kind"], "usage", "{v}");
+    assert!(!p.path("s.png").exists());
+    // Many cells in one column are refused the same way.
+    let (p, _) = project_with_doc();
+    let times: Vec<String> = (0..60).map(|i| format!("{:.1}", i as f64 * 0.1)).collect();
+    let at = times.join(",");
+    let o = p.run(&[
+        "sheet",
+        "doc.ff.json",
+        "-o",
+        "s.png",
+        "--at",
+        &at,
+        "--columns",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+}
 
 #[test]
 fn measure_node_matches_measure_text() {
@@ -895,7 +990,7 @@ fn write_png(path: &Path, w: u32, h: u32, rgba: [u8; 4]) {
 }
 
 #[test]
-fn an_image_is_drawn_and_a_corrupt_image_is_an_environment_error() {
+fn an_image_is_drawn_and_a_corrupt_image_is_a_document_error() {
     let p = Project::new();
     write_png(&p.path("red.png"), 16, 16, [255, 0, 0, 255]);
     let doc = r##"{"format": "fastframes", "version": 1,
@@ -910,8 +1005,10 @@ fn an_image_is_drawn_and_a_corrupt_image_is_an_environment_error() {
     p.write("bad.png", "this is not a png");
     p.write("doc2.ff.json", &doc.replace("red.png", "bad.png"));
     let o = p.run(&["frame", "doc2.ff.json", "--at", "0", "-o", "g.png"]);
-    assert_eq!(code(&o), 3);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("invalid_media"), "{}", stderr(&o));
     assert!(stderr(&o).contains("bad.png"), "{}", stderr(&o));
+    assert!(!p.path("g.png").exists());
 }
 
 fn have_ffmpeg() -> bool {

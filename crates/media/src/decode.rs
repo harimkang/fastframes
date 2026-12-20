@@ -10,7 +10,9 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 
 use fastframes_doc::time::{Fps, Ticks};
 
-use crate::{kill_and_wait, safe_path, MediaError, StderrDrain, Tools, VideoInfo};
+use crate::{
+    input_format_args, kill_and_wait, safe_path, MediaError, StderrDrain, Tools, VideoInfo,
+};
 
 /// Index of the source frame shown at `source_time`:
 /// `floor(time * fps)` in exact integer math (negative times give 0).
@@ -39,7 +41,15 @@ fn frame_seconds(info: &VideoInfo, units: u64, per_frame: u64) -> String {
 /// frame boundary up to the margin earlier; the discard point is a quarter
 /// frame into the wanted frame, so rounding can neither keep the frame
 /// before it nor drop it.
+///
+/// A container without an index ([`VideoInfo::indexed`] false) gets no
+/// input seek: FFmpeg could land past the wanted frame there, so it decodes
+/// from the start and discards everything before `start`.
 fn seek_points(info: &VideoInfo, start: u64) -> (Option<String>, Option<String>) {
+    if !info.indexed {
+        let discard = (start > 0).then(|| frame_seconds(info, start * 4 + 1, 4));
+        return (None, discard);
+    }
     let margin_frames = (SEEK_MARGIN_SECONDS as u128 * info.fps_num as u128)
         .div_ceil(info.fps_den as u128)
         .min(u64::MAX as u128) as u64;
@@ -64,13 +74,14 @@ pub struct VideoDecoder {
 impl VideoDecoder {
     /// Starts decoding at `start_frame`.
     ///
-    /// Seeking is decode-and-discard: the input is opened up to
-    /// [`SEEK_MARGIN_SECONDS`] before the frame (`-ss` before `-i`, which
-    /// may land on any packet in containers without an index, such as
-    /// MPEG-TS) and the frames in between are decoded and dropped by
-    /// timestamp (`-ss` after `-i`), so the first frame read is exactly
-    /// frame `start_frame` of a sequential decode, provided the source has a
-    /// keyframe at least every [`SEEK_MARGIN_SECONDS`].
+    /// Seeking is decode-and-discard: in an indexed container the input is
+    /// opened up to [`SEEK_MARGIN_SECONDS`] before the frame (`-ss` before
+    /// `-i`, which goes to the keyframe before that point) and the frames in
+    /// between are decoded and dropped by timestamp (`-ss` after `-i`), so
+    /// the first frame read is exactly frame `start_frame` of a sequential
+    /// decode however far apart the keyframes are. Containers without an
+    /// index (MPEG-TS and the like) are decoded from the start instead,
+    /// which is slower but exact for the same reason.
     pub fn open(
         tools: &Tools,
         path: &Path,
@@ -86,7 +97,7 @@ impl VideoDecoder {
         if let Some(at) = input_seek {
             cmd.arg("-ss").arg(at);
         }
-        cmd.arg("-i").arg(safe_path(path));
+        cmd.args(input_format_args()).arg("-i").arg(safe_path(path));
         if let Some(at) = discard {
             cmd.arg("-ss").arg(at);
         }
