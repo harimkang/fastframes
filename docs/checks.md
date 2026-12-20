@@ -62,7 +62,12 @@ size wiggle in canvas pixels, for rotation and scale the change their
 amplitude makes over the distance from the transform origin to the farthest
 corner of the node's bounds, and for a text or captions `size` the change it
 makes over the node's diagonal (text grows from where it is aligned, not
-from the origin). This is a conservative estimate,
+from the origin). A child of a `stack` is also moved by the size wiggles
+of what the stack places before it: with `justify: "start"`, the main-axis
+size wiggles of the siblings before it and the `gap` wiggle of the gaps
+between them; with any other `justify`, those of every sibling and gap and
+of the stack's own main size. The size wiggle of the stack across its main
+axis counts too unless `align` is `"start"`. This is a conservative estimate,
 not the exact peak, so a node that shakes close to an edge can be reported
 although it never quite crosses it.
 
@@ -136,9 +141,21 @@ gives it) leaves them, so the last ones reach past its end.
   inner main size (its size minus padding) by more than 0.01 px at a checked
   frame: the settled frame, and the first frame at or after every keyframe
   of a size or `gap` of the stack, of the stacks around it and of what it
-  lays out, and of every start of a child. The first such frame is
-  reported (`at`), once per stack. Inside a repeat, the first copy that
-  overflows is reported.
+  lays out, and of every start of a child. The earliest checked frame that
+  overflows is reported (`at`), once per stack; the overflow can start
+  between checked frames, so it is a frame that overflows, not necessarily
+  the first. Inside a repeat, the first copy that overflows is reported.
+- Wiggles of `box.w`, `box.h`, `size` or `gap` can peak between checked
+  frames, so at each checked frame where one runs the stack is also laid
+  out with each wiggle at its full amplitude in the direction that fits
+  worse: every child longer along the main axis by its own wiggle, every
+  gap wider by the `gap` wiggle, and the stack's own box (or text it
+  stretches) smaller by its size wiggle, in the stacks inside it too. A
+  stack sized by a stack around it is checked against the size it is given
+  at that frame. When only this worst case overflows, the message names the
+  span the wiggles run in instead of a time, and `at` is left out. Drawing,
+  `inspect --layout` and the other checks use the exact sizes. A stack
+  inside a `repeat` is checked at the exact sizes only.
 - How to fix: set `wrap: true`, enlarge or remove the stack's main-axis box
   size (a stack without one grows with its children), or make the children
   or the `gap` smaller.
@@ -150,8 +167,10 @@ with its children and never starts a second line.
 
 - Threshold: the stack has no `box.w` (row) or `box.h` (column), static or
   animated, and is not stretched along its main axis by a stack around it
-  (a column with `align: "stretch"` gives a row child its width; a row
-  gives a column child its height).
+  that has a size on that axis itself (a column with `align: "stretch"`
+  gives a row child its width when the column's own width is set by its
+  `box.w` or, in turn, by a stack that stretches it; a column sized by its
+  content gives none).
 - How to fix: give the stack `box.w` (row) or `box.h` (column), or remove
   `wrap`.
 

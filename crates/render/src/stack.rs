@@ -28,7 +28,7 @@ use fastframes_doc::{
 };
 
 use crate::cache::Generations;
-use crate::eval::{explicit_size, value_at};
+use crate::eval::{explicit_size, value_at, wiggle_span};
 use crate::layout::is_active;
 use crate::text_draw::text_block;
 use crate::text_prep::TextEngine;
@@ -76,7 +76,23 @@ struct Measured {
 /// cache never changes a result; it keeps nested stacks from being measured
 /// once per ancestor.
 pub(crate) struct Naturals {
-    sizes: Generations<(String, i64), Option<Measured>>,
+    sizes: Generations<NaturalKey, Option<Measured>>,
+}
+
+/// Node id, scene time and how sizes are taken.
+type NaturalKey = (String, i64, Sizes);
+
+/// How a layout takes the sizes of what it lays out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Sizes {
+    /// The values at that time, wiggles included: what is drawn.
+    Exact,
+    /// Without wiggles.
+    Base,
+    /// Every wiggle at its full amplitude in the direction that fits worse:
+    /// children longer along their stack's main axis and narrower across
+    /// it, gaps wider, and a stack's own box smaller. Only for checks.
+    Worst,
 }
 
 impl Naturals {
@@ -108,7 +124,7 @@ pub(crate) fn natural_size(
     t: Ticks,
     engine: &TextEngine,
 ) -> Result<[Option<f32>; 2], ()> {
-    let m = measure(node, t, engine).ok_or(())?;
+    let m = measure(node, t, engine, Sizes::Exact, 0).ok_or(())?;
     let content = matches!(
         node.kind,
         SKind::Text(_) | SKind::Captions(_) | SKind::Stack(_)
@@ -117,11 +133,19 @@ pub(crate) fn natural_size(
     Ok([axis(0), axis(1)])
 }
 
-fn measure(node: &SNode, t: Ticks, engine: &TextEngine) -> Option<Measured> {
+/// The natural size of `node`, a child of a stack whose main axis is
+/// `main`, at `t`.
+fn measure(
+    node: &SNode,
+    t: Ticks,
+    engine: &TextEngine,
+    how: Sizes,
+    main: usize,
+) -> Option<Measured> {
     if !is_active(node, t) || matches!(node.kind, SKind::Audio(_)) {
         return None;
     }
-    let key = (node.id.clone(), t.0);
+    let key = (node.id.clone(), t.0, how);
     let lock = || {
         engine
             .naturals
@@ -131,7 +155,9 @@ fn measure(node: &SNode, t: Ticks, engine: &TextEngine) -> Option<Measured> {
     if let Some(m) = lock().sizes.get(&key) {
         return m;
     }
-    let explicit = explicit_size(node, t);
+    let mut grow = [false; 2];
+    grow[main] = true;
+    let explicit = box_size(node, t, how, grow);
     let size = match &node.kind {
         SKind::Text(_) | SKind::Captions(_) => {
             let laid = text_block(engine, node, t, explicit[0], explicit[1])
@@ -143,7 +169,7 @@ fn measure(node: &SNode, t: Ticks, engine: &TextEngine) -> Option<Measured> {
         }
         SKind::Stack(_) => match explicit {
             [Some(w), Some(h)] => [w, h],
-            _ => arrange(node, t, engine, explicit).size,
+            _ => arrange_with(node, t, engine, explicit, how).size,
         },
         _ => [explicit[0].unwrap_or(0.0), explicit[1].unwrap_or(0.0)],
     };
@@ -164,6 +190,17 @@ pub(crate) fn arrange(
     engine: &TextEngine,
     fixed: [Option<f32>; 2],
 ) -> Arranged {
+    arrange_with(stack, t, engine, fixed, Sizes::Exact)
+}
+
+/// [`arrange`], taking sizes as `how` says.
+pub(crate) fn arrange_with(
+    stack: &SNode,
+    t: Ticks,
+    engine: &TextEngine,
+    fixed: [Option<f32>; 2],
+    how: Sizes,
+) -> Arranged {
     let SKind::Stack(st) = &stack.kind else {
         return Arranged {
             size: [fixed[0].unwrap_or(0.0), fixed[1].unwrap_or(0.0)],
@@ -172,18 +209,52 @@ pub(crate) fn arrange(
         };
     };
     let local = Ticks(t.0 - stack.start.0);
-    let gap = number(
-        value_at(
-            &stack.common.anims,
-            Prop::Gap,
-            local,
-            AnimValue::Number(st.gap),
+    let anims = &stack.common.anims;
+    let gap = match how {
+        Sizes::Exact => number(
+            value_at(anims, Prop::Gap, local, AnimValue::Number(st.gap)),
+            st.gap,
         ),
-        st.gap,
-    )
+        Sizes::Base => wiggle_span(anims, Prop::Gap, local, st.gap).0,
+        Sizes::Worst => {
+            let (base, reach) = wiggle_span(anims, Prop::Gap, local, st.gap);
+            base + reach
+        }
+    }
     .clamp(0.0, EFFECT_LIMIT);
     let fixed = fixed.map(|v| v.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }));
-    Layout::new(st, gap, fixed).run(t, engine)
+    Layout::new(st, gap, fixed, how).run(t, engine)
+}
+
+/// The node's own box size at `t` on each axis it has one, taken as
+/// `sizes` says; in the worst case grown by its wiggles on the axes in
+/// `grow` and shrunk by them on the others.
+pub(crate) fn box_size(node: &SNode, t: Ticks, sizes: Sizes, grow: [bool; 2]) -> [Option<f32>; 2] {
+    let exact = explicit_size(node, t);
+    if sizes == Sizes::Exact {
+        return exact;
+    }
+    let local = Ticks(t.0 - node.start.0);
+    let anims = &node.common.anims;
+    let own = [
+        (Prop::BoxW, node.common.boxx.w),
+        (Prop::BoxH, node.common.boxx.h),
+    ];
+    let mut out = [None; 2];
+    for a in 0..2 {
+        if exact[a].is_none() {
+            continue;
+        }
+        let (prop, v) = own[a];
+        let (base, reach) = wiggle_span(anims, prop, local, v.unwrap_or(0.0));
+        let n = match sizes {
+            Sizes::Worst if grow[a] => base + reach,
+            Sizes::Worst => base - reach,
+            _ => base,
+        };
+        out[a] = Some(if n.is_finite() { n.max(0.0) } else { 0.0 });
+    }
+    out
 }
 
 /// The axes and spacing of one stack.
@@ -191,6 +262,7 @@ struct Layout<'a> {
     st: &'a SStack,
     gap: f32,
     fixed: [Option<f32>; 2],
+    how: Sizes,
     /// Main axis: 0 (x) in a row, 1 (y) in a column.
     m: usize,
     c: usize,
@@ -200,7 +272,7 @@ struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
-    fn new(st: &'a SStack, gap: f32, fixed: [Option<f32>; 2]) -> Self {
+    fn new(st: &'a SStack, gap: f32, fixed: [Option<f32>; 2], how: Sizes) -> Self {
         let [top, right, bottom, left] = st.padding;
         let (m, c) = match st.direction {
             StackDirection::Row => (0, 1),
@@ -210,6 +282,7 @@ impl<'a> Layout<'a> {
             st,
             gap,
             fixed,
+            how,
             m,
             c,
             pad_start: [left, top],
@@ -221,7 +294,10 @@ impl<'a> Layout<'a> {
         let (m, c) = (self.m, self.c);
         let kids = &self.st.children;
         // 1. Natural sizes.
-        let measured: Vec<Option<Measured>> = kids.iter().map(|k| measure(k, t, engine)).collect();
+        let measured: Vec<Option<Measured>> = kids
+            .iter()
+            .map(|k| measure(k, t, engine, self.how, m))
+            .collect();
         // 2. The inner size.
         let inner_main = self.fixed[m].map(|v| (v - self.pad_sum[m]).max(0.0));
         let natural_cross = measured
@@ -258,7 +334,9 @@ impl<'a> Layout<'a> {
                     }
                     sizes[i][c] = target;
                     let node = &kids[i];
-                    let explicit = explicit_size(node, t);
+                    let mut grow = [false; 2];
+                    grow[m] = true;
+                    let explicit = box_size(node, t, self.how, grow);
                     match &node.kind {
                         SKind::Text(_) if c == 0 => {
                             text_width[i] = Some(target);
@@ -270,7 +348,7 @@ impl<'a> Layout<'a> {
                         SKind::Stack(_) if !k.explicit[m] => {
                             let mut own = explicit;
                             own[c] = Some(target);
-                            sizes[i][m] = arrange(node, t, engine, own).size[m];
+                            sizes[i][m] = arrange_with(node, t, engine, own, self.how).size[m];
                         }
                         _ => {}
                     }
@@ -471,6 +549,69 @@ mod tests {
             crate::layout::layout(&scene, &engine, t);
             let (kept, _) = engine.relayouts_kept();
             assert!(kept <= 2 * cap, "frame {f}: {kept} layouts kept, cap {cap}");
+        }
+        // The widths changed, so text was laid out again.
+        assert!(engine.fits.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
+
+    /// A scene with a 300 px column that moves across the canvas and
+    /// stretches `n` texts, some of them staggered, in the bold test font.
+    fn moving_column(n: usize) -> (Scene, crate::text_prep::TextEngine) {
+        let kids: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    r##"{{"type": "text", "id": "t{i}", "dur": 2, "at": {at}, "text": "Line {i} wraps somewhere in here", "font": "bold", "size": 20}}"##,
+                    at = (i % 4) as f32 * 0.1
+                )
+            })
+            .collect();
+        let raw: serde_json::Value = serde_json::from_str(&format!(
+            r##"{{"format": "fastframes", "version": 1,
+                "canvas": {{"width": 400, "height": 4000, "fps": 30}},
+                "assets": {{"fonts": {{"bold": {{"src": "bold.otf"}}}}}},
+                "tracks": [{{"id": "t", "clips": [
+                    {{"type": "stack", "id": "s", "dur": 3, "align": "stretch", "box": {{"w": 300}},
+                      "animate": [{{"prop": "box.x", "from": 0, "to": 100, "dur": 3}}],
+                      "children": [{}]}}]}}]}}"##,
+            kids.join(", ")
+        ))
+        .unwrap();
+        let scene = build_scene(&raw, &BindInputs::default(), &NoFiles)
+            .0
+            .expect("scene builds");
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/short-9x16/fonts/Pretendard-Bold.otf");
+        let fonts = vec![(
+            "bold".to_string(),
+            std::sync::Arc::new(std::fs::read(path).unwrap()),
+        )];
+        let engine = crate::text_prep::prepare(&scene, &fonts, &mut Vec::new(), &mut Vec::new());
+        (scene, engine)
+    }
+
+    #[test]
+    fn stretched_text_at_a_steady_width_is_not_laid_out_again() {
+        // Once frames 0 and 1 are drawn, frames whose widths do not change
+        // reuse the layouts made while preparing: none is made again, for
+        // few texts or many.
+        use std::sync::atomic::Ordering;
+        for n in [2, 50] {
+            let (scene, engine) = moving_column(n);
+            let frame = |f: u64| {
+                let t = crate::layout::frame_time(scene.canvas.fps, f);
+                crate::layout::layout(&scene, &engine, t)
+            };
+            frame(0);
+            frame(1);
+            engine.fits.store(0, Ordering::Relaxed);
+            for f in 2..32 {
+                assert!(!frame(f).is_empty());
+            }
+            assert_eq!(
+                engine.fits.load(Ordering::Relaxed),
+                0,
+                "{n} texts laid out again"
+            );
         }
     }
 

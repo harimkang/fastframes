@@ -1369,7 +1369,13 @@ its `box.w`: it wraps there, `overflow` applies there, and `check` reports
 (so `overflow: "shrink"` needs no `box.w` of its own). When the width
 changes over time (the stack's size animates, or children come and go),
 the text is checked at every keyframe and up to 48 frames between two, as
-for an animated `box.w`. In a row, stretching only makes the text's box
+for an animated `box.w`. A stack checks at most 480 times and its stretched
+text at most 8,192 widths in all (each text an even share, at least 16),
+spread evenly; when that leaves frames out, the text gets a `skipped` note
+saying how many frames it was checked at. While a `box.w`, `box.h`, `size`
+or `gap` in the stack wiggles, the text is checked at the narrowest width
+the wiggles can give it at their full amplitude, and reported like text
+whose own `box.w` wiggles ("while it wiggles between ...", without a time). In a row, stretching only makes the text's box
 taller; the text is not laid out again and sits in that box by its
 `valign`. Any other
 child without a size on an axis that is not stretched is the error
@@ -1411,12 +1417,15 @@ wrapping, children are split into lines from their natural sizes, and each
 line stretches its children to the tallest (in a row) or widest (in a
 column) child of that line, not of the whole stack. `wrap` needs a main
 size, from the stack's own `box.w` (row) or `box.h` (column) or from a
-stack that stretches it; without one the children stay on a single line
-and the lint warns with `stack_wrap_needs_size`.
+stack that stretches it and has that size itself (from its own box or,
+in turn, from a stack around it); without one the children stay on a single
+line and the lint warns with `stack_wrap_needs_size`.
 
 When the children need more room than a stack's main size (its own, or the
 one the stack around it gives it) and it does not `wrap`, the lint warns
-with `stack_overflow` at the first checked time it happens; they are still
+with `stack_overflow` at a checked time it happens, or, when only wiggles
+at their peaks make the children too long, naming the span the wiggles run
+in; they are still
 drawn, past the stack's end. `inspect --layout` and the lint see every child at its computed
 box, `off_canvas` offers no `fix` for a node inside a stack (the stack places
 it), and `add_node` with a stack as `parent` inserts into its `children`. A

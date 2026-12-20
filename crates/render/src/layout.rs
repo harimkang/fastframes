@@ -2,7 +2,8 @@
 //! box list used by lint and inspection tools.
 
 use fastframes_doc::{
-    Fps, Prop, SCaptions, SFill, SKind, SNode, SText, Scene, Ticks, TICKS_PER_SECOND,
+    Fps, Prop, SCaptions, SFill, SKind, SNode, SStack, SText, Scene, StackAlign, StackDirection,
+    StackJustify, Ticks, TICKS_PER_SECOND,
 };
 use tiny_skia::Transform;
 
@@ -279,6 +280,56 @@ fn wiggle_reach(
     }
 }
 
+/// For each child of `stack`, how far (in the stack's pixels) wiggles of
+/// other sizes can move it at `t`: those of the siblings before it and of
+/// the gaps between them with `justify: "start"`, of every sibling and gap
+/// otherwise; plus the wiggles of the stack's own size, which move children
+/// placed from its end, its center or across it.
+fn sibling_reach(stack: &SNode, st: &SStack, boxes: &[Option<ChildBox>], t: Ticks) -> Vec<f32> {
+    let amp =
+        |n: &SNode, prop: Prop| wiggle_span(&n.common.anims, prop, Ticks(t.0 - n.start.0), 0.0).1;
+    let (main, cross) = match st.direction {
+        StackDirection::Row => (Prop::BoxW, Prop::BoxH),
+        StackDirection::Column => (Prop::BoxH, Prop::BoxW),
+    };
+    let gap = amp(stack, Prop::Gap);
+    let own_main = amp(stack, main);
+    let own_cross = if st.align == StackAlign::Start {
+        0.0
+    } else {
+        amp(stack, cross)
+    };
+    let kids: Vec<f32> = st
+        .children
+        .iter()
+        .zip(boxes)
+        .map(|(c, b)| if b.is_some() { amp(c, main) } else { 0.0 })
+        .collect();
+    let active = boxes.iter().filter(|b| b.is_some()).count();
+    let all = kids.iter().sum::<f32>() + gap * active.saturating_sub(1) as f32 + own_main;
+    let mut before = 0.0f32;
+    let mut seen = 0usize;
+    kids.iter()
+        .zip(boxes)
+        .map(|(&k, b)| {
+            let along = match st.justify {
+                StackJustify::Start => before + gap * seen as f32,
+                _ => all,
+            };
+            if b.is_some() {
+                before += k;
+                seen += 1;
+            }
+            let r = along + own_cross;
+            if r.is_finite() {
+                r
+            } else {
+                f32::MAX
+            }
+        })
+        .collect()
+}
+
 fn walk(
     node: &SNode,
     text: &TextEngine,
@@ -342,18 +393,20 @@ fn walk(
     }
     match &node.kind {
         SKind::Stack(st) => {
-            let inner = Ctx {
-                track: ctx.track,
-                matrix,
-                size: [s.w, s.h],
-                opacity,
-                visible,
-                suffix: ctx.suffix.clone(),
-                reach,
-            };
             let boxes = arranged.as_ref().map_or(&[][..], |a| &a.children);
-            for (child, b) in st.children.iter().zip(boxes) {
+            let moves = sibling_reach(node, st, boxes, t);
+            let scale = max_scale(&matrix);
+            for ((child, b), extra) in st.children.iter().zip(boxes).zip(moves) {
                 if let Some(b) = b {
+                    let inner = Ctx {
+                        track: ctx.track,
+                        matrix,
+                        size: [s.w, s.h],
+                        opacity,
+                        visible,
+                        suffix: ctx.suffix.clone(),
+                        reach: reach + extra * scale,
+                    };
                     walk(child, text, t, &inner, Some(b), out, facts);
                 }
             }

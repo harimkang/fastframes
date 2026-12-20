@@ -71,14 +71,36 @@ const MIN_RELAYOUTS: usize = 512;
 /// Fewest natural sizes kept per generation of the stack memo.
 const MIN_NATURALS: usize = 8192;
 
+/// Bytes the two generations of each render-time memo may hold together.
+/// A memo holds at most twice its per-generation cap (see
+/// [`crate::cache::Generations`]), so each generation gets half.
+const MEMO_BYTES: usize = 64 << 20;
+
+/// Rough bytes of one memo entry besides its glyphs: the key, the block's
+/// lines and sizes and the map's own nodes.
+const ENTRY_BYTES: usize = 512;
+
+/// Rough bytes of one laid-out glyph and its share of the line data.
+const GLYPH_BYTES: usize = 64;
+
+/// Rough bytes of one natural size in the stack memo: the key (an id of up
+/// to a few dozen bytes), the size and the map's own nodes.
+const NATURAL_BYTES: usize = 160;
+
 /// Text nodes and all nodes of `scene`, counting every copy a repeat draws
-/// (saturating).
-fn expanded_counts(scene: &Scene) -> (usize, usize) {
-    fn walk(n: &SNode, copies: usize, counts: &mut (usize, usize)) {
+/// (saturating), and the length in bytes of the longest text or cue.
+fn expanded_counts(scene: &Scene) -> (usize, usize, usize) {
+    fn walk(n: &SNode, copies: usize, counts: &mut (usize, usize, usize)) {
         counts.1 = counts.1.saturating_add(copies);
         if matches!(n.kind, SKind::Text(_) | SKind::Captions(_)) {
             counts.0 = counts.0.saturating_add(copies);
         }
+        let longest = match &n.kind {
+            SKind::Text(t) => t.text.len(),
+            SKind::Captions(c) => c.cues.iter().map(|q| q.text.len()).max().unwrap_or(0),
+            _ => 0,
+        };
+        counts.2 = counts.2.max(longest);
         let inner = match &n.kind {
             SKind::Repeat(r) => copies.saturating_mul(r.count as usize),
             _ => copies,
@@ -87,7 +109,7 @@ fn expanded_counts(scene: &Scene) -> (usize, usize) {
             walk(sub, inner, counts);
         }
     }
-    let mut counts = (0, 0);
+    let mut counts = (0, 0, 0);
     for track in &scene.tracks {
         for n in &track.nodes {
             walk(n, 1, &mut counts);
@@ -96,12 +118,17 @@ fn expanded_counts(scene: &Scene) -> (usize, usize) {
     counts
 }
 
-/// Entries per generation of the render-time memos: enough for every
-/// layout of one frame (a stretched text may need two: measured by its stack
-/// and drawn), so a frame never evicts what it is still using. The scene's
-/// own size bounds it.
-fn layout_cap(per_frame: usize, floor: usize) -> usize {
-    per_frame.saturating_mul(2).clamp(floor, 1 << 20)
+/// Entries per generation of a render-time memo: enough for every layout
+/// of one frame (a stretched text may need two: measured by its stack and
+/// drawn), so a frame never evicts what it is still using, and at least
+/// `floor`; but no more than keeps both generations within [`MEMO_BYTES`]
+/// at about `entry` bytes per entry, and at least 8. A scene whose frame
+/// needs more than that lays some text out again each frame instead of
+/// growing the memo. So a memo holds at most [`MEMO_BYTES`], or 16 entries
+/// when one entry is larger than a 16th of it.
+fn layout_cap(per_frame: usize, floor: usize, entry: usize) -> usize {
+    let fits = MEMO_BYTES / 2 / entry.max(1);
+    per_frame.saturating_mul(2).max(floor).min(fits).max(8)
 }
 
 /// Fonts, glyph outlines and the prepared text of every node of a scene.
@@ -123,6 +150,9 @@ pub(crate) struct TextEngine {
     /// Text that a stack stretches to its width, laid out at its natural
     /// width until [`fit_stretched`] fits it at the stack's.
     deferred: std::collections::BTreeSet<String>,
+    /// Layouts made by [`TextEngine::relayout`] (memo misses), for tests.
+    #[cfg(test)]
+    pub fits: std::sync::atomic::AtomicUsize,
 }
 
 impl TextEngine {
@@ -247,6 +277,8 @@ impl TextEngine {
         if let Some(b) = found {
             return Some(b);
         }
+        #[cfg(test)]
+        self.fits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let b = match fit_text(self, runs, props, size, w, h) {
             Fitted::Fits(b) | Fitted::Shrunk(b) | Fitted::Overflows(b) => b,
             Fitted::Failed(_) => return None,
@@ -403,7 +435,9 @@ pub(crate) fn prepare(
             }),
         }
     }
-    let (texts, all) = expanded_counts(scene);
+    let (texts, all, longest) = expanded_counts(scene);
+    // A block holds about one glyph per byte of text at most.
+    let block_bytes = ENTRY_BYTES.saturating_add(longest.saturating_mul(GLYPH_BYTES));
     let mut engine = TextEngine {
         db,
         fonts_key: h.finish(),
@@ -412,8 +446,18 @@ pub(crate) fn prepare(
         bitmaps: BTreeMap::new(),
         bitmap_bytes: 0,
         nodes: BTreeMap::new(),
-        relayouts: Mutex::new(Relayouts::new(layout_cap(texts, MIN_RELAYOUTS))),
-        naturals: Mutex::new(crate::stack::Naturals::new(layout_cap(all, MIN_NATURALS))),
+        relayouts: Mutex::new(Relayouts::new(layout_cap(
+            texts,
+            MIN_RELAYOUTS,
+            block_bytes,
+        ))),
+        naturals: Mutex::new(crate::stack::Naturals::new(layout_cap(
+            all,
+            MIN_NATURALS,
+            NATURAL_BYTES,
+        ))),
+        #[cfg(test)]
+        fits: std::sync::atomic::AtomicUsize::new(0),
         deferred: std::collections::BTreeSet::new(),
     };
     let fonts_ok = !diags.iter().any(|d| d.severity == Severity::Error);
@@ -652,15 +696,16 @@ fn prepare_node(
     if check_frames && !failed {
         let samples = dynamic_samples(node, fps);
         let anims = &node.common.anims;
-        let at: Vec<(Ticks, Option<(f32, f32)>)> = samples
+        let at: Vec<Sample> = samples
             .times
             .iter()
-            .map(|&t| {
-                let width = w.map(|w| {
+            .map(|&t| Sample {
+                local: t,
+                width: w.map(|w| {
                     let base = crate::eval::wiggle_span(anims, Prop::BoxW, t, w).0;
                     (worst(anims, Prop::BoxW, t, w, -1.0), base)
-                });
-                (t, width)
+                }),
+                window: None,
             })
             .collect();
         let found = dynamic_overflow(engine, node, props, &texts, h, &at, &d);
@@ -881,6 +926,18 @@ fn dynamic_samples(node: &SNode, fps: Fps) -> Samples {
     }
 }
 
+/// A time at which [`dynamic_overflow`] checks text.
+pub(crate) struct Sample {
+    /// Relative to the node's start.
+    pub local: Ticks,
+    /// The narrowest width wiggles can give the text then, and its width
+    /// without them; `None` for text as wide as its widest line.
+    pub width: Option<(f32, f32)>,
+    /// Scene seconds in which wiggles of the stack that sizes the text run
+    /// then, besides the text's own.
+    pub window: Option<(f64, f64)>,
+}
+
 /// For a node whose `size` or width changes, the overflow at the first
 /// checked frame where the text does not fit (with `shrink`: not even at
 /// `min_size`), as render time would lay it out. `samples` are times
@@ -892,13 +949,14 @@ fn dynamic_overflow(
     props: &STextProps,
     texts: &[(String, Vec<RunIn<'_>>)],
     h: Option<f32>,
-    samples: &[(Ticks, Option<(f32, f32)>)],
+    samples: &[Sample],
     d: &Diags<'_>,
 ) -> Option<Diagnostic> {
     let anims = &node.common.anims;
     let animated_h = anims.iter().any(|a| a.prop == Prop::BoxH && a.animates());
     let mut seen = std::collections::BTreeSet::new();
-    for &(local, width) in samples {
+    for sample in samples {
+        let (local, width) = (sample.local, sample.width);
         let (k, cue) = match &node.kind {
             SKind::Captions(c) => {
                 // Between cues nothing is shown.
@@ -942,7 +1000,11 @@ fn dynamic_overflow(
                 diag.at = at;
                 // When the text fits without its wiggles, no single checked
                 // time shows the overflow: name the span the wiggles run in.
-                if let Some((a, z)) = wiggle_window(node, local) {
+                let window = match (wiggle_window(node, local), sample.window) {
+                    (Some((a0, z0)), Some((a1, z1))) => Some((a0.min(a1), z0.max(z1))),
+                    (own, stack) => own.or(stack),
+                };
+                if let Some((a, z)) = window {
                     let base =
                         |prop: Prop, v: f32| crate::eval::wiggle_span(anims, prop, local, v).0;
                     let h_b = h_t.map(|_| base(Prop::BoxH, h.unwrap_or(0.0)));

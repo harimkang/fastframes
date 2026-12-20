@@ -240,6 +240,31 @@ impl Renderer {
         layout::layout(&self.scene, &self.text, t)
     }
 
+    /// How far the children of `stack` can reach past its main size at `t`
+    /// with every size and gap wiggle at its full amplitude (see
+    /// [`stack::Sizes::Worst`]). `given` is the main size a stack around it
+    /// gives it when it has no box of its own on that axis.
+    pub(crate) fn stack_worst_overflow(
+        &self,
+        stack: &fastframes_doc::SNode,
+        t: Ticks,
+        given: Option<f32>,
+    ) -> f32 {
+        let fastframes_doc::SKind::Stack(st) = &stack.kind else {
+            return 0.0;
+        };
+        let m = match st.direction {
+            fastframes_doc::StackDirection::Row => 0,
+            fastframes_doc::StackDirection::Column => 1,
+        };
+        let worst = stack::Sizes::Worst;
+        let mut fixed = stack::box_size(stack, t, worst, [false; 2]);
+        if fixed[m].is_none() {
+            fixed[m] = given;
+        }
+        stack::arrange_with(stack, t, &self.text, fixed, worst).overflow
+    }
+
     /// [`Renderer::layout_at`] with each box's size and stack overflow.
     pub(crate) fn layout_facts_at(&self, frame: u64) -> (Vec<NodeBox>, Vec<layout::BoxFacts>) {
         let t = frame_time(self.scene.canvas.fps, frame);
