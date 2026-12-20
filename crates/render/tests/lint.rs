@@ -303,6 +303,60 @@ fn a_crossfade_between_text_clips_is_not_an_overlap() {
     assert!(!has(&report, "text_overlap"), "{:#?}", report.diagnostics);
 }
 
+#[test]
+fn text_invisible_at_its_settled_frame_is_probed_elsewhere_or_skipped() {
+    // Visible until 1.0 s, gone from 1.2 s: the 60 % frame (1.8 s) sees
+    // nothing, the 20 % frame (0.6 s) does, and finds the low contrast.
+    let fading = r##"{"type": "text", "id": "t1", "dur": 3, "box": {"x": 140, "y": 880, "w": 800},
+        "text": "Flash", "font": "bold", "size": 110, "fill": "#fefefe", "align": "center",
+        "animate": [{"prop": "opacity", "keyframes": [{"t": 0, "value": 1}, {"t": 1.0, "value": 1},
+                                                      {"t": 1.2, "value": 0}]}]}"##;
+    let mut raw: Value = serde_json::from_str(&doc(&[fading])).unwrap();
+    raw["canvas"]["background"] = Value::from("#ffffff");
+    let report = lint_json(&raw.to_string());
+    assert!(has(&report, "low_contrast"), "{:#?}", report);
+
+    // Never visible: no verdict, but the report says so.
+    let hidden = r##"{"type": "text", "id": "t1", "dur": 3, "box": {"x": 140, "y": 880, "w": 800},
+        "text": "Hidden", "font": "bold", "size": 110, "opacity": 0}"##;
+    let report = lint_json(&doc(&[hidden]));
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+    let checks: Vec<&str> = report.skipped.iter().map(|s| s.check.as_str()).collect();
+    for check in ["low_contrast", "small_text", "off_canvas"] {
+        assert!(checks.contains(&check), "{:#?}", report.skipped);
+    }
+    assert!(report.skipped[0].reason.contains("not visible"));
+}
+
+#[test]
+fn transitions_between_group_scenes_are_not_overlaps() {
+    let scene_group = |n: u32, at: f64, transition: &str| {
+        format!(
+            r##"{{"id": "s{n}", "type": "group", "at": {at}, "dur": 3, {transition} "children": [
+                {{"id": "bg{n}", "type": "rect", "dur": 3, "fill": "#101010"}},
+                {{"id": "title{n}", "type": "text", "dur": 3, "box": {{"x": 140, "y": 880, "w": 800}},
+                  "text": "Scene {n}", "font": "bold", "size": 110, "fill": "#ffffff", "align": "center"}}]}}"##
+        )
+    };
+    let clips = [
+        scene_group(1, 0.0, ""),
+        scene_group(
+            2,
+            2.5,
+            r#""transition": {"type": "crossfade", "dur": 0.5},"#,
+        ),
+        scene_group(3, 5.0, r#""transition": {"type": "slide", "dur": 0.5},"#),
+    ];
+    let json = doc(&[]);
+    let mut raw: Value = serde_json::from_str(&json).unwrap();
+    raw["tracks"] = serde_json::json!([{"id": "main", "clips": clips
+        .iter()
+        .map(|c| serde_json::from_str::<Value>(c).unwrap())
+        .collect::<Vec<_>>()}]);
+    let report = lint_json(&raw.to_string());
+    assert!(!has(&report, "text_overlap"), "{:#?}", report.diagnostics);
+}
+
 // --- small_text ----------------------------------------------------------------
 
 #[test]
@@ -330,6 +384,31 @@ fn small_text_is_below_the_scaled_minimum() {
     };
     assert!(has(&lint_json(&half(15)), "small_text"));
     assert!(!has(&lint_json(&half(16)), "small_text"));
+    // It follows the shorter side, so landscape keeps 32 px at 1080 high.
+    let landscape = |size: u32| {
+        doc_of(
+            1920,
+            1080,
+            &[&format!(
+                r##"{{"type": "text", "id": "t", "dur": 2, "text": "Hello", "font": "bold",
+                   "size": {size}, "box": {{"x": 90, "y": 500, "w": 900}}}}"##
+            )],
+        )
+    };
+    assert!(!has(&lint_json(&landscape(48)), "small_text"));
+    assert!(has(&lint_json(&landscape(30)), "small_text"));
+}
+
+#[test]
+fn a_pill_shaped_backdrop_counts_as_cover() {
+    let json = doc(&[
+        r##"{"type": "rect", "id": "pill", "dur": 3, "fill": "#222222", "radius": 999,
+             "box": {"x": 60, "y": 760, "w": 960, "h": 240}}"##,
+        r##"{"type": "text", "id": "title", "dur": 3, "text": "Sale", "font": "bold",
+             "size": 72, "fill": "#333333", "align": "center", "box": {"x": 140, "y": 830, "w": 800}}"##,
+    ]);
+    let report = lint_json(&json);
+    assert!(has(&report, "low_contrast"), "{report:#?}");
 }
 
 // --- reading_speed ---------------------------------------------------------------

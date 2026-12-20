@@ -1233,3 +1233,32 @@ fn huge_invalid_times_are_printed_short() {
     let d = diag(&report, "invalid_time");
     assert!(d.message.len() < 120, "{}", d.message);
 }
+
+#[test]
+fn a_clip_whose_incoming_and_outgoing_transitions_overlap_is_rejected() {
+    let clip = |id: &str, at: f64, dur: f64, tr: Option<f64>| {
+        let mut c = json!({"type": "rect", "id": id, "at": at, "dur": dur, "fill": "#fff"});
+        if let Some(t) = tr {
+            c["transition"] = json!({"type": "crossfade", "dur": t});
+        }
+        c
+    };
+    // x 0-3, a 2.5-3.1 (in 0.5), b 2.6-4.6 (in 0.5): a's window 2.5..3.0
+    // and b's window 2.6..3.1 run at the same time.
+    let raw = doc1(vec![
+        clip("x", 0.0, 3.0, None),
+        clip("a", 2.5, 0.6, Some(0.5)),
+        clip("b", 2.6, 2.0, Some(0.5)),
+    ]);
+    let d = fails(&raw, "overlapping_transitions");
+    assert_eq!(d.target.as_ref().unwrap().id, "b");
+    assert!(d.message.contains("\"a\""), "{}", d.message);
+
+    // Back to back windows are fine: a's window ends where b's starts.
+    let raw = doc1(vec![
+        clip("x", 0.0, 3.0, None),
+        clip("a", 2.5, 1.0, Some(0.5)),
+        clip("b", 3.0, 2.0, Some(0.5)),
+    ]);
+    ok(&raw);
+}

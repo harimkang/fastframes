@@ -188,6 +188,80 @@ fn missing_glyph_names_the_code_points() {
 }
 
 #[test]
+fn overflow_error_is_enforced_for_animated_size_and_width() {
+    // Fits at the static size; grows out of its box while animating.
+    let json = text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "text": "Hello world", "font": "bold",
+             "size": 30, "box": {"x": 10, "y": 10, "w": 200, "h": 80},
+             "animate": [{"prop": "size", "from": 30, "to": 200, "dur": 1}]}"##,
+        ],
+    );
+    let report = text_renderer_err(&json);
+    let d = find(&report, "text_overflow");
+    let at = d.at.expect("the first frame that overflows");
+    assert!(at > 0.0 && at < 1.0, "{at}");
+
+    // A shrinking width, with `shrink` that cannot go low enough.
+    let json = text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "text": "Hello world", "font": "bold",
+             "size": 30, "overflow": "shrink", "min_size": 28, "box": {"x": 10, "y": 10, "w": 200, "h": 80},
+             "animate": [{"prop": "box.w", "from": 200, "to": 20, "dur": 1}]}"##,
+        ],
+    );
+    let report = text_renderer_err(&json);
+    find(&report, "text_overflow");
+
+    // A height that animates below the text.
+    let json = text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "text": "Hello world", "font": "bold",
+             "size": 30, "box": {"x": 10, "y": 10, "w": 200, "h": 80},
+             "animate": [{"prop": "box.h", "from": 80, "to": 10, "dur": 1}]}"##,
+        ],
+    );
+    find(&text_renderer_err(&json), "text_overflow");
+
+    // Animations that stay inside the box are fine, and `visible` opts out.
+    for overflow in ["error", "visible"] {
+        let to = if overflow == "error" { 34 } else { 200 };
+        let json = text_doc(
+            30,
+            "#000000",
+            &[&format!(
+                r##"{{"type": "text", "id": "t", "dur": 1, "text": "Hello world", "font": "bold",
+                 "size": 30, "overflow": "{overflow}", "box": {{"x": 10, "y": 10, "w": 200, "h": 80}},
+                 "animate": [{{"prop": "size", "from": 30, "to": {to}, "dur": 1}}]}}"##
+            )],
+        );
+        text_renderer(&json);
+    }
+}
+
+#[test]
+fn control_characters_are_an_error_not_tofu() {
+    let json = text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "text": "ab\u0001cd\u007fef", "font": "bold",
+             "size": 30, "box": {"x": 0, "y": 0, "w": 200}}"##,
+        ],
+    );
+    let report = text_renderer_err(&json);
+    let d = find(&report, "control_character");
+    assert!(d.message.contains("U+0001, U+007F"), "{}", d.message);
+    assert_eq!(d.path, "/tracks/0/clips/0/text");
+}
+
+#[test]
 fn missing_glyph_in_a_cue_is_found_at_check_time() {
     let json = text_doc(
         30,

@@ -83,7 +83,8 @@ impl Renderer {
     /// surface before any frame is drawn: a declared font that was not
     /// supplied (`font_not_loaded`) or cannot be parsed (`invalid_font`),
     /// text without `box.w` (`missing_box_width`), characters no font has
-    /// (`missing_glyph`), unsupported scripts (`unsupported_script`) and text
+    /// (`missing_glyph`), control characters (`control_character`),
+    /// unsupported scripts (`unsupported_script`) and text
     /// that does not fit its box (`text_overflow`). Any error makes this
     /// return `Err` with the report; warnings (`text_shrunk`) come back
     /// next to the renderer.

@@ -13,8 +13,9 @@
 //! left edge toward the right. Without a `direction`, `slide` goes left and
 //! `wipe` goes right.
 //!
-//! If windows of one track run at the same time (a clip that is both entered
-//! and left), each window is composited on its own.
+//! The resolver also rejects windows of one track that run at the same time
+//! (`overlapping_transitions`), so at most one window per track is active at
+//! any frame.
 
 use fastframes_doc::{
     Direction, EaseDir, EaseFamily, Easing, SNode, STransition, Ticks, TransitionKind,

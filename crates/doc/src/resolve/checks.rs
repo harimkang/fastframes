@@ -108,6 +108,8 @@ pub(crate) fn check_timing(
             .collect();
         clips.sort_by_key(|&i| times.start[i]);
         let mut latest: Option<(Ticks, usize)> = None;
+        // The end of the latest transition window and the clip it leads into.
+        let mut window: Option<(Ticks, usize)> = None;
         let mut overlapped = vec![false; entries.len()];
         for &i in &clips {
             let (Some(s), Some(en)) = (times.start[i], times.end[i]) else {
@@ -117,6 +119,29 @@ pub(crate) fn check_timing(
             if let Some((prev_end, j)) = latest.filter(|(pe, _)| s < *pe) {
                 overlapped[i] = true;
                 let overlap = prev_end.min(en) - s;
+                if e.common().transition.is_some() {
+                    if let Some((window_end, k)) = window.filter(|(we, _)| s < *we) {
+                        diags.push(e.error(
+                            "overlapping_transitions",
+                            "/transition",
+                            format!(
+                                "the transition into \"{}\" starts at {:.3} s while the transition into \"{}\" runs until {:.3} s on track \"{}\"; a clip's incoming and outgoing transitions may not overlap",
+                                e.id,
+                                s.seconds(),
+                                entries[k].id,
+                                window_end.seconds(),
+                                track.id
+                            ),
+                            format!(
+                                "Start \"{}\" at {:.3} s or later, lengthen \"{}\", or shorten one of the transitions.",
+                                e.id,
+                                window_end.seconds(),
+                                entries[k].id
+                            ),
+                        ));
+                    }
+                    window = Some((s + overlap, i));
+                }
                 match &e.common().transition {
                     None => diags.push(e.error(
                         "clip_overlap",

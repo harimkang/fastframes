@@ -267,6 +267,30 @@ fn tab_is_a_space() {
 }
 
 #[test]
+fn line_break_controls_are_normalized() {
+    let (db, id) = db();
+    let lf = layout(&db, "one\ntwo", &style(id, 40.0), None).unwrap();
+    for text in ["one\r\ntwo", "one\rtwo"] {
+        let l = layout(&db, text, &style(id, 40.0), None).unwrap();
+        assert_eq!(l.lines.len(), 2, "{text:?}");
+        assert_eq!(l.width, lf.width, "{text:?}");
+        assert_eq!(l.glyphs.len(), lf.glyphs.len(), "{text:?}");
+    }
+}
+
+#[test]
+fn other_control_characters_are_an_error_not_tofu() {
+    let (db, id) = db();
+    let err = layout(&db, "ab\u{1}cd\u{7f}ef\u{b}gh\u{1}", &style(id, 40.0), None).unwrap_err();
+    assert_eq!(
+        err,
+        TextError::ControlCharacter {
+            chars: vec!['\u{1}', '\u{7f}', '\u{b}']
+        }
+    );
+}
+
+#[test]
 fn invalid_style_is_rejected() {
     let (db, id) = db();
     let ok = style(id, 40.0);

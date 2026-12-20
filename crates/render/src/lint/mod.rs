@@ -73,8 +73,9 @@ pub struct LintOptions {
 
 /// Minimum contrast ratio between text and its backdrop.
 const MIN_CONTRAST: f64 = 3.0;
-/// Minimum text size as a fraction of the canvas width (32 px at 1080).
-const MIN_SIZE_PER_WIDTH: f32 = 32.0 / 1080.0;
+/// Minimum text size as a fraction of the canvas's shorter side (32 px at
+/// 1080), so portrait and landscape canvases of one resolution agree.
+const MIN_SIZE_PER_SIDE: f32 = 32.0 / 1080.0;
 /// Most non-space graphemes shown per second.
 const MAX_GRAPHEMES_PER_SECOND: f64 = 17.0;
 /// Content boxes must overlap by more than this in both axes, in pixels.
@@ -113,8 +114,25 @@ pub fn lint(renderer: &Renderer, options: &LintOptions) -> Report {
         skipped: BTreeMap::new(),
     };
     for track in &scene.tracks {
+        // Transition windows on this track, `[start, start + dur)` of each
+        // clip with an incoming transition.
+        let windows: Vec<(i64, i64)> = track
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                let tr = n.transition.as_ref()?;
+                Some((n.start.0, n.start.0.saturating_add(tr.dur.0)))
+            })
+            .collect();
         for node in &track.nodes {
-            cx.index(node, &[]);
+            // A clip takes part in its own window and in any window that
+            // overlaps it, where it is the outgoing side.
+            let mine: Vec<(i64, i64)> = windows
+                .iter()
+                .copied()
+                .filter(|&(a, b)| a < node.end.0 && b > node.start.0)
+                .collect();
+            cx.index(node, &[], &mine);
         }
     }
     cx.aggs = (0..cx.infos.len()).map(|_| Agg::default()).collect();
@@ -128,6 +146,13 @@ struct Info<'a> {
     node: &'a SNode,
     /// Enclosing groups, outermost first.
     ancestors: Vec<&'a SNode>,
+    /// Transition windows `[from, to)` in scene ticks that the node's
+    /// track clip (the node or its outermost group) takes part in, as the
+    /// incoming or the outgoing side. Transitions only sit on track clips, so
+    /// a node inside a group inherits them.
+    windows: Vec<(i64, i64)>,
+    /// The end of the track clip's own incoming window, if it has one.
+    settles_at: Option<i64>,
 }
 
 /// What the probes of one text-like node found, over all its sampled frames.
@@ -201,19 +226,34 @@ impl<T> Worst<T> {
 }
 
 impl<'a> Cx<'a> {
-    fn index(&mut self, node: &'a SNode, ancestors: &[&'a SNode]) {
+    fn index(&mut self, node: &'a SNode, ancestors: &[&'a SNode], windows: &[(i64, i64)]) {
+        let clip = ancestors.first().copied().unwrap_or(node);
+        let settles_at = clip
+            .transition
+            .as_ref()
+            .map(|tr| clip.start.0.saturating_add(tr.dur.0));
         self.by_id.insert(node.id.as_str(), self.infos.len());
         self.infos.push(Info {
             node,
             ancestors: ancestors.to_vec(),
+            windows: windows.to_vec(),
+            settles_at,
         });
         if let SKind::Group { children, .. } = &node.kind {
             let mut inner = ancestors.to_vec();
             inner.push(node);
             for child in children {
-                self.index(child, &inner);
+                self.index(child, &inner, windows);
             }
         }
+    }
+
+    /// Whether the node's track clip is inside a transition at `t`.
+    fn in_transition(&self, i: usize, t: Ticks) -> bool {
+        self.infos[i]
+            .windows
+            .iter()
+            .any(|&(a, b)| a <= t.0 && t.0 < b)
     }
 
     fn finish(mut self) -> Report {
@@ -313,12 +353,17 @@ impl<'a> Cx<'a> {
     }
 
     /// The frame at `start + frac` of the node's duration, never inside the
-    /// overlap window of the node's transition.
+    /// incoming transition window of the node's track clip (the node or its
+    /// outermost group).
     fn sample(&self, n: &SNode, frac: f64) -> u64 {
         let dur = (n.end.0 - n.start.0) as f64;
         let mut f = self.frame_floor(n.start.0 + (dur * frac) as i64);
-        if let Some(tr) = &n.transition {
-            f = f.max(self.frame_ceil(n.start.0 + tr.dur.0));
+        let settles_at = self
+            .by_id
+            .get(n.id.as_str())
+            .and_then(|&i| self.infos[i].settles_at);
+        if let Some(t) = settles_at {
+            f = f.max(self.frame_ceil(t));
         }
         f.clamp(self.first_frame(n), self.last_frame(n))
     }

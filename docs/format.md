@@ -423,6 +423,10 @@ A clip on a track may enter over the clip before it:
   the overlap must equal `dur` exactly (after snapping to frames);
   otherwise `transition_overlap_mismatch`. Overlapping clips without a
   transition are `clip_overlap`.
+- Two transitions on a track may not run at the same time: a clip's outgoing
+  transition (the next clip's) may start only when its incoming one has
+  ended, so a clip must last at least as long as its two transitions
+  together (`overlapping_transitions`).
 - Only clips directly on a track can have a transition
   (`transition_not_top_level`).
 - `type` is `crossfade`, `slide` or `wipe`. Progress follows `in-out-cubic`.
@@ -476,11 +480,23 @@ than the box), `overflow` decides:
   not fit, `text_overflow`;
 - `visible`: the text is drawn past the box.
 
+When `size` or `box.w` is animated, the text is laid out again at every
+frame. `check` then tests every frame of the node (for nodes longer than 3000
+frames, 3000 evenly spaced frames plus every keyframe) and reports
+`text_overflow` with `at` set to the first frame that does not fit. An
+animated `box.h` is tested the same way under `overflow: "error"`.
+
 **Fonts.** Fonts are OpenType or TrueType files declared in `assets.fonts`.
 Nothing else is used: there are no system fonts and no implicit fallback. Each
 character cluster uses the first font of `font` then `fallback` that has all
 of its glyphs; a character no declared font has is `missing_glyph`, naming the
 code points. Emoji therefore only work with a declared font that has them.
+
+**Control characters.** `\n` breaks a line, and so do `\r\n` and a lone `\r`;
+a tab is drawn as a space. Any other control character (U+0000 to U+001F,
+U+007F to U+009F, for example the vertical tab some office software uses for
+a soft line break) is `control_character`, naming the code points, because no
+font draws it.
 
 **Scripts.** Text is laid out left to right without complex shaping. That
 covers Latin, Greek, Cyrillic, Hangul, Kana, Han and similar scripts. Scripts
@@ -915,7 +931,7 @@ Codes by stage:
   `duration_conflict`, `missing_duration`, `non_positive_duration`,
   `unresolved_anchor`, `unknown_marker`, `word_not_found`, `ambiguous_word`,
   `anchor_cycle`, `child_outside_parent`, `clip_overlap`,
-  `transition_overlap_mismatch`, `transition_not_top_level`, `fps_not_supported`,
+  `transition_overlap_mismatch`, `overlapping_transitions`, `transition_not_top_level`, `fps_not_supported`,
   `empty_scene` (warning).
 - **Values:** `invalid_color`, `invalid_path_data`, `invalid_anim_prop`,
   `invalid_keyframes`, `unknown_font`, `invalid_cues`, `cues_not_found`,
@@ -924,8 +940,8 @@ Codes by stage:
   `trim_out_of_range`, `video_too_short`, `audio_shorter_than_clip` (warning),
   `unsupported_node`.
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,
-  `missing_glyph`, `unsupported_script`, `text_overflow`, `text_shrunk`
-  (warning).
+  `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
+  `text_shrunk` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
   `outside_safe_zone`.

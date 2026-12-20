@@ -97,6 +97,11 @@ pub enum TextError {
         script: String,
         chars: Vec<char>,
     },
+    /// Control characters other than line feed, carriage return and tab,
+    /// which no font draws; each listed once, in order of appearance.
+    ControlCharacter {
+        chars: Vec<char>,
+    },
 }
 
 impl fmt::Display for TextError {
@@ -120,6 +125,13 @@ impl fmt::Display for TextError {
                     write!(f, "U+{:04X}", *c as u32)?;
                 }
                 write!(f, ")")
+            }
+            TextError::ControlCharacter { chars } => {
+                write!(f, "control characters cannot be drawn:")?;
+                for c in chars {
+                    write!(f, " U+{:04X}", *c as u32)?;
+                }
+                Ok(())
             }
         }
     }
@@ -198,9 +210,29 @@ pub fn layout(
     if let Some((script, chars)) = script::find_unsupported(text) {
         return Err(TextError::UnsupportedScript { script, chars });
     }
-    // A tab is a space; both are one byte, so byte offsets are unchanged.
-    let text = text.replace('\t', " ");
-    let text = text.as_str();
+    // Line feed, carriage return and tab are the only control characters
+    // with a meaning here; any other would be shaped to a missing-glyph box.
+    let mut controls: Vec<char> = Vec::new();
+    for c in text.chars() {
+        if c.is_control() && !matches!(c, '\n' | '\r' | '\t') && !controls.contains(&c) {
+            controls.push(c);
+        }
+    }
+    if !controls.is_empty() {
+        return Err(TextError::ControlCharacter { chars: controls });
+    }
+    // A tab is a space and a lone carriage return a line feed; all are one
+    // byte, so byte offsets are unchanged. (`\r\n` is handled per line.)
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        normalized.push(match c {
+            '\t' => ' ',
+            '\r' if chars.peek() != Some(&'\n') => '\n',
+            c => c,
+        });
+    }
+    let text = normalized.as_str();
 
     // Parse each used face once per call.
     let mut ttf_faces: Vec<Option<rustybuzz::ttf_parser::Face>> =

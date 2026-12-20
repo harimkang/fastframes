@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use fastframes_doc::{
-    Align as DocAlign, BreakMode as DocBreak, Category, Diagnostic, Overflow, Prop, SKind, SNode,
-    STextProps, Scene, Severity, Target as DiagTarget, TICKS_PER_SECOND,
+    Align as DocAlign, AnimValue, BreakMode as DocBreak, Category, Diagnostic, Fps, Overflow, Prop,
+    SAnim, SKind, SNode, STextProps, Scene, Severity, Target as DiagTarget, Ticks,
+    TICKS_PER_SECOND,
 };
 use fastframes_text::{
     layout, Align, BreakMode, FontDb, FontId, OutlineSink, TextError, TextLayout, TextStyle,
@@ -146,9 +147,10 @@ pub(crate) fn prepare(
         nodes: BTreeMap::new(),
     };
     let fonts_ok = !diags.iter().any(|d| d.severity == Severity::Error);
+    let fps = scene.canvas.fps;
     for track in &scene.tracks {
         for node in &track.nodes {
-            prepare_node(&mut engine, node, fonts_ok, diags);
+            prepare_node(&mut engine, node, fps, fonts_ok, diags);
         }
     }
     // Outlines of every glyph the prepared layouts use, built once.
@@ -173,13 +175,14 @@ fn pointer_escape(s: &str) -> String {
 fn prepare_node(
     engine: &mut TextEngine,
     node: &SNode,
+    fps: Fps,
     fonts_ok: bool,
     diags: &mut Vec<Diagnostic>,
 ) {
     let (props, texts): (&STextProps, Vec<(String, &str)>) = match &node.kind {
         SKind::Group { children, .. } => {
             for child in children {
-                prepare_node(engine, child, fonts_ok, diags);
+                prepare_node(engine, child, fps, fonts_ok, diags);
             }
             return;
         }
@@ -260,6 +263,24 @@ fn prepare_node(
             }
         }
     }
+    // An animated height alone does not lay the text out again, so only the
+    // `error` mode can be decided for it here.
+    let animated_h = node
+        .common
+        .anims
+        .iter()
+        .any(|a| a.prop == Prop::BoxH && !a.keys.is_empty());
+    let check_frames = match props.overflow {
+        Overflow::Visible => false,
+        Overflow::Error => dynamic || animated_h,
+        Overflow::Shrink => dynamic,
+    };
+    if check_frames && !failed {
+        if let Some(diag) = dynamic_overflow(engine, node, props, &fonts, &texts, w, h, fps, &d) {
+            failed = true;
+            diags.push(diag);
+        }
+    }
     if !shrunk.is_empty() {
         let smallest = shrunk.iter().map(|s| s.1).fold(f32::INFINITY, f32::min);
         let message = match node.kind {
@@ -294,6 +315,123 @@ fn prepare_node(
             },
         );
     }
+}
+
+/// Most frames of one node checked for overflow while `size` or `box.w` /
+/// `box.h` animate; longer nodes are checked at this many evenly spaced
+/// frames plus every keyframe.
+const MAX_DYNAMIC_FRAMES: u64 = 3000;
+
+fn anim_num(anims: &[SAnim], prop: Prop, local: Ticks, v: f32) -> f32 {
+    match crate::eval::value_at(anims, prop, local, AnimValue::Number(v)) {
+        AnimValue::Number(n) if n.is_finite() => n,
+        _ => v,
+    }
+}
+
+/// Times, relative to the node's start, at which an animated text node is
+/// checked: each of its frames (or [`MAX_DYNAMIC_FRAMES`] of them) and each
+/// keyframe of `size`, `box.w` and `box.h`.
+fn dynamic_samples(node: &SNode, fps: Fps) -> Vec<Ticks> {
+    let (start, end) = (node.start, node.end);
+    let mut out: Vec<Ticks> = Vec::new();
+    if fps.num > 0 && end > start {
+        let mut first = fps.frame_of(start);
+        while crate::layout::frame_time(fps, first) < start {
+            first += 1;
+        }
+        let mut last = fps.frame_of(end);
+        while last > first && crate::layout::frame_time(fps, last) >= end {
+            last -= 1;
+        }
+        if crate::layout::frame_time(fps, first) < end {
+            let n = last - first + 1;
+            let picks = n.min(MAX_DYNAMIC_FRAMES);
+            for j in 0..picks {
+                let f = if picks == n {
+                    first + j
+                } else {
+                    first + j * (n - 1) / (picks - 1).max(1)
+                };
+                out.push(Ticks(crate::layout::frame_time(fps, f).0 - start.0));
+            }
+        }
+    }
+    for a in &node.common.anims {
+        if matches!(a.prop, Prop::Size | Prop::BoxW | Prop::BoxH) {
+            out.extend(a.keys.iter().map(|k| k.t).filter(|t| t.0 < end.0 - start.0));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// For a node whose `size` or `box.w` animates, the overflow at the first
+/// checked frame where the text does not fit (with `shrink`: not even at
+/// `min_size`), as render time would lay it out.
+#[allow(clippy::too_many_arguments)]
+fn dynamic_overflow(
+    engine: &TextEngine,
+    node: &SNode,
+    props: &STextProps,
+    fonts: &[FontId],
+    texts: &[(String, &str)],
+    w: f32,
+    h: Option<f32>,
+    fps: Fps,
+    d: &Diags<'_>,
+) -> Option<Diagnostic> {
+    let anims = &node.common.anims;
+    let animated_h = anims
+        .iter()
+        .any(|a| a.prop == Prop::BoxH && !a.keys.is_empty());
+    let mut seen = std::collections::BTreeSet::new();
+    for local in dynamic_samples(node, fps) {
+        let (k, cue) = match &node.kind {
+            SKind::Captions(c) => {
+                // Between cues nothing is shown.
+                let Some(k) = c
+                    .cues
+                    .iter()
+                    .position(|cue| cue.start <= local && local < cue.end)
+                else {
+                    continue;
+                };
+                (k, Some(k))
+            }
+            _ => (0, None),
+        };
+        let Some((_, text)) = texts.get(k) else {
+            continue;
+        };
+        let size = anim_num(anims, Prop::Size, local, props.size);
+        let w_t = anim_num(anims, Prop::BoxW, local, w);
+        let h_t = if h.is_some() || animated_h {
+            Some(anim_num(anims, Prop::BoxH, local, h.unwrap_or(0.0)))
+        } else {
+            None
+        };
+        if !seen.insert((k, size.to_bits(), w_t.to_bits(), h_t.map(f32::to_bits))) {
+            continue;
+        }
+        let at = Some((node.start.0 + local.0) as f64 / TICKS_PER_SECOND as f64);
+        match fit_text(engine, text, props, fonts, size, w_t, h_t) {
+            Fitted::Overflows(b) => {
+                let mut diag = d.overflow(props, &b, w_t, h_t, cue);
+                diag.message = format!("{} (at {} px while it animates)", diag.message, b.size);
+                diag.at = at;
+                return Some(diag);
+            }
+            Fitted::Failed(e) => {
+                let mut diag = d.text_error(&e, "");
+                diag.at = at;
+                return Some(diag);
+            }
+            Fitted::Fits(_) | Fitted::Shrunk(_) => {}
+        }
+    }
+    None
 }
 
 fn kind_word(node: &SNode) -> &'static str {
@@ -443,6 +581,20 @@ impl Diags<'_> {
                 ),
                 vec!["Remove the characters or write the text in a supported script.".into()],
             ),
+            TextError::ControlCharacter { chars } => self.make(
+                "control_character",
+                Severity::Error,
+                field,
+                format!(
+                    "{} \"{}\" contains control characters, which cannot be drawn: {}",
+                    kind_word(self.node),
+                    self.node.id,
+                    describe_controls(chars)
+                ),
+                vec![
+                    "Remove the characters; use \"\\n\" for a line break.".into(),
+                ],
+            ),
             TextError::InvalidStyle(m) | TextError::InvalidFont(m) => self.make(
                 "invalid_value",
                 Severity::Error,
@@ -456,6 +608,15 @@ impl Diags<'_> {
             ),
         }
     }
+}
+
+/// `U+0001, U+007F`: control characters have no printable form.
+fn describe_controls(chars: &[char]) -> String {
+    chars
+        .iter()
+        .map(|c| format!("U+{:04X}", *c as u32))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `'😀' U+1F600, 'x' U+0078`.

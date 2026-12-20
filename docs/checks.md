@@ -41,8 +41,15 @@ human-readable `reason`; there is one entry per check and node.
 
 For each node the lint looks at the frame 60% into the node's duration (the
 "settled" frame) and, for the overlap check, at 20% and 90%. A clip that has a
-transition is never sampled before the first frame after its overlap window.
-Each caption cue is sampled at its own midpoint.
+transition is never sampled before the first frame after its overlap window;
+this also holds for everything inside a group that has the transition. Each
+caption cue is sampled at its own midpoint.
+
+Text that is not visible at its settled frame (faded out, for example) is
+checked at the 20% and then the 90% frame instead (of the cue, for captions).
+If it is visible at none of them, `low_contrast`, `small_text`, `off_canvas`
+and, with a safe zone, `outside_safe_zone` are listed under `skipped` with the
+reason "not visible at any sampled frame".
 
 Because the settled frame is the one that counts, an element that slides in
 from outside the canvas is fine as long as it has arrived by then.
@@ -77,8 +84,9 @@ Two text or captions nodes show text in the same place at the same time.
   not the node's box.
 - Reported once per pair on the lexicographically smaller id; the message names
   the other node.
-- Frames inside a clip's transition window are ignored, so a crossfade between
-  two titles is not an overlap.
+- Frames inside a transition window are ignored for the clips on both sides
+  of it, and for the text inside those clips when they are groups, so a
+  crossfade between two titles or two scenes is not an overlap.
 - How to fix: move one of them, or end one before the other starts.
 
 ### `low_contrast` (legibility)
@@ -113,8 +121,9 @@ The text color is too close to what is behind it.
 
 The text is drawn smaller than it can be read comfortably on a phone.
 
-- Threshold: rendered size below `32 * canvas.width / 1080` px (32 px on a
-  1080 px wide canvas, 16 px on 540 px). The size is the one used after any
+- Threshold: rendered size below `32 * shorter side / 1080` px, where the
+  shorter side is the smaller of the canvas width and height (32 px on 1080 x
+  1920 and on 1920 x 1080, 16 px on 540 x 960). The size is the one used after any
   `overflow: "shrink"` and after the node's and its groups' scale.
 - How to fix: raise `size`, or shorten the text so that it fits at a larger
   size.

@@ -161,7 +161,11 @@ impl Cx<'_> {
                                     .to_string(),
                             );
                         }
-                        if !covers(inset(b.bounds, radius * 0.3), content) {
+                        // Corners are drawn with the radius clamped to half
+                        // the shorter side, so a pill is not inverted.
+                        let [x0, y0, x1, y1] = b.bounds;
+                        let r = radius.max(0.0).min(0.5 * (x1 - x0).min(y1 - y0));
+                        if !covers(inset(b.bounds, r * 0.3), content) {
                             return Err(format!(
                                 "backdrop is only partially covered by rect \"{}\"",
                                 b.id

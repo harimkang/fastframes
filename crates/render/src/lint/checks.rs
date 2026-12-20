@@ -2,14 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fastframes_doc::{Category, Prop, SAnim, SKind, SNode, Ticks};
+use fastframes_doc::{Category, Prop, SAnim, SKind};
 use serde_json::{json, Value};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::contrast::Outcome;
 use super::{
     is_text, kind_label, text_props, Cx, FrameView, Worst, EDGE_PX, MAX_GRAPHEMES_PER_SECOND,
-    MIN_CONTRAST, MIN_SIZE_PER_WIDTH, OVERLAP_PX,
+    MIN_CONTRAST, MIN_SIZE_PER_SIDE, OVERLAP_PX,
 };
 use crate::layout::frame_time;
 
@@ -23,6 +23,17 @@ struct FramePlan {
     probes: Vec<(usize, Option<usize>)>,
     /// Text-like nodes that take part in the overlap check at this frame.
     sampled: BTreeSet<usize>,
+}
+
+/// What a text probe could do at its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    /// The checks ran.
+    Checked,
+    /// The text exists but is not visible at this frame.
+    Hidden,
+    /// Nothing to check (no text, or not on screen at all).
+    Nothing,
 }
 
 /// The `set` commands that move a node fully inside the canvas.
@@ -59,6 +70,7 @@ impl Cx<'_> {
             }
         }
         // One layout at a time, in time order.
+        let mut hidden: BTreeSet<(usize, Option<usize>)> = BTreeSet::new();
         for (frame, fp) in plan {
             let boxes = self.renderer.layout_at(frame);
             let view = FrameView::new(&boxes);
@@ -66,12 +78,15 @@ impl Cx<'_> {
                 self.check_shape_off_canvas(i, frame, &view);
             }
             for &(i, cue) in &fp.probes {
-                self.probe_text(i, cue, frame, &view);
+                if self.probe_text(i, cue, frame, &view) == Probe::Hidden {
+                    hidden.insert((i, cue));
+                }
             }
             if !fp.sampled.is_empty() {
                 self.overlaps_at(frame, &view, &fp.sampled);
             }
         }
+        self.retry_hidden(hidden);
         for i in 0..self.infos.len() {
             if is_text(self.infos[i].node) {
                 self.emit_text(i);
@@ -180,23 +195,89 @@ impl Cx<'_> {
 
     // --- Text and captions ---------------------------------------------------------
 
+    /// Probes that found their text invisible try the 20 % and 90 % frames
+    /// (of the node, or of the cue); text that is visible at none of them
+    /// gets `skipped` entries for the per-frame checks instead of a verdict.
+    fn retry_hidden(&mut self, hidden: BTreeSet<(usize, Option<usize>)>) {
+        let mut plan: BTreeMap<u64, Vec<(usize, Option<usize>)>> = BTreeMap::new();
+        for &(i, cue) in &hidden {
+            for frame in self.fallback_frames(i, cue) {
+                plan.entry(frame).or_default().push((i, cue));
+            }
+        }
+        let mut pending = hidden;
+        for (frame, probes) in plan {
+            let probes: Vec<_> = probes.into_iter().filter(|p| pending.contains(p)).collect();
+            if probes.is_empty() {
+                continue;
+            }
+            let boxes = self.renderer.layout_at(frame);
+            let view = FrameView::new(&boxes);
+            for (i, cue) in probes {
+                if self.probe_text(i, cue, frame, &view) == Probe::Checked {
+                    pending.remove(&(i, cue));
+                }
+            }
+        }
+        for (i, cue) in pending {
+            let node = self.infos[i].node;
+            let what = match cue {
+                Some(k) => format!("cue {k} is"),
+                None => "the text is".to_string(),
+            };
+            let reason = format!("{what} not visible at any sampled frame");
+            let mut checks = vec!["low_contrast", "small_text", "off_canvas"];
+            if self.zone.is_some() {
+                checks.push("outside_safe_zone");
+            }
+            let id = node.id.clone();
+            for check in checks {
+                self.skip(check, &id, reason.clone());
+            }
+        }
+    }
+
+    /// The other frames to probe an invisible text node or cue at.
+    fn fallback_frames(&self, i: usize, cue: Option<usize>) -> Vec<u64> {
+        let node = self.infos[i].node;
+        match (cue, &node.kind) {
+            (Some(k), SKind::Captions(c)) => {
+                let Some(q) = c.cues.get(k) else {
+                    return Vec::new();
+                };
+                [0.2, 0.9]
+                    .iter()
+                    .map(|&f| {
+                        let t =
+                            node.start.0 + q.start.0 + ((q.end.0 - q.start.0) as f64 * f) as i64;
+                        self.frame_floor(t)
+                            .clamp(self.first_frame(node), self.last_frame(node))
+                    })
+                    .collect()
+            }
+            _ => [0.2, 0.9].iter().map(|&f| self.sample(node, f)).collect(),
+        }
+    }
+
     /// Runs the per-frame checks of one text probe and folds the result into
     /// the node's aggregate.
-    fn probe_text(&mut self, i: usize, cue: Option<usize>, frame: u64, view: &FrameView) {
+    fn probe_text(&mut self, i: usize, cue: Option<usize>, frame: u64, view: &FrameView) -> Probe {
         let node = self.infos[i].node;
         let Some(props) = text_props(node) else {
-            return;
+            return Probe::Nothing;
         };
         let Some(&idx) = view.index.get(node.id.as_str()) else {
-            return;
+            return Probe::Nothing;
         };
         let nb = &view.boxes[idx];
-        let Some(tb) = &nb.text else { return };
+        let Some(tb) = &nb.text else {
+            return Probe::Nothing;
+        };
         if !nb.visible {
-            return;
+            return Probe::Hidden;
         }
         let (cw, ch) = self.canvas();
-        let min_size = MIN_SIZE_PER_WIDTH * cw;
+        let min_size = MIN_SIZE_PER_SIDE * cw.min(ch);
         let outcome = self.contrast(view, idx, i, props);
         let zone = self.zone;
         let agg = &mut self.aggs[i];
@@ -242,6 +323,7 @@ impl Cx<'_> {
                 Worst::offer(&mut agg.safe, worst_over as f64, frame, cue, c);
             }
         }
+        Probe::Checked
     }
 
     /// Turns the aggregate of text node `i` into diagnostics and skips.
@@ -249,7 +331,7 @@ impl Cx<'_> {
         let node = self.infos[i].node;
         let agg = std::mem::take(&mut self.aggs[i]);
         let (cw, ch) = self.canvas();
-        let min_size = MIN_SIZE_PER_WIDTH * cw;
+        let min_size = MIN_SIZE_PER_SIDE * cw.min(ch);
         let label = kind_label(node);
         let id = node.id.clone();
         let cue_note = |cue: Option<usize>| cue.map_or(String::new(), |k| format!(" (cue {k})"));
@@ -286,10 +368,11 @@ impl Cx<'_> {
         }
         if let Some(w) = agg.small {
             let msg = format!(
-                "{label} \"{id}\"{} is drawn at {:.1} px; the minimum for a {}-px-wide canvas is {:.1} px.",
+                "{label} \"{id}\"{} is drawn at {:.1} px; the minimum for a {}x{} canvas is {:.1} px.",
                 cue_note(w.cue),
                 w.value,
                 cw,
+                ch,
                 min_size
             );
             let next = vec![
@@ -458,7 +541,7 @@ impl Cx<'_> {
                     continue;
                 }
                 let (x, y) = (self.infos[na].node, self.infos[nb].node);
-                if in_transition(x, t) || in_transition(y, t) || na == nb {
+                if self.in_transition(na, t) || self.in_transition(nb, t) || na == nb {
                     continue;
                 }
                 let key = if x.id < y.id {
@@ -533,12 +616,6 @@ fn moves(anims: &[SAnim]) -> bool {
                 | Prop::TransformRotate
         )
     })
-}
-
-fn in_transition(n: &SNode, t: Ticks) -> bool {
-    n.transition
-        .as_ref()
-        .is_some_and(|tr| t.0 < n.start.0 + tr.dur.0)
 }
 
 /// Graphemes that are not whitespace.
