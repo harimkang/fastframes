@@ -16,6 +16,7 @@ pub mod lint;
 mod media_draw;
 mod paint;
 mod raster;
+pub mod svg;
 mod text_draw;
 mod text_prep;
 mod transition;
@@ -34,6 +35,7 @@ pub use eval::value_at;
 pub use layout::{frame_time, kind_name, NodeBox, TextBox};
 pub use lint::{contrast_ratio, lint, safe_zone_margins, LintOptions, Margins, SafeZone};
 pub use media_draw::video_source_time;
+pub use svg::{inspect_svg, is_svg_src, SvgFindings, SvgImage};
 
 use paint::{color, find_external, IRect, Painter, Target};
 use text_prep::TextEngine;

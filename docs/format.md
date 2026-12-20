@@ -635,7 +635,8 @@ are different words.
 
 ## Images, video and audio
 
-**Images** (`image`): PNG, JPEG or WebP. `fit` places the image in the box:
+**Images** (`image`): PNG, JPEG, WebP or SVG (see [SVG images](#svg-images)).
+`fit` places the image in the box:
 `cover` (default; fills the box, cropping), `contain` (fits inside,
 letterboxed) or `fill` (stretched). `radius` rounds the corners.
 
@@ -674,6 +675,39 @@ decoder seeks through the container's index to a keyframe before the wanted
 frame and decodes forward; a container without an index (MPEG-TS, for
 example) is decoded from its start. Either way the frames are exactly those
 of a sequential decode. Images and video frames are scaled with a bilinear filter.
+
+### SVG images
+
+An `image` whose `src` ends in `.svg` (in any letter case) is read as an SVG
+document instead of being decoded into pixels. Its intrinsic size is the
+root `width` and `height`, or the `viewBox` size when those are missing, and
+`fit` uses that aspect ratio exactly as for raster images. `radius` rounds
+the corners of the area that shows the picture, and anything the SVG draws
+outside that area is cut off.
+
+The SVG is rasterized again for every frame at the node's final on-screen
+transform, so scaling it up (with `transform.scale`, an animation or a big
+box) keeps edges sharp instead of magnifying pixels. Frames where nothing
+about the node changes reuse the previous rasterization, so a still SVG costs
+about as much as a raster image.
+
+Only the file itself is used. These parts of an SVG are not drawn, and
+`check` warns about each kind it finds:
+
+| Content | Warning |
+| --- | --- |
+| `<script>` elements and `on…` event attributes (never run) | `svg_script_ignored` |
+| `<animate>`, `<animateMotion>`, `<animateTransform>`, `<animateColor>`, `<set>` (the static state is drawn) | `svg_animation_ignored` |
+| `href` / `xlink:href` values that are not `#id` or `data:` URLs (other files, web addresses) | `svg_external_reference_ignored` |
+| `<image>` elements (embedded or linked raster pictures) | `svg_image_ignored` |
+| `<text>` elements (convert text to outlines in your editor, or use a `text` node) | `svg_text_unsupported` |
+
+A file that cannot be read as an SVG (not well-formed XML, not an `<svg>`
+root, or a zero or negative `width`/`height`) is the error `svg_invalid`. Compressed `.svgz` files are not
+supported: such a source is treated as a raster image and refused as
+`invalid_media`. The rest of static SVG is drawn: paths and basic shapes,
+fills and strokes, linear and radial gradients, patterns, `<use>` within the
+file, clip paths, masks, opacity, CSS `<style>` rules and filters.
 
 ## Groups and components
 
@@ -1046,6 +1080,9 @@ Codes by stage:
   `cue_outside_node` (warning).
 - **Files and media:** `path_outside_project`, `asset_not_found`,
   `invalid_media`, `no_video_stream`, `unsupported_media_format`,
+  `svg_invalid`, `svg_script_ignored` (warning), `svg_animation_ignored`
+  (warning), `svg_external_reference_ignored` (warning), `svg_image_ignored`
+  (warning), `svg_text_unsupported` (warning),
   `trim_out_of_range`, `video_too_short`, `audio_shorter_than_clip` (warning),
   `unsupported_node`.
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,

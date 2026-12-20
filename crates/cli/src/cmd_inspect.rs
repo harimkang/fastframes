@@ -236,7 +236,12 @@ impl Walk {
                     self.features.insert("shadow");
                 }
             }
-            SKind::Image { src, .. } => self.source(src, "image", &n.id),
+            SKind::Image { src, .. } => {
+                if fastframes_render::is_svg_src(src) {
+                    self.features.insert("svg");
+                }
+                self.source(src, "image", &n.id)
+            }
             SKind::Video(v) => self.source(&v.src, "video", &n.id),
             SKind::Audio(a) => self.source(&a.src, "audio", &n.id),
             SKind::Group {

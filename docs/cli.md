@@ -227,7 +227,8 @@ Describes the resolved document.
 `canvas.fps` is a number, or `{"num", "den"}` for fractional rates. Nodes of
 groups and components are listed too, with a `parent`. `features` holds the
 node types in use plus `animation`, `transition`, `clip`, `stagger`,
-`component`, `gradient` and `shadow` when used.
+`component`, `gradient` and `shadow` when used, and `svg` when an `image`
+shows an SVG file.
 
 `--layout` (default `--at 0`) adds `layout_at`, `layout_frame` and `layout`:
 one entry per node active at that frame, in paint order, with `id`, `type`,

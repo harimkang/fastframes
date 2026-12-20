@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+  <rect width="10" height="10" fill="#336699">
+    <animate attributeName="opacity" from="1" to="0" dur="1s"/>
+    <set attributeName="fill" to="#ff0000" begin="1s"/>
+  </rect>
+</svg>

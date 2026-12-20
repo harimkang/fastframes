@@ -555,7 +555,16 @@ impl Painter<'_> {
                 }
             }
             SKind::Image { .. } | SKind::Video(_) => {
-                draw_media(p.node, &p.s, self.t, p.m, opacity, target, self.assets)?;
+                draw_media(
+                    p.node,
+                    &p.s,
+                    self.t,
+                    p.m,
+                    opacity,
+                    target,
+                    self.assets,
+                    self.cache,
+                )?;
             }
             SKind::Audio(_) | SKind::External { .. } => {}
         }

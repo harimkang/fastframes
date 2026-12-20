@@ -1431,3 +1431,116 @@ fn inspect_reports_effects_blend_and_backdrop() {
         assert!(features.contains(&f), "{f} in {features:?}");
     }
 }
+
+// --- SVG images -------------------------------------------------------------
+
+/// A project with the render crate's SVG fixtures under `img/` and a
+/// document showing `img/<svg>` as an image.
+fn svg_project(svg: &str) -> Project {
+    let p = Project::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../render/tests/fixtures/svg");
+    std::fs::create_dir_all(p.path("img")).unwrap();
+    for f in std::fs::read_dir(&fixtures).unwrap() {
+        let f = f.unwrap();
+        std::fs::copy(f.path(), p.path("img").join(f.file_name())).unwrap();
+    }
+    let doc = DOC.replace(
+        r##""tracks": ["##,
+        &format!(
+            r##""tracks": [{{"id": "pic", "clips": [{{"id": "logo", "type": "image", "dur": 6, "src": "img/{svg}", "fit": "contain", "box": {{"x": 140, "y": 300, "w": 800, "h": 400}}, "animate": [{{"prop": "transform.scale", "from": 1, "to": 2, "dur": 1}}]}}]}},"##
+        ),
+    );
+    p.write("doc.ff.json", &doc);
+    p
+}
+
+fn svg_check(svg: &str) -> (i32, Value) {
+    let p = svg_project(svg);
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    (code(&o), json(&o))
+}
+
+fn diag<'a>(v: &'a Value, code: &str) -> &'a Value {
+    v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == code)
+        .unwrap_or_else(|| panic!("no {code} in {v}"))
+}
+
+#[test]
+fn check_warns_about_svg_content_that_is_not_drawn() {
+    for (svg, code_) in [
+        ("script.svg", "svg_script_ignored"),
+        ("animated.svg", "svg_animation_ignored"),
+        ("external.svg", "svg_external_reference_ignored"),
+        ("text.svg", "svg_text_unsupported"),
+    ] {
+        let (c, v) = svg_check(svg);
+        assert_eq!(c, 0, "{svg}: {v}");
+        let d = diag(&v, code_);
+        assert_eq!(d["severity"], "warning", "{d}");
+        assert_eq!(d["path"], "/tracks/0/clips/0/src");
+        assert_eq!(d["target"]["id"], "logo");
+        assert!(!d["next"].as_array().unwrap().is_empty());
+    }
+    let (_, v) = svg_check("external.svg");
+    let m = diag(&v, "svg_external_reference_ignored")["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        m.contains("https://example.com/x.png") && m.contains("other.svg"),
+        "{m}"
+    );
+    diag(&v, "svg_image_ignored");
+    // A clean SVG has no SVG findings.
+    let (c, v) = svg_check("logo.svg");
+    assert_eq!(c, 0, "{v}");
+    assert!(!codes(&v).iter().any(|c| c.starts_with("svg_")), "{v}");
+}
+
+#[test]
+fn check_refuses_a_broken_svg() {
+    let (c, v) = svg_check("broken.svg");
+    assert_eq!(c, 2, "{v}");
+    let d = diag(&v, "svg_invalid");
+    assert_eq!(d["severity"], "error");
+    assert_eq!(d["target"]["id"], "logo");
+}
+
+#[test]
+fn svgz_is_not_an_svg_image() {
+    let p = svg_project("logo.svgz");
+    std::fs::write(p.path("img/logo.svgz"), b"\x1f\x8b\x08\x00garbage").unwrap();
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2);
+    diag(&json(&o), "invalid_media");
+}
+
+#[test]
+fn svg_images_render_hash_and_inspect() {
+    let p = svg_project("logo.svg");
+    let o = p.run(&["frame", "doc.ff.json", "--frame", "0", "-o", "f.png"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(!p.read("f.png").is_empty());
+    let a = p.run(&["hash", "doc.ff.json", "--frames", "0..12"]);
+    assert_eq!(code(&a), 0, "{}", stderr(&a));
+    let b = p.run(&["hash", "doc.ff.json", "--frames", "0..12", "--no-cache"]);
+    assert_eq!(stdout(&a), stdout(&b));
+    let o = p.run(&["inspect", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    assert!(
+        v["features"].as_array().unwrap().iter().any(|f| f == "svg"),
+        "{v}"
+    );
+    if !have_ffmpeg() {
+        eprintln!("skipping svg render: ffmpeg is not installed");
+        return;
+    }
+    let o = p.run(&["render", "doc.ff.json", "-o", "out.mp4", "--range", "0..15"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(p.path("out.mp4").exists());
+}
