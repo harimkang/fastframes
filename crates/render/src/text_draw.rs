@@ -417,28 +417,44 @@ fn frame(engine: &TextEngine, node: &SNode, t: Ticks, s: &NodeState) -> Option<T
     }
 
     // Highlights, underlines and strikeouts: per line, one rectangle per
-    // cluster from its x to the next cluster of the same run (or its own end),
-    // merged while the clusters share a transform and opacity.
+    // cluster from its left edge to the next cluster on its right when that is
+    // of the same run (or its own right edge), merged while the clusters share a
+    // transform and opacity. Lines are in visual order, so a run that a direction
+    // change splits gets one rectangle per piece. A cluster's edges are those of
+    // its glyphs: a mark or dot may come before its base.
     let mut decos: Vec<Deco> = Vec::new();
     for line in &l.lines {
         let line_end = line.x + line.width;
         let range = line.glyphs.start as usize..(line.glyphs.end as usize).min(bases.len());
+        let cluster_end = |from: usize| {
+            let mut end = from + 1;
+            while end < range.end && l.glyphs[end].byte == l.glyphs[from].byte {
+                end += 1;
+            }
+            end
+        };
+        let left_of = |from: usize, end: usize| {
+            l.glyphs[from..end]
+                .iter()
+                .map(|g| g.x)
+                .fold(f32::INFINITY, f32::min)
+        };
         let mut gi = range.start;
         while gi < range.end {
             let b = &bases[gi];
             let g = &l.glyphs[gi];
             // The cluster: glyphs sharing this source byte.
-            let mut end = gi + 1;
-            while end < range.end && l.glyphs[end].byte == g.byte {
-                end += 1;
-            }
-            let last = &l.glyphs[end - 1];
+            let end = cluster_end(gi);
             let next_same_run = end < range.end && bases[end].run == b.run;
-            let x0 = g.x;
+            // Trailing whitespace of a right-to-left line sits before `line.x`.
+            let x0 = left_of(gi, end).max(line.x);
             let x1 = if next_same_run {
-                l.glyphs[end].x
+                left_of(end, cluster_end(end))
             } else {
-                last.x + last.advance
+                l.glyphs[gi..end]
+                    .iter()
+                    .map(|g| g.x + g.advance)
+                    .fold(f32::NEG_INFINITY, f32::max)
             }
             .min(line_end);
             let look = &looks[b.run];

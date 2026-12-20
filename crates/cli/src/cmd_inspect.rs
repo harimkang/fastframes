@@ -295,6 +295,11 @@ impl Walk {
                 }
             }
             SKind::Text(t) => {
+                if t.props.direction == fastframes_doc::TextDirection::Rtl
+                    || t.spans.iter().any(|s| fastframes_text::needs_bidi(&s.text))
+                {
+                    self.features.insert("bidi");
+                }
                 if t.spans.len() > 1 {
                     self.features.insert("spans");
                 }
@@ -312,6 +317,11 @@ impl Walk {
                 }
             }
             SKind::Captions(c) => {
+                if c.props.direction == fastframes_doc::TextDirection::Rtl
+                    || c.cues.iter().any(|q| fastframes_text::needs_bidi(&q.text))
+                {
+                    self.features.insert("bidi");
+                }
                 if c.props.underline || c.props.strike || c.props.highlight.is_some() {
                     self.features.insert("text_decoration");
                 }

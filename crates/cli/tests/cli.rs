@@ -887,6 +887,48 @@ fn inspect_reports_spans_decorations_and_color_glyphs() {
     }
 }
 
+#[test]
+fn inspect_reports_bidi_for_right_to_left_text() {
+    let p = Project::new();
+    let doc = |clip: &str| {
+        format!(
+            r##"{{"format": "fastframes", "version": 1,
+              "canvas": {{"width": 1080, "height": 1920, "fps": 30, "background": "#101820"}},
+              "assets": {{"fonts": {{"regular": {{"src": "fonts/Pretendard-Regular.otf"}}}}}},
+              "tracks": [{{"id": "text", "clips": [{clip}]}}]}}"##
+        )
+    };
+    let features = |name: &str, clip: &str| -> Vec<String> {
+        p.write(name, &doc(clip));
+        let o = p.run(&["inspect", name, "--json"]);
+        assert_eq!(code(&o), 0, "{} {}", stdout(&o), stderr(&o));
+        json(&o)["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_string())
+            .collect()
+    };
+    let text = |extra: &str| {
+        format!(
+            r#"{{"id": "t", "type": "text", "dur": 1, "font": "regular", "size": 64,
+                "box": {{"x": 90, "y": 800, "w": 900}}{extra}}}"#
+        )
+    };
+    let bidi = "bidi".to_string();
+    assert!(features("hebrew.ff.json", &text(r#", "text": "Hi \u05d0\u05d1""#)).contains(&bidi));
+    assert!(features(
+        "rtl.ff.json",
+        &text(r#", "text": "Hi", "direction": "rtl""#)
+    )
+    .contains(&bidi));
+    assert!(!features("plain.ff.json", &text(r#", "text": "Hi""#)).contains(&bidi));
+    let captions = r#"{"id": "c", "type": "captions", "dur": 1, "font": "regular", "size": 64,
+        "box": {"x": 90, "y": 800, "w": 900},
+        "cues": [{"text": "\u0645\u0631\u062d\u0628\u0627", "start": 0, "end": 1}]}"#;
+    assert!(features("captions.ff.json", captions).contains(&bidi));
+}
+
 // --- inspect ----------------------------------------------------------------
 
 #[test]

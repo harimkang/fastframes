@@ -39,6 +39,7 @@ and are checked by the test suite. They expect the two Pretendard fonts in a
 - [Transitions](#transitions)
 - [Text](#text)
 - [Rich text](#rich-text)
+- [Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text)
 - [Emoji and color fonts](#emoji-and-color-fonts)
 - [Captions](#captions)
 - [Images, video and audio](#images-video-and-audio)
@@ -541,7 +542,7 @@ A clip on a track may enter over the clip before it:
 | `strike` | bool | `false` | Strike the text through. |
 | `highlight` | color | none | A rectangle of this color behind each line of the text. |
 | `text_transform` | `none`, `uppercase`, `lowercase`, `capitalize` | `none` | Changes letter case before layout. |
-| `direction` | `auto`, `ltr`, `rtl` | `auto` | The paragraph direction. Accepted and stored; text is still laid out left to right (see [Limitations](#limitations)). |
+| `direction` | `auto`, `ltr`, `rtl` | `auto` | The paragraph direction for bidirectional text: `auto` takes it from the first letter with a strong direction in each paragraph (left to right when there is none). See [Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text). |
 | `overflow` | `error`, `shrink`, `visible` | `error` | What happens when the text does not fit. |
 | `min_size` | px | `size / 2` | The smallest size `shrink` may use. |
 | `stroke` | stroke | none | An outline; takes `cap` and `join`, not dashes or trims ([Stroke styling](#stroke-styling)). |
@@ -584,11 +585,12 @@ U+007F to U+009F, for example the vertical tab some office software uses for
 a soft line break) is `control_character`, naming the code points, because no
 font draws it.
 
-**Scripts.** Text is laid out left to right without complex shaping. That
-covers Latin, Greek, Cyrillic, Hangul, Kana, Han and similar scripts. Scripts
-that need right-to-left layout or complex shaping (Arabic, Hebrew, the Indic
-scripts, Thai, Khmer, Myanmar, Tibetan, Mongolian and others) are rejected
-with `unsupported_script` rather than drawn wrong.
+**Scripts.** Text in every horizontal script is shaped with the font's own
+rules, including right-to-left scripts (Arabic, Hebrew) and scripts that join
+or reorder letters (the Indic scripts, Thai, Khmer, Myanmar, Tibetan); see
+[Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text).
+The vertical scripts Mongolian and Phags-pa are rejected with
+`unsupported_script` rather than drawn wrong.
 
 **Plates.** `background` with `mode: "block"` draws one rectangle around all
 lines; `mode: "line"` draws one per line, each as wide as its line. `padding`
@@ -635,7 +637,9 @@ interrupt it. A glyph formed from characters of two spans (a ligature across
 the boundary) takes the color, decorations and letter spacing of the span of
 its first character. When that hides a different look of the later span, the
 warning `span_splits_ligature` says so; set `ligatures: false` on the spans or
-move the boundary.
+move the boundary. Some joins are required by the script and happen even with
+`ligatures: false` (an Indic syllable, Arabic lam-alef in many fonts); for
+those only moving the boundary helps.
 
 ```json
 {
@@ -684,6 +688,64 @@ Decorations follow staggered units and the active caption word.
 (`capitalize` upper-cases the first letter of each word, also across spans).
 For captions it is applied to each cue and its words, so word timing still
 matches.
+
+## Complex scripts and bidirectional text
+
+Each run of text is shaped with its script and direction set explicitly, so
+the font's rules apply: Arabic letters take their joining forms, Indic vowel
+signs move before their consonants and conjuncts form, Thai marks stack on
+their base. Runs are cut wherever the font, the size, the script or the
+direction changes; spaces, digits and punctuation belong to the script of the
+text before them. Joining continues across such cuts and across span
+boundaries, because the shaper sees the neighbouring characters.
+
+```json
+{
+  "id": "hello", "type": "text", "dur": 3, "box": { "x": 64, "y": 300, "w": 900 },
+  "font": ["arabic", "regular"], "size": 72, "align": "right",
+  "text": "مرحبا fastframes 2026"
+}
+```
+
+**Direction.** Text may mix left-to-right and right-to-left writing. Every
+paragraph (text between line feeds) has a direction: `direction: "ltr"` or
+`"rtl"` sets it, and `auto` takes the direction of the paragraph's first
+letter that has one (left to right when there is none, for example only
+digits). Within a paragraph the Unicode Bidirectional Algorithm decides which
+pieces read right to left; numbers keep reading left to right inside Arabic or
+Hebrew text.
+
+**Lines.** Lines are broken in reading (logical) order, and a line's width
+does not depend on direction, so the same text breaks at the same places in
+either direction. Each line is then put in display order on its own: in a
+right-to-left paragraph the first word is on the right. Spaces at the end of
+a line are left out of its width, as for left-to-right text.
+
+**Alignment** is physical: `left`, `center` and `right` mean the same in both
+directions, so right-to-left text usually wants `"align": "right"`.
+
+**Logical order.** Stagger units (`char`, `word`), caption word timing and
+everything that counts characters follow reading order, not screen position:
+staggered Arabic or Hebrew appears from right to left, and the active caption
+word is the spoken one. A grapheme cluster (an Indic syllable with its vowel
+signs, a Thai letter with its marks) is one `char` unit.
+
+**Decorations and highlights** follow the glyphs on screen. A span whose text
+crosses a change of direction can show as two or more pieces on one line, and
+each piece gets its own underline, strikethrough and highlight.
+
+**Fonts.** A script that needs the font's rules (Arabic, Syriac, N'Ko, the
+Indic scripts, Sinhala, Myanmar, Khmer, Tibetan) shaped with a font whose
+`GSUB` table has no entry for it is still drawn, without joining or
+reordering, and reported with the warning `font_lacks_script`, naming the font
+and the script. Fallback picks fonts per character cluster by whether they
+have the glyphs, not by their rules, so list the font made for the script
+first for that text.
+
+**Line breaks** follow the Unicode line breaking rules. Thai, Lao, Khmer and
+Myanmar write words without spaces and need a dictionary to find word
+boundaries, which fastframes does not have: their text breaks only at spaces
+(or, when a single word is wider than the box, between characters).
 
 ## Emoji and color fonts
 
@@ -1490,7 +1552,8 @@ Codes by stage:
   `unsupported_node`.
 - **Text layout:** `font_not_loaded`, `invalid_font`, `missing_box_width`,
   `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
-  `text_shrunk` (warning), `span_splits_ligature` (warning).
+  `text_shrunk` (warning), `span_splits_ligature` (warning),
+  `font_lacks_script` (warning, legibility).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `dash_too_dense`, `text_overlap`, `low_contrast`, `small_text`,
   `reading_speed`, `outside_safe_zone`.
@@ -1521,9 +1584,10 @@ Version 1 deliberately leaves these out:
   always read as a binding, so such a literal text cannot be written in
   version 1. Strings like `"$5off"` (a digit after `$`), `"$5 off"` or
   `"Price: $name"` are not bindings and stay literal.
-- **Scripts.** Only horizontal left-to-right text without complex shaping;
-  see [Text](#text). No vertical text, no bidirectional text; `direction` is
-  stored but does not reorder text yet.
+- **Scripts.** Only horizontal text; vertical scripts (Mongolian, Phags-pa)
+  are rejected. Thai, Lao, Khmer and Myanmar break lines only at spaces (no
+  dictionary); see
+  [Complex scripts and bidirectional text](#complex-scripts-and-bidirectional-text).
 - **Emoji** need a declared font that contains them; there is no color emoji
   font built in. `SVG` color glyphs and bitmap formats other than PNG are not
   drawn.

@@ -3,11 +3,12 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::bidi;
 use crate::color::{self, ColorKind, ColorProblem};
 use crate::font::{FontDb, FontId};
 use crate::linebreak;
 use crate::script;
-use crate::shape::{self, Shaped};
+use crate::shape::{self, Pick, Shaped};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BreakMode {
@@ -120,8 +121,22 @@ pub struct Line {
     pub ascent: f32,
     /// Source bytes of the line, including trailing whitespace but not the newline.
     pub byte_range: Range<u32>,
-    /// Indices into `TextLayout::glyphs`.
+    /// Indices into `TextLayout::glyphs`, in visual order (left to right).
     pub glyphs: Range<u32>,
+    /// Whether the line's paragraph is right-to-left.
+    pub rtl: bool,
+}
+
+/// Something about a layout that is drawn, but maybe not as intended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextWarning {
+    /// Text of a script that needs the font's shaping rules (joining, reordering) was
+    /// shaped with a font whose `GSUB` table has no record for that script.
+    FontLacksScript {
+        font: FontId,
+        /// The script's Unicode name, such as `Arabic`.
+        script: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +149,8 @@ pub struct TextLayout {
     pub glyphs: Vec<Glyph>,
     pub words: u32,
     pub chars: u32,
+    /// Each warning once, in order of appearance.
+    pub warnings: Vec<TextWarning>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -202,6 +219,8 @@ struct Cluster {
     word_index: u32,
     /// Index of the run the cluster belongs to.
     run: usize,
+    /// Bidi embedding level.
+    level: u8,
     /// Letter spacing of the cluster's run.
     spacing: f32,
     /// Glyphs of this cluster inside `Para::glyphs`.
@@ -212,6 +231,8 @@ struct Cluster {
 
 struct Para {
     offset: usize,
+    /// Paragraph embedding level (odd: right-to-left).
+    level: u8,
     clusters: Vec<Cluster>,
     glyphs: Vec<Shaped>,
     /// How each glyph of `glyphs` is drawn.
@@ -333,8 +354,12 @@ fn run_metrics(db: &FontDb, run: &Run<'_>, line_height: f32) -> RunMetrics {
 /// Lines are aligned inside `max_width`, or inside the widest line when `max_width` is
 /// `None`.
 ///
-/// `para.direction` is accepted for bidirectional text; lines are laid out left to
-/// right.
+/// Bidirectional text: each paragraph's direction comes from `para.direction`. Lines
+/// are broken in logical order (widths do not depend on direction) and each line is
+/// then reordered for display on its own (UAX #9 L1-L2); `Line::glyphs` and the
+/// glyphs in it are in visual order, while `byte`, `char_index` and `word_index` stay
+/// logical. Runs are shaped per font, bidi level and script, with explicit direction
+/// and script. Alignment is physical.
 pub fn layout_runs(
     db: &FontDb,
     runs: &[Run<'_>],
@@ -380,6 +405,7 @@ pub fn layout_runs(
             glyphs: Vec::new(),
             words: 0,
             chars: 0,
+            warnings: Vec::new(),
         });
     }
     if let Some((script, chars)) = script::find_unsupported(&text) {
@@ -453,6 +479,7 @@ pub fn layout_runs(
         })
     };
     let mut unusable: Vec<(char, ColorProblem)> = Vec::new();
+    let mut warnings: Vec<TextWarning> = Vec::new();
 
     let mut paras: Vec<Para> = Vec::new();
     let mut missing: Vec<char> = Vec::new();
@@ -463,7 +490,11 @@ pub fn layout_runs(
         let para_end = offset + para_text.len();
         let mut in_word = false;
         let mut clusters = Vec::new();
-        let mut picks: Vec<(usize, FontId, usize)> = Vec::new();
+        let mut picks: Vec<Pick> = Vec::new();
+        // The script of each picked cluster's own characters.
+        let mut own_scripts = Vec::new();
+        let base = bidi::paragraph_level(para_text, para.direction);
+        let levels = bidi::levels(para_text, base);
         // Grapheme clusters never cross a run boundary.
         let mut r = run_at(offset);
         let mut pos = offset;
@@ -514,7 +545,16 @@ pub fn layout_runs(
                 if !whitespace {
                     chars_n += 1;
                 }
-                picks.push((start, font, r));
+                let level = levels.get(start).copied().unwrap_or(base);
+                let own = script::cluster_script(g);
+                own_scripts.push(own);
+                picks.push(Pick {
+                    start,
+                    font,
+                    run: r,
+                    level,
+                    script: own,
+                });
                 clusters.push(Cluster {
                     start,
                     end: start + g.len(),
@@ -522,12 +562,33 @@ pub fn layout_runs(
                     char_index,
                     word_index: words.saturating_sub(1),
                     run: r,
+                    level,
                     spacing: runs[r].style.letter_spacing,
                     glyphs: 0..0,
                     advance: 0.0,
                 });
             }
             pos = piece_end;
+        }
+        for (p, s) in picks
+            .iter_mut()
+            .zip(script::itemize(own_scripts.iter().copied()))
+        {
+            p.script = s;
+        }
+        for (p, own) in picks.iter().zip(&own_scripts) {
+            let lacks = ttf_faces[p.font.0 as usize]
+                .as_ref()
+                .is_some_and(|face| script::lacks_script(face, *own));
+            if lacks {
+                let w = TextWarning::FontLacksScript {
+                    font: p.font,
+                    script: own.full_name().to_string(),
+                };
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
+            }
         }
         let glyphs = if missing.is_empty() {
             shape::shape(&buzz_faces, para_text, &picks, |r| {
@@ -589,6 +650,7 @@ pub fn layout_runs(
         };
         paras.push(Para {
             offset,
+            level: base,
             clusters,
             glyphs,
             kinds,
@@ -672,6 +734,7 @@ pub fn layout_runs(
         glyphs: Vec::new(),
         words,
         chars: chars_n,
+        warnings,
     };
     let mut next_top = 0.0f32;
     for (li, rl) in raw_lines.iter().enumerate() {
@@ -690,15 +753,16 @@ pub fn layout_runs(
         let baseline = top + baseline_in_line;
         let first_glyph = out.glyphs.len() as u32;
         let content_end = trimmed_end(p, rl.from, rl.to);
-        let mut pen = 0.0f32;
-        for ci in rl.from..rl.to {
+        let rtl = p.level % 2 == 1;
+        let place = |out: &mut Vec<Glyph>, ci: usize, pen: f32| -> f32 {
             let c = &p.clusters[ci];
             let size = runs[c.run].style.size;
-            for gi in c.glyphs.clone() {
+            let mut pen = pen;
+            // Glyphs of a right-to-left cluster are stored in reverse visual order.
+            let mut put = |gi: usize| {
                 let g = &p.glyphs[gi];
                 let adv = scale(g.advance, size, db, g.font);
-                let color = p.kinds[gi];
-                out.glyphs.push(Glyph {
+                out.push(Glyph {
                     font: g.font,
                     id: g.id,
                     x: x + pen + scale(g.x_offset, size, db, g.font),
@@ -709,12 +773,53 @@ pub fn layout_runs(
                     word_index: c.word_index,
                     run: c.run as u32,
                     size,
-                    color,
+                    color: p.kinds[gi],
                 });
                 pen += adv;
+            };
+            if c.level % 2 == 1 {
+                c.glyphs.clone().rev().for_each(&mut put);
+            } else {
+                c.glyphs.clone().for_each(&mut put);
             }
-            if ci + 1 < content_end {
-                pen += c.spacing;
+            pen
+        };
+        // Trailing whitespace takes the paragraph direction (UAX #9 L1) and sits
+        // outside the line's width: after the content, or before it when
+        // right-to-left.
+        if rtl && content_end < rl.to {
+            let ws: f32 = p.clusters[content_end..rl.to]
+                .iter()
+                .map(|c| c.advance)
+                .sum();
+            let mut pen = -ws;
+            for ci in (content_end..rl.to).rev() {
+                pen = place(&mut out.glyphs, ci, pen);
+            }
+        }
+        // The content in visual order (UAX #9 L2), letter spacing between clusters.
+        let levels: Vec<u8> = p.clusters[rl.from..content_end]
+            .iter()
+            .map(|c| c.level)
+            .collect();
+        let mut order = Vec::with_capacity(levels.len());
+        for (r, level) in bidi::visual_runs(&levels, 0..levels.len()) {
+            if level % 2 == 1 {
+                order.extend(r.rev().map(|k| rl.from + k));
+            } else {
+                order.extend(r.map(|k| rl.from + k));
+            }
+        }
+        let mut pen = 0.0f32;
+        for (k, &ci) in order.iter().enumerate() {
+            pen = place(&mut out.glyphs, ci, pen);
+            if k + 1 < order.len() {
+                pen += p.clusters[ci].spacing;
+            }
+        }
+        if !rtl {
+            for ci in content_end..rl.to {
+                pen = place(&mut out.glyphs, ci, pen);
             }
         }
         let (bs, be) = if rl.from < rl.to {
@@ -734,6 +839,7 @@ pub fn layout_runs(
             ascent,
             byte_range: bs as u32..be as u32,
             glyphs: first_glyph..out.glyphs.len() as u32,
+            rtl,
         });
     }
     Ok(out)

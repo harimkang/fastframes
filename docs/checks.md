@@ -214,7 +214,23 @@ later span's fill, highlight or decorations do not show on it.
   that sets the same color look alike, unless the node's fill is animated.
 - How to fix: set `ligatures: false` on the spans (or the node) so the
   characters stay separate glyphs, or move the span boundary so the joined
-  characters are in one span.
+  characters are in one span. When the spans already have `ligatures: false`,
+  the join is required by the script (an Indic syllable, a required ligature)
+  and only moving the boundary helps; the hint then says only that.
+
+### `font_lacks_script` (legibility)
+
+Text in a script that needs the font's shaping rules (Arabic, Syriac, N'Ko,
+Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada,
+Malayalam, Sinhala, Myanmar, Khmer, Tibetan) was shaped with a font whose
+`GSUB` table has no entry for that script. The letters are drawn, but without
+joining forms, conjuncts or reordering, which readers of the script see as
+broken text.
+
+- Reported once per font and script when the text is laid out, also by
+  `render` (it is a warning, so rendering goes on).
+- How to fix: use a font made for the script and list it before the other
+  fonts for that text (in the node's or the span's `font` list).
 
 ## Transforms
 

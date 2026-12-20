@@ -15,7 +15,7 @@ use fastframes_doc::{
 };
 use fastframes_text::{
     layout_runs, Align, BreakMode, ColorKind, ColorProblem, Direction, FontDb, FontId, OutlineSink,
-    ParaStyle, Run, RunStyle, TextError, TextLayout,
+    ParaStyle, Run, RunStyle, TextError, TextLayout, TextWarning,
 };
 use serde_json::json;
 use tiny_skia::{Path, PathBuilder};
@@ -234,11 +234,17 @@ fn split_ligature(
                 g.run,
                 g.run
             ),
-            vec![
-                "Set `ligatures` to false on the spans so the characters stay separate glyphs."
-                    .into(),
-                "Or move the span boundary so the joined characters are in one span.".into(),
-            ],
+            if owner.ligatures || span.ligatures {
+                vec![
+                    "Set `ligatures` to false on the spans so the characters stay separate glyphs."
+                        .into(),
+                    "Or move the span boundary so the joined characters are in one span.".into(),
+                ]
+            } else {
+                // Required forms (an Indic syllable, a required ligature) join
+                // even without ligatures.
+                vec!["Move the span boundary so the joined characters are in one span: the font joins them even with `ligatures` off.".into()]
+            },
         ));
     }
     None
@@ -515,6 +521,36 @@ fn prepare_node(
             if let Some(diag) = split_ligature(&d, &t.spans, &b.layout) {
                 diags.push(diag);
             }
+        }
+    }
+    // Complex-script text shaped with a font that has no rules for it.
+    if !failed {
+        let mut seen: Vec<&TextWarning> = Vec::new();
+        for b in &blocks {
+            for w in &b.layout.warnings {
+                if !seen.contains(&w) {
+                    seen.push(w);
+                }
+            }
+        }
+        for w in seen {
+            let TextWarning::FontLacksScript { font, script } = w;
+            let name = engine.db.name(*font);
+            let mut diag = d.make(
+                "font_lacks_script",
+                Severity::Warning,
+                "",
+                format!(
+                    "{} \"{}\": font \"{name}\" has no shaping rules for the {script} script, so its {script} text is drawn without joining or reordering",
+                    kind_word(node),
+                    node.id
+                ),
+                vec![
+                    format!("Use a font made for the {script} script for this text, listed before \"{name}\" in the node's or span's `font` list."),
+                ],
+            );
+            diag.category = Category::Legibility;
+            diags.push(diag);
         }
     }
     // An animated height alone does not lay the text out again, so only the

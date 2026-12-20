@@ -1,4 +1,9 @@
+use std::ops::Range;
+
+use unicode_script::Script;
+
 use crate::font::FontId;
+use crate::script;
 
 /// A shaped glyph, still in integer font units.
 #[derive(Clone, Copy, Debug)]
@@ -19,20 +24,94 @@ pub(crate) enum Joining {
     All,
     /// `liga` and `clig` off (letter-spaced text).
     Spaced,
-    /// `liga`, `clig`, `dlig` and `calt` off (`ligatures: false`).
+    /// `liga`, `clig`, `dlig` and `calt` off (`ligatures: false`). Required ligatures
+    /// (`rlig`), joining forms and composition (`ccmp`) stay on.
     None,
 }
 
-/// Shapes a paragraph. `graphemes` holds `(byte_start, font, run)` per grapheme cluster,
-/// in order. `style(run)` gives what of a run matters to shaping: its size (as bits)
-/// and which ligatures it may form. Consecutive clusters with the same
-/// font and shaping style are shaped together with the default features of their
-/// script, so kerning and ligatures continue across runs that differ only in paint
-/// (fill, decorations); a glyph belongs to the cluster of its first character.
+/// One grapheme cluster as the shaper sees it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pick {
+    /// Start of the cluster in the paragraph text.
+    pub start: usize,
+    pub font: FontId,
+    /// Index of the run the cluster belongs to.
+    pub run: usize,
+    /// Bidi embedding level.
+    pub level: u8,
+    pub script: Script,
+}
+
+/// Characters of context the shaper sees on each side of a segment.
+const CONTEXT_CHARS: usize = 5;
+
+/// Shapes `text[range]` with explicit direction and script. Glyphs come in the shaper's
+/// visual order (right to left for `rtl`); `grapheme` holds the source byte (in `text`)
+/// of each glyph's cluster and `font` is left for the caller to set. Up to five
+/// characters on each side are passed as context, so joining continues across
+/// segments.
+pub(crate) fn shape_run(
+    face: &rustybuzz::Face,
+    text: &str,
+    range: Range<usize>,
+    rtl: bool,
+    script: Script,
+    features: &[rustybuzz::Feature],
+) -> Vec<Shaped> {
+    let mut buf = rustybuzz::UnicodeBuffer::new();
+    buf.push_str(&text[range.clone()]);
+    let before = &text[..range.start];
+    let pre = before
+        .char_indices()
+        .rev()
+        .nth(CONTEXT_CHARS - 1)
+        .map_or(0, |(i, _)| i);
+    buf.set_pre_context(&before[pre..]);
+    let after = &text[range.end..];
+    let post = after
+        .char_indices()
+        .nth(CONTEXT_CHARS)
+        .map_or(after.len(), |(i, _)| i);
+    buf.set_post_context(&after[..post]);
+    buf.set_direction(if rtl {
+        rustybuzz::Direction::RightToLeft
+    } else {
+        rustybuzz::Direction::LeftToRight
+    });
+    if let Some(s) = script::buzz_script(script) {
+        buf.set_script(s);
+    }
+    buf.guess_segment_properties();
+    let glyphs = rustybuzz::shape(face, features, buf);
+    glyphs
+        .glyph_infos()
+        .iter()
+        .zip(glyphs.glyph_positions())
+        .map(|(info, pos)| Shaped {
+            font: FontId(0),
+            id: info.glyph_id as u16,
+            grapheme: range.start + info.cluster as usize,
+            advance: pos.x_advance,
+            x_offset: pos.x_offset,
+            y_offset: pos.y_offset,
+        })
+        .collect()
+}
+
+/// Shapes a paragraph. `picks` holds one entry per grapheme cluster, in logical order.
+/// `style(run)` gives what of a run matters to shaping: its size (as bits) and which
+/// ligatures it may form. Consecutive clusters with the same font, shaping style, bidi
+/// level and script are shaped together, so kerning and ligatures continue across runs
+/// that differ only in paint (fill, decorations); a glyph belongs to the cluster of its
+/// first character.
+///
+/// The result is in logical order: glyphs of cluster `i` come before those of cluster
+/// `i + 1`. Inside a right-to-left cluster the glyphs are in reverse visual order, so
+/// they are placed by walking them backwards.
 pub(crate) fn shape(
     faces: &[Option<rustybuzz::Face>],
     text: &str,
-    graphemes: &[(usize, FontId, usize)],
+    picks: &[Pick],
     style: impl Fn(usize) -> (u32, Joining),
 ) -> Vec<Shaped> {
     let off = |tags: &[&str]| -> Vec<rustybuzz::Feature> {
@@ -50,10 +129,16 @@ pub(crate) fn shape(
     let none = off(&["liga", "clig", "dlig", "calt"]);
     let mut out = Vec::new();
     let mut i = 0;
-    while i < graphemes.len() {
-        let (font, key) = (graphemes[i].1, style(graphemes[i].2));
+    while i < picks.len() {
+        let p = picks[i];
+        let key = style(p.run);
         let mut j = i;
-        while j < graphemes.len() && graphemes[j].1 == font && style(graphemes[j].2) == key {
+        while j < picks.len()
+            && picks[j].font == p.font
+            && picks[j].level == p.level
+            && picks[j].script == p.script
+            && style(picks[j].run) == key
+        {
             j += 1;
         }
         let features: &[rustybuzz::Feature] = match key.1 {
@@ -61,30 +146,27 @@ pub(crate) fn shape(
             Joining::Spaced => &spaced,
             Joining::None => &none,
         };
-        let run_start = graphemes[i].0;
-        let run_end = if j < graphemes.len() {
-            graphemes[j].0
+        let end = if j < picks.len() {
+            picks[j].start
         } else {
             text.len()
         };
-        let slot = font.0 as usize;
-        if let Some(face) = faces[slot].as_ref() {
-            let mut buf = rustybuzz::UnicodeBuffer::new();
-            buf.push_str(&text[run_start..run_end]);
-            buf.guess_segment_properties();
-            let glyphs = rustybuzz::shape(face, features, buf);
-            for (info, pos) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
-                let byte = run_start + info.cluster as usize;
-                let grapheme = graphemes[i..j].partition_point(|g| g.0 <= byte) + i - 1;
-                out.push(Shaped {
-                    font,
-                    id: info.glyph_id as u16,
-                    grapheme,
-                    advance: pos.x_advance,
-                    x_offset: pos.x_offset,
-                    y_offset: pos.y_offset,
-                });
+        let rtl = p.level % 2 == 1;
+        if let Some(face) = faces[p.font.0 as usize].as_ref() {
+            let mut glyphs = shape_run(face, text, p.start..end, rtl, p.script, features);
+            if rtl {
+                glyphs.reverse();
             }
+            let from = out.len();
+            for mut g in glyphs {
+                let byte = g.grapheme;
+                g.grapheme = picks[i..j].partition_point(|c| c.start <= byte) + i - 1;
+                g.font = p.font;
+                out.push(g);
+            }
+            // Keep the glyphs of each cluster together even if a font's rules
+            // produce clusters out of order (stable: the order inside a cluster stays).
+            out[from..].sort_by_key(|g| g.grapheme);
         }
         i = j;
     }
