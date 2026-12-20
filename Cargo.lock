@@ -78,6 +78,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastframes-media"
+version = "0.1.0"
+dependencies = [
+ "fastframes-doc",
+ "serde_json",
+]
+
+[[package]]
 name = "fastframes-render"
 version = "0.1.0"
 dependencies = [

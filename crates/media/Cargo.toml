@@ -1,0 +1,11 @@
+[package]
+name = "fastframes-media"
+description = "FFmpeg-backed probing, decoding, encoding and audio mixing for the fastframes video engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fastframes-doc = { path = "../doc" }
+serde_json.workspace = true
