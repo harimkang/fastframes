@@ -1,0 +1,8 @@
+{
+  "format": "fastframes-job",
+  "version": 1,
+  "document": { "src": "doc.ff.json", "sha256": "abc" },
+  "inputs": { "title": "Hi" },
+  "tokens": { "accent": "#fff" },
+  "overrides": [{ "id": "t1", "set": { "size": 110 } }]
+}

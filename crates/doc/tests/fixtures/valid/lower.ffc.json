@@ -1,0 +1,11 @@
+{
+  "format": "fastframes-component",
+  "version": 1,
+  "name": "lower-third",
+  "revision": 1,
+  "params": { "label": { "type": "text", "default": "Name" } },
+  "size": { "w": 800, "h": 200 },
+  "nodes": [
+    { "type": "rect", "id": "bar", "dur": 3, "fill": "#000" }
+  ]
+}

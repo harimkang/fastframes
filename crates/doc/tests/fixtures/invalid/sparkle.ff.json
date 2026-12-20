@@ -1,0 +1,6 @@
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": { "width": 10, "height": 10, "fps": 30 },
+  "tracks": [{ "id": "t", "clips": [{ "type": "sparkle", "id": "s" }] }]
+}

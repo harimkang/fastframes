@@ -1,0 +1,507 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use fastframes_doc::{
+    json_schema, validate_structure, ComponentFile, Document, JobFile, SchemaKind,
+};
+use serde_json::{json, Value};
+
+fn fixture(rel: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(rel);
+    serde_json::from_str(&fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}")))
+        .unwrap()
+}
+
+fn valid_fixtures() -> Vec<(PathBuf, SchemaKind)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/valid");
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let kind = if name.ends_with(".ff.json") {
+            SchemaKind::Document
+        } else if name.ends_with(".ffc.json") {
+            SchemaKind::Component
+        } else if name.ends_with(".job.json") {
+            SchemaKind::Job
+        } else {
+            panic!("unexpected fixture {name}");
+        };
+        out.push((path, kind));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn summary(diags: &[fastframes_doc::Diagnostic]) -> Vec<(String, String)> {
+    diags
+        .iter()
+        .map(|d| (d.code.clone(), d.path.clone()))
+        .collect()
+}
+
+fn doc_with_clip(clip: Value) -> Value {
+    json!({
+        "format": "fastframes", "version": 1,
+        "canvas": {"width": 10, "height": 10, "fps": 30},
+        "tracks": [{"id": "t", "clips": [clip]}]
+    })
+}
+
+#[test]
+fn three_independent_mistakes_yield_three_diagnostics() {
+    let diags = validate_structure(
+        SchemaKind::Document,
+        &fixture("invalid/three_mistakes.ff.json"),
+    );
+    assert_eq!(
+        summary(&diags),
+        vec![
+            (
+                "unknown_field".to_string(),
+                "/tracks/0/clips/0/colour".to_string()
+            ),
+            (
+                "wrong_type".to_string(),
+                "/tracks/0/clips/1/size".to_string()
+            ),
+            ("missing_field".to_string(), String::new()),
+        ],
+        "{diags:#?}"
+    );
+    assert!(diags[0].message.contains("allowed fields"));
+    assert!(diags[0].fix.is_none());
+    assert_eq!(diags[0].target.as_ref().unwrap().id, "r1");
+    assert!(diags[2].message.contains("canvas"));
+}
+
+#[test]
+fn missing_tracks_is_reported_at_the_root() {
+    let diags = validate_structure(
+        SchemaKind::Document,
+        &fixture("invalid/missing_tracks.ff.json"),
+    );
+    assert_eq!(
+        summary(&diags),
+        vec![("missing_field".to_string(), String::new())]
+    );
+    assert!(diags[0].message.contains("tracks"));
+}
+
+#[test]
+fn unknown_node_type_lists_valid_types() {
+    let diags = validate_structure(SchemaKind::Document, &fixture("invalid/sparkle.ff.json"));
+    assert_eq!(
+        summary(&diags),
+        vec![(
+            "unknown_node_type".to_string(),
+            "/tracks/0/clips/0/type".to_string()
+        )]
+    );
+    for ty in [
+        "rect",
+        "ellipse",
+        "path",
+        "text",
+        "captions",
+        "image",
+        "video",
+        "audio",
+        "group",
+        "component",
+        "external",
+    ] {
+        assert!(diags[0].message.contains(ty), "{}", diags[0].message);
+    }
+}
+
+#[test]
+fn unsupported_version_is_reported_alone() {
+    let diags = validate_structure(SchemaKind::Document, &fixture("invalid/version2.ff.json"));
+    assert_eq!(
+        summary(&diags),
+        vec![("unsupported_version".to_string(), "/version".to_string())]
+    );
+}
+
+#[test]
+fn format_must_match_the_file_kind() {
+    let mut doc = fixture("valid/minimal.ff.json");
+    doc["format"] = json!("fastframes-job");
+    let diags = validate_structure(SchemaKind::Document, &doc);
+    assert_eq!(
+        summary(&diags),
+        vec![("invalid_value".to_string(), "/format".to_string())]
+    );
+
+    let job = fixture("valid/render.job.json");
+    assert!(validate_structure(SchemaKind::Job, &job).is_empty());
+    assert!(validate_structure(SchemaKind::Component, &job)
+        .iter()
+        .any(|d| d.code == "invalid_value" && d.path == "/format"));
+}
+
+#[test]
+fn schema_validates_every_valid_fixture_and_typed_parse_agrees() {
+    let fixtures = valid_fixtures();
+    assert!(fixtures.len() >= 4);
+    for (path, kind) in fixtures {
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let diags = validate_structure(kind, &value);
+        assert!(diags.is_empty(), "{path:?}: {diags:#?}");
+        // After structural validation passes, typed deserialization must succeed.
+        let typed = match kind {
+            SchemaKind::Document => serde_json::from_value::<Document>(value).map(|_| ()),
+            SchemaKind::Component => serde_json::from_value::<ComponentFile>(value).map(|_| ()),
+            SchemaKind::Job => serde_json::from_value::<JobFile>(value).map(|_| ()),
+        };
+        typed.unwrap_or_else(|e| panic!("{path:?}: typed parse disagrees with schema: {e}"));
+    }
+}
+
+#[test]
+fn generated_schema_is_a_json_schema_with_pinned_format() {
+    for kind in [SchemaKind::Document, SchemaKind::Component, SchemaKind::Job] {
+        let schema = json_schema(kind);
+        assert_eq!(schema["properties"]["format"]["const"], kind.format_name());
+        assert_eq!(schema["properties"]["version"]["const"], 1);
+        assert!(schema["$schema"].as_str().unwrap().contains("2020-12"));
+    }
+}
+
+#[test]
+fn unknown_field_is_reported_on_every_object() {
+    // (description, document, expected pointer of the unknown field)
+    let mut cases: Vec<(&str, Value, &str)> = Vec::new();
+
+    let mut root = fixture("valid/minimal.ff.json");
+    root["extra"] = json!(1);
+    cases.push(("root", root, "/extra"));
+
+    let mut canvas = fixture("valid/minimal.ff.json");
+    canvas["canvas"]["extra"] = json!(1);
+    cases.push(("canvas", canvas, "/canvas/extra"));
+
+    let mut fps = fixture("valid/minimal.ff.json");
+    fps["canvas"]["fps"] = json!({"num": 30, "den": 1, "extra": 1});
+    cases.push(("rational fps", fps, "/canvas/fps/extra"));
+
+    let mut track = fixture("valid/minimal.ff.json");
+    track["tracks"] = json!([{"id": "t", "clips": [], "extra": 1}]);
+    cases.push(("track", track, "/tracks/0/extra"));
+
+    let clip_cases = [
+        (
+            "rect node",
+            json!({"type": "rect", "id": "a", "dur": 1, "extra": 1}),
+            "/tracks/0/clips/0/extra",
+        ),
+        (
+            "box",
+            json!({"type": "rect", "id": "a", "dur": 1, "box": {"x": 0, "extra": 1}}),
+            "/tracks/0/clips/0/box/extra",
+        ),
+        (
+            "transform",
+            json!({"type": "rect", "id": "a", "dur": 1, "transform": {"extra": 1}}),
+            "/tracks/0/clips/0/transform/extra",
+        ),
+        (
+            "scale axes",
+            json!({"type": "rect", "id": "a", "dur": 1, "transform": {"scale": {"x": 1, "y": 1, "z": 1}}}),
+            "/tracks/0/clips/0/transform/scale/z",
+        ),
+        (
+            "clip",
+            json!({"type": "rect", "id": "a", "dur": 1, "clip": {"type": "rect", "extra": 1}}),
+            "/tracks/0/clips/0/clip/extra",
+        ),
+        (
+            "transition",
+            json!({"type": "rect", "id": "a", "dur": 1, "transition": {"type": "slide", "dur": 1, "extra": 1}}),
+            "/tracks/0/clips/0/transition/extra",
+        ),
+        (
+            "stroke",
+            json!({"type": "rect", "id": "a", "dur": 1, "stroke": {"color": "#fff", "width": 1, "extra": 1}}),
+            "/tracks/0/clips/0/stroke/extra",
+        ),
+        (
+            "shadow",
+            json!({"type": "rect", "id": "a", "dur": 1, "shadow": {"dx": 0, "dy": 0, "blur": 1, "color": "#fff", "extra": 1}}),
+            "/tracks/0/clips/0/shadow/extra",
+        ),
+        (
+            "gradient",
+            json!({"type": "rect", "id": "a", "dur": 1, "fill": {"type": "linear", "from": [0, 0], "to": [1, 1], "stops": [], "extra": 1}}),
+            "/tracks/0/clips/0/fill/extra",
+        ),
+        (
+            "gradient stop",
+            json!({"type": "rect", "id": "a", "dur": 1, "fill": {"type": "radial", "center": [0, 0], "radius": 1, "stops": [{"offset": 0, "color": "#fff", "extra": 1}]}}),
+            "/tracks/0/clips/0/fill/stops/0/extra",
+        ),
+        (
+            "tween",
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [{"prop": "opacity", "to": 1, "dur": 1, "extra": 1}]}),
+            "/tracks/0/clips/0/animate/0/extra",
+        ),
+        (
+            "keyframe",
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [{"prop": "opacity", "keyframes": [{"t": 0, "value": 1, "extra": 1}]}]}),
+            "/tracks/0/clips/0/animate/0/keyframes/0/extra",
+        ),
+        (
+            "spring",
+            json!({"type": "rect", "id": "a", "dur": 1, "animate": [{"prop": "opacity", "to": 1, "dur": 1, "ease": {"type": "spring", "extra": 1}}]}),
+            "/tracks/0/clips/0/animate/0/ease/extra",
+        ),
+        (
+            "text node",
+            json!({"type": "text", "id": "a", "dur": 1, "text": "x", "font": "f", "size": 1, "extra": 1}),
+            "/tracks/0/clips/0/extra",
+        ),
+        (
+            "text background",
+            json!({"type": "text", "id": "a", "dur": 1, "text": "x", "font": "f", "size": 1, "background": {"fill": "#fff", "extra": 1}}),
+            "/tracks/0/clips/0/background/extra",
+        ),
+        (
+            "stagger",
+            json!({"type": "text", "id": "a", "dur": 1, "text": "x", "font": "f", "size": 1, "stagger": {"unit": "char", "each": 1, "animate": [], "extra": 1}}),
+            "/tracks/0/clips/0/stagger/extra",
+        ),
+        (
+            "cue",
+            json!({"type": "captions", "id": "a", "dur": 1, "font": "f", "size": 1, "cues": [{"text": "x", "start": 0, "end": 1, "extra": 1}]}),
+            "/tracks/0/clips/0/cues/0/extra",
+        ),
+        (
+            "cue word",
+            json!({"type": "captions", "id": "a", "dur": 1, "font": "f", "size": 1, "cues": [{"text": "x", "start": 0, "end": 1, "words": [{"text": "x", "start": 0, "end": 1, "extra": 1}]}]}),
+            "/tracks/0/clips/0/cues/0/words/0/extra",
+        ),
+        (
+            "cues file",
+            json!({"type": "captions", "id": "a", "dur": 1, "font": "f", "size": 1, "cues": {"src": "c.json", "extra": 1}}),
+            "/tracks/0/clips/0/cues/extra",
+        ),
+        (
+            "active style",
+            json!({"type": "captions", "id": "a", "dur": 1, "font": "f", "size": 1, "cues": [], "active": {"extra": 1}}),
+            "/tracks/0/clips/0/active/extra",
+        ),
+        (
+            "trim",
+            json!({"type": "video", "id": "a", "src": "a.mp4", "trim": {"extra": 1}}),
+            "/tracks/0/clips/0/trim/extra",
+        ),
+        (
+            "group child",
+            json!({"type": "group", "id": "g", "dur": 1, "children": [{"type": "rect", "id": "a", "dur": 1, "extra": 1}]}),
+            "/tracks/0/clips/0/children/0/extra",
+        ),
+    ];
+    for (name, clip, ptr) in clip_cases {
+        cases.push((name, doc_with_clip(clip), ptr));
+    }
+
+    let mut fonts = fixture("valid/minimal.ff.json");
+    fonts["assets"] = json!({"fonts": {"main": {"src": "a.ttf", "extra": 1}}});
+    cases.push(("font asset", fonts, "/assets/fonts/main/extra"));
+
+    let mut input = fixture("valid/minimal.ff.json");
+    input["inputs"] = json!({"a": {"type": "text", "extra": 1}});
+    cases.push(("input decl", input, "/inputs/a/extra"));
+
+    let mut comp = fixture("valid/minimal.ff.json");
+    comp["components"] = json!({"a": {"ref": "x@1", "extra": 1}});
+    cases.push(("component ref", comp, "/components/a/extra"));
+
+    for (name, doc, ptr) in cases {
+        let diags = validate_structure(SchemaKind::Document, &doc);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "unknown_field" && d.path == ptr),
+            "{name}: expected unknown_field at {ptr}, got {diags:#?}"
+        );
+    }
+
+    // Component file and job file objects.
+    let mut component = fixture("valid/lower.ffc.json");
+    component["size"]["extra"] = json!(1);
+    component["nodes"][0]["extra"] = json!(1);
+    let paths = summary(&validate_structure(SchemaKind::Component, &component));
+    assert!(
+        paths.contains(&("unknown_field".into(), "/size/extra".into())),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&("unknown_field".into(), "/nodes/0/extra".into())),
+        "{paths:?}"
+    );
+
+    let mut job = fixture("valid/render.job.json");
+    job["document"]["extra"] = json!(1);
+    job["overrides"][0]["extra"] = json!(1);
+    let paths = summary(&validate_structure(SchemaKind::Job, &job));
+    assert!(
+        paths.contains(&("unknown_field".into(), "/document/extra".into())),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&("unknown_field".into(), "/overrides/0/extra".into())),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn collects_wrong_types_ranges_and_enums() {
+    let doc = doc_with_clip(json!({
+        "type": "rect", "id": "a", "dur": [1], "opacity": "high",
+        "fill": 5,
+        "clip": {"type": "blob"},
+        "transition": {"type": "slide", "dur": 1, "direction": "sideways"}
+    }));
+    let mut doc = doc;
+    doc["canvas"]["width"] = json!(-4);
+    doc["canvas"]["height"] = json!(1.5);
+    doc["canvas"]["fps"] = json!("fast");
+    let diags = validate_structure(SchemaKind::Document, &doc);
+    let got = summary(&diags);
+    for expected in [
+        ("invalid_value", "/canvas/width"),
+        ("wrong_type", "/canvas/height"),
+        ("wrong_type", "/canvas/fps"),
+        ("wrong_type", "/tracks/0/clips/0/dur"),
+        ("wrong_type", "/tracks/0/clips/0/opacity"),
+        ("wrong_type", "/tracks/0/clips/0/fill"),
+        ("invalid_value", "/tracks/0/clips/0/clip/type"),
+        ("invalid_value", "/tracks/0/clips/0/transition/direction"),
+    ] {
+        assert!(
+            got.contains(&(expected.0.to_string(), expected.1.to_string())),
+            "missing {expected:?} in {got:#?}"
+        );
+    }
+}
+
+#[test]
+fn union_errors_name_every_accepted_type() {
+    let mut doc = fixture("valid/minimal.ff.json");
+    doc["canvas"]["fps"] = json!("fast");
+    let diags = validate_structure(SchemaKind::Document, &doc);
+    assert_eq!(diags.len(), 1);
+    assert!(
+        diags[0].message.contains("number") && diags[0].message.contains("object"),
+        "{}",
+        diags[0].message
+    );
+}
+
+#[test]
+fn tween_union_reports_against_the_closest_branch() {
+    let doc = doc_with_clip(json!({
+        "type": "rect", "id": "a", "dur": 1,
+        "animate": [{"prop": "opacity", "to": 1, "dur": "long"}]
+    }));
+    let diags = validate_structure(SchemaKind::Document, &doc);
+    assert_eq!(
+        summary(&diags),
+        vec![(
+            "wrong_type".to_string(),
+            "/tracks/0/clips/0/animate/0/dur".to_string()
+        )],
+        "{diags:#?}"
+    );
+}
+
+#[test]
+fn unknown_field_suggests_close_names() {
+    let diags = validate_structure(
+        SchemaKind::Document,
+        &doc_with_clip(json!({"type": "rect", "id": "a", "dur": 1, "opacty": 1})),
+    );
+    assert!(
+        diags[0].next.iter().any(|n| n.contains("opacity")),
+        "{:?}",
+        diags[0].next
+    );
+}
+
+#[test]
+fn pointers_escape_special_characters() {
+    let mut doc = fixture("valid/minimal.ff.json");
+    doc["markers"] = json!({"a/b": true});
+    let diags = validate_structure(SchemaKind::Document, &doc);
+    assert_eq!(diags[0].path, "/markers/a~1b");
+}
+
+fn leaf_pointers(value: &Value, ptr: String, out: &mut Vec<String>) {
+    out.push(ptr.clone());
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                leaf_pointers(
+                    v,
+                    format!("{ptr}/{}", k.replace('~', "~0").replace('/', "~1")),
+                    out,
+                );
+            }
+        }
+        Value::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                leaf_pointers(v, format!("{ptr}/{i}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whenever the structural validator accepts a value, typed deserialization
+/// must accept it too. Mutates every position of every valid fixture.
+#[test]
+fn validator_never_accepts_what_typed_parsing_rejects() {
+    let replacements = [
+        Value::Null,
+        json!(true),
+        json!(-1),
+        json!(1.5),
+        json!(5_000_000_000u64),
+        json!("x"),
+        json!([]),
+        json!([1, 2, 3]),
+        json!({}),
+        json!({"type": "rect"}),
+        json!({"type": "linear"}),
+    ];
+    for (path, kind) in valid_fixtures() {
+        let base: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let mut pointers = Vec::new();
+        leaf_pointers(&base, String::new(), &mut pointers);
+        for ptr in pointers.iter().filter(|p| !p.is_empty()) {
+            for replacement in &replacements {
+                let mut doc = base.clone();
+                *doc.pointer_mut(ptr).unwrap() = replacement.clone();
+                if !validate_structure(kind, &doc).is_empty() {
+                    continue;
+                }
+                let typed = match kind {
+                    SchemaKind::Document => {
+                        serde_json::from_value::<Document>(doc.clone()).map(|_| ())
+                    }
+                    SchemaKind::Component => {
+                        serde_json::from_value::<ComponentFile>(doc.clone()).map(|_| ())
+                    }
+                    SchemaKind::Job => serde_json::from_value::<JobFile>(doc.clone()).map(|_| ()),
+                };
+                if let Err(e) = typed {
+                    panic!("{path:?}: replacing {ptr} with {replacement} passes validation but fails typed parse: {e}");
+                }
+            }
+        }
+    }
+}

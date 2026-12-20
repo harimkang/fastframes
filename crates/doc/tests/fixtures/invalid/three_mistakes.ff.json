@@ -1,0 +1,15 @@
+{
+  "format": "fastframes",
+  "version": 1,
+  "assets": { "fonts": { "main": { "src": "m.ttf" } } },
+  "markers": {},
+  "tracks": [
+    {
+      "id": "t",
+      "clips": [
+        { "type": "rect", "id": "r1", "dur": 1, "colour": "#fff" },
+        { "type": "text", "id": "t1", "dur": 1, "text": "x", "font": "main", "size": "big" }
+      ]
+    }
+  ]
+}
