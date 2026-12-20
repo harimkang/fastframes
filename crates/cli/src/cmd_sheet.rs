@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::args::SheetArgs;
 use crate::assets::{render_frames, DiskAssets};
-use crate::cmd_frame::{check_frame, frame_at, save_png, visible_ids};
+use crate::cmd_frame::{check_frame, ensure_frames, frame_at, save_png, visible_ids};
 use crate::load;
 use crate::output::{round3, Failure, Outcome};
 
@@ -14,6 +14,8 @@ use crate::output::{round3, Failure, Outcome};
 const CELL_WIDTH: u32 = 360;
 /// Space between cells and around the sheet.
 const GUTTER: u32 = 8;
+/// Most cells one sheet may hold.
+const MAX_CELLS: usize = 1000;
 /// Sheet background, `#111111`.
 const BACKGROUND: [u8; 3] = [0x11, 0x11, 0x11];
 
@@ -27,12 +29,16 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
     let renderer = load::prepare(&loaded)?;
     let renderer = &renderer;
     let scene = renderer.scene();
-    if scene.frames == 0 {
-        return Err(Failure::Usage("the scene has no frames".to_string()));
-    }
+    ensure_frames(renderer)?;
 
     let frames: Vec<u64> = match &args.at {
         Some(times) => {
+            if times.len() > MAX_CELLS {
+                return Err(Failure::Usage(format!(
+                    "--at lists {} times; a sheet holds at most {MAX_CELLS} cells",
+                    times.len()
+                )));
+            }
             let mut v = Vec::new();
             for &t in times {
                 let f = frame_at(renderer, t)?;

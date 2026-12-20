@@ -17,8 +17,10 @@ pub fn run(args: &EditArgs) -> Result<Outcome, Failure> {
     let commands = read_commands(args)?;
     let outcome = apply_edits(&loaded.raw, &commands, &loaded.extra, &loaded.loader)
         .map_err(Failure::Document)?;
+    let mut job_updated = false;
     if !args.plan {
-        load::write_json_file(&loaded.doc_path, &outcome.document)?;
+        let hash = load::write_json_file(&loaded.doc_path, &outcome.document)?;
+        job_updated = load::update_job_pin(&loaded, &hash)?;
     }
 
     let mut human = String::new();
@@ -37,6 +39,9 @@ pub fn run(args: &EditArgs) -> Result<Outcome, Failure> {
     for c in &outcome.resolved_codes {
         human.push_str(&format!("  resolved: {c}\n"));
     }
+    if job_updated {
+        human.push_str("updated the job's document sha256\n");
+    }
     human.push_str(&if args.plan {
         "the file was not written (--plan)\n".to_string()
     } else {
@@ -46,6 +51,7 @@ pub fn run(args: &EditArgs) -> Result<Outcome, Failure> {
         json!({
             "ok": true,
             "plan": args.plan,
+            "job_sha256_updated": job_updated,
             "changed": outcome.changed,
             "new_codes": outcome.new_codes,
             "resolved_codes": outcome.resolved_codes,

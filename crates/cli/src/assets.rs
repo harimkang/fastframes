@@ -9,7 +9,7 @@ use fastframes_doc::{SKind, SNode, Scene, Ticks};
 use fastframes_media::{probe, source_frame_index, MediaError, Tools, VideoDecoder, VideoInfo};
 use fastframes_render::{Assets, FrameCache, Image, RenderError, Renderer};
 
-use crate::load::{is_confined, FsLoader};
+use crate::load::FsLoader;
 use crate::output::Failure;
 
 /// Decoded video frames: source file -> source time -> picture.
@@ -143,12 +143,13 @@ fn media_failure(what: &str, e: MediaError) -> Failure {
 /// source frame share one picture. A source that ends one frame before the
 /// last wanted index (container length rounding) repeats its final frame.
 ///
-/// `dir` is the project directory; `src` must stay below it. FFmpeg missing
+/// Every `src` is resolved through `loader`, so it must stay inside the
+/// project directory (symbolic links included). FFmpeg missing
 /// is an environment failure that carries the install hint; nothing is
 /// needed (and `tools` may be `None`) when `needed` is empty.
 pub fn load_video_frames(
     tools: Option<&Tools>,
-    dir: &Path,
+    loader: &FsLoader,
     needed: &[(String, Ticks)],
 ) -> Result<VideoFrames, Failure> {
     let mut out = VideoFrames::new();
@@ -170,12 +171,7 @@ pub fn load_video_frames(
         by_src.entry(src).or_default().insert(*t);
     }
     for (src, times) in by_src {
-        if !is_confined(src) {
-            return Err(Failure::Environment(format!(
-                "video \"{src}\" is outside the project directory"
-            )));
-        }
-        let path = dir.join(src);
+        let path = loader.resolve(src).map_err(Failure::Environment)?;
         let info =
             probe(tools, &path).map_err(|e| media_failure(&format!("video \"{src}\""), e))?;
         let video = info
@@ -272,7 +268,7 @@ pub fn render_frames(
         }
         needed.sort();
         needed.dedup();
-        assets.set_video_frames(load_video_frames(loader.tools(), loader.root(), &needed)?);
+        assets.set_video_frames(load_video_frames(loader.tools(), loader, &needed)?);
         for &f in batch {
             let image = renderer
                 .render_frame(f, &*assets, cache)

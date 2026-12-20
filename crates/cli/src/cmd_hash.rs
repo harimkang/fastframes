@@ -5,6 +5,7 @@ use serde_json::json;
 
 use crate::args::HashArgs;
 use crate::assets::{render_frames, DiskAssets};
+use crate::cmd_frame::ensure_frames;
 use crate::load::{self, sha256_hex};
 use crate::output::{Failure, Outcome};
 
@@ -17,7 +18,7 @@ pub fn run(args: &HashArgs) -> Result<Outcome, Failure> {
     )?;
     let renderer = load::prepare(&loaded)?;
     let renderer = &renderer;
-    let total = renderer.scene().frames;
+    let total = ensure_frames(renderer)?;
     let (from, to) = match &args.frames {
         Some(spec) => parse_range(spec, total)?,
         None => (0, total),

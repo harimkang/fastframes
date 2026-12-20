@@ -114,6 +114,15 @@ pub struct Loaded {
     pub doc_path: PathBuf,
     /// Reads below the document's directory, the root for every asset path.
     pub loader: FsLoader,
+    /// The job file the document was opened through, if any.
+    pub job: Option<Job>,
+}
+
+/// A job file as read from disk, kept so its `document.sha256` pin can be
+/// refreshed after the document is rewritten.
+pub struct Job {
+    pub path: PathBuf,
+    pub value: Value,
 }
 
 /// Opens a `.ff.json` document or a `.job.json` job (detected by its
@@ -128,11 +137,17 @@ pub fn open(
     let bytes = read_file(path, "document")?;
     let first = parse_json(&bytes, "")?;
     let mut extra = BindInputs::default();
-    let (raw, doc_path) = if first.get("format").and_then(Value::as_str) == Some("fastframes-job") {
-        open_job(&first, path, &mut extra)?
-    } else {
-        (first, path.to_path_buf())
-    };
+    let (raw, doc_path, job) =
+        if first.get("format").and_then(Value::as_str) == Some("fastframes-job") {
+            let (raw, doc_path) = open_job(&first, path, &mut extra)?;
+            let job = Job {
+                path: path.to_path_buf(),
+                value: first,
+            };
+            (raw, doc_path, Some(job))
+        } else {
+            (first, path.to_path_buf(), None)
+        };
 
     if let Some(file) = inputs {
         for (k, v) in json_object(file, "--inputs")? {
@@ -170,6 +185,7 @@ pub fn open(
         extra,
         doc_path,
         loader,
+        job,
     })
 }
 
@@ -272,22 +288,61 @@ fn json_object(path: &Path, flag: &str) -> Result<Map<String, Value>, Failure> {
 }
 
 /// `value` as pretty JSON (two-space indentation, key order kept) with a
-/// trailing newline, written next to its destination first and renamed over
-/// it so a failure cannot leave half a document behind.
-pub fn write_json_file(path: &Path, value: &Value) -> Result<(), Failure> {
+/// trailing newline, written atomically to `path`. Returns the SHA-256 of the
+/// bytes written.
+pub fn write_json_file(path: &Path, value: &Value) -> Result<String, Failure> {
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|e| Failure::Internal(format!("cannot serialize the document: {e}")))?;
     text.push('\n');
-    let name = path
+    write_atomic(path, text.as_bytes())?;
+    Ok(sha256_hex(text.as_bytes()))
+}
+
+/// Writes `bytes` next to `path` under a unique temporary name and renames it
+/// over `path`, so a failure cannot leave half a file behind. A symbolic link
+/// is followed (the target is replaced, the link stays) and an existing
+/// file's permissions are kept.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let fail =
+        |e: std::io::Error| Failure::Environment(format!("cannot write {}: {e}", path.display()));
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).map_err(fail)?,
+        _ => path.to_path_buf(),
+    };
+    let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    let result = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path));
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let result = (|| {
+        std::fs::write(&tmp, bytes)?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
     result.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        Failure::Environment(format!("cannot write {}: {e}", path.display()))
+        fail(e)
     })
+}
+
+/// After the document was rewritten: when the job pins the document with a
+/// `sha256`, writes the new hash into the job file. Returns whether the job
+/// was updated.
+pub fn update_job_pin(loaded: &Loaded, new_hash: &str) -> Result<bool, Failure> {
+    let Some(job) = &loaded.job else {
+        return Ok(false);
+    };
+    let mut value = job.value.clone();
+    let Some(pin) = value.pointer_mut("/document/sha256") else {
+        return Ok(false);
+    };
+    *pin = Value::String(new_hash.to_string());
+    write_json_file(&job.path, &value)?;
+    Ok(true)
 }
 
 // --- Stages --------------------------------------------------------------------
@@ -393,14 +448,28 @@ fn escape(s: &str) -> String {
 /// names, so a missing file is a document error found before rendering.
 pub fn check_assets(scene: &Scene, loader: &FsLoader) -> Report {
     let mut diagnostics = Vec::new();
-    for (name, src) in &scene.fonts {
-        let ptr = format!("/assets/fonts/{}/src", escape(name));
-        check_file(src, &ptr, "font", name, loader, &mut diagnostics);
-    }
+    check_fonts(scene, loader, &mut diagnostics);
     let mut stack: Vec<&SNode> = scene.tracks.iter().flat_map(|t| &t.nodes).collect();
     stack.reverse();
     while let Some(n) = stack.pop() {
         let src = match &n.kind {
+            SKind::External { provider, .. } => {
+                let ptr = n.pointer.clone();
+                diagnostics.push(error_diag(
+                    "unsupported_node",
+                    &ptr,
+                    format!(
+                        "external layers are not supported by this version (node \"{}\", provider \"{provider}\")",
+                        n.id
+                    ),
+                    &["Remove the node or replace it with a supported one."],
+                    Some(Target {
+                        kind: "node".to_string(),
+                        id: n.id.clone(),
+                    }),
+                ));
+                None
+            }
             SKind::Image { src, .. } => Some(src),
             SKind::Video(v) => Some(&v.src),
             SKind::Audio(a) => Some(&a.src),
@@ -425,6 +494,13 @@ pub fn check_assets(scene: &Scene, loader: &FsLoader) -> Report {
     Report {
         diagnostics,
         skipped: Vec::new(),
+    }
+}
+
+fn check_fonts(scene: &Scene, loader: &FsLoader, out: &mut Vec<Diagnostic>) {
+    for (name, src) in &scene.fonts {
+        let ptr = format!("/assets/fonts/{}/src", escape(name));
+        check_file(src, &ptr, "font", name, loader, out);
     }
 }
 
@@ -515,6 +591,14 @@ pub fn prepare(loaded: &Loaded) -> Result<Renderer, Failure> {
 
 /// The scene alone, for commands that only need the document's structure.
 pub fn structure(loaded: &Loaded) -> Result<Scene, Failure> {
-    let (scene, report) = build(loaded);
-    scene.ok_or(Failure::Document(report))
+    let (scene, mut report) = build(loaded);
+    let Some(scene) = scene else {
+        return Err(Failure::Document(report));
+    };
+    check_fonts(&scene, &loaded.loader, &mut report.diagnostics);
+    if report.ok() {
+        Ok(scene)
+    } else {
+        Err(Failure::Document(report))
+    }
 }

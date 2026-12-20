@@ -15,7 +15,16 @@ fastframes <command> [arguments] [--json]
 `format` field (`"fastframes-job"`), not by its file name. The job's
 `document.src` is relative to the job file; if `document.sha256` is present it
 must equal the lowercase hex SHA-256 of the document file's bytes, otherwise
-the command fails with `document_hash_mismatch`.
+the command fails with `document_hash_mismatch`. The job's `document.src` is
+not confined: a job may live apart from the document it refers to. Only asset
+paths inside the document are confined to the document's directory.
+
+When `edit` or `check --fix` rewrites the document through a job that pins it,
+the job's `document.sha256` is rewritten to the new hash (the job file is
+written pretty-printed with its key order kept) so the job stays valid; the
+output reports `job_sha256_updated: true` and a human line. A job without a
+pin is never touched. Files are written atomically (temporary file, then
+rename); a symbolic link is followed and the file's permissions are kept.
 
 **Project root.** The directory of the document is the project root. Every
 path in a document (fonts, images, video, audio, cue files, components) is
@@ -104,7 +113,9 @@ $ fastframes check doc.ff.json --safe-zone shorts --json
 }
 ```
 
-`fixed` is only present with `--fix`. Exit 0 when there are no errors
+`fixed` and `job_sha256_updated` are only present with `--fix`. A document with
+an `external` node is an error (`unsupported_node`): external layers are not
+supported by this version, so a clean `check` means the document renders. Exit 0 when there are no errors
 (warnings do not fail), 2 otherwise.
 
 ## frame
@@ -208,7 +219,7 @@ how the diagnostics moved.
 
 ```
 $ fastframes edit doc.ff.json --cmd '{"op":"set","id":"title","path":"size","value":80}' --plan --json
-{"ok": true, "plan": true, "changed": ["/tracks/1/clips/0/size"],
+{"ok": true, "plan": true, "job_sha256_updated": false, "changed": ["/tracks/1/clips/0/size"],
  "new_codes": [], "resolved_codes": [], "report": {"ok": true, "errors": 0, ...}}
 ```
 

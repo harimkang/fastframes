@@ -15,6 +15,24 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
         args.bind.overrides.as_deref(),
         args.bind.tokens.as_deref(),
     )?;
+    for (name, value) in [
+        ("--size", args.size),
+        ("--width", args.width),
+        ("--line-height", Some(args.line_height)),
+    ] {
+        if let Some(v) = value {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(Failure::Usage(format!(
+                    "{name} must be a finite number above zero, got {v}"
+                )));
+            }
+        }
+    }
+    if !args.letter_spacing.is_finite() {
+        return Err(Failure::Usage(
+            "--letter-spacing must be a finite number".to_string(),
+        ));
+    }
     let scene = load::structure(&loaded)?;
 
     let mut db = FontDb::new();

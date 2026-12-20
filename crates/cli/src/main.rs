@@ -22,10 +22,14 @@ use clap::Parser;
 use args::{Cli, Command};
 use output::{emit, Failure, Outcome};
 
+/// Whether `--json` was given, for the panic hook.
+static JSON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() -> std::process::ExitCode {
     install_panic_hook();
     let cli = Cli::parse();
     let json = cli.command.json();
+    JSON_MODE.store(json, std::sync::atomic::Ordering::Relaxed);
     let code = emit(run(cli.command), json);
     std::process::ExitCode::from(code as u8)
 }
@@ -58,6 +62,11 @@ fn install_panic_hook() {
             .unwrap_or_default();
         let line = format!("internal error: {message}{place}").replace('\n', " ");
         eprintln!("{line}");
+        if JSON_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            let v =
+                serde_json::json!({"ok": false, "error": {"kind": "internal", "message": line}});
+            println!("{v}");
+        }
         std::process::exit(1);
     }));
 }

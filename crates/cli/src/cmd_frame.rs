@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::args::FrameArgs;
 use crate::assets::{render_frames, unpremultiply, DiskAssets};
-use crate::load;
+use crate::load::{self, write_atomic};
 use crate::output::{round3, Failure, Outcome};
 
 pub fn run(args: &FrameArgs) -> Result<Outcome, Failure> {
@@ -72,9 +72,19 @@ pub fn frame_at(renderer: &Renderer, seconds: f64) -> Result<u64, Failure> {
         .frame_of(Ticks::from_seconds(seconds)))
 }
 
+/// The number of frames, or a usage error when the scene has none.
+pub fn ensure_frames(renderer: &Renderer) -> Result<u64, Failure> {
+    match renderer.scene().frames {
+        0 => Err(Failure::Usage(
+            "the scene has no frames: no clip puts anything on the timeline".to_string(),
+        )),
+        n => Ok(n),
+    }
+}
+
 /// Fails with a usage error unless `frame` exists in the scene.
 pub fn check_frame(renderer: &Renderer, frame: u64) -> Result<(), Failure> {
-    let frames = renderer.scene().frames;
+    let frames = ensure_frames(renderer)?;
     if frame >= frames {
         return Err(Failure::Usage(format!(
             "frame {frame} is out of range: the scene has {frames} frames (0..{frames})"
@@ -101,10 +111,15 @@ pub fn write_png(path: &Path, image: &Image) -> Result<(), Failure> {
     save_png(path, &buffer)
 }
 
-/// Saves an RGBA image as PNG; a path that cannot be written is an
-/// environment failure.
+/// Saves an RGBA image as PNG, atomically (temporary file, then rename); a
+/// path that cannot be written is an environment failure.
 pub fn save_png(path: &Path, buffer: &image::RgbaImage) -> Result<(), Failure> {
+    let mut bytes = Vec::new();
     buffer
-        .save_with_format(path, image::ImageFormat::Png)
-        .map_err(|e| Failure::Environment(format!("cannot write {}: {e}", path.display())))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .map_err(|e| Failure::Internal(format!("cannot encode the PNG: {e}")))?;
+    write_atomic(path, &bytes)
 }
