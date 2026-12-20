@@ -191,6 +191,51 @@ fn classify(
     )
 }
 
+/// The `Content-Security-Policy` that refuses connections (fetch, XHR,
+/// WebSocket, EventSource, beacons; also from workers, which inherit or load
+/// it) to anything but the project and the mapped URLs, when the network is
+/// not allowed. Other resource kinds (scripts, images, media, fonts) are left
+/// to request interception.
+pub(crate) fn connect_policy(base: &str, policy: &NetworkPolicy) -> Option<String> {
+    if policy.allow {
+        return None;
+    }
+    let mut sources = vec![csp_source(base).unwrap_or_else(|| "'self'".to_string())];
+    for url in policy.map.keys() {
+        if let Some(src) = csp_source(url) {
+            if !sources.contains(&src) {
+                sources.push(src);
+            }
+        }
+    }
+    sources.push("data:".into());
+    sources.push("blob:".into());
+    Some(format!("connect-src {}", sources.join(" ")))
+}
+
+/// A URL as a CSP source expression: query and fragment dropped (CSP matches
+/// paths only) and characters that would end or split the expression
+/// percent-encoded. `None` for schemes a connection policy cannot name.
+fn csp_source(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|s| lower.starts_with(s))
+    {
+        return None;
+    }
+    let cut = url.find(['?', '#']).unwrap_or(url.len());
+    let mut out = String::new();
+    for b in url[..cut].bytes() {
+        if b.is_ascii_graphic() && b != b';' && b != b',' && b != b'\'' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Some(out)
+}
+
 /// The URL of `entry` under `base`, percent-encoding what is not safe in a
 /// path.
 fn entry_url(base: &str, entry: &str) -> String {
@@ -254,6 +299,8 @@ impl Page {
             .to_string();
 
         let state = Arc::new(PageState::default());
+        let csp = connect_policy(server.base_url(), &spec.network);
+        server.set_content_security_policy(csp.clone());
         let rx = conn.subscribe(&session);
         let base = server.base_url().to_string();
         let origin = {
@@ -268,11 +315,15 @@ impl Page {
             let conn = Arc::clone(&conn);
             let state = Arc::clone(&state);
             let session = session.clone();
-            let policy = spec.network.clone();
-            let base = base.clone();
+            let ctx = Intercept {
+                policy: spec.network.clone(),
+                base: base.clone(),
+                origin,
+                csp: csp.clone(),
+            };
             std::thread::Builder::new()
                 .name("fastframes-page-events".into())
-                .spawn(move || event_loop(rx, &conn, &session, &state, &policy, &base, &origin))
+                .spawn(move || event_loop(rx, &conn, &session, &state, &ctx))
                 .map_err(WebError::Io)?;
         }
         // From here on, dropping `page` closes the tab.
@@ -300,6 +351,13 @@ impl Page {
         // WebSockets bypass request interception; their creation is reported
         // through the Network domain.
         page.cmd("Network.enable", json!({}), deadline, "open")?;
+        // Workers: attach to them so their WebSockets are seen as well.
+        page.cmd(
+            "Target.setAutoAttach",
+            json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+            deadline,
+            "open",
+        )?;
         // The shim reports refused or used network APIs through this binding.
         page.cmd(
             "Runtime.addBinding",
@@ -582,22 +640,39 @@ fn push_event(state: &PageState, e: PageEvent) {
     }
 }
 
+/// The URL in Chrome's "Connecting to '<url>' violates the following Content
+/// Security Policy directive" log entry.
+fn csp_refused_url(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("Connecting to '")?;
+    let (url, tail) = rest.split_once('\'')?;
+    tail.contains("Content Security Policy")
+        .then(|| url.to_string())
+}
+
+/// What the event thread needs to answer intercepted requests.
+struct Intercept {
+    policy: NetworkPolicy,
+    /// The server's base URL (with token).
+    base: String,
+    /// The server's origin plus `/`.
+    origin: String,
+    /// The policy sent with mapped files too.
+    csp: Option<String>,
+}
+
 fn event_loop(
     rx: Receiver<Value>,
     conn: &Connection,
     session: &str,
     state: &PageState,
-    policy: &NetworkPolicy,
-    base: &str,
-    origin: &str,
+    ctx: &Intercept,
 ) {
+    let policy = &ctx.policy;
     while let Ok(msg) = rx.recv() {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         match method {
-            "Fetch.requestPaused" => {
-                handle_request(conn, session, state, policy, base, origin, &params)
-            }
+            "Fetch.requestPaused" => handle_request(conn, session, state, ctx, &params),
             "Page.loadEventFired" => {
                 state.lock().loaded = true;
                 state.changed.notify_all();
@@ -643,6 +718,12 @@ fn event_loop(
                     let rest = text[at + LOCAL.len()..].trim_start_matches(':').trim();
                     let url = if rest.is_empty() { text } else { rest };
                     push_event(state, PageEvent::OutsideProject(url.to_string()));
+                } else if let Some(url) = csp_refused_url(text) {
+                    // The connection policy refused a request, possibly from
+                    // a worker the shim does not run in.
+                    push_event(state, PageEvent::NetworkBlocked(url));
+                } else if text.contains("Refused to connect because it violates") {
+                    // The same refusal, as repeated by fetch().
                 } else if !text.contains("ERR_BLOCKED_BY_CLIENT") {
                     push_event(state, PageEvent::Console(text.to_string()));
                 }
@@ -651,10 +732,21 @@ fn event_loop(
                 state.lock().crashed = true;
                 state.changed.notify_all();
             }
-            "Target.detachedFromTarget" => {
-                state.lock().gone = true;
-                state.changed.notify_all();
+            "Target.attachedToTarget" => {
+                // A worker of this page (auto-attach): route its events here
+                // and watch its WebSockets.
+                if let Some(child) = params["sessionId"].as_str() {
+                    conn.alias(child, session);
+                    let _ = conn.notify("Network.enable", json!({}), Some(child));
+                }
             }
+            "Target.detachedFromTarget" => match params["sessionId"].as_str() {
+                Some(s) if s != session => conn.unalias(s),
+                _ => {
+                    state.lock().gone = true;
+                    state.changed.notify_all();
+                }
+            },
             _ => {}
         }
     }
@@ -667,16 +759,14 @@ fn handle_request(
     conn: &Connection,
     session: &str,
     state: &PageState,
-    policy: &NetworkPolicy,
-    base: &str,
-    origin: &str,
+    ctx: &Intercept,
     params: &Value,
 ) {
     let Some(id) = params["requestId"].as_str() else {
         return;
     };
     let url = params["request"]["url"].as_str().unwrap_or("");
-    let (action, event) = classify(url, base, origin, policy);
+    let (action, event) = classify(url, &ctx.base, &ctx.origin, &ctx.policy);
     let fail = || {
         let _ = conn.notify(
             "Fetch.failRequest",
@@ -700,16 +790,20 @@ fn handle_request(
                 .and_then(|_| std::fs::read(&path).ok());
             match body {
                 Some(bytes) => {
+                    let mut headers = vec![
+                        json!({"name": "Content-Type", "value": mime_for(&path)}),
+                        json!({"name": "Access-Control-Allow-Origin", "value": "*"}),
+                        json!({"name": "Cache-Control", "value": "no-store"}),
+                    ];
+                    if let Some(csp) = &ctx.csp {
+                        headers.push(json!({"name": "Content-Security-Policy", "value": csp}));
+                    }
                     let _ = conn.notify(
                         "Fetch.fulfillRequest",
                         json!({
                             "requestId": id,
                             "responseCode": 200,
-                            "responseHeaders": [
-                                {"name": "Content-Type", "value": mime_for(&path)},
-                                {"name": "Access-Control-Allow-Origin", "value": "*"},
-                                {"name": "Cache-Control", "value": "no-store"},
-                            ],
+                            "responseHeaders": headers,
                             "body": b64::encode(&bytes),
                         }),
                         Some(session),
@@ -807,6 +901,26 @@ mod tests {
         );
         assert_eq!(c("file:///x", &policy).0, FetchAction::Fail);
         assert_eq!(c("chrome://settings", &policy).0, FetchAction::Fail);
+    }
+
+    #[test]
+    fn connect_policy_names_the_project_and_mapped_urls() {
+        let mut policy = NetworkPolicy::default();
+        policy.map.insert(
+            "https://cdn.test/lib.js?v=1;x".into(),
+            PathBuf::from("/tmp/lib.js"),
+        );
+        policy
+            .map
+            .insert("https://cdn.test/a b.js".into(), PathBuf::from("/tmp/a.js"));
+        assert_eq!(
+            connect_policy(BASE, &policy).unwrap(),
+            format!(
+                "connect-src {BASE} https://cdn.test/a%20b.js https://cdn.test/lib.js data: blob:"
+            )
+        );
+        policy.allow = true;
+        assert_eq!(connect_policy(BASE, &policy), None);
     }
 
     #[test]

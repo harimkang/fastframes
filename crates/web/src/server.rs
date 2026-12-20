@@ -52,6 +52,8 @@ struct Shared {
     hashes: Mutex<HashMap<PathBuf, HashEntry>>,
     active: Mutex<usize>,
     slot_free: Condvar,
+    /// `Content-Security-Policy` sent with every file, if any.
+    csp: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -82,6 +84,7 @@ impl ProjectServer {
             hashes: Mutex::new(HashMap::new()),
             active: Mutex::new(0),
             slot_free: Condvar::new(),
+            csp: Mutex::new(None),
         });
         let sh = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -109,6 +112,14 @@ impl ProjectServer {
     /// separators) to SHA-256 hex of its content.
     pub fn served(&self) -> BTreeMap<String, String> {
         lock(&self.shared.served).clone()
+    }
+
+    /// Send `csp` as the `Content-Security-Policy` of every file from now on
+    /// (`None`: no policy). Documents and workers loaded from the project
+    /// then carry it, which is how network access is refused where request
+    /// interception cannot see it (WebSockets, workers).
+    pub(crate) fn set_content_security_policy(&self, csp: Option<String>) {
+        *lock(&self.shared.csp) = csp;
     }
 
     /// Request targets refused because they lead outside the directory.
@@ -318,6 +329,10 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
     lock(&sh.served).insert(rel, hash);
 
     let mime = mime_for(&file_path);
+    let csp = lock(&sh.csp)
+        .as_ref()
+        .map(|p| format!("Content-Security-Policy: {p}\r\n"))
+        .unwrap_or_default();
     let (status, start, count, range_header) =
         match req.range.as_deref().map(|r| parse_range(r, len)) {
             Some(RangeSpec::Unsatisfiable) => {
@@ -338,7 +353,7 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {count}\r\n\
-         Accept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n{range_header}\r\n"
+         Accept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n{range_header}{csp}\r\n"
     )?;
     if !head_only && count > 0 {
         use std::io::Seek;

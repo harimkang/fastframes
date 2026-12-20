@@ -56,6 +56,8 @@ struct Routes {
     closed: Option<String>,
     pending: HashMap<u64, Sender<Reply>>,
     sessions: HashMap<String, Sender<Value>>,
+    /// Child sessions (workers) whose events go to a page's queue.
+    aliases: HashMap<String, String>,
 }
 
 /// A DevTools connection shared by the browser and its pages.
@@ -89,6 +91,7 @@ impl Connection {
                 closed: None,
                 pending: HashMap::new(),
                 sessions: HashMap::new(),
+                aliases: HashMap::new(),
             }),
         });
         let weak = Arc::downgrade(&conn);
@@ -124,7 +127,36 @@ impl Connection {
     }
 
     pub(crate) fn unsubscribe(&self, session: &str) {
-        self.routes().sessions.remove(session);
+        let mut r = self.routes();
+        r.sessions.remove(session);
+        let children: Vec<String> = r
+            .aliases
+            .iter()
+            .filter(|(_, parent)| parent.as_str() == session)
+            .map(|(child, _)| child.clone())
+            .collect();
+        for c in children {
+            r.aliases.remove(&c);
+            r.sessions.remove(&c);
+        }
+    }
+
+    /// Deliver the events of `child` (a worker session) to the queue of
+    /// `parent`, until `parent` unsubscribes or the child detaches.
+    pub(crate) fn alias(&self, child: &str, parent: &str) {
+        let mut r = self.routes();
+        if let Some(tx) = r.sessions.get(parent).cloned() {
+            r.sessions.insert(child.to_string(), tx);
+            r.aliases.insert(child.to_string(), parent.to_string());
+        }
+    }
+
+    /// Stop delivering the events of a child session.
+    pub(crate) fn unalias(&self, child: &str) {
+        let mut r = self.routes();
+        if r.aliases.remove(child).is_some() {
+            r.sessions.remove(child);
+        }
     }
 
     /// Send a command; the response is collected with [`Connection::wait`].
@@ -297,6 +329,7 @@ impl Connection {
         }
         // Dropping the senders ends every page's event loop.
         r.sessions.clear();
+        r.aliases.clear();
     }
 }
 

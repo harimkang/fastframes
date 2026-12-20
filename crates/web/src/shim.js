@@ -20,14 +20,38 @@
   var origSetTimeout = window.setTimeout.bind(window);
   var origSetInterval = window.setInterval.bind(window);
 
-  // Clock.
-  var nowMs = function () { return seconds * 1000; };
+  // Clock. The page sees a virtual clock that is the seek time: `Date.now()`
+  // and `new Date()` give 2000-01-01T00:00:00Z plus t, `performance.now()`
+  // gives t in milliseconds. Frames are independent captures, so the clock
+  // moves backwards when a render seeks backwards.
+  var EPOCH_MS = 946684800000;
+  var virtualNow = function () { return EPOCH_MS + seconds * 1000; };
   try {
     Object.defineProperty(window.performance, "now", {
-      value: nowMs, configurable: true, writable: true
+      value: function now() { return seconds * 1000; }, configurable: true, writable: true
     });
   } catch (e) {}
-  Date.now = function () { return 946684800000 + seconds * 1000; };
+  var OrigDate = window.Date;
+  // `Date` with the virtual time for the no-argument forms; every argument
+  // form, the statics (UTC, parse), the prototype and `instanceof` are the
+  // original's.
+  var VirtualDate = function Date(year, month, day, hours, minutes, seconds_, ms) {
+    if (!new.target) return new OrigDate(virtualNow()).toString();
+    var args = arguments.length === 0 ? [virtualNow()] : Array.prototype.slice.call(arguments);
+    return Reflect.construct(OrigDate, args, new.target);
+  };
+  Object.setPrototypeOf(VirtualDate, OrigDate);
+  VirtualDate.prototype = OrigDate.prototype;
+  try {
+    Object.defineProperty(OrigDate.prototype, "constructor", {
+      value: VirtualDate, configurable: true, writable: true
+    });
+  } catch (e) {}
+  VirtualDate.now = function now() { return virtualNow(); };
+  OrigDate.now = VirtualDate.now;
+  try {
+    Object.defineProperty(window, "Date", { value: VirtualDate, configurable: true, writable: true });
+  } catch (e) {}
 
   // Deterministic random numbers: Mulberry32 seeded with 0x5EED at load, and
   // reseeded from the seek time on every frame so a frame's pixels do not
@@ -65,12 +89,24 @@
   // WebRTC) or that should be reported where they are called (EventSource,
   // sendBeacon). Without network access they refuse; with it they are
   // reported as used. Reports go to the driver through a DevTools binding.
+  // The binding is taken now, before any page script runs, and removed from
+  // the page's reach, so a page can neither silence nor forge reports.
+  var reportBinding = window.__ffReport;
+  try { delete window.__ffReport; } catch (e) {}
   function report(kind, url) {
     try {
-      var b = window.__ffReport;
-      if (typeof b === "function") b(JSON.stringify({ kind: kind, url: String(url) }));
+      if (typeof reportBinding === "function") {
+        reportBinding(JSON.stringify({ kind: kind, url: String(url) }));
+      }
     } catch (e) {}
   }
+  // The content security policy (sent with project files when the network is
+  // off) refuses connections the guards below cannot see; report those.
+  window.addEventListener("securitypolicyviolation", function (e) {
+    if (e.effectiveDirective === "connect-src" || e.violatedDirective === "connect-src") {
+      report("blocked", e.blockedURI);
+    }
+  }, true);
   function absolute(url) {
     try { return new URL(String(url), location.href).href; } catch (e) { return String(url); }
   }
@@ -81,6 +117,10 @@
     var Orig = window[name];
     if (typeof Orig !== "function") return;
     var Guarded = function () {
+      if (!new.target) {
+        throw new TypeError("Failed to construct '" + name +
+          "': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      }
       var url = urlOf(arguments);
       if (!inProject(url)) {
         if (!cfg.network) {
@@ -90,9 +130,18 @@
         }
         report("used", url);
       }
-      return Reflect.construct(Orig, arguments, new.target || Guarded);
+      return Reflect.construct(Orig, arguments, new.target);
     };
+    // Statics (WebSocket.OPEN, EventSource.CONNECTING, ...) through the
+    // prototype chain; `prototype.constructor` must not lead back to Orig.
+    Object.setPrototypeOf(Guarded, Orig);
+    try { Object.defineProperty(Guarded, "name", { value: name }); } catch (e) {}
     Guarded.prototype = Orig.prototype;
+    try {
+      Object.defineProperty(Orig.prototype, "constructor", {
+        value: Guarded, configurable: true, writable: true
+      });
+    } catch (e) {}
     try {
       Object.defineProperty(window, name, { value: Guarded, configurable: true, writable: true });
     } catch (e) {}
@@ -267,7 +316,7 @@
     if (el.currentTime === target && !el.seeking) {
       // Already there: only wait for the frame at this position to arrive.
       if (el.readyState >= 2) return Promise.resolve();
-      return firstEvent(el, ["loadeddata", "error", "emptied"]);
+      return Promise.race([firstEvent(el, ["loadeddata", "error", "emptied"]), sleep(1000)]);
     }
     var settled = firstEvent(el, ["seeked", "error", "emptied"]);
     el.currentTime = target;

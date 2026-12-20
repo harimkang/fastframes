@@ -195,17 +195,26 @@ fn never_ready_page_is_a_load_timeout() {
     .unwrap();
     let server = ProjectServer::start(&fixtures()).unwrap();
     // Under heavy load the navigation itself may already use up the load
-    // timeout; either way the result is a load timeout, and waiting for
-    // readiness never takes much longer than the load timeout.
-    let err = match browser.open(&spec("ready-never.html", [100, 100]), &server) {
-        Err(e) => e,
+    // timeout; either way the result is a load timeout, within the load
+    // timeout (plus slack) of the navigation start.
+    let started = std::time::Instant::now();
+    let (err, waited) = match browser.open(&spec("ready-never.html", [100, 100]), &server) {
+        // Tab setup (start timeout) may come first, then navigation.
+        Err(e) => (
+            e,
+            started
+                .elapsed()
+                .saturating_sub(std::time::Duration::from_secs(20)),
+        ),
         Ok(mut page) => {
             let started = std::time::Instant::now();
-            let e = page.wait_ready().unwrap_err();
-            assert!(started.elapsed() < std::time::Duration::from_secs(5));
-            e
+            (page.wait_ready().unwrap_err(), started.elapsed())
         }
     };
+    assert!(
+        waited < std::time::Duration::from_millis(1500 + 3000),
+        "load timeout took {waited:?}"
+    );
     assert!(matches!(err, WebError::LoadTimeout), "{err:?}");
 }
 
@@ -713,4 +722,350 @@ window.__ff.seek = t => t > 0.5 ? new Promise(() => {}) : undefined;
     );
     let err = page.capture(0.0).unwrap_err();
     assert!(err.to_string().contains("open a new page"), "{err}");
+}
+
+/// Width of the red bar in row 5 (pages draw one 10 px step per passed check).
+fn checks_passed(img: &Image) -> u32 {
+    img.span(5, red).map(|(a, b)| (b - a + 5) / 10).unwrap_or(0)
+}
+
+/// Draws `ok` passed checks as a red bar in `<canvas id=c>`; the page defines
+/// `checks()` returning an array of booleans (or a promise of one).
+const CHECKS_SCRIPT: &str = r#"
+<canvas id="c" width="400" height="10"></canvas>
+<script>
+async function drawChecks() {
+  let results;
+  try { results = await checks(); } catch (e) { results = []; }
+  window.__results = results;
+  const ok = results.filter(x => x === true).length;
+  const ctx = document.getElementById("c").getContext("2d");
+  ctx.clearRect(0, 0, 400, 10);
+  ctx.fillStyle = "rgb(255,0,0)";
+  ctx.fillRect(0, 0, ok * 10, 10);
+}
+</script>"#;
+
+fn checks_page(body: &str) -> Vec<u8> {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <style>html,body{{margin:0;background:transparent}}</style></head><body>{CHECKS_SCRIPT}{body}</body></html>"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn worker_network_is_blocked() {
+    let Some(chrome) = common::chrome_or_skip("worker_network_is_blocked") else {
+        return;
+    };
+    let t = TempDir::new("chrome-worker");
+    let worker_src = "const base = '127.0.0.1:' + self.location.hash.slice(1);\n\
+         try { new WebSocket('ws://' + base + '/w-ws'); } catch (e) {}\n\
+         try { new EventSource('http://' + base + '/w-es'); } catch (e) {}\n\
+         fetch('http://' + base + '/w-fetch').catch(() => {});\n";
+    common::write(&t.path().join("w.js"), worker_src.as_bytes());
+    common::write(
+        &t.path().join("worker.html"),
+        br#"<!doctype html><html><body><script>
+const port = String(window.__ff.vars.port);
+const src = "const base = '127.0.0.1:" + port + "';" +
+  "try { new WebSocket('ws://' + base + '/b-ws'); } catch (e) {}" +
+  "try { new EventSource('http://' + base + '/b-es'); } catch (e) {}" +
+  "fetch('http://' + base + '/b-fetch').catch(() => {});";
+new Worker(URL.createObjectURL(new Blob([src])));
+new Worker("w.js#" + port);
+window.__ff.ready = new Promise(r => setTimeout(r, 500));
+</script></body></html>"#,
+    );
+    let local = listener();
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("worker.html", [50, 50]);
+    s.vars = serde_json::json!({"port": local.port});
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    page.capture(0.0).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        local.hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a worker request left the page"
+    );
+    let events = page.take_events();
+    let port = format!("127.0.0.1:{}", local.port);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, PageEvent::NetworkBlocked(u) if u.contains(&port))),
+        "no blocked worker request reported: {events:?}"
+    );
+    assert!(server.served().contains_key("w.js"));
+}
+
+#[test]
+fn guarded_constructors_cannot_be_bypassed() {
+    let Some(chrome) = common::chrome_or_skip("guarded_constructors_cannot_be_bypassed") else {
+        return;
+    };
+    let t = TempDir::new("chrome-bypass");
+    common::write(
+        &t.path().join("bypass.html"),
+        br#"<!doctype html><html><body><script>
+const base = "127.0.0.1:" + window.__ff.vars.port;
+try { new WebSocket.prototype.constructor("ws://" + base + "/proto"); } catch (e) {}
+try { new (Object.getPrototypeOf(new EventSource.prototype.constructor("data:,")).constructor)("http://" + base + "/es-proto"); } catch (e) {}
+</script></body></html>"#,
+    );
+    let local = listener();
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("bypass.html", [50, 50]);
+    s.vars = serde_json::json!({"port": local.port});
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(local.hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let events = page.take_events();
+    let ws = format!("ws://127.0.0.1:{}/proto", local.port);
+    assert!(
+        events.contains(&PageEvent::NetworkBlocked(ws.clone())),
+        "{ws} not reported in {events:?}"
+    );
+}
+
+#[test]
+fn guards_keep_constructor_behaviour_when_network_is_allowed() {
+    let Some(chrome) =
+        common::chrome_or_skip("guards_keep_constructor_behaviour_when_network_is_allowed")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-statics");
+    let local = listener();
+    common::write(
+        &t.path().join("statics.html"),
+        &checks_page(
+            r#"<script>
+async function checks() {
+  const url = "ws://127.0.0.1:" + window.__ff.vars.port + "/s";
+  let noNew = false;
+  try { WebSocket(url); } catch (e) { noNew = e instanceof TypeError; }
+  const ws = new WebSocket(url);
+  return [
+    WebSocket.OPEN === 1, WebSocket.CLOSED === 3, EventSource.CONNECTING === 0,
+    noNew, ws instanceof WebSocket, ws.constructor === WebSocket,
+    WebSocket.name === "WebSocket", typeof RTCPeerConnection.generateCertificate === "function",
+  ];
+}
+window.__ff.seek = () => drawChecks();
+</script>"#,
+        ),
+    );
+    let browser = launch_with(&chrome, Timeouts::scaled(1.0), true);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("statics.html", [400, 10]);
+    s.vars = serde_json::json!({"port": local.port});
+    s.network.allow = true;
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    let img = Image::decode(&page.capture(0.0).unwrap());
+    assert_eq!(checks_passed(&img), 8);
+}
+
+#[test]
+fn page_clock_is_consistent() {
+    let Some(chrome) = common::chrome_or_skip("page_clock_is_consistent") else {
+        return;
+    };
+    let t = TempDir::new("chrome-date");
+    common::write(
+        &t.path().join("date.html"),
+        &checks_page(
+            r#"<script>
+let t = 0;
+function checks() {
+  const now = new Date();
+  return [
+    now.getTime() === Date.now(),
+    Date.now() === 946684800000 + t * 1000,
+    performance.now() === t * 1000,
+    now instanceof Date,
+    new Date(2020, 0, 1).getFullYear() === 2020 && new Date(2020, 0, 1).getMonth() === 0,
+    new Date(0).getTime() === 0,
+    new Date("2020-01-01T00:00:00Z").getTime() === 1577836800000,
+    Date.UTC(2020, 0, 1) === 1577836800000,
+    Date.parse("2020-01-01T00:00:00Z") === 1577836800000,
+    typeof Date() === "string",
+    Date.prototype.constructor === Date && Object.prototype.toString.call(now) === "[object Date]",
+  ];
+}
+window.__ff.seek = s => { t = s; return drawChecks(); };
+</script>"#,
+        ),
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("date.html", [400, 10]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    for time in [2.5, 0.0, 1.25] {
+        let img = Image::decode(&page.capture(time).unwrap());
+        assert_eq!(checks_passed(&img), 11, "t={time}");
+    }
+}
+
+#[test]
+fn connection_policy_keeps_project_access() {
+    let Some(chrome) = common::chrome_or_skip("connection_policy_keeps_project_access") else {
+        return;
+    };
+    let t = TempDir::new("chrome-csp");
+    common::write(&t.path().join("data.txt"), b"hello");
+    common::write(&t.path().join("sub/more.txt"), b"more");
+    common::write(&t.path().join("a.wav"), &wav());
+    let font = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../text/tests/fonts/FFTestLatin-Regular.otf"),
+    )
+    .unwrap();
+    common::write(&t.path().join("font.otf"), &font);
+    common::write(
+        &t.path().join("w.js"),
+        b"fetch('data.txt').then(r => r.text()).then(x => postMessage(x));",
+    );
+    let mapped = t.path().join("..").join("mapped-data.json");
+    common::write(&mapped, b"{\"ok\":true}");
+    common::write(
+        &t.path().join("csp.html"),
+        &checks_page(
+            r#"<audio id="a" data-start="0" src="a.wav"></audio>
+<script>
+async function text(p) { try { return await (await fetch(p)).text(); } catch (e) { return "ERR"; } }
+async function checks() {
+  const xhr = await new Promise(r => {
+    const x = new XMLHttpRequest();
+    x.open("GET", "sub/more.txt");
+    x.onload = () => r(x.responseText);
+    x.onerror = () => r("ERR");
+    x.send();
+  });
+  const blob = URL.createObjectURL(new Blob(["blobby"]));
+  const worker = await new Promise(r => {
+    const w = new Worker("w.js");
+    w.onmessage = e => r(e.data);
+    setTimeout(() => r("ERR"), 3000);
+  });
+  let font = false;
+  try { await new FontFace("T", "url(font.otf)").load(); font = true; } catch (e) {}
+  const mapped = await text("https://cdn.example.test/data.json?v=3");
+  return [
+    await text("data.txt") === "hello",
+    xhr === "more",
+    await text("data:text/plain,inline") === "inline",
+    await text(blob) === "blobby",
+    worker === "hello",
+    font,
+    mapped === '{"ok":true}',
+    document.getElementById("a").readyState >= 1,
+  ];
+}
+window.__ff.seek = () => drawChecks();
+</script>"#,
+        ),
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("csp.html", [400, 10]);
+    // Mapped by its exact URL, query included.
+    s.network.map.insert(
+        "https://cdn.example.test/data.json?v=3".to_string(),
+        mapped.clone(),
+    );
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    let img = Image::decode(&page.capture(0.0).unwrap());
+    let events = page.take_events();
+    assert_eq!(checks_passed(&img), 8, "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PageEvent::NetworkBlocked(_))),
+        "{events:?}"
+    );
+    std::fs::remove_file(mapped).unwrap();
+}
+
+#[test]
+fn worker_requests_are_seen_when_network_is_allowed() {
+    let Some(chrome) = common::chrome_or_skip("worker_requests_are_seen_when_network_is_allowed")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-worker-allow");
+    common::write(
+        &t.path().join("worker.html"),
+        br#"<!doctype html><html><body><script>
+const port = String(window.__ff.vars.port);
+const src = "fetch('http://127.0.0.1:" + port + "/w-fetch').catch(() => {});" +
+  "new WebSocket('ws://127.0.0.1:" + port + "/w-ws');";
+new Worker(URL.createObjectURL(new Blob([src])));
+window.__ff.ready = new Promise(r => setTimeout(r, 500));
+</script></body></html>"#,
+    );
+    let local = listener();
+    let browser = launch_with(&chrome, Timeouts::scaled(1.0), true);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("worker.html", [50, 50]);
+    s.vars = serde_json::json!({"port": local.port});
+    s.network.allow = true;
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    let events = page.take_events();
+    let url = format!("http://127.0.0.1:{}/w-fetch", local.port);
+    assert!(
+        events.contains(&PageEvent::NetworkUsed(url.clone())),
+        "worker request {url} not seen: {events:?}"
+    );
+    let ws = format!("ws://127.0.0.1:{}/w-ws", local.port);
+    assert!(
+        events.contains(&PageEvent::NetworkUsed(ws.clone())),
+        "worker socket {ws} not seen: {events:?}"
+    );
+}
+
+#[test]
+fn pages_cannot_silence_or_forge_reports() {
+    let Some(chrome) = common::chrome_or_skip("pages_cannot_silence_or_forge_reports") else {
+        return;
+    };
+    let t = TempDir::new("chrome-forge");
+    common::write(
+        &t.path().join("forge.html"),
+        br#"<!doctype html><html><body><script>
+const had = typeof window.__ffReport;
+try { window.__ffReport('{"kind":"used","url":"forged:" + had}'); } catch (e) {}
+window.__ffReport = () => {};
+try { new WebSocket("ws://127.0.0.1:" + window.__ff.vars.port + "/silenced"); } catch (e) {}
+</script></body></html>"#,
+    );
+    let local = listener();
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut s = spec("forge.html", [50, 50]);
+    s.vars = serde_json::json!({"port": local.port});
+    let mut page = browser.open(&s, &server).unwrap();
+    page.wait_ready().unwrap();
+    let events = page.take_events();
+    let ws = format!("ws://127.0.0.1:{}/silenced", local.port);
+    assert!(
+        events.contains(&PageEvent::NetworkBlocked(ws.clone())),
+        "{ws} not reported in {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PageEvent::NetworkUsed(_))),
+        "a forged report got through: {events:?}"
+    );
 }
