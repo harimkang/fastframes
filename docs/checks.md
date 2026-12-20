@@ -75,6 +75,19 @@ other node lies entirely outside the canvas.
   children.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
 
+### `effects_cut_off` (layout)
+
+A node's `effects` reach further than effect layers hold content past the
+canvas, and the node has content out there, so part of what its blur would
+carry onto the canvas is left out and the blur may end in a hard edge.
+
+- Threshold: the reach of the node's blurs and drop shadows (in canvas pixels,
+  after its transform) is more than 750 px, and the node's bounds at the
+  settled frame extend more than 750 px past a canvas edge while still lying
+  within that reach of the canvas.
+- How to fix: reduce the blur or the node's scale, or keep what it draws
+  within 750 px of the canvas.
+
 ### `text_overlap` (layout)
 
 Two text or captions nodes show text in the same place at the same time.

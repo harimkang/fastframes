@@ -423,3 +423,85 @@ fn video_within_reach_of_a_blur_is_requested() {
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(frames[0].0, "v.mp4");
 }
+
+// --- edges, large blurs ---------------------------------------------------------
+
+fn white_doc(clips: &[&str]) -> String {
+    doc_tracks(clips).replace(
+        r##""background": "#000000""##,
+        r##""background": "#ffffff""##,
+    )
+}
+
+#[test]
+fn backdrop_at_the_canvas_edges_keeps_the_canvas_opaque() {
+    let glass = |id: &str, x: i32, y: i32, w: i32, h: i32| {
+        format!(
+            r##"{{"type": "rect", "id": "{id}", "dur": 1, "box": {{"x": {x}, "y": {y}, "w": {w}, "h": {h}}},
+                "backdrop": {{"blur": 20}}}}"##
+        )
+    };
+    let clips = [
+        glass("top", 0, 0, 270, 60),
+        glass("bottom", 0, 420, 270, 60),
+        glass("left", 0, 100, 50, 280),
+        glass("right", 220, 100, 50, 280),
+    ];
+    let refs: Vec<&str> = clips.iter().map(String::as_str).collect();
+    let img = render_json(&white_doc(&refs), 0);
+    for (x, y) in [
+        (0, 0),
+        (269, 0),
+        (0, 479),
+        (269, 479),
+        (135, 0),
+        (135, 479),
+        (0, 240),
+        (269, 240),
+    ] {
+        assert_px_near(&img, x, y, [255, 255, 255, 255], 2);
+    }
+}
+
+#[test]
+fn backdrop_at_a_layer_edge_keeps_the_layer_opaque() {
+    // The group is a layer (opacity 0.5) that holds a white rect; the glass
+    // sits on the layer's edge. Its blur repeats the layer's edge pixels,
+    // so the edge stays like the middle.
+    let json = doc(
+        r##"{"type": "group", "id": "g", "dur": 1, "opacity": 0.5, "box": {"x": 35, "y": 140, "w": 200, "h": 200},
+            "children": [
+                {"type": "rect", "id": "w", "dur": 1, "fill": "#ffffff"},
+                {"type": "rect", "id": "glass", "dur": 1, "box": {"x": 0, "y": 0, "w": 200, "h": 40},
+                 "backdrop": {"blur": 15}}
+            ]}"##,
+    );
+    let img = render_json(&json, 0);
+    let middle = px(&img, 135, 240);
+    assert_px_near(&img, 135, 240, [128, 128, 128, 255], 1);
+    for (x, y) in [(35, 140), (234, 140), (135, 140), (35, 160)] {
+        assert_px_near(&img, x, y, middle, 2);
+    }
+}
+
+#[test]
+fn large_scaled_blur_falls_off_smoothly() {
+    let json = r##"{"format": "fastframes", "version": 1,
+        "canvas": {"width": 1080, "height": 1920, "fps": 30, "background": "#000000"},
+        "tracks": [{"id": "t", "clips": [{"type": "rect", "id": "r", "dur": 1,
+            "box": {"x": 340, "y": 0, "w": 400, "h": 350}, "fill": "#ffffff",
+            "transform": {"scale": 2}, "effects": [{"type": "blur", "radius": 250}]}]}]}"##;
+    let img = render_json(json, 0);
+    let col: Vec<u8> = (525..1920).map(|y| px(&img, 540, y)[0]).collect();
+    for (i, w) in col.windows(2).enumerate() {
+        assert!(w[1] <= w[0], "rises at y {}: {} -> {}", 525 + i, w[0], w[1]);
+        assert!(
+            w[0] - w[1] <= 2,
+            "step at y {}: {} -> {}",
+            525 + i,
+            w[0],
+            w[1]
+        );
+    }
+    assert!(*col.last().unwrap() <= 2, "{:?}", col.last());
+}

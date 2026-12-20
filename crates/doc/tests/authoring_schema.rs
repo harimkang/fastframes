@@ -175,3 +175,18 @@ fn structural_errors_are_still_rejected() {
         assert!(validator.errors(&raw).is_some(), "accepted: {clips}");
     }
 }
+
+#[test]
+fn nine_effects_are_rejected_by_the_published_schema() {
+    let validator = Validator::new(authoring_schema(SchemaKind::Document));
+    let one = json!({"type": "invert", "amount": 1});
+    let raw =
+        doc_with(json!([{"type": "rect", "id": "r", "dur": 1, "effects": vec![one.clone(); 9]}]));
+    assert!(validator.errors(&raw).is_some(), "9 effects accepted");
+    let raw = doc_with(json!([{"type": "rect", "id": "r", "dur": 1, "effects": vec![one; 8]}]));
+    if let Some(e) = validator.errors(&raw) {
+        panic!("8 effects rejected:\n{e}");
+    }
+    let text = authoring_schema(SchemaKind::Document).to_string();
+    assert!(text.contains("\"maxItems\":8"), "maxItems 8 in the schema");
+}

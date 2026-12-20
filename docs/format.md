@@ -816,13 +816,17 @@ like `shadow`.
 | `grayscale` | `amount` | 0 to 1 | 0 |
 | `invert` | `amount` | 0 to 1 | 0 |
 | `sepia` | `amount` | 0 to 1 | 0 |
-| `hue_rotate` | `deg` | any number | 0 |
-| `drop_shadow` | `dx`, `dy`, `blur`, `color` | `blur` 0 to 250 | |
+| `hue_rotate` | `deg` | -1000000 to 1000000 | 0 |
+| `drop_shadow` | `dx`, `dy`, `blur`, `color` | `dx`, `dy` -1000000 to 1000000; `blur` 0 to 250 | |
 
-Every field is required; a value outside its range is `invalid_value`.
+Every field is required; a value outside its range is `invalid_value`, for
+static values and animated ones alike.
 
 - `blur` is a Gaussian whose standard deviation is `radius` pixels (as CSS
-  `blur()`); it spreads the node's pixels about three times that far.
+  `blur()`), approximated by three box blurs; it spreads the node's pixels
+  about three times that far (a `radius` of 250 on an unscaled node reaches
+  about 750 px). Blurs above 32 device pixels run at a reduced resolution,
+  which keeps their cost bounded and their falloff smooth.
 - `drop_shadow` draws a copy of the node's alpha in `color`, moved by
   `dx`, `dy` and blurred with a standard deviation of half of `blur` (the
   same rule as `shadow`), under the node. Unlike `shadow`, it follows the
@@ -851,7 +855,10 @@ to the outline, the node's `clip` and scaled by its opacity. The shape's own
 fill then goes on top, so a translucent `fill` gives frosted glass. Only
 `rect`, `ellipse` and `path` take a backdrop (`backdrop_needs_shape`). Inside
 a group that is drawn as one layer (because of its opacity, effects or blend),
-the backdrop sees only what that group has drawn so far.
+the backdrop sees only what that group has drawn so far. Past the edge of the
+canvas (or of that layer) the blur repeats the edge pixels, as browsers do for
+`backdrop-filter`, and the blurred copy is laid over what it replaces, so the
+backdrop never makes a pixel more transparent: an opaque canvas stays opaque.
 
 **Order.** A node is drawn as: its content (with its own `shadow`), then the
 `effects` in order, then its `clip`, then it is combined with `opacity` and
@@ -862,7 +869,11 @@ own first, which is also what isolates the children of a group: a group with
 blend with what is below the group.
 
 Effects make a node draw outside its box; the extra area is not part of its
-`box` for layout or lint.
+`box` for layout or lint. A layer holds what the node draws up to 750 px past
+the canvas on each side, however deeply groups with effects nest; content
+further out does not reach the canvas through a blur. When a blur reaches
+further than that and the node has content out there, `check` warns with
+`effects_cut_off`.
 
 ## Inputs, tokens, styles and overrides
 
@@ -1090,8 +1101,8 @@ Codes by stage:
   `missing_glyph`, `control_character`, `unsupported_script`, `text_overflow`,
   `text_shrunk` (warning).
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
-  `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
-  `outside_safe_zone`.
+  `effects_cut_off`, `text_overlap`, `low_contrast`, `small_text`,
+  `reading_speed`, `outside_safe_zone`.
 
 ## Determinism
 

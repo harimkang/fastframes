@@ -103,27 +103,52 @@ mod tests {
             .unwrap()
     }
 
+    const BOUND: usize = (1080 + 1500) * (1920 + 1500) * 4;
+
+    fn canvas_doc(clip: &str) -> String {
+        format!(
+            r##"{{"format": "fastframes", "version": 1,
+                "canvas": {{"width": 1080, "height": 1920, "fps": 30, "background": "#000000"}},
+                "tracks": [{{"id": "t", "clips": [{clip}]}}]}}"##
+        )
+    }
+
     #[test]
     fn blur_250_full_canvas_is_bounded() {
         PEAK_LAYER_BYTES.with(|c| c.set(0));
-        let img = render(
-            r##"{"format": "fastframes", "version": 1,
-                "canvas": {"width": 1080, "height": 1920, "fps": 30, "background": "#000000"},
-                "tracks": [{"id": "t", "clips": [
-                    {"type": "rect", "id": "r", "dur": 1, "fill": "#ffffff",
-                     "effects": [{"type": "blur", "radius": 250},
-                                 {"type": "drop_shadow", "dx": 300, "dy": 300, "blur": 0, "color": "#ff0000"}]}
-                ]}]}"##,
-        );
+        let img = render(&canvas_doc(
+            r##"{"type": "rect", "id": "r", "dur": 1, "fill": "#ffffff",
+                "effects": [{"type": "blur", "radius": 250},
+                            {"type": "drop_shadow", "dx": 300, "dy": 300, "blur": 0, "color": "#ff0000"}]}"##,
+        ));
         let peak = PEAK_LAYER_BYTES.with(|c| c.get());
         assert!(peak > 0, "a layer was drawn");
-        assert!(
-            peak <= (1080 + 1500) * (1920 + 1500) * 4,
-            "peak layer {peak} bytes"
-        );
+        assert!(peak <= BOUND, "peak layer {peak} bytes");
         // The middle of a blurred full-canvas white rect stays bright.
         let i = (960 * 1080 + 540) * 4;
         assert!(img.rgba[i] > 200, "{:?}", &img.rgba[i..i + 4]);
         assert_eq!(img.rgba[i + 3], 255);
+    }
+
+    #[test]
+    fn nested_blur_layers_are_bounded() {
+        for depth in [3, 6] {
+            let mut node = r##"{"type": "rect", "id": "r", "dur": 1, "fill": "#ffffff",
+                "effects": [{"type": "blur", "radius": 250}]}"##
+                .to_string();
+            for d in 0..depth {
+                node = format!(
+                    r##"{{"type": "group", "id": "g{d}", "dur": 1,
+                        "effects": [{{"type": "blur", "radius": 250}}], "children": [{node}]}}"##
+                );
+            }
+            PEAK_LAYER_BYTES.with(|c| c.set(0));
+            render(&canvas_doc(&node));
+            let peak = PEAK_LAYER_BYTES.with(|c| c.get());
+            assert!(
+                peak > 0 && peak <= BOUND,
+                "depth {depth}: peak layer {peak} bytes"
+            );
+        }
     }
 }

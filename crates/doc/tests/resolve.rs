@@ -1468,3 +1468,35 @@ fn overrides_reach_into_effects() {
         vec![SEffect::Blur(4.0)]
     );
 }
+
+#[test]
+fn effect_offsets_and_angles_are_bounded() {
+    let d = fails(
+        &fx(
+            json!({"effects": [{"type": "drop_shadow", "dx": 1e300, "dy": 0, "blur": 0, "color": "#000"}]}),
+        ),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/effects/0/dx");
+    assert!(d.message.contains("too large"), "{}", d.message);
+    assert!(d.message.contains("1e300"), "{}", d.message);
+    assert!(d.message.contains("1e6"), "{}", d.message);
+    assert!(d.message.len() < 200, "{}", d.message);
+    // Animated values obey the same limit.
+    let d = fails(
+        &fx(json!({"effects": [{"type": "hue_rotate", "deg": 0}],
+                   "animate": [{"prop": "effects.0.deg", "to": 2e6, "dur": 1}]})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/animate/0/to");
+    assert!(d.message.contains("2e6"), "{}", d.message);
+    fails(
+        &fx(
+            json!({"effects": [{"type": "drop_shadow", "dx": 0, "dy": 0, "blur": 0, "color": "#000"}],
+                   "animate": [{"prop": "effects.0.dy", "from": -2e6, "to": 0, "dur": 1}]}),
+        ),
+        "invalid_value",
+    );
+    ok(&fx(json!({"effects": [{"type": "hue_rotate", "deg": 0}],
+                  "animate": [{"prop": "effects.0.deg", "to": 720, "dur": 1}]})));
+}

@@ -82,6 +82,9 @@ pub struct SCommon {
     pub backdrop: Option<SBackdrop>,
 }
 
+/// The largest size of an effect offset (`dx`, `dy`) or angle (`deg`).
+pub const EFFECT_LIMIT: f32 = 1.0e6;
+
 /// A filter effect with its static values. Lengths are node-local pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SEffect {
@@ -135,10 +138,15 @@ impl SEffect {
         }
     }
 
-    /// The allowed range of a numeric field; `None` when any finite value is
-    /// allowed or the effect has no such numeric field.
+    /// The allowed range of a numeric field; `None` when the effect has no
+    /// such numeric field. Offsets and angles may be any number up to
+    /// [`EFFECT_LIMIT`] in size.
     pub fn range(&self, field: EffectField) -> Option<(f32, f32)> {
         match (self, field) {
+            (SEffect::HueRotate(_), EffectField::Deg)
+            | (SEffect::DropShadow(_), EffectField::Dx | EffectField::Dy) => {
+                Some((-EFFECT_LIMIT, EFFECT_LIMIT))
+            }
             (SEffect::Blur(_), EffectField::Radius) => Some((0.0, 250.0)),
             (SEffect::DropShadow(_), EffectField::Blur) => Some((0.0, 250.0)),
             (

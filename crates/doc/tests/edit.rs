@@ -897,3 +897,22 @@ fn set_reaches_into_effects() {
     );
     assert!(out.report.ok(), "{:#?}", out.report.diagnostics);
 }
+
+#[test]
+fn field_not_applicable_fix_removes_the_field() {
+    let loader = MemLoader::default().with_media("a.wav", 5.0);
+    let raw = doc(vec![json!({
+        "type": "audio", "id": "a", "src": "a.wav", "dur": 1,
+        "effects": [{"type": "blur", "radius": 1}]
+    })]);
+    let (_, report) = fastframes_doc::build_scene(&raw, &BindInputs::default(), &loader);
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "field_not_applicable")
+        .expect("field_not_applicable");
+    let fix = d.fix.clone().expect("a fix");
+    let out = apply_edits(&raw, &fix, &BindInputs::default(), &loader).unwrap();
+    assert!(out.document.pointer("/tracks/0/clips/0/effects").is_none());
+    assert!(out.report.ok(), "{:#?}", out.report.diagnostics);
+}

@@ -12,14 +12,25 @@ use crate::blur::box_sizes;
 use crate::layout::rect_bounds;
 use crate::paint::{IRect, Target};
 
-/// The furthest, in device pixels, the effects of one node may reach past
-/// what it draws: three standard deviations of the largest blur. It bounds
-/// every layer to the target grown by this much on each side.
+/// How far past the canvas, in device pixels, an effect layer may hold
+/// content. A blur reaches about three standard deviations (a `blur` of 250
+/// on an unscaled node reaches about 750 px), so this lets every such blur
+/// see everything that can reach the canvas, while each layer stays within
+/// the canvas grown by this much on every side. Content further out than
+/// this is left out of the layer; `lint` warns when that changes pixels
+/// (`effects_cut_off`).
 pub(crate) const MAX_EFFECT_SPREAD: f32 = 750.0;
 
 /// Device blurs above this are no different on any canvas; it keeps the box
 /// arithmetic far from overflow.
 const MAX_DEVICE_SIGMA: f32 = 10_000.0;
+
+/// Blurs above this standard deviation (device pixels) run on a copy
+/// downscaled by an integer factor, so their cost stays bounded.
+const FULL_RES_SIGMA: f32 = 32.0;
+
+/// Reaches are capped here only to stay finite; no layer gets near it.
+const MAX_REACH: f32 = 1.0e7;
 
 /// How much `m` scales lengths: the square root of its determinant.
 fn length_scale(m: &Transform) -> f32 {
@@ -50,30 +61,61 @@ fn device_offset(dx: f32, dy: f32, m: &Transform) -> (f32, f32) {
     (ok(ox), ok(oy))
 }
 
-/// How far a blur of `sigma` device pixels spreads: three deviations.
-fn blur_spread(sigma: f32) -> f32 {
-    (3.0 * sigma).ceil()
+/// The downscale factor and the sigma to blur with at that scale.
+fn blur_plan(sigma: f32) -> (usize, f32) {
+    if sigma > FULL_RES_SIGMA {
+        let k = (sigma / FULL_RES_SIGMA).ceil();
+        (k as usize, sigma / k)
+    } else {
+        (1, sigma)
+    }
+}
+
+/// Total radius of three box passes.
+fn box_reach(sizes: [u32; 3]) -> usize {
+    sizes
+        .iter()
+        .map(|s| (*s as usize).saturating_sub(1) / 2)
+        .sum()
+}
+
+/// How far, in device pixels, a blur of `sigma` actually reaches: the
+/// combined radius of its box passes (about three deviations), plus a block
+/// for a downscaled blur. Nothing beyond it is touched.
+pub(crate) fn blur_reach(sigma: f32) -> f32 {
+    if sigma.is_nan() || sigma <= 0.0 {
+        return 0.0;
+    }
+    let (k, s) = blur_plan(sigma);
+    let r = box_reach(box_sizes(s)) as f32;
+    if k == 1 {
+        r
+    } else {
+        // A block of the downscaled copy and the upscale's interpolation
+        // each add up to one block.
+        (r + 2.0) * k as f32
+    }
 }
 
 /// How far `effects` grow what a node draws under `m`, in device pixels:
-/// `3σ` for every blur, `3σ` plus the offset for every drop shadow, capped at
-/// [`MAX_EFFECT_SPREAD`].
+/// the reach of every blur, and the reach plus the offset of every drop
+/// shadow.
 pub(crate) fn effects_spread(effects: &[SEffect], m: &Transform) -> f32 {
     let mut total = 0.0f32;
     for e in effects {
         total += match e {
-            SEffect::Blur(r) => blur_spread(device_sigma(*r, m)),
+            SEffect::Blur(r) => blur_reach(device_sigma(*r, m)),
             SEffect::DropShadow(s) => {
                 let (ox, oy) = device_offset(s.dx, s.dy, m);
-                blur_spread(device_sigma(s.blur / 2.0, m)) + ox.abs().max(oy.abs()).ceil()
+                blur_reach(device_sigma(s.blur / 2.0, m)) + ox.abs().max(oy.abs()).ceil()
             }
             _ => 0.0,
         };
     }
     if total.is_finite() {
-        total.min(MAX_EFFECT_SPREAD)
+        total.min(MAX_REACH)
     } else {
-        MAX_EFFECT_SPREAD
+        MAX_REACH
     }
 }
 
@@ -88,13 +130,6 @@ pub(crate) fn color_matrix(e: &SEffect) -> Option<[f32; 20]> {
             m[i * 5..i * 5 + 5].copy_from_slice(row);
         }
         m
-    };
-    let linear = |slope: f32, intercept: f32| {
-        rows(
-            [slope, 0.0, 0.0, 0.0, intercept],
-            [0.0, slope, 0.0, 0.0, intercept],
-            [0.0, 0.0, slope, 0.0, intercept],
-        )
     };
     Some(match *e {
         SEffect::Brightness(a) => linear(a, 0.0),
@@ -184,6 +219,18 @@ pub(crate) fn color_matrix(e: &SEffect) -> Option<[f32; 20]> {
     })
 }
 
+/// The matrix that scales every color channel by `slope` and adds
+/// `intercept`.
+fn linear(slope: f32, intercept: f32) -> [f32; 20] {
+    let mut m = [0.0f32; 20];
+    for c in 0..3 {
+        m[c * 5 + c] = slope;
+        m[c * 5 + 4] = intercept;
+    }
+    m[18] = 1.0;
+    m
+}
+
 fn saturate(s: f32) -> [f32; 20] {
     [
         0.213 + 0.787 * s,
@@ -238,9 +285,18 @@ fn apply_matrix(pm: &mut Pixmap, m: &[f32; 20]) {
     }
 }
 
-/// Blurs one 8-bit plane in 8.8 fixed point with three box passes of the
-/// given widths; samples outside the plane count as zero.
-fn blur_plane(plane: &mut [u16], w: usize, h: usize, sizes: [u32; 3]) {
+/// What a blur sees past the edge of its pixmap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Edge {
+    /// Nothing: transparent pixels.
+    Transparent,
+    /// The edge pixels repeated, as browsers do for `backdrop-filter`.
+    Clamp,
+}
+
+/// Blurs a plane of 8.8 fixed-point samples with three box passes of the
+/// given widths.
+fn blur_plane(plane: &mut [u16], w: usize, h: usize, sizes: [u32; 3], edge: Edge) {
     if w == 0 || h == 0 || plane.len() != w * h {
         return;
     }
@@ -253,7 +309,7 @@ fn blur_plane(plane: &mut [u16], w: usize, h: usize, sizes: [u32; 3]) {
             continue;
         }
         for y in 0..h {
-            box_line(&mut plane[y * w..(y + 1) * w], 1, w, r, &mut tmp);
+            box_line(&mut plane[y * w..(y + 1) * w], w, r, edge, &mut tmp);
         }
         // Columns run row by row with one running sum per column, which
         // reads memory in order.
@@ -261,23 +317,32 @@ fn blur_plane(plane: &mut [u16], w: usize, h: usize, sizes: [u32; 3]) {
         sums.clear();
         sums.resize(w, 0);
         let d = 2 * r as u64 + 1;
-        for row in plane.chunks_exact(w).take(r.min(h - 1) + 1) {
-            for (s, v) in sums.iter_mut().zip(row) {
-                *s += u64::from(*v);
+        let row = |i: isize| -> Option<&[u16]> {
+            let i = match edge {
+                Edge::Transparent if i < 0 || i >= h as isize => return None,
+                Edge::Transparent => i as usize,
+                Edge::Clamp => i.clamp(0, h as isize - 1) as usize,
+            };
+            Some(&plane[i * w..(i + 1) * w])
+        };
+        for i in -(r as isize)..=r as isize {
+            if let Some(src) = row(i) {
+                for (s, v) in sums.iter_mut().zip(src) {
+                    *s += u64::from(*v);
+                }
             }
         }
         for y in 0..h {
             for (o, s) in out[y * w..(y + 1) * w].iter_mut().zip(&sums) {
                 *o = ((s + d / 2) / d) as u16;
             }
-            if let Some(add) = y.checked_add(r + 1).filter(|a| *a < h) {
-                for (s, v) in sums.iter_mut().zip(&plane[add * w..(add + 1) * w]) {
+            if let Some(src) = row((y + r + 1) as isize) {
+                for (s, v) in sums.iter_mut().zip(src) {
                     *s += u64::from(*v);
                 }
             }
-            if y >= r {
-                let sub = y - r;
-                for (s, v) in sums.iter_mut().zip(&plane[sub * w..(sub + 1) * w]) {
+            if let Some(src) = row(y as isize - r as isize) {
+                for (s, v) in sums.iter_mut().zip(src) {
                     *s -= u64::from(*v);
                 }
             }
@@ -286,31 +351,88 @@ fn blur_plane(plane: &mut [u16], w: usize, h: usize, sizes: [u32; 3]) {
     }
 }
 
-/// One box pass over `n` samples spaced `stride` apart.
-fn box_line(data: &mut [u16], stride: usize, n: usize, r: usize, tmp: &mut [u16]) {
+/// One box pass over a line of `n` samples.
+fn box_line(data: &mut [u16], n: usize, r: usize, edge: Edge, tmp: &mut [u16]) {
     let d = 2 * r as u64 + 1;
-    let get = |data: &[u16], i: usize| u64::from(data[i * stride]);
-    let mut sum: u64 = (0..=r.min(n - 1)).map(|i| get(data, i)).sum();
+    let at = |i: isize| -> u64 {
+        match edge {
+            Edge::Transparent if i < 0 || i >= n as isize => 0,
+            Edge::Transparent => u64::from(data[i as usize]),
+            Edge::Clamp => u64::from(data[i.clamp(0, n as isize - 1) as usize]),
+        }
+    };
+    let mut sum: u64 = (-(r as isize)..=r as isize).map(at).sum();
     for (i, out) in tmp.iter_mut().enumerate().take(n) {
         *out = ((sum + d / 2) / d) as u16;
-        if let Some(add) = i.checked_add(r + 1).filter(|a| *a < n) {
-            sum += get(data, add);
-        }
-        if i >= r {
-            sum -= get(data, i - r);
+        sum += at((i + r + 1) as isize);
+        sum -= at(i as isize - r as isize);
+    }
+    data[..n].copy_from_slice(&tmp[..n]);
+}
+
+/// Averages `k` x `k` blocks of a plane; blocks past the edge count missing
+/// pixels as zero (`Transparent`) or leave them out (`Clamp`).
+fn downscale(plane: &[u16], w: usize, h: usize, k: usize, edge: Edge) -> (Vec<u16>, usize, usize) {
+    let (sw, sh) = (w.div_ceil(k), h.div_ceil(k));
+    let mut sums = vec![0u64; sw * sh];
+    for y in 0..h {
+        let sy = y / k;
+        for (x, v) in plane[y * w..(y + 1) * w].iter().enumerate() {
+            sums[sy * sw + x / k] += u64::from(*v);
         }
     }
-    for (i, v) in tmp.iter().enumerate().take(n) {
-        data[i * stride] = *v;
+    let small = sums
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let (sx, sy) = (i % sw, i / sw);
+            let n = match edge {
+                Edge::Transparent => (k * k) as u64,
+                Edge::Clamp => ((w - sx * k).min(k) * (h - sy * k).min(k)) as u64,
+            };
+            ((s + n / 2) / n) as u16
+        })
+        .collect();
+    (small, sw, sh)
+}
+
+/// Bilinear upscale of a `sw` x `sh` plane by `k` to `w` x `h`, sampling at
+/// pixel centers, as 8-bit values.
+fn upscale(small: &[u16], sw: usize, sh: usize, k: usize, w: usize, h: usize) -> Vec<u8> {
+    let axis = |i: usize, n: usize| {
+        let f = (i as f32 + 0.5) / k as f32 - 0.5;
+        if f <= 0.0 {
+            return (0, 0, 0.0f32);
+        }
+        let i0 = (f.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        (i0, i1, f - f.floor())
+    };
+    let cols: Vec<(usize, usize, f32)> = (0..w).map(|x| axis(x, sw)).collect();
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let (y0, y1, ty) = axis(y, sh);
+        let (r0, r1) = (
+            &small[y0 * sw..(y0 + 1) * sw],
+            &small[y1 * sw..(y1 + 1) * sw],
+        );
+        for &(x0, x1, tx) in &cols {
+            let top = f32::from(r0[x0]) + (f32::from(r0[x1]) - f32::from(r0[x0])) * tx;
+            let bottom = f32::from(r1[x0]) + (f32::from(r1[x1]) - f32::from(r1[x0])) * tx;
+            let v = top + (bottom - top) * ty;
+            out.push(((v / 256.0) + 0.5).clamp(0.0, 255.0) as u8);
+        }
     }
+    out
 }
 
 /// Gaussian blur of a premultiplied pixmap with `sigma` device pixels:
-/// three box passes on each channel. Pixels outside the pixmap count as
-/// transparent.
-pub(crate) fn blur_rgba(pm: &mut Pixmap, sigma: f32) {
-    let sizes = box_sizes(sigma);
-    if sizes == [1, 1, 1] {
+/// three box passes on each channel, on a copy downscaled by an integer
+/// factor when `sigma` is above [`FULL_RES_SIGMA`].
+pub(crate) fn blur_rgba(pm: &mut Pixmap, sigma: f32, edge: Edge) {
+    let (k, s) = blur_plan(sigma);
+    let sizes = box_sizes(s);
+    if k == 1 && sizes == [1, 1, 1] {
         return;
     }
     let (w, h) = (pm.width() as usize, pm.height() as usize);
@@ -320,11 +442,17 @@ pub(crate) fn blur_rgba(pm: &mut Pixmap, sigma: f32) {
         for (p, px) in plane.iter_mut().zip(pm.data().chunks_exact(4)) {
             *p = u16::from(px[c]) << 8;
         }
-        blur_plane(&mut plane, w, h, sizes);
-        *dst = plane
-            .iter()
-            .map(|v| ((u32::from(*v) + 128) >> 8).min(255) as u8)
-            .collect();
+        *dst = if k == 1 {
+            blur_plane(&mut plane, w, h, sizes, edge);
+            plane
+                .iter()
+                .map(|v| ((u32::from(*v) + 128) >> 8).min(255) as u8)
+                .collect()
+        } else {
+            let (mut small, sw, sh) = downscale(&plane, w, h, k, edge);
+            blur_plane(&mut small, sw, sh, sizes, edge);
+            upscale(&small, sw, sh, k, w, h)
+        };
     }
     for (i, px) in pm.data_mut().chunks_exact_mut(4).enumerate() {
         let a = out[3][i];
@@ -362,16 +490,10 @@ fn drop_shadow(pm: &mut Pixmap, s: &SShadow, m: &Transform) {
         Transform::from_translate(ox, oy),
         None,
     );
-    let (w, h) = (shadow.width() as usize, shadow.height() as usize);
-    let mut plane: Vec<u16> = shadow
-        .data()
-        .chunks_exact(4)
-        .map(|p| u16::from(p[3]) << 8)
-        .collect();
-    blur_plane(&mut plane, w, h, box_sizes(sigma));
+    blur_rgba(&mut shadow, sigma, Edge::Transparent);
     let [cr, cg, cb, ca] = s.color;
-    for (px, v) in shadow.data_mut().chunks_exact_mut(4).zip(plane) {
-        let a = ((u32::from(v) + 128) >> 8).min(255);
+    for px in shadow.data_mut().chunks_exact_mut(4) {
+        let a = u32::from(px[3]);
         let a_out = (u32::from(ca) * a + 127) / 255;
         let pre = |c: u8| ((u32::from(c) * a_out + 127) / 255) as u8;
         px.copy_from_slice(&[pre(cr), pre(cg), pre(cb), a_out as u8]);
@@ -392,7 +514,7 @@ fn drop_shadow(pm: &mut Pixmap, s: &SShadow, m: &Transform) {
 pub(crate) fn apply_effects(layer: &mut Pixmap, effects: &[SEffect], m: &Transform) {
     for e in effects {
         match e {
-            SEffect::Blur(r) => blur_rgba(layer, device_sigma(*r, m)),
+            SEffect::Blur(r) => blur_rgba(layer, device_sigma(*r, m), Edge::Transparent),
             SEffect::DropShadow(s) => drop_shadow(layer, s, m),
             other => {
                 if let Some(matrix) = color_matrix(other) {
@@ -407,6 +529,12 @@ pub(crate) fn apply_effects(layer: &mut Pixmap, effects: &[SEffect], m: &Transfo
 /// with the canvas transform `m`), adjusts its brightness and saturation and
 /// puts it back through the anti-aliased outline, the target's clip and
 /// `opacity`.
+///
+/// The blur repeats the target's edge pixels past its edge, so a backdrop
+/// at the edge of the canvas (or of a layer) does not fade toward
+/// transparent. The blurred copy is laid over the pixel it replaces, so a
+/// pixel never becomes more transparent than it was: an opaque canvas stays
+/// opaque.
 pub(crate) fn draw_backdrop(
     target: &mut Target,
     outline: &Path,
@@ -419,7 +547,7 @@ pub(crate) fn draw_backdrop(
     }
     let ts = target.local(m);
     let sigma = device_sigma(b.blur, &m);
-    let reach = blur_spread(sigma).min(MAX_EFFECT_SPREAD);
+    let reach = blur_reach(sigma);
     let (tw, th) = (target.pixmap.width() as i32, target.pixmap.height() as i32);
     let whole = IRect {
         x: 0,
@@ -439,10 +567,12 @@ pub(crate) fn draw_backdrop(
     .and_then(|r| r.intersect(&whole)) else {
         return;
     };
+    // Everything the blur can carry into the outline. Where this stops
+    // inside the target, the pixels past it are out of reach, so repeating
+    // the edge there changes nothing either.
     let Some(src) = inner.grow(reach).intersect(&whole) else {
         return;
     };
-    // The pixels that can blur into the outline.
     let Some(mut sample) = Pixmap::new(src.w as u32, src.h as u32) else {
         return;
     };
@@ -452,11 +582,8 @@ pub(crate) fn draw_backdrop(
         sample.data_mut()[y * row..(y + 1) * row]
             .copy_from_slice(&target.pixmap.data()[from..from + row]);
     }
-    blur_rgba(&mut sample, sigma);
-    apply_matrix(
-        &mut sample,
-        &color_matrix(&SEffect::Brightness(b.brightness)).unwrap_or_default(),
-    );
+    blur_rgba(&mut sample, sigma, Edge::Clamp);
+    apply_matrix(&mut sample, &linear(b.brightness, 0.0));
     apply_matrix(&mut sample, &saturate(b.saturate));
 
     let Some(mut cover) = Mask::new(inner.w as u32, inner.h as u32) else {
@@ -484,9 +611,13 @@ pub(crate) fn draw_backdrop(
             let si = ((cy - src.y as usize) * src.w as usize + (cx - src.x as usize)) * 4;
             let s = &sample.data()[si..si + 4];
             let d = &mut data[ti * 4..ti * 4 + 4];
+            // The blurred copy over the current pixel, then mixed in by
+            // coverage: alpha can only grow.
+            let under = 1.0 - s[3] as f32 / 255.0;
             for ch in 0..4 {
-                let (sv, dv) = (s[ch] as f32, d[ch] as f32);
-                d[ch] = (dv + (sv - dv) * f + 0.5).clamp(0.0, 255.0) as u8;
+                let dv = d[ch] as f32;
+                let over = s[ch] as f32 + dv * under;
+                d[ch] = (dv + (over - dv) * f + 0.5).clamp(0.0, 255.0) as u8;
             }
             // Keep the pixel premultiplied.
             for ch in 0..3 {
@@ -555,14 +686,16 @@ mod tests {
     #[test]
     fn spread_is_bounded() {
         let big = Transform::from_scale(1.0e6, 1.0e6);
-        assert_eq!(
-            effects_spread(&[SEffect::Blur(250.0)], &big),
-            MAX_EFFECT_SPREAD
-        );
-        assert_eq!(
-            effects_spread(&[SEffect::Blur(250.0)], &Transform::identity()),
-            750.0
-        );
+        let huge = effects_spread(&[SEffect::Blur(250.0)], &big);
+        assert!(huge.is_finite() && huge <= MAX_REACH, "{huge}");
+        // The reach of the box passes is close to three deviations.
+        for sigma in [4.0f32, 20.0, 32.0, 33.0, 100.0, 250.0, 500.0] {
+            let r = effects_spread(&[SEffect::Blur(sigma)], &Transform::identity());
+            assert!(
+                r >= 2.5 * sigma && r <= 3.3 * sigma + 4.0,
+                "sigma {sigma}: reach {r}"
+            );
+        }
         let nan = Transform::from_row(f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0);
         assert!(effects_spread(&[SEffect::Blur(4.0)], &nan).is_finite());
     }

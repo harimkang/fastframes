@@ -11,6 +11,7 @@ use super::{
     is_text, kind_label, text_props, Cx, FrameView, Worst, EDGE_PX, MAX_GRAPHEMES_PER_SECOND,
     MIN_CONTRAST, MIN_SIZE_PER_SIDE, OVERLAP_PX,
 };
+use crate::effects::MAX_EFFECT_SPREAD;
 use crate::layout::frame_time;
 
 /// What to do at one sampled frame.
@@ -23,6 +24,8 @@ struct FramePlan {
     probes: Vec<(usize, Option<usize>)>,
     /// Text-like nodes that take part in the overlap check at this frame.
     sampled: BTreeSet<usize>,
+    /// Nodes with effects: `effects_cut_off`.
+    effects: Vec<usize>,
 }
 
 /// What a text probe could do at its frame.
@@ -48,6 +51,9 @@ impl Cx<'_> {
         let mut plan: BTreeMap<u64, FramePlan> = BTreeMap::new();
         for i in 0..self.infos.len() {
             let node = self.infos[i].node;
+            if !node.common.effects.is_empty() {
+                plan.entry(self.settled(node)).or_default().effects.push(i);
+            }
             match &node.kind {
                 SKind::Audio(_) => {}
                 SKind::Text(_) | SKind::Captions(_) => {
@@ -76,6 +82,9 @@ impl Cx<'_> {
             let view = FrameView::new(&boxes);
             for &i in &fp.shapes {
                 self.check_shape_off_canvas(i, frame, &view);
+            }
+            for &i in &fp.effects {
+                self.check_effects_cut_off(i, frame, &view);
             }
             for &(i, cue) in &fp.probes {
                 if self.probe_text(i, cue, frame, &view) == Probe::Hidden {
@@ -136,6 +145,49 @@ impl Cx<'_> {
             msg,
             next,
             fix.commands,
+        );
+        self.push(d);
+    }
+
+    /// A blur or drop shadow that would carry content from further outside
+    /// the canvas than effect layers hold onto the canvas.
+    fn check_effects_cut_off(&mut self, i: usize, frame: u64, view: &FrameView) {
+        let node = self.infos[i].node;
+        let Some(&idx) = view.index.get(node.id.as_str()) else {
+            return;
+        };
+        let b = &view.boxes[idx];
+        let reach = b.effects_reach;
+        if !b.visible || reach <= MAX_EFFECT_SPREAD {
+            return;
+        }
+        let (w, h) = self.canvas();
+        let [x0, y0, x1, y1] = b.bounds;
+        let m = MAX_EFFECT_SPREAD;
+        let beyond = x0 < -m || y0 < -m || x1 > w + m || y1 > h + m;
+        let within_reach = x1 > -reach && y1 > -reach && x0 < w + reach && y0 < h + reach;
+        if !(beyond && within_reach) {
+            return;
+        }
+        let msg = format!(
+            "The effects of {} \"{}\" reach {:.0} px, but content more than {m:.0} px outside the canvas is left out of them, so the blur may end in a hard edge at {:.2}s.",
+            kind_label(node).to_lowercase(),
+            node.id,
+            reach,
+            self.seconds(frame)
+        );
+        let next = vec![format!(
+            "Reduce the blur or the scale of \"{}\", or keep what it draws within {m:.0} px of the canvas.",
+            node.id
+        )];
+        let d = self.diag(
+            "effects_cut_off",
+            Category::Layout,
+            node,
+            frame,
+            msg,
+            next,
+            None,
         );
         self.push(d);
     }

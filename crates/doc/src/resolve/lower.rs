@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::scene::{
     Rgba, SActive, SAudio, SBackdrop, SBox, SCaptions, SClip, SCommon, SEffect, SFill, SKind,
-    SNode, SShadow, SStop, SStroke, SText, STransform, STransition, SVideo,
+    SNode, SShadow, SStop, SStroke, SText, STransform, STransition, SVideo, EFFECT_LIMIT,
 };
 use crate::syntax::{parse_color, validate_path_data};
 use crate::time::{Fps, Ticks};
@@ -195,22 +195,32 @@ impl Lower<'_> {
                 e,
                 "invalid_value",
                 field,
-                format!("{what} of \"{}\" must be within {lo}..={hi}, got {v}", e.id),
+                format!(
+                    "{what} of \"{}\" must be within {lo}..={hi}, got {}",
+                    e.id,
+                    super::compact(v)
+                ),
                 &format!("Use a value from {lo} to {hi}."),
             );
         }
         v as f32
     }
 
-    /// A number that may be any finite value.
+    /// An offset or angle: any number up to [`EFFECT_LIMIT`] in size.
     fn finite(&mut self, e: &Entry, field: &str, v: f64, what: &str) -> f32 {
-        if !v.is_finite() || v.abs() > super::MAX_SECONDS {
+        let limit = f64::from(EFFECT_LIMIT);
+        if !(v.is_finite() && v.abs() <= limit) {
             self.err(
                 e,
                 "invalid_value",
                 field,
-                format!("{what} of \"{}\" must be a finite number, got {v}", e.id),
-                "Use a smaller number.",
+                format!(
+                    "{what} of \"{}\" is too large: {}; the limit is {} either way",
+                    e.id,
+                    super::compact(v),
+                    super::compact(limit)
+                ),
+                &format!("Use a value from -{0} to {0}.", super::compact(limit)),
             );
         }
         v as f32

@@ -12,7 +12,7 @@ use tiny_skia::{
 use crate::assets::Assets;
 use crate::blur::{draw_shadow, spread, ShadowSpec};
 use crate::cache::{draw_leaf, Fnv, FrameCache};
-use crate::effects::{draw_backdrop, effects_spread};
+use crate::effects::{draw_backdrop, effects_spread, MAX_EFFECT_SPREAD};
 use crate::eval::{node_state, NodeState};
 use crate::layer::draw_layered;
 use crate::layout::{is_active, is_finite, local_transform, rect_bounds};
@@ -332,6 +332,9 @@ pub(crate) struct Painter<'a> {
     pub assets: &'a dyn Assets,
     pub text: &'a TextEngine,
     pub cache: &'a RefCell<FrameCache>,
+    /// The whole canvas. Effect layers never reach further past it than
+    /// [`MAX_EFFECT_SPREAD`], however deeply they nest.
+    pub canvas: IRect,
 }
 
 /// A node evaluated and placed, ready to draw.
@@ -448,10 +451,15 @@ impl Painter<'_> {
             || effects
             || p.node.common.blend != Blend::Normal;
         // A layer with effects also holds what lies within their reach
-        // outside `rect`, so a blur near an edge sees past it.
+        // outside `rect`, so a blur near an edge sees past it. Every layer
+        // stays within the canvas grown by MAX_EFFECT_SPREAD (not the
+        // parent's grown layer), so nesting does not grow layers.
         let layer = if effects {
             let reach = rect.grow(effects_spread(&p.s.effects, &p.m));
-            bounds.intersect(&reach).unwrap_or(area)
+            bounds
+                .intersect(&reach)
+                .and_then(|r| r.intersect(&self.canvas.grow(MAX_EFFECT_SPREAD)))
+                .unwrap_or(area)
         } else {
             area
         };

@@ -291,8 +291,11 @@ fn anim_value(prop: Prop, v: &Value, range: Option<(f32, f32)>) -> Result<AnimVa
     if let Some((lo, hi)) = range {
         if !(f64::from(lo)..=f64::from(hi)).contains(&n) {
             return Err(ValueError::Range(format!(
-                "`{}` must be within {lo}..={hi}, got {n}",
-                prop.name()
+                "`{}` must be within {}..={}, got {}",
+                prop.name(),
+                super::compact(f64::from(lo)),
+                super::compact(f64::from(hi)),
+                super::compact(n)
             )));
         }
     }

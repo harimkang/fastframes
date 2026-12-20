@@ -151,6 +151,12 @@ impl Renderer {
             assets,
             text: &self.text,
             cache: &cell,
+            canvas: IRect {
+                x: 0,
+                y: 0,
+                w: canvas.width as i32,
+                h: canvas.height as i32,
+            },
         };
         // Tracks draw bottom to top; a track with a running transition is
         // combined first and then composited over the ones below.
@@ -185,6 +191,12 @@ impl Renderer {
             assets: &NoAssets,
             text: &self.text,
             cache: &cell,
+            canvas: IRect {
+                x: 0,
+                y: 0,
+                w: canvas.width as i32,
+                h: canvas.height as i32,
+            },
         };
         let rect = IRect {
             x: 0,

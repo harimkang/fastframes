@@ -869,3 +869,29 @@ fn a_backdrop_with_effects_is_skipped() {
         assert_eq!(report.skipped[0].reason, "backdrop has effects", "{extra}");
     }
 }
+
+#[test]
+fn a_blur_reaching_past_the_effect_bound_is_cut_off() {
+    // 1080 px wide canvas; the rect starts 1500 px left of it and its blur
+    // (device sigma 400, reach about 1200 px) carries content from further
+    // out than 750 px onto the canvas.
+    let far = r##"{"type": "rect", "id": "far", "dur": 2, "fill": "#ffffff",
+        "box": {"x": -2000, "y": 0, "w": 2100, "h": 200},
+        "effects": [{"type": "blur", "radius": 200}], "transform": {"scale": 2, "origin": {"x": 0, "y": 0}}}"##;
+    let report = lint_json(&doc_of(1080, 1920, &[far]));
+    let d = find(&report, "effects_cut_off").expect("effects_cut_off");
+    assert_eq!(d.path, "/tracks/0/clips/0");
+    assert!(d.message.contains("\"far\""), "{}", d.message);
+    assert!(!d.next.is_empty());
+    // A blur that stays within the bound, or content that does, is fine.
+    let near = r##"{"type": "rect", "id": "near", "dur": 2, "fill": "#ffffff",
+        "box": {"x": -600, "y": 0, "w": 700, "h": 200},
+        "effects": [{"type": "blur", "radius": 250}]}"##;
+    let small = r##"{"type": "rect", "id": "small", "dur": 2, "fill": "#ffffff",
+        "box": {"x": -3000, "y": 0, "w": 3100, "h": 200},
+        "effects": [{"type": "blur", "radius": 10}]}"##;
+    assert!(!has(
+        &lint_json(&doc_of(1080, 1920, &[near, small])),
+        "effects_cut_off"
+    ));
+}

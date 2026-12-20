@@ -4,6 +4,7 @@
 use fastframes_doc::{Fps, SFill, SKind, SNode, Scene, Ticks, TICKS_PER_SECOND};
 use tiny_skia::Transform;
 
+use crate::effects::effects_spread;
 use crate::eval::{node_state, NodeState};
 use crate::text_draw::text_state;
 use crate::text_prep::TextEngine;
@@ -34,6 +35,9 @@ pub struct NodeBox {
     /// Text layout facts of text and captions; `None` for other nodes and
     /// for captions without an active cue.
     pub text: Option<TextBox>,
+    /// How far, in canvas pixels, the node's `effects` carry what it draws
+    /// past its bounds (blurs and drop shadows together); 0 without effects.
+    pub effects_reach: f32,
 }
 
 /// Laid-out text facts of a text or captions node at one frame.
@@ -210,6 +214,7 @@ fn walk(node: &SNode, text: &TextEngine, t: Ticks, ctx: &Ctx, out: &mut Vec<Node
         bounds,
         fill: s.fill.clone(),
         text: frame.map(|f| f.text_box(&matrix)),
+        effects_reach: effects_spread(&s.effects, &matrix),
     });
     if let SKind::Group { children, .. } = &node.kind {
         let inner = Ctx {
