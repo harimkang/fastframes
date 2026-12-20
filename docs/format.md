@@ -242,9 +242,10 @@ transparent fill casts no shadow.
 | `external` | `provider`, `params?`: reserved; rejected in version 1 (`unsupported_node`) |
 
 A shape without `fill` and `stroke` draws nothing. Path data that does not
-parse, or that has more than 10,000 segments (each command and each implicit
-repetition of one counts; the same limit applies to path clips and motion
-paths), is `invalid_path_data`.
+parse, or that has more than 10,000 segments, is `invalid_path_data`. Every
+command letter counts as one segment, the first `M` and each `Z` included,
+and so does every extra set of numbers repeating a command (`L 1 1 2 2` is
+two). The same limit applies to path clips and motion paths.
 
 ## Time
 
@@ -1182,6 +1183,9 @@ and runs clockwise.
 
 **Dashes** run along what the trim leaves, from its start and across
 subpaths, shifted by `dash_offset` (animate it to make the dashes march).
+On a whole closed outline, a dash that runs into the end and one that starts
+at the start are drawn as one dash through the starting point, so the corner
+there keeps its join.
 
 Curves are measured by cutting them into straight pieces no more than 0.1 px
 (in the node's own units) from the curve, so lengths are the same on every

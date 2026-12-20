@@ -569,12 +569,13 @@ pub(crate) fn dash_too_dense(st: &SStroke, path: &Path) -> bool {
 
 /// The path to stroke after trim and dash, and the stroke style. The path
 /// is `path` itself for a whole, solid stroke, and `None` when nothing of
-/// the stroke is left. `cache`, when given, keeps the measured `path` for
-/// the next call; give it only when `path` never changes.
+/// the stroke is left. `cache`, when given, is a slot and the source `path`
+/// was built from (its path data): the measured `path` is kept there for the
+/// next call with the same source.
 pub(crate) fn styled_stroke(
     path: &Path,
     st: &SStroke,
-    cache: Option<&Derived>,
+    cache: Option<(&Derived, &str)>,
 ) -> (Option<Path>, Stroke) {
     let stroke = Stroke {
         width: st.width,
@@ -587,14 +588,11 @@ pub(crate) fn styled_stroke(
     if st.dash.is_empty() && !trimmed {
         return (Some(path.clone()), stroke);
     }
-    let owned;
-    let m = match cache.and_then(|d| d.get_or_init(|| Measured::new(path, TOLERANCE))) {
-        Some(m) => m,
-        None => {
-            owned = Measured::new(path, TOLERANCE);
-            &owned
-        }
+    let m = match cache {
+        Some((slot, source)) => slot.get_or_init(source, || Measured::new(path, TOLERANCE)),
+        None => std::sync::Arc::new(Measured::new(path, TOLERANCE)),
     };
+    let m = &*m;
     let runs = if trimmed {
         trim_runs(m, st.trim)
     } else {
@@ -653,27 +651,48 @@ fn dashed(
         }
     }
     let mut rem = pattern[i] - phase;
+    // The dashes, as lengths over the parts laid end to end.
+    let mut dashes: Vec<(f32, f32)> = Vec::new();
     let mut s = 0.0f32;
     while s < length {
-        let e = (s + rem).min(length);
         if i % 2 == 0 {
-            // The dash `s..e` over the parts laid end to end.
-            let mut v = 0.0;
-            for &(a, b) in runs {
-                let len = b - a;
-                if e >= v && s <= v + len {
-                    let from = a + (s - v).max(0.0);
-                    let to = (a + (e - v)).min(b);
-                    if from < to || s == e {
-                        m.append(pb, from, to.max(from));
-                    }
-                }
-                v += len;
-            }
+            dashes.push((s, (s + rem).min(length)));
         }
         s += rem;
         i = (i + 1) % pattern.len();
         rem = pattern[i];
+    }
+    // On a whole closed outline, a dash running into the end and one
+    // starting at the start are one dash through the start point, so the
+    // corner there keeps its join.
+    let whole_closed =
+        matches!(runs, [(a, b)] if *a <= 0.0 && *b >= m.length()) && m.single_closed().is_some();
+    if whole_closed && dashes.len() > 1 {
+        let (first, last) = (dashes[0], dashes[dashes.len() - 1]);
+        if first.0 <= 0.0 && last.1 >= length {
+            dashes.remove(0);
+            let n = dashes.len();
+            dashes[n - 1].1 = length + first.1;
+        }
+    }
+    for (s, e) in dashes {
+        if e > length {
+            // Through the start: the outline itself continues there.
+            m.append(pb, s, e);
+            continue;
+        }
+        let mut v = 0.0;
+        for &(a, b) in runs {
+            let len = b - a;
+            if e >= v && s <= v + len {
+                let from = a + (s - v).max(0.0);
+                let to = (a + (e - v)).min(b);
+                if from < to || s == e {
+                    m.append(pb, from, to.max(from));
+                }
+            }
+            v += len;
+        }
     }
     true
 }

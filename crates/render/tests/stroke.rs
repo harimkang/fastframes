@@ -371,6 +371,38 @@ fn an_animated_offset_over_a_full_span_never_changes_the_stroke() {
     }
 }
 
+#[test]
+fn dashes_meeting_at_the_start_of_a_closed_outline_are_one_dash() {
+    let plain = render_json(&square("", ""), 0);
+    // 400 long: on 0..200, off 200..300, on 300..400. The dashes at the end
+    // and at the start meet at the top-left corner, which keeps its miter.
+    let img = render_json(&square(r#", "dash": [200, 100]"#, ""), 0);
+    assert_eq!(px(&img, 42, 42), WHITE);
+    assert_eq!(corner(&img), corner(&plain));
+    // The gap is still there: the bottom side.
+    assert_eq!(px(&img, 100, 150), BLACK);
+}
+
+#[test]
+fn marching_dashes_keep_the_start_corner_while_a_dash_covers_it() {
+    let plain = render_json(&square("", ""), 0);
+    // Period 200 over a 400 outline: the phase at the start point equals
+    // the phase at the end, so whenever the start is inside a dash the
+    // dashes at both ends join. The offset runs 0..200 over 60 frames.
+    let json = square(
+        r#", "dash": [150, 50]"#,
+        r#", "animate": [{"prop": "stroke.dash_offset", "from": 0, "to": 200, "dur": 2}]"#,
+    );
+    let r = renderer(&json);
+    let mut cache = FrameCache::new(false);
+    // Phases 30, 50, 80, 110: at least 20 px of dash on both sides.
+    for frame in [9, 15, 24, 33] {
+        let img = r.render_frame(frame, &NoMedia, &mut cache).unwrap();
+        assert_eq!(px(&img, 42, 42), WHITE, "frame {frame}");
+        assert!(corner(&img) == corner(&plain), "frame {frame}");
+    }
+}
+
 // --- trimmed curves stay curves at any scale ---------------------------------------
 
 #[test]

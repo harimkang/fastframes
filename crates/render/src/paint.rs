@@ -189,7 +189,10 @@ impl Shape {
             .filter(|st| st.width > 0.0 && st.color[3] > 0);
         let stroke_path = stroke.as_ref().and_then(|st| {
             // A `path` node's outline never changes: measure it once.
-            let cache = matches!(node.kind, SKind::Path { .. }).then_some(&st.measured);
+            let cache = match &node.kind {
+                SKind::Path { d, .. } => Some((&st.measured, d.as_str())),
+                _ => None,
+            };
             match styled_stroke(&path, st, cache) {
                 (Some(p), style) => Some((p, style)),
                 (None, _) => None,
