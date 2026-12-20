@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{json, Value};
 
+mod support;
+use support::chrome_or_skip;
+
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 const GSAP_URL: &str = "https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js";
@@ -138,31 +141,6 @@ fn ffmpeg(args: &[&str]) {
     assert!(o.status.success(), "ffmpeg failed: {}", stderr(&o));
 }
 
-/// The Chrome to test with, or `None` after printing a skip note. Panics when
-/// `FASTFRAMES_REQUIRE_CHROME=1` and no Chrome is found.
-fn chrome_or_skip(test: &str) -> Option<PathBuf> {
-    if cfg!(windows) {
-        println!("skipping {test}: Chrome not available (html layers are unsupported on Windows)");
-        return None;
-    }
-    let env = std::env::var_os("FASTFRAMES_CHROME");
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let path_var = std::env::var_os("PATH");
-    match fastframes_web::find_chrome(None, env.as_deref(), home.as_deref(), path_var.as_deref()) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            if std::env::var_os("FASTFRAMES_REQUIRE_CHROME").is_some_and(|v| v == "1") {
-                panic!("{test}: FASTFRAMES_REQUIRE_CHROME=1 but no Chrome was found: {e}");
-            }
-            println!(
-                "skipping {test}: Chrome not available (install one or set FASTFRAMES_CHROME; \
-                 npx @puppeteer/browsers install chrome-headless-shell@stable)"
-            );
-            None
-        }
-    }
-}
-
 /// Chrome and a local GSAP 3.15.0 (`FASTFRAMES_TEST_GSAP`), or `None` after a
 /// skip note.
 fn chrome_and_gsap(test: &str) -> Option<(PathBuf, PathBuf)> {
@@ -268,7 +246,7 @@ fn imports_the_shapes_composition() {
     );
     assert!(
         text.contains(&format!(
-            "  --map-url '{GSAP_URL}=shapes-9x16-5s/vendor/gsap.min.js'\n"
+            "  <script src> loads {GSAP_URL}:\n    --map-url '{GSAP_URL}=shapes-9x16-5s/vendor/gsap.min.js'\n"
         )),
         "{text}"
     );
@@ -780,4 +758,322 @@ fn imported_video_page_seeks_its_video() {
             .collect()
     };
     assert_ne!(region(&a), region(&b));
+}
+
+// --- fix round 1 ------------------------------------------------------------------
+
+/// Writes `<work>/<dir>/index.html` with `body` inside a 320x180, 2 s root.
+fn page(w: &Work, dir: &str, head: &str, body: &str) {
+    std::fs::create_dir_all(w.path(dir)).unwrap();
+    std::fs::write(
+        w.path(&format!("{dir}/index.html")),
+        format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\">{head}</head><body>\
+             <div id=\"root\" data-composition-id=\"main\" data-start=\"0\" data-duration=\"2\" \
+             data-width=\"320\" data-height=\"180\">{body}</div></body></html>"
+        ),
+    )
+    .unwrap();
+}
+
+/// The value of a printed `--map-url '<URL>=<FILE>'` argument, unquoted.
+fn map_arg_value(arg: &str) -> String {
+    let quoted = arg
+        .strip_prefix("--map-url ")
+        .expect("a --map-url argument");
+    quoted
+        .strip_prefix('\'')
+        .and_then(|q| q.strip_suffix('\''))
+        .expect("single-quoted")
+        .replace(r"'\''", "'")
+}
+
+fn notes(v: &Value) -> Vec<String> {
+    v["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn printed_map_url_recipe_works_for_scheme_relative_and_uppercase_urls() {
+    let Some(chrome) =
+        chrome_or_skip("printed_map_url_recipe_works_for_scheme_relative_and_uppercase_urls")
+    else {
+        return;
+    };
+    let w = Work::new();
+    page(
+        &w,
+        "net",
+        "<script src=\"//cdn.example.com/lib.js\"></script>\
+         <script src=\"HTTP://CDN.Example.COM:80/Up.js\"></script>",
+        "<div id=\"box\" data-start=\"0\" data-duration=\"2\" style=\"width:20px;height:20px;background:#f00\"></div>",
+    );
+    let o = w.run(&["import-html", "net", "--skip-html", "--json"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let v = json_of(&o);
+    let urls: Vec<&str> = v["map_url"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "http://cdn.example.com/lib.js",
+            "http://cdn.example.com/Up.js"
+        ]
+    );
+    // Follow the recipe literally: save each file where it says, pass the line.
+    let mut args = vec![
+        "check".to_string(),
+        "net/composition.ff.json".to_string(),
+        "--chrome-path".to_string(),
+        chrome.to_str().unwrap().to_string(),
+        "--json".to_string(),
+    ];
+    for m in v["map_url"].as_array().unwrap() {
+        let file = w.path(m["file"].as_str().unwrap());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "window.__loaded = (window.__loaded || 0) + 1;").unwrap();
+        args.push("--map-url".to_string());
+        args.push(map_arg_value(m["arg"].as_str().unwrap()));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = w.run(&args);
+    let v = json_of(&o);
+    assert_eq!(code(&o), 0, "{v:#}");
+    assert!(diags(&v, "html_network_blocked").is_empty(), "{v:#}");
+}
+
+#[test]
+fn every_network_load_gets_a_line_unless_mapped() {
+    let w = Work::new();
+    page(
+        &w,
+        "res",
+        "<link rel=\"stylesheet\" href=\"https://fonts.example.com/css2?family=X\">\
+         <link rel=\"preconnect\" href=\"https://fonts.example.com\">\
+         <style>@import url('https://s.example.com/a.css'); #b { background: url(\"https://s.example.com/b.png\") }</style>",
+        "<img id=\"b\" src=\"https://img.example.com/c.png\">",
+    );
+    let o = w.run(&["import-html", "res", "--skip-html", "--json"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let v = json_of(&o);
+    let got: Vec<(&str, &str)> = v["map_url"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["url"].as_str().unwrap(), m["what"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("https://fonts.example.com/css2?family=X", "<link href>"),
+            ("https://s.example.com/a.css", "<style> url()"),
+            ("https://s.example.com/b.png", "<style> url()"),
+            ("https://img.example.com/c.png", "<img src>"),
+        ]
+    );
+    // A URL the user already maps gets no line and no count.
+    std::fs::write(w.path("c.png"), b"x").unwrap();
+    let o = w.run(&[
+        "import-html",
+        "res",
+        "--skip-html",
+        "--force",
+        "--json",
+        "--map-url",
+        "https://img.example.com/c.png=c.png",
+    ]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let v = json_of(&o);
+    assert_eq!(v["map_url"].as_array().unwrap().len(), 3, "{v:#}");
+    assert!(
+        notes(&v).iter().any(|n| n.contains("loads 3 file(s)")),
+        "{v:#}"
+    );
+}
+
+#[test]
+fn unusable_media_files_are_notes_not_nodes() {
+    let w = Work::new();
+    page(
+        &w,
+        "m",
+        "",
+        "<audio id=\"gone\" src=\"assets/missing.wav\" data-start=\"0\"></audio>\
+         <audio id=\"dir\" src=\"assets/folder\" data-start=\"0\"></audio>\
+         <audio id=\"link\" src=\"assets/outside.wav\" data-start=\"0\"></audio>\
+         <audio id=\"back\" src=\"assets\\tone.wav\" data-start=\"0\" data-duration=\"1\"></audio>\
+         <audio id=\"frag\" src=\"assets/tone.wav#t=0.5\" data-start=\"1\" data-duration=\"1\"></audio>",
+    );
+    std::fs::create_dir_all(w.path("m/assets/folder")).unwrap();
+    std::fs::write(w.path("m/assets/tone.wav"), b"").unwrap();
+    std::fs::write(w.path("secret.wav"), b"").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(w.path("secret.wav"), w.path("m/assets/outside.wav")).unwrap();
+    let o = w
+        .command(&["import-html", "m", "--skip-html", "--json"])
+        .env("PATH", empty_path(&w))
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let v = json_of(&o);
+    let n = notes(&v);
+    let find = |id: &str| {
+        n.iter()
+            .find(|x| x.contains(&format!("id=\"{id}\"")))
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert!(find("gone").contains("was not found"), "{n:#?}");
+    assert!(find("dir").contains("is not a file"), "{n:#?}");
+    #[cfg(unix)]
+    assert!(find("link").contains("leaves the project folder"), "{n:#?}");
+    assert!(find("frag").contains("#t=0.5"), "{n:#?}");
+    assert!(!n.iter().any(|x| x.contains("imported anyway")), "{n:#?}");
+    let doc = w.read_json("m/composition.ff.json");
+    let srcs: Vec<(&str, &str)> = doc["tracks"].as_array().unwrap()[1..]
+        .iter()
+        .flat_map(|t| t["clips"].as_array().unwrap())
+        .map(|c| (c["id"].as_str().unwrap(), c["src"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        srcs,
+        [("back", "assets/tone.wav"), ("frag", "assets/tone.wav")]
+    );
+    // No missing_duration or asset errors from what was skipped.
+    assert_eq!(v["errors"], 0, "{v:#}");
+}
+
+#[test]
+fn sub_composition_files_and_second_roots() {
+    let w = Work::new();
+    std::fs::create_dir_all(w.path("sub")).unwrap();
+    std::fs::write(
+        w.path("sub/intro.html"),
+        "<template id=\"t\"><div data-composition-id=\"intro\" data-width=\"320\" \
+         data-height=\"180\" data-duration=\"1\"></div></template>",
+    )
+    .unwrap();
+    let o = w.run(&["import-html", "sub/intro.html", "--json"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    let v = json_of(&o);
+    let d = diags(&v, "import_no_composition");
+    assert!(
+        d[0]["message"].as_str().unwrap().contains("<template>"),
+        "{v:#}"
+    );
+
+    std::fs::create_dir_all(w.path("two")).unwrap();
+    std::fs::write(
+        w.path("two/index.html"),
+        "<div data-composition-id=\"a\" data-width=\"320\" data-height=\"180\" data-duration=\"1\"><div></div></div>\
+         <div data-composition-id=\"b\" data-width=\"10\" data-height=\"10\"></div>",
+    )
+    .unwrap();
+    let o = w.run(&["import-html", "two", "--skip-html", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stdout(&o));
+    let v = json_of(&o);
+    assert!(
+        notes(&v)
+            .iter()
+            .any(|n| n.contains("second root composition \"b\"") && n.contains("ignored")),
+        "{v:#}"
+    );
+    assert!(diags(&v, "html_nested_composition_unsupported").is_empty());
+}
+
+#[test]
+fn encodings_sizes_and_limits() {
+    let w = Work::new();
+    let html = "<div data-composition-id=\"u\" data-width=\"320\" data-height=\"180\" data-duration=\"1\"></div>";
+    // UTF-16 with a byte order mark is read.
+    std::fs::create_dir_all(w.path("u16")).unwrap();
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in html.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(w.path("u16/index.html"), bytes).unwrap();
+    let o = w.run(&["import-html", "u16", "--skip-html"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    // Other bytes that are not UTF-8: an error naming the encoding.
+    std::fs::create_dir_all(w.path("latin")).unwrap();
+    std::fs::write(w.path("latin/index.html"), b"<p>caf\xe9</p>").unwrap();
+    let o = w.run(&["import-html", "latin"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("UTF-8"), "{}", stderr(&o));
+    // A canvas beyond the limit fails before anything is written.
+    std::fs::create_dir_all(w.path("big")).unwrap();
+    std::fs::write(
+        w.path("big/index.html"),
+        html.replace("data-width=\"320\"", "data-width=\"20000\""),
+    )
+    .unwrap();
+    let o = w.run(&["import-html", "big", "--json"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    let v = json_of(&o);
+    let d = diags(&v, "invalid_value");
+    assert!(d[0]["message"].as_str().unwrap().contains("16384"), "{v:#}");
+    assert!(!w.path("big/composition.ff.json").exists());
+    let o = w.run(&["import-html", "u16", "--force", "--fps", "1001"]);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    // Files above 32 MiB are refused.
+    std::fs::create_dir_all(w.path("huge")).unwrap();
+    let f = std::fs::File::create(w.path("huge/index.html")).unwrap();
+    f.set_len((32 << 20) + 1).unwrap();
+    let o = w.run(&["import-html", "huge"]);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("32 MiB"), "{}", stderr(&o));
+}
+
+#[test]
+fn clip_timing_follows_the_importers_reading() {
+    let Some(chrome) = chrome_or_skip("clip_timing_follows_the_importers_reading") else {
+        return;
+    };
+    let w = Work::new();
+    // Clips only: no script, no animation. `#late` (red) from 1 s; `#odd`
+    // (green) has "1s", which is no timing, so it always shows.
+    page(
+        &w,
+        "clips",
+        "<style>html,body{margin:0;background:#00f}div{position:absolute}\
+         #late{left:200px;top:40px;width:80px;height:80px;background:#f00}\
+         #odd{left:20px;top:40px;width:80px;height:80px;background:#0f0}</style>",
+        "<div id=\"late\" data-start=\"1\" data-duration=\"1\"></div>\
+         <div id=\"odd\" data-start=\"1s\" data-duration=\"1\"></div>",
+    );
+    let o = w.run(&[
+        "import-html",
+        "clips",
+        "--chrome-path",
+        chrome.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let v = json_of(&o);
+    // Timed clips are something to seek: no html_no_seek_target.
+    assert!(diags(&v, "html_no_seek_target").is_empty(), "{v:#}");
+    assert!(
+        notes(&v)
+            .iter()
+            .any(|n| n.contains("data-start=\"1s\"") && n.contains("always shown")),
+        "{v:#}"
+    );
+    let doc = "clips/composition.ff.json";
+    let early = frame(&w, doc, 0.5, &chrome, &[]);
+    assert_eq!(early.get_pixel(240, 80).0, [0, 0, 255, 255]);
+    assert_eq!(early.get_pixel(60, 80).0, [0, 255, 0, 255]);
+    // With seek "function" the page is in charge: nothing is hidden.
+    let mut d = w.read_json(doc);
+    d["tracks"][0]["clips"][0]["seek"] = json!("function");
+    std::fs::write(w.path("clips/fn.ff.json"), d.to_string()).unwrap();
+    let early = frame(&w, "clips/fn.ff.json", 0.5, &chrome, &[]);
+    assert_eq!(early.get_pixel(240, 80).0, [255, 0, 0, 255]);
 }

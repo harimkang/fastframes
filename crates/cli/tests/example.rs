@@ -13,6 +13,9 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
+mod support;
+use support::chrome_or_skip;
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -363,31 +366,6 @@ fn readme_embeds_doc_examples_verbatim() {
 }
 
 // --- HTML layer examples ------------------------------------------------------------
-
-/// The Chrome to test with, or `None` after printing a skip note. Panics when
-/// `FASTFRAMES_REQUIRE_CHROME=1` and no Chrome is found.
-fn chrome_or_skip(test: &str) -> Option<PathBuf> {
-    if cfg!(windows) {
-        println!("skipping {test}: Chrome not available (html layers are unsupported on Windows)");
-        return None;
-    }
-    let env = std::env::var_os("FASTFRAMES_CHROME");
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let path_var = std::env::var_os("PATH");
-    match fastframes_web::find_chrome(None, env.as_deref(), home.as_deref(), path_var.as_deref()) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            if std::env::var_os("FASTFRAMES_REQUIRE_CHROME").is_some_and(|v| v == "1") {
-                panic!("{test}: FASTFRAMES_REQUIRE_CHROME=1 but no Chrome was found: {e}");
-            }
-            println!(
-                "skipping {test}: Chrome not available (install one or set FASTFRAMES_CHROME; \
-                 npx @puppeteer/browsers install chrome-headless-shell@stable)"
-            );
-            None
-        }
-    }
-}
 
 /// A fresh copy of `examples/<name>` (without generated files) in a
 /// temporary directory, removed on drop.

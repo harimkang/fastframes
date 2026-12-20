@@ -13,7 +13,9 @@ use std::path::{Component, Path, PathBuf};
 
 use fastframes_doc::{Category, Diagnostic, Report, Severity, Target};
 use fastframes_media::Tools;
-use fastframes_web::scan::{network_url, read_composition, scan_elements, Composition};
+use fastframes_web::scan::{
+    network_url, printable, scan_composition, Composition, CompositionError, NetworkRef,
+};
 use serde_json::{json, Map, Value};
 
 use crate::args::ImportHtmlArgs;
@@ -24,10 +26,21 @@ use crate::output::{error_diag, format_report, ExitCode, Failure, Outcome};
 /// The id of the generated html node.
 const HTML_NODE: &str = "composition";
 
+/// The largest HTML file read: the scan keeps memory linear, but a page
+/// this large is not a composition anyone wrote by hand.
+pub const MAX_HTML_BYTES: u64 = 32 << 20;
+
+/// The canvas limits of a document (see `docs/format.md`).
+const MAX_CANVAS: u32 = 16384;
+const MAX_FPS: f64 = 1000.0;
+
+/// The most audio nodes one import writes.
+const MAX_AUDIO_NODES: usize = 1000;
+
 pub fn run(args: &ImportHtmlArgs) -> Result<Outcome, Failure> {
-    if !(args.fps.is_finite() && args.fps > 0.0) {
+    if !(args.fps.is_finite() && args.fps > 0.0 && args.fps <= MAX_FPS) {
         return Err(Failure::Usage(format!(
-            "--fps must be a positive number, got {}",
+            "--fps must be above 0 and at most {MAX_FPS}, got {}",
             args.fps
         )));
     }
@@ -43,10 +56,7 @@ pub fn run(args: &ImportHtmlArgs) -> Result<Outcome, Failure> {
 
     let (comp_dir, entry_name) = entry_of(&args.path)?;
     let entry = comp_dir.join(&entry_name);
-    let bytes = std::fs::read(&entry)
-        .map_err(|e| Failure::Environment(format!("cannot read {}: {e}", entry.display())))?;
-    let html = String::from_utf8_lossy(&bytes);
-
+    let html = read_html(&entry)?;
     let comp = composition(&html, &entry)?;
     let duration = match args.duration.or(comp.duration) {
         Some(d) => d,
@@ -113,15 +123,25 @@ pub fn run(args: &ImportHtmlArgs) -> Result<Outcome, Failure> {
     let src = join_rel(&comp_rel, &entry_name);
     let mut notes = comp.notes.clone();
     let audio = audio_clips(&comp, &comp_rel, &out_dir_real, &mut notes);
+    let mapped: Vec<String> = html_opts
+        .map_url
+        .keys()
+        .map(|u| network_url(u).unwrap_or_else(|| u.clone()))
+        .collect();
+    let unmapped: Vec<&NetworkRef> = comp
+        .network
+        .iter()
+        .filter(|n| !mapped.contains(&n.url))
+        .collect();
     if html.contains("requestAnimationFrame") {
         notes.push(
             "the page calls requestAnimationFrame: animation driven only by it (or by timers) does not follow the frame time; `check` with Chrome reports such pages as html_no_seek_target".to_string(),
         );
     }
-    let map_url = map_url_lines(&comp.network_scripts, &out_dir);
+    let map_url = map_url_lines(&unmapped, &out_dir);
     if !map_url.is_empty() {
         notes.push(format!(
-            "the page loads {} script(s) from the network, which html layers refuse by default: save each file in the project and pass the --map-url lines below to check, frame, sheet, hash and render (or allow the network with --allow-network)",
+            "the page loads {} file(s) from the network, which html layers refuse by default: save each one at the path shown and pass its --map-url line to check, frame, sheet, hash and render (or allow the network with --allow-network)",
             map_url.len()
         ));
     }
@@ -151,7 +171,7 @@ pub fn run(args: &ImportHtmlArgs) -> Result<Outcome, Failure> {
             Value::Array(
                 map_url
                     .iter()
-                    .map(|m| json!({"url": m.url, "file": m.file, "arg": m.arg}))
+                    .map(|m| json!({"url": m.url, "what": m.what, "file": m.file, "arg": m.arg}))
                     .collect(),
             ),
         );
@@ -161,7 +181,12 @@ pub fn run(args: &ImportHtmlArgs) -> Result<Outcome, Failure> {
         human.push_str(&format!("note: {n}\n"));
     }
     for m in &map_url {
-        human.push_str(&format!("  {}\n", m.arg));
+        human.push_str(&format!(
+            "  {} loads {}:\n    {}\n",
+            m.what,
+            printable(&m.url),
+            m.arg
+        ));
     }
     human.push_str(&format_report(&report, false));
     let exit = if report.ok() {
@@ -201,13 +226,67 @@ fn entry_of(path: &Path) -> Result<(PathBuf, String), Failure> {
     Ok((dir, name.to_string()))
 }
 
+/// The text of the HTML file: UTF-8 (a byte order mark is dropped), or
+/// UTF-16 with a byte order mark; at most [`MAX_HTML_BYTES`].
+fn read_html(entry: &Path) -> Result<String, Failure> {
+    use std::io::Read;
+    let cannot =
+        |e: std::io::Error| Failure::Environment(format!("cannot read {}: {e}", entry.display()));
+    let file = std::fs::File::open(entry).map_err(cannot)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_HTML_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(cannot)?;
+    if bytes.len() as u64 > MAX_HTML_BYTES {
+        return Err(Failure::Usage(format!(
+            "{} is larger than {} MiB, the most import-html reads",
+            entry.display(),
+            MAX_HTML_BYTES >> 20
+        )));
+    }
+    decode_html(&bytes).map_err(|why| {
+        Failure::Usage(format!(
+            "{} {why}; save it as UTF-8 (or UTF-16 with a byte order mark)",
+            entry.display()
+        ))
+    })
+}
+
+fn decode_html(bytes: &[u8]) -> Result<String, String> {
+    let utf16 = |rest: &[u8], le: bool| -> Result<String, String> {
+        if !rest.len().is_multiple_of(2) {
+            return Err("is UTF-16 with an odd number of bytes".to_string());
+        }
+        let units = rest.chunks_exact(2).map(|c| {
+            if le {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        });
+        char::decode_utf16(units)
+            .collect::<Result<String, _>>()
+            .map_err(|_| "is not valid UTF-16".to_string())
+    };
+    match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => {
+            String::from_utf8(rest.to_vec()).map_err(|_| "is not valid UTF-8".to_string())
+        }
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        _ => String::from_utf8(bytes.to_vec()).map_err(|e| {
+            format!(
+                "is not UTF-8 (an invalid byte at offset {})",
+                e.utf8_error().valid_up_to()
+            )
+        }),
+    }
+}
+
 /// The composition of `html`, or the document error that stops the import.
 fn composition(html: &str, entry: &Path) -> Result<Composition, Failure> {
-    if !scan_elements(html)
-        .iter()
-        .any(|e| e.attrs.contains_key("data-composition-id"))
-    {
-        return Err(Failure::document_error(
+    let comp = scan_composition(html).map_err(|e| match e {
+        CompositionError::NoRoot => Failure::document_error(
             "import_no_composition",
             "",
             format!(
@@ -215,16 +294,34 @@ fn composition(html: &str, entry: &Path) -> Result<Composition, Failure> {
                 entry.display()
             ),
             &["Import the HTML file of a composition whose root element has data-composition-id, data-width, data-height and data-duration."],
-        ));
-    }
-    read_composition(html).map_err(|message| {
-        Failure::document_error(
+        ),
+        CompositionError::RootInTemplate => Failure::document_error(
+            "import_no_composition",
+            "",
+            format!("{}: {e}", entry.display()),
+            &["Import the page whose element names this file in data-composition-src (usually index.html)."],
+        ),
+        CompositionError::Invalid(message) => Failure::document_error(
             "invalid_value",
             "",
             format!("{}: {message}", entry.display()),
             &["Give the root element whole-number data-width and data-height and a positive data-duration in seconds."],
-        )
-    })
+        ),
+    })?;
+    for (name, v) in [("data-width", comp.width), ("data-height", comp.height)] {
+        if v > MAX_CANVAS {
+            return Err(Failure::document_error(
+                "invalid_value",
+                "",
+                format!(
+                    "{}: the composition root has {name}=\"{v}\", above the canvas limit of {MAX_CANVAS} pixels",
+                    entry.display()
+                ),
+                &["Give the root a data-width and data-height of at most 16384."],
+            ));
+        }
+    }
+    Ok(comp)
 }
 
 /// A relative path written with `/`, refusing names that are not UTF-8.
@@ -282,6 +379,8 @@ fn media_path(src: &str, comp_rel: &str) -> Result<String, String> {
     if network_url(src).is_some() {
         return Err("is loaded from the network".to_string());
     }
+    // Browsers read `\` as `/` in http URLs.
+    let src = src.replace('\\', "/");
     let path = src.split(['?', '#']).next().unwrap_or("");
     if path.contains(':') {
         return Err("is not a file of the project".to_string());
@@ -366,9 +465,10 @@ fn audio_nodes(
     let mut ffprobe_noted = false;
     for (n, m) in comp.media.iter().enumerate() {
         let what = match &m.id {
-            Some(id) if !id.is_empty() => format!("<{} id=\"{id}\">", m.tag),
-            _ => format!("<{} src=\"{}\">", m.tag, m.src),
+            Some(id) if !id.is_empty() => format!("<{} id=\"{}\">", m.tag, printable(id)),
+            _ => format!("<{} src=\"{}\">", m.tag, printable(&m.src)),
         };
+        let src = printable(&m.src);
         if m.muted {
             if m.tag == "audio" {
                 notes.push(format!("{what} is muted; it was not imported"));
@@ -379,20 +479,50 @@ fn audio_nodes(
             Ok(p) => p,
             Err(why) => {
                 notes.push(format!(
-                    "{what}: src \"{}\" {why}; its sound was not imported",
-                    m.src
+                    "{what}: src \"{src}\" {why}; its sound was not imported"
                 ));
                 continue;
             }
         };
+        if let Some(frag) = m.src.split_once('#').map(|(_, f)| f) {
+            if frag.starts_with("t=") {
+                notes.push(format!(
+                    "{what}: the media fragment \"#{}\" of its src is ignored; use data-media-start and data-duration to trim",
+                    printable(frag)
+                ));
+            }
+        }
+        // The file must exist, be a file, and stay in the project (also
+        // through symbolic links).
+        let usable = match loader.as_ref().map(|l| l.resolve(&path)) {
+            Some(Ok(full)) => match std::fs::metadata(&full) {
+                Ok(meta) if meta.is_file() => Ok(()),
+                Ok(_) => Err("is not a file"),
+                Err(_) => Err("was not found"),
+            },
+            Some(Err(_)) => Err("leaves the project folder (through a symbolic link)"),
+            None => Err("cannot be looked up"),
+        };
+        if let Err(why) = usable {
+            notes.push(format!(
+                "{what}: \"{path}\" {why}; its sound was not imported"
+            ));
+            continue;
+        }
+        if clips.len() == MAX_AUDIO_NODES {
+            notes.push(format!(
+                "the page has more than {MAX_AUDIO_NODES} timed media elements with sound; only the first {MAX_AUDIO_NODES} were imported"
+            ));
+            break;
+        }
         if m.tag == "video" {
             match (have_probe, loader.as_ref()) {
                 (true, Some(loader)) => match loader.probe_outcome(&path) {
                     Ok(info) if !info.has_audio => continue,
                     Ok(_) => {}
                     Err(e) => notes.push(format!(
-                        "{what}: could not probe \"{path}\" ({}); its sound was imported anyway",
-                        e.message
+                        "{what}: ffprobe could not read \"{path}\" ({}); its sound was imported, and check reports the file",
+                        printable(&e.message)
                     )),
                 },
                 _ => {
@@ -487,28 +617,31 @@ fn pack_tracks(clips: Vec<(Value, f64, Option<f64>)>, used: &mut Vec<String>) ->
         .collect()
 }
 
-/// A ready-to-paste `--map-url` for a script the page loads from the network.
+/// A ready-to-paste `--map-url` for a file the page loads from the network.
 struct MapUrl {
     url: String,
+    what: String,
     file: String,
     arg: String,
 }
 
-/// One `--map-url` per network script, naming a file under `vendor/` next
-/// to the document (the path as seen from the current directory).
-fn map_url_lines(urls: &[String], out_dir: &Path) -> Vec<MapUrl> {
+/// One `--map-url` per network URL, naming a file under `vendor/` next to
+/// the document (the path as seen from the current directory).
+fn map_url_lines(refs: &[&NetworkRef], out_dir: &Path) -> Vec<MapUrl> {
     let mut names: Vec<String> = Vec::new();
-    urls.iter()
+    refs.iter()
         .enumerate()
-        .map(|(i, url)| {
+        .map(|(i, r)| {
+            let url = &r.url;
             let path = url.split(['?', '#']).next().unwrap_or("");
             let last = path.rsplit('/').next().unwrap_or("");
             let clean: String = last
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .take(80)
                 .collect();
             let mut name = if clean.is_empty() || clean.starts_with('.') {
-                format!("script-{}.js", i + 1)
+                format!("file-{}", i + 1)
             } else {
                 clean
             };
@@ -524,6 +657,7 @@ fn map_url_lines(urls: &[String], out_dir: &Path) -> Vec<MapUrl> {
             let arg = format!("--map-url {}", shell_quote(&format!("{url}={file}")));
             MapUrl {
                 url: url.clone(),
+                what: r.what.clone(),
                 file,
                 arg,
             }
@@ -563,8 +697,8 @@ fn document(
 
 fn nested_diag(nested: &str) -> Diagnostic {
     let what = match nested.strip_prefix('#') {
-        Some(id) => format!("an inline nested composition \"{id}\""),
-        None => format!("a nested composition from \"{nested}\""),
+        Some(id) => format!("an inline nested composition \"{}\"", printable(id)),
+        None => format!("a nested composition from \"{}\"", printable(nested)),
     };
     Diagnostic {
         code: "html_nested_composition_unsupported".to_string(),
@@ -605,6 +739,22 @@ mod tests {
     }
 
     #[test]
+    fn html_encodings() {
+        assert_eq!(decode_html(b"\xEF\xBB\xBF<p>").unwrap(), "<p>");
+        assert_eq!(decode_html(b"\xFF\xFE<\0p\0>\0").unwrap(), "<p>");
+        assert_eq!(decode_html(b"\xFE\xFF\0<\0p\0>").unwrap(), "<p>");
+        assert!(decode_html(b"\xFF\xFE<").unwrap_err().contains("UTF-16"));
+        let e = decode_html(b"<p>\xE9t\xE9</p>").unwrap_err();
+        assert!(e.contains("not UTF-8") && e.contains("offset 3"), "{e}");
+    }
+
+    #[test]
+    fn backslashes_are_slashes() {
+        assert_eq!(media_path("assets\\a.wav", "c").unwrap(), "c/assets/a.wav");
+        assert!(media_path("..\\..\\x.wav", "c").is_err());
+    }
+
+    #[test]
     fn numbers_and_ids() {
         assert_eq!(num(5.0), json!(5));
         assert_eq!(num(0.5), json!(0.5));
@@ -616,15 +766,21 @@ mod tests {
 
     #[test]
     fn map_url_names() {
-        let urls = vec![
-            "https://cdn.example.com/npm/gsap@3/dist/gsap.min.js".to_string(),
-            "https://other.example.com/x/gsap.min.js?v=1".to_string(),
-            "https://h.example.com/".to_string(),
-        ];
-        let m = map_url_lines(&urls, Path::new("proj"));
+        let refs: Vec<NetworkRef> = [
+            "https://cdn.example.com/npm/gsap@3/dist/gsap.min.js",
+            "https://other.example.com/x/gsap.min.js?v=1",
+            "https://h.example.com/",
+        ]
+        .iter()
+        .map(|u| NetworkRef {
+            url: u.to_string(),
+            what: "<script src>".to_string(),
+        })
+        .collect();
+        let m = map_url_lines(&refs.iter().collect::<Vec<_>>(), Path::new("proj"));
         assert_eq!(m[0].file, "proj/vendor/gsap.min.js");
         assert_eq!(m[1].file, "proj/vendor/2-gsap.min.js");
-        assert_eq!(m[2].file, "proj/vendor/script-3.js");
+        assert_eq!(m[2].file, "proj/vendor/file-3");
         assert_eq!(
             m[0].arg,
             "--map-url 'https://cdn.example.com/npm/gsap@3/dist/gsap.min.js=proj/vendor/gsap.min.js'"

@@ -18,11 +18,15 @@ fastframes import-html my-video/            # reads my-video/index.html
 ```
 
 writes `my-video/composition.ff.json` and checks it. For a composition that
-loads GSAP from a CDN, the output ends with a line such as
+loads GSAP from a CDN, the output ends with lines such as
 
 ```
-  --map-url 'https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js=my-video/vendor/gsap.min.js'
+  <script src> loads https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js:
+    --map-url 'https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js=my-video/vendor/gsap.min.js'
 ```
+
+Every file the page loads from another host gets such a line: scripts,
+stylesheets, images and media, and `url(...)` and `@import` in its CSS.
 
 HTML layers have no network access by default, so download that file to the
 path shown and pass the line to every command that renders:
@@ -85,16 +89,17 @@ charts) works when it draws from the time it is given; see
   `data-composition-id` inside the root). They are not fetched, mounted or
   offset to their host's `data-start`: `import-html` warns with
   `html_nested_composition_unsupported`. Inline them into the root
-  composition, or render each one as its own `html` node.
+  composition, or render each one as its own `html` node. A sub-composition
+  file (its root inside a `<template>`) cannot be imported on its own.
 - **The network**, unless you map each URL with `--map-url` or pass
   `--allow-network` (above). Blocked requests are reported as
   `html_network_blocked`.
 - **Sound inside the page.** Chrome is muted; only what `import-html` moved to
   `audio` nodes is heard. Sound a script makes (Web Audio) is lost.
 - **Start times relative to another clip** (`data-start="intro + 0.5"`),
-  `data-playback-rate`, `data-has-audio` (ffprobe decides instead), volume and
-  rate automation: `import-html` notes the media it cannot import, and the
-  page treats a non-numeric `data-start` as no timing at all.
+  times with units (`2s`), `data-playback-rate`, `data-has-audio` (ffprobe
+  decides instead), volume and rate automation: `import-html` notes each, and
+  an element whose `data-start` is not a plain number is always shown.
 
 ## Determinism
 

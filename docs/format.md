@@ -1523,10 +1523,13 @@ start), fastframes then:
 5. inside every element with `data-composition-id` (an HTML composition
    root, as HyperFrames writes them), hides each element with a numeric
    `data-start` while `t` is outside `[data-start, data-start +
-   data-duration)` (without `data-duration`, from `data-start` on). The
-   top-level root itself is never hidden. Hiding uses `visibility: hidden`
-   through an attribute and a style sheet of its own, so the page's inline
-   styles are left alone;
+   data-duration)` (without a positive `data-duration`, from `data-start`
+   on). Both must be plain decimal numbers: `2s` or `intro + 0.5` is no
+   timing, and such an element is left alone. The top-level root itself is
+   never hidden. Hiding uses `visibility: hidden` through an attribute and a
+   style sheet of its own, so the page's inline styles are left alone. This
+   step is skipped with `seek` `function`, where the page's own seek is in
+   charge;
 6. waits for two animation frames and captures the viewport.
 
 **`seek(t)` must depend on `t` only.** Frames are captured in no particular
@@ -1629,7 +1632,7 @@ depends on `t` only (see above).
 | `html_path_outside_project` | error | The page requested a file outside the document's directory, or a `file://` URL. |
 | `html_network_blocked` | warning | A network request was refused; the message names the URL. |
 | `html_script_error` | warning | An uncaught exception in the page, or a refused shared or service worker. |
-| `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move; the message counts its animation frame and timer calls. |
+| `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move (with `auto`, timed `data-start` clips and media count); the message counts its animation frame and timer calls. |
 | `html_unregistered_tweens` | warning | (`check`) GSAP tweens run outside `window.__timelines`. |
 | `html_cache_disabled` | warning | The node's frame cache could not be opened or written (for example, a read-only directory); its new frames are not stored for the rest of the run, cached ones are still used. |
 | `html_nested_composition_unsupported` | warning | (`import-html`) The composition holds a nested composition (`data-composition-src`, or a second `data-composition-id` inside the root), which html layers do not mount or time. |
