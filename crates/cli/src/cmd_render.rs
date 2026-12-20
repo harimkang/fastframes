@@ -24,8 +24,6 @@ use crate::load::{self, FsLoader};
 use crate::output::{error_diag, format_report, panicked, round3, write_stderr, Failure, Outcome};
 use crate::pipeline::Pipeline;
 
-use crate::interrupt::INTERRUPTED;
-
 /// Progress lines are at least this far apart.
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
@@ -121,7 +119,7 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     let json_mode = args.json;
     let result = pipeline.run(
         &frames,
-        Some(&INTERRUPTED),
+        Some(crate::interrupt::flag()),
         |_, image| {
             encoder
                 .write_frame(&image.rgba)
@@ -142,7 +140,7 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     // Ctrl-C (or a crashed helper thread) after the last batch still
     // discards the file.
     let result = result.and_then(|()| {
-        if INTERRUPTED.load(Ordering::SeqCst) {
+        if crate::interrupt::flag().load(Ordering::SeqCst) {
             Err(Failure::Interrupted)
         } else if panicked() {
             Err(Failure::Internal("a background thread panicked".into()))
@@ -250,7 +248,7 @@ pub fn default_workers(cpus: usize) -> usize {
 /// Ctrl-C makes FFmpeg (in the same process group) fail too; report the
 /// interruption rather than the error it caused.
 fn interrupted_or(e: Failure) -> Failure {
-    if INTERRUPTED.load(Ordering::SeqCst) {
+    if crate::interrupt::flag().load(Ordering::SeqCst) {
         Failure::Interrupted
     } else {
         e

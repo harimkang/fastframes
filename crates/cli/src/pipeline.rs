@@ -168,13 +168,13 @@ impl<'a> Pipeline<'a> {
     /// a scene with html nodes, Ctrl-C (SIGTERM, SIGHUP) then stops the run
     /// so Chrome is closed and its profile removed (exit 130); otherwise
     /// signals end the process as usual.
-    pub fn html_cancel(&self) -> Option<&'static AtomicBool> {
+    pub fn html_cancel(&self) -> Option<&'static Arc<AtomicBool>> {
         if self.renderer.html_nodes().is_empty() {
             return None;
         }
         crate::interrupt::install();
         crate::interrupt::graceful(true);
-        Some(&crate::interrupt::INTERRUPTED)
+        Some(crate::interrupt::flag())
     }
 
     /// Renders `frames` and hands each to `on_frame` in the order given.
@@ -192,7 +192,7 @@ impl<'a> Pipeline<'a> {
     pub fn run(
         &mut self,
         frames: &[u64],
-        cancel: Option<&'static AtomicBool>,
+        cancel: Option<&'static Arc<AtomicBool>>,
         mut on_frame: impl FnMut(u64, &Image) -> Result<(), Failure>,
         mut on_batch: impl FnMut(usize),
     ) -> Result<(), Failure> {
@@ -249,12 +249,13 @@ impl<'a> Pipeline<'a> {
                         for &f in batch {
                             needed.extend(renderer.required_video_frames(f));
                         }
-                        pool.load(&needed, cancel).map_err(|e| match e {
-                            PoolError::Failure(f) => f,
-                            PoolError::Short { src, index, info } => {
-                                short_video(renderer.scene(), batch, &src, index, &info)
-                            }
-                        })
+                        pool.load(&needed, cancel.map(|c| &**c))
+                            .map_err(|e| match e {
+                                PoolError::Failure(f) => f,
+                                PoolError::Short { src, index, info } => {
+                                    short_video(renderer.scene(), batch, &src, index, &info)
+                                }
+                            })
                     } else {
                         Ok(VideoFrames::new())
                     };
@@ -318,13 +319,13 @@ impl<'a> Pipeline<'a> {
             let mut done = 0;
             for batch in frames.chunks(size) {
                 if stopped() {
-                    return Err(interruption(cancel));
+                    return Err(interruption(cancel.map(|c| &**c)));
                 }
                 let images = match rendered.recv() {
                     Ok(Rendered::Batch(images)) => images,
                     Ok(Rendered::Failed(e)) => return Err(e),
                     // A stage stopped early: cancelled, or a thread panicked.
-                    Err(_) => return Err(interruption(cancel)),
+                    Err(_) => return Err(interruption(cancel.map(|c| &**c))),
                 };
                 let started = Instant::now();
                 for (&f, image) in batch.iter().zip(images) {
@@ -351,6 +352,9 @@ impl<'a> Pipeline<'a> {
         self.assets.set_html_frames(HtmlFrames::new());
         self.stats.decoder_opens = self.pool.opens;
         self.pool.clear();
+        if result.is_ok() {
+            self.html.finish();
+        }
         result
     }
 }

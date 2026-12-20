@@ -890,7 +890,7 @@ pub enum HtmlCheck<'a> {
     /// stopping when the flag is set.
     Run(
         &'a HtmlOptions,
-        Option<&'static std::sync::atomic::AtomicBool>,
+        Option<&'static Arc<std::sync::atomic::AtomicBool>>,
     ),
     /// List every html node as skipped, for this reason.
     Skip(&'a str),

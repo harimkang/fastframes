@@ -102,7 +102,7 @@ print their text as usual.
 | 0 | Success. |
 | 1 | Internal error, including a panic (one line `internal error: ...` on stderr). |
 | 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). An asset the document names that is missing or cannot be decoded (an image, video or audio file) is a document error: `asset_not_found`, `invalid_media`, `no_video_stream` or `unsupported_media_format`. |
-| 3 | Environment error: FFmpeg missing when the scene needs video frames (always for `render`), Chrome missing, failing to start, crashing or not answering when the scene has html nodes (not for `check`, which skips them), the document or job file not found, an output that cannot be written or already exists (`render` without `--force`), FFmpeg failing while decoding or encoding, an html frame cache that cannot be written. |
+| 3 | Environment error: FFmpeg missing when the scene needs video frames (always for `render`), Chrome missing, failing to start, crashing or not answering when the scene has html nodes (not for `check`, which skips them), the document or job file not found, an output that cannot be written or already exists (`render` without `--force`), FFmpeg failing while decoding or encoding, an html frame cache directory that cannot be created (a cache that exists but cannot be written is a warning, see [format.md](format.md#frame-cache)). |
 | 130 | `render` was interrupted with Ctrl-C, SIGTERM or SIGHUP. |
 
 **Pixels.** Frames are rendered as premultiplied RGBA8; PNG files are written

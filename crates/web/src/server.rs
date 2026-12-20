@@ -56,6 +56,20 @@ pub struct ProjectServer {
 struct Record {
     served: Mutex<BTreeMap<String, String>>,
     violations: Mutex<Vec<String>>,
+    /// A file was served with different contents at different times (it
+    /// changed while the pages were open).
+    changed: AtomicBool,
+}
+
+impl Record {
+    fn serve(&self, rel: &str, hash: &str) {
+        let mut served = lock(&self.served);
+        if let Some(old) = served.insert(rel.to_string(), hash.to_string()) {
+            if old != hash {
+                self.changed.store(true, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 /// A file hash valid for one (length, modification time).
@@ -154,6 +168,15 @@ impl ProjectServer {
     /// For a scope, only what its pages were served.
     pub fn served(&self) -> BTreeMap<String, String> {
         lock(&self.record.served).clone()
+    }
+
+    /// Like [`ProjectServer::served`], but `None` when some file was served
+    /// with different contents at different times (or changed while it was
+    /// being sent): what the pages saw is then no single version of the
+    /// files.
+    pub fn served_consistently(&self) -> Option<BTreeMap<String, String>> {
+        let served = self.served();
+        (!self.record.changed.load(Ordering::SeqCst)).then_some(served)
     }
 
     /// Send `csp` as the `Content-Security-Policy` of every file from now on
@@ -379,9 +402,7 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
         }
         Err(Refusal::Missing(rel)) => {
             for r in records() {
-                lock(&r.served)
-                    .entry(rel.clone())
-                    .or_insert_with(|| ABSENT.to_string());
+                r.serve(&rel, ABSENT);
             }
             return respond_status(&mut stream, "404 Not Found", "");
         }
@@ -392,9 +413,10 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
     };
     let meta = file.metadata()?;
     let len = meta.len();
-    let hash = file_hash(sh, &file_path, len, meta.modified().ok())?;
+    // The hash of what is sent: read from the same open file.
+    let hash = file_hash(sh, &mut file, &file_path, len, meta.modified().ok())?;
     for r in records() {
-        lock(&r.served).insert(rel.clone(), hash.clone());
+        r.serve(&rel, &hash);
     }
 
     let mime = mime_for(&file_path);
@@ -428,6 +450,13 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
         use std::io::Seek;
         file.seek(io::SeekFrom::Start(start))?;
         io::copy(&mut (&mut file).take(count), &mut stream)?;
+        // Changed while being hashed or sent: the page got something else.
+        let after = file.metadata()?;
+        if after.len() != len || after.modified().ok() != meta.modified().ok() {
+            for r in records() {
+                r.changed.store(true, Ordering::SeqCst);
+            }
+        }
     }
     stream.flush()
 }
@@ -626,7 +655,10 @@ fn parse_range(value: &str, len: u64) -> RangeSpec {
 
 /// SHA-256 hex of a file.
 pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut f = File::open(path)?;
+    sha256_reader(File::open(path)?)
+}
+
+fn sha256_reader(mut f: impl Read) -> io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -643,13 +675,19 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn file_hash(sh: &Shared, path: &Path, len: u64, mtime: Option<SystemTime>) -> io::Result<String> {
+fn file_hash(
+    sh: &Shared,
+    file: &mut File,
+    path: &Path,
+    len: u64,
+    mtime: Option<SystemTime>,
+) -> io::Result<String> {
     if let Some((l, m, h)) = lock(&sh.hashes).get(path) {
         if *l == len && *m == mtime && mtime.is_some() {
             return Ok(h.clone());
         }
     }
-    let h = sha256_file(path)?;
+    let h = sha256_reader(&mut *file)?;
     lock(&sh.hashes).insert(path.to_path_buf(), (len, mtime, h.clone()));
     Ok(h)
 }

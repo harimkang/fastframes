@@ -25,7 +25,7 @@ pub fn run(args: &CheckArgs) -> Result<Outcome, Failure> {
     let stage = if args.skip_html {
         HtmlCheck::Skip("--skip-html")
     } else {
-        HtmlCheck::Run(&html, Some(&crate::interrupt::INTERRUPTED))
+        HtmlCheck::Run(&html, Some(crate::interrupt::flag()))
     };
     let mut report = check(&loaded, zone, stage)?;
 

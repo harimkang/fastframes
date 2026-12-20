@@ -61,7 +61,7 @@ use std::fmt;
 use std::io;
 use std::time::Duration;
 
-pub use cache::{CacheKey, ChromeIdentity, HtmlCache, STALE_AFTER};
+pub use cache::{CacheKey, ChromeIdentity, Generation, HtmlCache, STALE_AFTER};
 pub use discover::find_chrome;
 pub use launch::{extra_args_from_env, Browser, ChromeConfig};
 pub use page::{NetworkPolicy, Page, PageEvent, PageProbe, PageSpec, SeekMode};

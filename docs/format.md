@@ -1512,25 +1512,39 @@ Captured frames are kept in `.fastframes/cache/html/` next to the document,
 one directory per page and set of inputs: the entry page, `vars`, viewport,
 `transparent`, `seek`, the Chrome program and its extra flags, the network
 options, the mapped files, and the version of the scripts fastframes puts
-into pages (so frames made by an older fastframes are not reused). Each
-directory also lists every file the node's page loaded with its hash; when
-one of them changes (a stylesheet, a script, an image), the directory is
-discarded and the frames are captured again. Frames are stored by local time,
-so changing the frame rate or rendering another range reuses what matches. A
-render whose frames are all cached does not start Chrome at all. `--no-cache`
-turns the cache off.
+into pages (so frames made by an older fastframes are not reused). Frames are
+stored by local time, so changing the frame rate or rendering another range
+reuses what matches. A render whose frames are all cached does not start
+Chrome at all. `--no-cache` turns the cache off.
+
+Inside that directory, frames are grouped by the exact contents of every
+file the page loaded (stylesheets, scripts, images, and files it asked for
+that did not exist): each group lists those files with their hashes and holds
+only frames captured from exactly those contents. When a run starts it checks
+every group against the files on disk and uses only the groups that still
+match; the others are deleted and their frames captured again. A page whose
+files change while it is open (an edit during a render) stores nothing.
+Because of this, a run never uses a frame captured from other file contents
+than the ones it found when it started, even while other runs are capturing
+and files are being edited.
+
+The warnings a page produced while its frames were captured (for example
+`html_network_blocked`) are stored with them and reported again when the
+frames come from the cache, so a cached run warns like the run that filled it.
 
 A page that used the network (with `--allow-network`), at any point while
 loading or seeking, is never cached: what it had stored is deleted and its
-directory is marked so that no later run reads from it, since the network may
-answer differently next time.
+directory is marked so that no run reads from it, since the network may
+answer differently next time. The mark is removed by the first run that loads
+the page, captures every frame it needs and sees no network use.
 
 Several runs may use the same cache at once (two renders of one document,
-`hash` next to `render`); each writes complete files only and none removes
-what another is filling. A cache file that cannot be written while
-rendering turns the cache off for that node, with the warning
-`html_cache_disabled`, and the render goes on; a cache directory that cannot
-be created at all is exit code 3 (pass `--no-cache`).
+`hash` next to `render`); each writes complete files only. A cache that can
+be read but not written (a read-only checkout, for example) still serves the
+frames it holds; when a frame has to be stored and cannot be, the run warns
+once with `html_cache_disabled` for that node and goes on without storing.
+Only when the `.fastframes/cache/html/` directory cannot be created at all is
+the run stopped with exit code 3 (pass `--no-cache`).
 
 The cache has no size limit and old directories are not removed
 automatically. It is safe to delete `.fastframes/` (or any directory in it)
@@ -1563,7 +1577,7 @@ depends on `t` only (see above).
 | `html_script_error` | warning | An uncaught exception in the page, or a refused shared or service worker. |
 | `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move; the message counts its animation frame and timer calls. |
 | `html_unregistered_tweens` | warning | (`check`) GSAP tweens run outside `window.__timelines`. |
-| `html_cache_disabled` | warning | The node's frame cache failed while rendering (for example, its files could not be written); the rest of its frames are captured without it. |
+| `html_cache_disabled` | warning | The node's frame cache could not be opened or written (for example, a read-only directory); its new frames are not stored for the rest of the run, cached ones are still used. |
 
 `check` opens each page once, waits until it is ready and captures it at
 60 % of its duration to find these; `render`, `hash`, `frame` and `sheet`

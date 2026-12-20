@@ -972,16 +972,11 @@ fn network_page_is_never_cached() {
     let args = ["hash", "doc.ff.json", "--allow-network", "--chrome-path", w];
     let first = hashes(&p, &args);
     assert_eq!(launches(&p.dir), 1);
-    let pngs = |dir: &Path| -> usize {
-        let Ok(rd) = std::fs::read_dir(dir.join(".fastframes/cache/html")) else {
-            return 0;
-        };
-        rd.flatten()
-            .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
-            .filter(|f| f.file_name().to_string_lossy().ends_with(".png"))
-            .count()
-    };
-    assert_eq!(pngs(&p.dir), 0, "frames of a network page were cached");
+    assert_eq!(
+        cached_pngs(&p.dir),
+        0,
+        "frames of a network page were cached"
+    );
     // Every run captures again: with the server gone the page changes.
     drop(server);
     let second = hashes(&p, &args);
@@ -1281,4 +1276,204 @@ fn sigint_while_a_page_loads_stops_at_once() {
         );
         assert!(profiles_of(pid).is_empty(), "{cmd}: {:?}", profiles_of(pid));
     }
+}
+
+/// Every cached frame file under the document directory.
+fn cached_pngs(dir: &Path) -> usize {
+    fn walk(d: &Path) -> usize {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            return 0;
+        };
+        rd.flatten()
+            .map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p)
+                } else {
+                    usize::from(p.extension().is_some_and(|x| x == "png"))
+                }
+            })
+            .sum()
+    }
+    walk(&dir.join(".fastframes/cache/html"))
+}
+
+#[test]
+fn same_origin_escape_is_outside_the_project_in_both_modes() {
+    let Some(chrome) = chrome_or_skip("same_origin_escape_is_outside_the_project_in_both_modes")
+    else {
+        return;
+    };
+    let p = Project::new();
+    p.write("outside.txt", "x");
+    std::fs::create_dir_all(p.path("sub")).unwrap();
+    p.write(
+        "sub/climb.html",
+        "<!doctype html><html><body><script>\
+         window.__ff.ready = fetch('../../outside.txt').catch(() => {});\
+         window.__ff.seek = () => {};</script></body></html>\n",
+    );
+    p.doc("doc.ff.json", &html_doc("sub/climb.html", 0.5, json!({})));
+    for extra in [None, Some("--allow-network")] {
+        let mut args = vec![
+            "check",
+            "doc.ff.json",
+            "--json",
+            "--chrome-path",
+            chrome.arg(),
+        ];
+        args.extend(extra);
+        let o = p.run(&args);
+        assert_eq!(code(&o), 2, "{extra:?}: {}{}", stdout(&o), stderr(&o));
+        let v = json_of(&o);
+        assert!(
+            !diags(&v, "html_path_outside_project").is_empty(),
+            "{extra:?}: {v:#}"
+        );
+        assert!(
+            diags(&v, "html_network_blocked").is_empty(),
+            "{extra:?}: {v:#}"
+        );
+    }
+}
+
+#[test]
+fn warm_runs_report_the_page_warnings_too() {
+    let Some(chrome) = chrome_or_skip("warm_runs_report_the_page_warnings_too") else {
+        return;
+    };
+    let p = Project::new();
+    let wrapper = logging_wrapper(&p.dir, &chrome.0);
+    let w = wrapper.to_str().unwrap();
+    p.write(
+        "fetch.html",
+        "<!doctype html><html><body><script>\
+         window.__ff.ready = fetch('https://example.invalid/data.json').catch(() => {});\
+         window.__ff.seek = () => {};</script></body></html>\n",
+    );
+    p.doc("doc.ff.json", &html_doc("fetch.html", 0.2, json!({})));
+    let run = || {
+        let o = p.run(&["hash", "doc.ff.json", "--json", "--chrome-path", w]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        json_of(&o)
+    };
+    let cold = run();
+    assert_eq!(launches(&p.dir), 1);
+    let warm = run();
+    assert_eq!(
+        launches(&p.dir),
+        1,
+        "the second run was not served from the cache"
+    );
+    assert_eq!(cold["frames"], warm["frames"]);
+    assert!(
+        diags(
+            &json!({"diagnostics": cold["warnings"]}),
+            "html_network_blocked"
+        )
+        .len()
+            == 1,
+        "{cold:#}"
+    );
+    assert_eq!(cold["warnings"], warm["warnings"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn network_mark_is_cleared_by_a_run_without_network() {
+    let Some(chrome) = chrome_or_skip("network_mark_is_cleared_by_a_run_without_network") else {
+        return;
+    };
+    let p = Project::new();
+    let wrapper = logging_wrapper(&p.dir, &chrome.0);
+    let w = wrapper.to_str().unwrap();
+    let server = ScriptServer::start("1;");
+    p.write(
+        "page.html",
+        "<!doctype html><html><body><script src=\"cfg.js\"></script><script>\
+         window.__ff.ready = window.__url ? fetch(window.__url).catch(() => {}) : Promise.resolve();\
+         window.__ff.seek = () => {};</script></body></html>\n",
+    );
+    p.write(
+        "cfg.js",
+        &format!("window.__url = 'http://127.0.0.1:{}/x.js';\n", server.port),
+    );
+    p.doc("doc.ff.json", &html_doc("page.html", 0.1, json!({})));
+    let args = ["hash", "doc.ff.json", "--allow-network", "--chrome-path", w];
+    let marked = || -> bool {
+        std::fs::read_dir(p.path(".fastframes/cache/html"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|d| d.path().join("network-used").exists())
+    };
+    hashes(&p, &args);
+    assert!(marked(), "a page that used the network was not marked");
+    // The page stops using the network: the next run clears the mark, the
+    // one after caches, and then runs are served from the cache.
+    p.write("cfg.js", "window.__url = null;\n");
+    hashes(&p, &args);
+    assert!(!marked(), "the mark outlived a run without network use");
+    hashes(&p, &args);
+    let before = launches(&p.dir);
+    hashes(&p, &args);
+    assert_eq!(
+        launches(&p.dir),
+        before,
+        "no frame was cached after the mark went"
+    );
+    drop(server);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_cache_serves_warm_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(chrome) = chrome_or_skip("read_only_cache_serves_warm_runs") else {
+        return;
+    };
+    let p = Project::new();
+    let wrapper = logging_wrapper(&p.dir, &chrome.0);
+    let w = wrapper.to_str().unwrap();
+    p.doc("doc.ff.json", &html_doc("counter.html", 0.3, json!({})));
+    let cold = hashes(&p, &["hash", "doc.ff.json", "--chrome-path", w]);
+    let set_mode = |mode: u32| {
+        fn walk(d: &Path, mode: u32) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                if e.path().is_dir() {
+                    walk(&e.path(), mode);
+                }
+            }
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        walk(&p.path(".fastframes"), mode);
+    };
+    set_mode(0o555);
+    let o = p.run(&["hash", "doc.ff.json", "--json", "--chrome-path", w]);
+    let warm_code = code(&o);
+    // A longer document needs frames the cache lacks: they are captured,
+    // and not storing them is a warning.
+    p.doc("long.ff.json", &html_doc("counter.html", 0.5, json!({})));
+    let o2 = p.run(&["hash", "long.ff.json", "--json", "--chrome-path", w]);
+    set_mode(0o755);
+    assert_eq!(warm_code, 0, "{}", stderr(&o));
+    let v = json_of(&o);
+    assert_eq!(v["warnings"], json!([]), "{v:#}");
+    let warm: Vec<String> = v["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| format!("{} {}", f["frame"], f["sha256"].as_str().unwrap()))
+        .collect();
+    assert_eq!(cold, warm);
+    assert_eq!(code(&o2), 0, "{}", stderr(&o2));
+    let v2 = json_of(&o2);
+    assert!(
+        !diags(
+            &json!({"diagnostics": v2["warnings"]}),
+            "html_cache_disabled"
+        )
+        .is_empty(),
+        "{v2:#}"
+    );
 }

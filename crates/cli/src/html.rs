@@ -6,6 +6,7 @@
 //! tabs are shared between nodes). Captures depend only on the page and the
 //! local time, so the result never depends on the number of workers or tabs.
 
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -198,7 +199,7 @@ fn event_diag(node: &HtmlNodeInfo, e: &PageEvent) -> Option<Diagnostic> {
 /// The diagnostic for a page that failed to load or seek, or `None` when the
 /// failure is the browser's (Chrome missing, crashed or not answering).
 fn web_diag(node: &HtmlNodeInfo, e: &WebError, timeouts: &Timeouts) -> Option<Diagnostic> {
-    let scale = "FASTFRAMES_HTML_TIMEOUT_SCALE multiplies every limit.";
+    let scale = "FASTFRAMES_HTML_TIMEOUT_SCALE multiplies the page load and frame limits (start and close limits are only ever lengthened).";
     Some(match e {
         WebError::LoadTimeout => diag(
             node,
@@ -343,22 +344,57 @@ const AHEAD_BUDGET: usize = 256 << 20;
 struct Node {
     info: HtmlNodeInfo,
     key: CacheKey,
-    /// `None` with `--no-cache`, once the page used the network and once
-    /// the cache failed.
+    /// `None` with `--no-cache`, when the cache cannot be opened and once
+    /// the page used the network.
     cache: Option<HtmlCache>,
-    /// The node's own scope of the project server: what its pages were
-    /// served and which of their requests were refused.
-    scope: Option<ProjectServer>,
-    /// Violations of `scope` already reported.
-    violations_seen: usize,
+    /// False once storing in the cache failed (it is still read).
+    writable: bool,
+    /// What the node's pages reported this run that is replayed with
+    /// cached frames (see [`note_of`]).
+    notes: Vec<Value>,
+    /// The notes stored with the cached frames were reported already.
+    replayed: bool,
+    /// A page of the node was loaded this run.
+    loaded: bool,
+    /// A page of the node used the network this run.
+    network: bool,
 }
 
 /// An open tab and the node it shows.
 struct Tab {
     id: String,
     page: Page,
+    /// The tab's own scope of the project server: what its page was served
+    /// (the frames it captures are stored with exactly that) and which of
+    /// its requests were refused.
+    scope: ProjectServer,
+    /// Violations of `scope` already reported.
+    violations_seen: usize,
     /// Load counter at last use, for closing the least recently used tab.
     used: u64,
+}
+
+/// The stored form of a page event that is replayed as a warning when the
+/// frames are taken from the cache.
+fn note_of(e: &PageEvent) -> Option<Value> {
+    let (kind, text) = match e {
+        PageEvent::NetworkBlocked(u) => ("network_blocked", u),
+        PageEvent::ScriptError(m) => ("script_error", m),
+        PageEvent::Unsupported(a) => ("unsupported", a),
+        _ => return None,
+    };
+    Some(serde_json::json!({ "kind": kind, "text": text }))
+}
+
+/// The event a stored note stands for.
+fn event_of(note: &Value) -> Option<PageEvent> {
+    let text = note.get("text")?.as_str()?.to_string();
+    Some(match note.get("kind")?.as_str()? {
+        "network_blocked" => PageEvent::NetworkBlocked(text),
+        "script_error" => PageEvent::ScriptError(text),
+        "unsupported" => PageEvent::Unsupported(text),
+        _ => return None,
+    })
 }
 
 /// The html captures of one run.
@@ -366,7 +402,10 @@ struct Tab {
 /// Captures come from memory (taken ahead, see below), the on-disk cache, or
 /// Chrome. Chrome is started on the first capture that is in neither, and
 /// the document directory is served by one loopback server, with one scope
-/// per node so that served files and refused requests are told apart.
+/// per tab so that served files and refused requests are told apart. The
+/// frames a tab captured are stored in the cache with exactly the files that
+/// tab was served (see [`HtmlCache::generation`]); a tab that was served a
+/// file whose contents changed while it was open stores nothing.
 ///
 /// At most [`HtmlOptions::pages`] tabs are open. The nodes with missing
 /// captures in a batch share them: each gets `max(1, pages / nodes)` tabs
@@ -403,9 +442,11 @@ pub struct HtmlPool<'a> {
 impl<'a> HtmlPool<'a> {
     /// Prepares the html nodes of `renderer`. When there are any, Chrome
     /// must be found (exit 3 otherwise) and every `--map-url` file hashed;
-    /// with the cache on, each node's cache directory is opened (and reset
-    /// when anything it depends on changed); a cache directory that cannot
-    /// be created is exit 3. Chrome itself is not started here.
+    /// with the cache on, each node's cache directory is opened (frames
+    /// whose files changed are dropped). When the cache directory cannot be
+    /// created at all the run fails (exit 3); a cache that exists but
+    /// cannot be used is turned off with an `html_cache_disabled` warning.
+    /// Chrome itself is not started here.
     pub fn new(
         renderer: &'a Renderer,
         loader: &'a FsLoader,
@@ -464,24 +505,39 @@ impl<'a> HtmlPool<'a> {
                 allow_network: pool.opts.allow_network,
                 map_url: map_url.clone(),
             };
+            let mut trouble = None;
             let cache = if pool.opts.cache {
-                Some(
-                    HtmlCache::open(loader.root(), &key, None)
-                        .map_err(|e| cache_failure(loader, &e))?,
-                )
+                match HtmlCache::open(loader.root(), &key, None) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        let base = loader.root().join(".fastframes/cache/html");
+                        if !base.is_dir() && std::fs::create_dir_all(&base).is_err() {
+                            return Err(cache_failure(loader, &e));
+                        }
+                        trouble = Some(e);
+                        None
+                    }
+                }
             } else {
                 None
             };
+            let id = info.id.clone();
             pool.nodes.insert(
-                info.id.clone(),
+                id.clone(),
                 Node {
                     info,
                     key,
                     cache,
-                    scope: None,
-                    violations_seen: 0,
+                    writable: true,
+                    notes: Vec::new(),
+                    replayed: false,
+                    loaded: false,
+                    network: false,
                 },
             );
+            if let Some(e) = trouble {
+                pool.cache_trouble(&id, &e);
+            }
         }
         pool.chrome = Some(chrome);
         Ok(pool)
@@ -519,7 +575,7 @@ impl<'a> HtmlPool<'a> {
         &mut self,
         needed: &[(String, Ticks)],
         ahead: &[(String, Ticks)],
-        cancel: Option<&'static AtomicBool>,
+        cancel: Option<&'static Arc<AtomicBool>>,
     ) -> Result<HtmlFrames, Failure> {
         use rayon::prelude::*;
         let stopped = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
@@ -564,6 +620,14 @@ impl<'a> HtmlPool<'a> {
             .into_par_iter()
             .map(|(id, t, png)| ((id, t), decode(&png).ok()))
             .collect();
+        let hit: BTreeSet<String> = decoded
+            .iter()
+            .filter(|(_, img)| img.is_some())
+            .map(|((id, _), _)| id.clone())
+            .collect();
+        for id in hit {
+            self.replay_notes(&id);
+        }
         let mut frames = HtmlFrames::new();
         let mut misses: BTreeMap<String, BTreeSet<Ticks>> = BTreeMap::new();
         for ((id, t), img) in decoded.into_iter().chain(remembered) {
@@ -642,6 +706,42 @@ impl<'a> HtmlPool<'a> {
         Ok(frames)
     }
 
+    /// Reports, once per node, what its pages reported when the cached
+    /// frames were captured, so a run from the cache warns as a run
+    /// without it does.
+    fn replay_notes(&mut self, id: &str) {
+        let Some(node) = self.nodes.get_mut(id) else {
+            return;
+        };
+        if node.replayed {
+            return;
+        }
+        node.replayed = true;
+        let Some(cache) = &node.cache else {
+            return;
+        };
+        let info = node.info.clone();
+        for note in cache.notes() {
+            if let Some(d) = event_of(&note).and_then(|e| event_diag(&info, &e)) {
+                self.warn(d);
+            }
+        }
+    }
+
+    /// After a run that captured everything it was asked for: a node whose
+    /// pages were loaded and did not use the network loses the mark of a
+    /// page that used it (see [`HtmlCache::mark_network_used`]), so its
+    /// frames are cached again from the next run on.
+    pub fn finish(&mut self) {
+        for node in self.nodes.values() {
+            if let (Some(cache), true, false) = (&node.cache, node.loaded, node.network) {
+                if node.writable && cache.network_used() {
+                    let _ = cache.clear_network_used();
+                }
+            }
+        }
+    }
+
     /// Captures one round: for each `(node, tabs)` its batch misses and its
     /// frames ahead, on its tabs, all nodes at the same time. Returns per
     /// node `(time, PNG, decoded picture)`; frames ahead are not decoded.
@@ -652,7 +752,7 @@ impl<'a> HtmlPool<'a> {
         misses: &BTreeMap<String, BTreeSet<Ticks>>,
         extra: &BTreeMap<String, BTreeSet<Ticks>>,
         later: &[String],
-        cancel: Option<&'static AtomicBool>,
+        cancel: Option<&'static Arc<AtomicBool>>,
     ) -> Result<Vec<(String, Vec<Shot>)>, Failure> {
         for (id, n) in round {
             self.open_tabs(id, *n, round, later, cancel)?;
@@ -698,12 +798,13 @@ impl<'a> HtmlPool<'a> {
                 });
             }
         }
-        let results: Vec<(String, Result<Vec<Shot>, Failure>)> = std::thread::scope(|scope| {
+        type Captured = (Vec<Shot>, Option<BTreeMap<String, String>>);
+        let results: Vec<(String, Result<Captured, Failure>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
                 .map(|job| {
                     let id = job.id.clone();
-                    let handle = scope.spawn(move || -> Result<Vec<Shot>, Failure> {
+                    let handle = scope.spawn(move || -> Result<Captured, Failure> {
                         let Job {
                             info, tab, frames, ..
                         } = job;
@@ -723,7 +824,9 @@ impl<'a> HtmlPool<'a> {
                             };
                             out.push((t, png, img));
                         }
-                        Ok(out)
+                        // Read after the captures: every file the page was
+                        // served until then.
+                        Ok((out, tab.scope.served_consistently()))
                     });
                     (id, handle)
                 })
@@ -744,29 +847,29 @@ impl<'a> HtmlPool<'a> {
             self.handle_events(id, events)?;
         }
         let mut out: BTreeMap<String, Vec<Shot>> = BTreeMap::new();
+        let mut done = Vec::new();
         for (id, r) in results {
-            out.entry(id).or_default().extend(r?);
+            done.push((id, r?));
         }
-        for (id, shots) in &out {
-            self.store(id, shots);
+        for (id, (shots, served)) in done {
+            if let Some(served) = served {
+                self.store(&id, &shots, &served);
+            }
+            out.entry(id).or_default().extend(shots);
         }
         Ok(out.into_iter().collect())
     }
 
-    /// The events of the tabs of `id` and its scope's new violations.
+    /// The events of the tabs of `id` and their scopes' new violations.
     fn take_events(&mut self, id: &str) -> Vec<PageEvent> {
         let mut events = Vec::new();
         for tab in self.tabs.iter_mut().filter(|t| t.id == id) {
             events.extend(tab.page.take_events());
-        }
-        if let Some(node) = self.nodes.get_mut(id) {
-            if let Some(scope) = &node.scope {
-                let all = scope.violations();
-                for v in all.iter().skip(node.violations_seen) {
-                    events.push(PageEvent::OutsideProject(v.clone()));
-                }
-                node.violations_seen = all.len();
+            let all = tab.scope.violations();
+            for v in all.iter().skip(tab.violations_seen) {
+                events.push(PageEvent::OutsideProject(v.clone()));
             }
+            tab.violations_seen = all.len();
         }
         events
     }
@@ -778,8 +881,15 @@ impl<'a> HtmlPool<'a> {
         let info = self.nodes[id].info.clone();
         let mut errors = Vec::new();
         for e in &events {
+            if let Some(note) = note_of(e) {
+                let node = self.nodes.get_mut(id).expect("known node");
+                if !node.notes.contains(&note) {
+                    node.notes.push(note);
+                }
+            }
             if let PageEvent::NetworkUsed(_) = e {
                 if let Some(node) = self.nodes.get_mut(id) {
+                    node.network = true;
                     if let Some(cache) = node.cache.take() {
                         if cache.mark_network_used().is_err() {
                             let _ = std::fs::remove_dir_all(cache.dir());
@@ -808,44 +918,70 @@ impl<'a> HtmlPool<'a> {
         }
     }
 
-    /// Writes `shots` to the cache of `id`, after recording every file the
-    /// node's pages were served in its manifest (so the frames are never
-    /// trusted without the files they depend on). A cache that fails is
-    /// turned off for the node, with a warning; the run goes on.
-    fn store(&mut self, id: &str, shots: &[Shot]) {
+    /// Writes `shots` to the cache of `id`, in the generation of `served`
+    /// (every file the capturing tab was served, so the frames are only
+    /// ever used while those files are unchanged), with the node's notes.
+    /// Nothing is stored when a `--map-url` file changed since the run
+    /// started. A cache that fails stops being written for the node, with a
+    /// warning; the run goes on.
+    fn store(&mut self, id: &str, shots: &[Shot], served: &BTreeMap<String, String>) {
         let Some(node) = self.nodes.get(id) else {
             return;
         };
-        let (Some(cache), Some(scope)) = (&node.cache, &node.scope) else {
+        let Some(cache) = node.cache.as_ref().filter(|_| node.writable) else {
             return;
         };
-        let result = cache.record_files(&scope.served()).and_then(|()| {
+        let mapped_same =
+            self.opts
+                .map_url
+                .iter()
+                .zip(&node.key.map_url)
+                .all(|((_, file), (_, hash))| {
+                    std::fs::read(file).is_ok_and(|b| &sha256_hex(&b) == hash)
+                });
+        if !mapped_same {
+            return;
+        }
+        let result = cache.generation(served).and_then(|gen| {
             for (t, png, _) in shots {
-                cache.put(t.0, png)?;
+                gen.put(t.0, png)?;
             }
-            Ok(())
+            gen.add_notes(&node.notes)
         });
-        if let Err(e) = result {
-            self.cache_trouble(id, &e);
+        match result {
+            // Another run found the files changed and deleted the
+            // generation: these frames are out of date for it too.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => self.cache_trouble(id, &e),
+            Ok(()) => {}
         }
     }
 
-    /// Turns the cache of `id` off after `e`, with a warning.
+    /// Stops writing the cache of `id` after `e`, with a warning.
     fn cache_trouble(&mut self, id: &str, e: &std::io::Error) {
         let Some(node) = self.nodes.get_mut(id) else {
             return;
         };
-        let Some(cache) = node.cache.take() else {
+        if !node.writable {
             return;
+        }
+        node.writable = false;
+        let dir = match &node.cache {
+            Some(c) => c.dir().to_path_buf(),
+            None => self
+                .loader
+                .root()
+                .join(".fastframes/cache/html")
+                .join(node.key.hex()),
         };
         let d = diag(
             &node.info,
             "html_cache_disabled",
             Severity::Warning,
             format!(
-                "the html frame cache of node \"{}\" ({}) failed: {e}; its frames are captured without it for the rest of the run",
+                "the html frame cache of node \"{}\" ({}) failed: {e}; new frames are not stored for the rest of the run",
                 node.info.id,
-                cache.dir().display()
+                dir.display()
             ),
             &["Check that the document's directory is writable, or pass --no-cache."],
         );
@@ -862,7 +998,7 @@ impl<'a> HtmlPool<'a> {
         n: usize,
         round: &[(String, usize)],
         later: &[String],
-        cancel: Option<&'static AtomicBool>,
+        cancel: Option<&'static Arc<AtomicBool>>,
     ) -> Result<(), Failure> {
         if self.browser.is_none() {
             self.launch()?;
@@ -889,12 +1025,8 @@ impl<'a> HtmlPool<'a> {
                     None => break,
                 }
             }
-            let page = self.open_page(id, cancel)?;
-            self.tabs.push(Tab {
-                id: id.to_string(),
-                page,
-                used: self.clock,
-            });
+            let tab = self.open_page(id, cancel)?;
+            self.tabs.push(tab);
         }
         Ok(())
     }
@@ -922,46 +1054,55 @@ impl<'a> HtmlPool<'a> {
             }
             match HtmlCache::open(&root, &node.key, Some(&product)) {
                 Ok(c) => node.cache = Some(c),
-                Err(e) => self.cache_trouble(&id, &e),
+                Err(e) => {
+                    node.cache = None;
+                    self.cache_trouble(&id, &e);
+                }
             }
         }
         Ok(())
     }
 
-    /// Opens a ready tab for node `id`; problems while loading stop the run.
+    /// Opens a ready tab for node `id`, in a scope of its own; problems
+    /// while loading stop the run.
     fn open_page(
         &mut self,
         id: &str,
-        cancel: Option<&'static AtomicBool>,
-    ) -> Result<Page, Failure> {
+        cancel: Option<&'static Arc<AtomicBool>>,
+    ) -> Result<Tab, Failure> {
         let (Some(browser), Some(server)) = (&self.browser, &self.server) else {
             return Err(Failure::Internal("html pool without a browser".into()));
         };
+        let scope = server.scope();
         let node = self.nodes.get_mut(id).expect("known node");
-        let scope = node.scope.get_or_insert_with(|| server.scope());
+        node.loaded = true;
         let info = node.info.clone();
         let spec = page_spec(&info, &self.network);
         let mut page = browser
-            .open(&spec, scope)
+            .open(&spec, &scope)
             .map_err(|e| failure(&info, &e, &self.timeouts))?;
         self.page_loads += 1;
         if let Some(c) = cancel {
-            page.set_stop(c);
+            page.set_stop(Arc::clone(c));
         }
         let ready = page.wait_ready();
         let mut events = page.take_events();
-        events.extend(self.take_events(id));
+        let violations = scope.violations();
+        events.extend(violations.iter().cloned().map(PageEvent::OutsideProject));
         self.handle_events(id, events)?;
         ready.map_err(|e| failure(&info, &e, &self.timeouts))?;
-        Ok(page)
+        Ok(Tab {
+            id: id.to_string(),
+            page,
+            scope,
+            violations_seen: violations.len(),
+            used: self.clock,
+        })
     }
 
     /// Closes every tab, the browser and the server. Also run on drop.
     pub fn shutdown(&mut self) {
         self.tabs.clear();
-        for node in self.nodes.values_mut() {
-            node.scope = None;
-        }
         if let Some(browser) = self.browser.take() {
             let _ = browser.close();
         }
@@ -1019,7 +1160,7 @@ pub fn check_html(
     renderer: &Renderer,
     loaded: &Loaded,
     opts: &HtmlOptions,
-    cancel: Option<&'static AtomicBool>,
+    cancel: Option<&'static Arc<AtomicBool>>,
 ) -> Result<Report, Failure> {
     let infos = renderer.html_nodes();
     if infos.is_empty() {
@@ -1101,7 +1242,7 @@ fn probe_node(
     info: &HtmlNodeInfo,
     network: &NetworkPolicy,
     timeouts: &Timeouts,
-    cancel: Option<&'static AtomicBool>,
+    cancel: Option<&'static Arc<AtomicBool>>,
 ) -> Result<Vec<Diagnostic>, Option<String>> {
     let mut out = Vec::new();
     let mut page = match browser.open(&page_spec(info, network), server) {
@@ -1114,7 +1255,7 @@ fn probe_node(
         }
     };
     if let Some(c) = cancel {
-        page.set_stop(c);
+        page.set_stop(Arc::clone(c));
     }
     let ready = page.wait_ready();
     let mut outcome: Result<(), WebError> = Ok(());

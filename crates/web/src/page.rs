@@ -170,7 +170,7 @@ pub struct Page {
     /// The current seek time (`f64` bits), for workers that start.
     time: Arc<AtomicU64>,
     /// When set, every wait ends early with [`WebError::Cancelled`].
-    stop: Option<&'static std::sync::atomic::AtomicBool>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// How an intercepted request is answered.
@@ -476,12 +476,12 @@ impl Page {
 
     /// Makes every later wait of this page (readiness, seeks, captures) end
     /// within about 50 ms with [`WebError::Cancelled`] once `flag` is set.
-    pub fn set_stop(&mut self, flag: &'static std::sync::atomic::AtomicBool) {
+    pub fn set_stop(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
         self.stop = Some(flag);
     }
 
     fn stopped(&self) -> bool {
-        self.stop.is_some_and(|f| f.load(Ordering::SeqCst))
+        self.stop.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
     }
 
     /// Why the page can no longer be used (or waited for), if it cannot.
@@ -701,11 +701,16 @@ impl Drop for Page {
     }
 }
 
-/// The event for a request to `url` that left the project, refused or (with
-/// `allowed`) let through. A `file:` URL is always a path outside the
-/// project, whatever refused it.
-fn request_event(url: String, allowed: bool) -> PageEvent {
-    if url.trim_start().to_ascii_lowercase().starts_with("file:") {
+/// The event for a request to `url` that left the page's part of the
+/// project server, refused or (with `allowed`) let through. A `file:` URL,
+/// and a URL on the project server's origin outside the page's prefix (a
+/// `..` that climbed out, another page's token), is always a path outside
+/// the project, whatever refused it. `ctx` is `(origin, prefix)` of the
+/// page's server.
+fn request_event(url: String, allowed: bool, ctx: (&str, &str)) -> PageEvent {
+    let (origin, prefix) = ctx;
+    let on_server = !origin.is_empty() && url.starts_with(origin) && !url.starts_with(prefix);
+    if url.trim_start().to_ascii_lowercase().starts_with("file:") || on_server {
         PageEvent::OutsideProject(url)
     } else if allowed {
         PageEvent::NetworkUsed(url)
@@ -788,6 +793,7 @@ fn event_loop(
     ctx: &Intercept,
 ) {
     let policy = &ctx.policy;
+    let server = (ctx.origin.as_str(), ctx.base.as_str());
     while let Ok(msg) = rx.recv() {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -802,8 +808,8 @@ fn event_loop(
                     .unwrap_or_default();
                 let url = report["url"].as_str().unwrap_or("").to_string();
                 match report["kind"].as_str() {
-                    Some("blocked") => push_event(state, request_event(url, false)),
-                    Some("used") => push_event(state, request_event(url, true)),
+                    Some("blocked") => push_event(state, request_event(url, false, server)),
+                    Some("used") => push_event(state, request_event(url, true, server)),
                     Some("unsupported") => push_event(state, PageEvent::Unsupported(url)),
                     _ => {}
                 }
@@ -813,7 +819,7 @@ fn event_loop(
                 // network is off; this catches any it could not guard (for
                 // example from a worker of this page).
                 let url = params["url"].as_str().unwrap_or("").to_string();
-                push_event(state, request_event(url, policy.allow));
+                push_event(state, request_event(url, policy.allow, server));
             }
             "Runtime.exceptionThrown" => {
                 let d = &params["exceptionDetails"];
@@ -837,7 +843,7 @@ fn event_loop(
                     // the shim does not run in. With the network allowed
                     // there is no such policy: the page's own refused it.
                     if !policy.allow {
-                        push_event(state, request_event(url, false));
+                        push_event(state, request_event(url, false, server));
                     } else if let Some(file) = file_url_in(&url) {
                         push_event(state, PageEvent::OutsideProject(file));
                     } else {
@@ -1103,20 +1109,36 @@ mod tests {
 
     #[test]
     fn file_urls_are_outside_the_project_however_refused() {
+        const NO_SERVER: (&str, &str) = ("", "");
+        let server = ("http://127.0.0.1:9/", "http://127.0.0.1:9/tok/");
+        for allowed in [false, true] {
+            assert_eq!(
+                request_event("http://127.0.0.1:9/outside.js".into(), allowed, server),
+                PageEvent::OutsideProject("http://127.0.0.1:9/outside.js".into())
+            );
+            assert_eq!(
+                request_event("http://127.0.0.1:9/other/x.js".into(), allowed, server),
+                PageEvent::OutsideProject("http://127.0.0.1:9/other/x.js".into())
+            );
+        }
         assert_eq!(
-            request_event("file:///etc/hosts".into(), false),
+            request_event("http://127.0.0.1:10/x.js".into(), false, server),
+            PageEvent::NetworkBlocked("http://127.0.0.1:10/x.js".into())
+        );
+        assert_eq!(
+            request_event("file:///etc/hosts".into(), false, NO_SERVER),
             PageEvent::OutsideProject("file:///etc/hosts".into())
         );
         assert_eq!(
-            request_event("FILE:///etc/hosts".into(), true),
+            request_event("FILE:///etc/hosts".into(), true, NO_SERVER),
             PageEvent::OutsideProject("FILE:///etc/hosts".into())
         );
         assert_eq!(
-            request_event("https://x.test/".into(), false),
+            request_event("https://x.test/".into(), false, NO_SERVER),
             PageEvent::NetworkBlocked("https://x.test/".into())
         );
         assert_eq!(
-            request_event("https://x.test/".into(), true),
+            request_event("https://x.test/".into(), true, NO_SERVER),
             PageEvent::NetworkUsed("https://x.test/".into())
         );
         assert_eq!(
