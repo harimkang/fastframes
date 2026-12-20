@@ -114,6 +114,13 @@ fn locate_one(name: &str, explicit: Option<&Path>) -> Result<PathBuf, MediaError
     Err(not_found())
 }
 
+/// A path made safe to hand to FFmpeg as a file name: relative paths become
+/// absolute, so a name such as `-odd:name.mp4` can never be parsed as an option
+/// or as a `protocol:` prefix.
+pub(crate) fn safe_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// How much of a program's stderr is kept for error messages.
 const STDERR_KEEP: usize = 8 * 1024;
 

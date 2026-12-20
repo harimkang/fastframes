@@ -87,7 +87,7 @@ fn config(output: PathBuf, audio: Vec<AudioClip>) -> EncodeConfig {
         crf: 20,
         preset: "fast".to_string(),
         audio,
-        duration: 1.0,
+        frames: 30,
     }
 }
 
@@ -97,6 +97,19 @@ fn fake_tool(dir: &TempDir, script: &str) -> Tools {
     let path = dir.path("fake-ffmpeg");
     std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Executing a file that another thread's fork still holds open for writing
+    // fails with ETXTBSY (26); run the script once, retrying, so it is ready.
+    for _ in 0..100 {
+        match Command::new(&path)
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => break,
+        }
+    }
     Tools {
         ffmpeg: path.clone(),
         ffprobe: path,
@@ -385,7 +398,9 @@ fn writing_to_a_dead_encoder_returns_an_error_with_stderr() {
     let dir = TempDir::new();
     let t = fake_tool(&dir, "echo boom >&2\nexit 1");
     let out = dir.path("out.mp4");
-    let mut enc = Encoder::start(&t, &config(out.clone(), vec![])).unwrap();
+    let mut cfg = config(out.clone(), vec![]);
+    cfg.frames = 100_000;
+    let mut enc = Encoder::start(&t, &cfg).unwrap();
     let frame = red_frames(64, 64);
     let mut failure = None;
     for _ in 0..1000 {
@@ -409,17 +424,409 @@ fn unwritable_output_fails_cleanly() {
     let Some(t) = tools() else { return };
     let dir = TempDir::new();
     let out = dir.path("missing-dir").join("out.mp4");
-    let mut enc = Encoder::start(&t, &config(out, vec![])).unwrap();
+    let mut cfg = config(out.clone(), vec![]);
+    cfg.frames = 100_000;
+    let mut enc = Encoder::start(&t, &cfg).unwrap();
     let frame = red_frames(64, 64);
-    let mut failed = false;
-    for _ in 0..1000 {
+    let mut error = None;
+    for _ in 0..100_000 {
         if let Err(e) = enc.write_frame(&frame) {
-            assert!(matches!(e, MediaError::Encode(_)), "{e:?}");
-            failed = true;
+            error = Some(e);
             break;
         }
     }
-    if !failed {
-        assert!(enc.finish().is_err());
+    let err = error.expect("ffmpeg cannot create the output, so writes must fail");
+    assert!(
+        matches!(&err, MediaError::Encode(m) if m.contains("missing-dir")),
+        "{err:?}"
+    );
+    assert!(matches!(enc.finish(), Err(MediaError::Encode(_))));
+    assert!(!out.exists());
+}
+
+fn run_ffmpeg(tools: &Tools, args: &[&str]) {
+    let status = Command::new(&tools.ffmpeg)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg {args:?} failed");
+}
+
+fn read_all(dec: &mut VideoDecoder) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    while let Some(f) = dec.read().unwrap() {
+        frames.push(f);
     }
+    frames
+}
+
+/// Frame N from `open(.., N)` must equal frame N of a sequential decode.
+fn assert_seeks_match(tools: &Tools, path: &Path, indices: &[u64]) {
+    let info = probe(tools, path).unwrap().video.unwrap();
+    let all = read_all(&mut VideoDecoder::open(tools, path, &info, 0).unwrap());
+    assert!(all.len() > 40, "only {} frames in {path:?}", all.len());
+    for &n in indices {
+        let mut dec = VideoDecoder::open(tools, path, &info, n).unwrap();
+        assert_eq!(dec.next_index(), n);
+        let frame = dec.read().unwrap().expect("a frame after seeking");
+        assert!(
+            frame == all[n as usize],
+            "frame {n} of {path:?} differs after seeking"
+        );
+    }
+}
+
+#[test]
+fn seeking_is_exact_on_ntsc_matroska() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let mkv = dir.path("ntsc.mkv");
+    let mkv_s = mkv.to_str().unwrap();
+    run_ffmpeg(
+        &t,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30000/1001:duration=3",
+            "-c:v",
+            "libx264",
+            "-g",
+            "12",
+            "-pix_fmt",
+            "yuv420p",
+            mkv_s,
+        ],
+    );
+    let v = probe(&t, &mkv).unwrap().video.unwrap();
+    assert_eq!((v.fps_num, v.fps_den), (30000, 1001));
+    assert_seeks_match(&t, &mkv, &[1, 11, 12, 13, 30, 47, 60]);
+}
+
+#[test]
+fn seeking_is_exact_when_the_first_pts_is_not_zero() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let src = dir.path("src.mp4");
+    run_ffmpeg(
+        &t,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:duration=3",
+            "-c:v",
+            "libx264",
+            "-g",
+            "10",
+            "-pix_fmt",
+            "yuv420p",
+            src.to_str().unwrap(),
+        ],
+    );
+    // A container-level start offset.
+    let offset = dir.path("offset.mp4");
+    run_ffmpeg(
+        &t,
+        &[
+            "-itsoffset",
+            "0.5",
+            "-i",
+            src.to_str().unwrap(),
+            "-c",
+            "copy",
+            offset.to_str().unwrap(),
+        ],
+    );
+    assert_seeks_match(&t, &offset, &[1, 9, 10, 30, 45, 60]);
+    // A stream copy cut from the middle (starts on a keyframe, pts != 0).
+    let cut = dir.path("cut.mp4");
+    run_ffmpeg(
+        &t,
+        &[
+            "-ss",
+            "0.4",
+            "-i",
+            src.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-avoid_negative_ts",
+            "make_non_negative",
+            cut.to_str().unwrap(),
+        ],
+    );
+    assert_seeks_match(&t, &cut, &[1, 9, 10, 20, 30, 45]);
+}
+
+#[test]
+fn decoder_picks_the_first_video_stream() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let two = dir.path("two.mkv");
+    run_ffmpeg(
+        &t,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=30:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            two.to_str().unwrap(),
+        ],
+    );
+    let info = probe(&t, &two).unwrap().video.unwrap();
+    assert_eq!((info.width, info.height), (320, 240));
+    let mut dec = VideoDecoder::open(&t, &two, &info, 0).unwrap();
+    assert_eq!(read_all(&mut dec).len(), 30);
+}
+
+#[test]
+fn a_failed_write_followed_by_drop_leaves_no_output() {
+    let dir = TempDir::new();
+    #[cfg(unix)]
+    {
+        let t = fake_tool(
+            &dir,
+            "echo boom >&2\ntouch \"$(for a; do :; done; echo \"$a\")\"\nexit 1",
+        );
+        let out = dir.path("out.mp4");
+        let mut cfg = config(out.clone(), vec![]);
+        cfg.frames = 100_000;
+        let mut enc = Encoder::start(&t, &cfg).unwrap();
+        let frame = red_frames(64, 64);
+        let mut failed = false;
+        for _ in 0..1000 {
+            if enc.write_frame(&frame).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed);
+        // The fake process created the output before dying.
+        assert!(
+            out.exists(),
+            "the fake tool should have left a partial file"
+        );
+        drop(enc);
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn writing_too_many_frames_is_rejected_and_keeps_the_output() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let out = dir.path("out.mp4");
+    let mut cfg = config(out.clone(), vec![]);
+    cfg.frames = 10;
+    let mut enc = Encoder::start(&t, &cfg).unwrap();
+    let frame = red_frames(64, 64);
+    for _ in 0..10 {
+        enc.write_frame(&frame).unwrap();
+    }
+    let err = enc.write_frame(&frame).unwrap_err();
+    assert!(
+        matches!(&err, MediaError::Encode(m) if m.contains("too many frames")),
+        "{err:?}"
+    );
+    // The late write did not poison the encoder.
+    enc.finish().unwrap();
+    assert!(out.exists());
+    assert_eq!(probe(&t, &out).unwrap().video.unwrap().width, 64);
+}
+
+#[test]
+fn fewer_frames_than_expected_is_allowed() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let out = dir.path("out.mp4");
+    let mut enc = Encoder::start(&t, &config(out.clone(), vec![])).unwrap();
+    for _ in 0..5 {
+        enc.write_frame(&red_frames(64, 64)).unwrap();
+    }
+    enc.finish().unwrap();
+    assert!(out.exists());
+}
+
+#[test]
+fn audio_clip_without_an_audio_stream_is_a_clear_error() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let silent = dir.path("silent.mp4");
+    run_ffmpeg(
+        &t,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=30:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            silent.to_str().unwrap(),
+        ],
+    );
+    let clip = AudioClip {
+        path: silent,
+        start: 0.0,
+        duration: 0.5,
+        trim_in: 0.0,
+        speed: 1.0,
+        volume: 1.0,
+        fade_in: 0.0,
+        fade_out: 0.0,
+    };
+    let out = dir.path("out.mp4");
+    let err = Encoder::start(&t, &config(out.clone(), vec![clip]))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, MediaError::Encode(m) if m.contains("silent.mp4") && m.contains("no audio")),
+        "{err:?}"
+    );
+    assert!(!out.exists());
+    // A missing file also names the file.
+    let missing = AudioClip {
+        path: dir.path("gone.wav"),
+        start: 0.0,
+        duration: 0.5,
+        trim_in: 0.0,
+        speed: 1.0,
+        volume: 1.0,
+        fade_in: 0.0,
+        fade_out: 0.0,
+    };
+    let err = Encoder::start(&t, &config(out, vec![missing]))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, MediaError::Encode(m) if m.contains("gone.wav")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn mixes_two_clips_with_speed_and_trim() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let src = make_source(&t, &dir);
+    let clip = |start: f64, duration: f64, trim_in: f64, speed: f64| AudioClip {
+        path: src.clone(),
+        start,
+        duration,
+        trim_in,
+        speed,
+        volume: 0.7,
+        fade_in: 0.05,
+        fade_out: 0.05,
+    };
+    let out = dir.path("mix.mp4");
+    let cfg = config(
+        out.clone(),
+        vec![clip(0.0, 0.6, 0.0, 1.0), clip(0.3, 0.5, 0.5, 2.0)],
+    );
+    let mut enc = Encoder::start(&t, &cfg).unwrap();
+    for _ in 0..30 {
+        enc.write_frame(&red_frames(64, 64)).unwrap();
+    }
+    enc.finish().unwrap();
+    let info = probe(&t, &out).unwrap();
+    assert!(info.has_audio);
+    assert!(
+        (info.duration - 1.0).abs() < 0.15,
+        "duration {}",
+        info.duration
+    );
+}
+
+#[test]
+fn colors_survive_a_lossless_round_trip() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let out = dir.path("colors.mp4");
+    let mut cfg = config(out.clone(), vec![]);
+    cfg.crf = 0;
+    cfg.frames = 3;
+    let colors: [[u8; 3]; 3] = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+    let mut enc = Encoder::start(&t, &cfg).unwrap();
+    for [r, g, b] in colors {
+        enc.write_frame(&[r, g, b, 255].repeat(64 * 64)).unwrap();
+    }
+    enc.finish().unwrap();
+    let info = probe(&t, &out).unwrap().video.unwrap();
+    let mut dec = VideoDecoder::open(&t, &out, &info, 0).unwrap();
+    let frames = read_all(&mut dec);
+    assert_eq!(frames.len(), 3);
+    for (frame, want) in frames.iter().zip(colors) {
+        for px in [0usize, 64 * 32 + 32, 64 * 64 - 1] {
+            for c in 0..3 {
+                let got = frame[px * 4 + c] as i32;
+                assert!(
+                    (got - want[c] as i32).abs() <= 3,
+                    "expected {want:?}, got {:?}",
+                    &frame[px * 4..px * 4 + 4]
+                );
+            }
+            assert_eq!(frame[px * 4 + 3], 255);
+        }
+    }
+}
+
+/// Removes a file in the current directory when dropped.
+struct CwdFile(PathBuf);
+
+impl Drop for CwdFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn awkward_relative_file_names_are_never_parsed_as_options() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new();
+    let src = make_source(&t, &dir);
+    // Relative to the test's working directory; the unique suffix keeps
+    // parallel runs apart.
+    let input = PathBuf::from(format!("-odd:name-{}.mp4", std::process::id()));
+    let output = PathBuf::from(format!("-odd:out-{}.mp4", std::process::id()));
+    let _g1 = CwdFile(input.clone());
+    let _g2 = CwdFile(output.clone());
+    std::fs::copy(&src, &input).unwrap();
+
+    let info = probe(&t, &input).unwrap();
+    let v = info.video.unwrap();
+    let mut dec = VideoDecoder::open(&t, &input, &v, 0).unwrap();
+    assert!(dec.read().unwrap().is_some());
+
+    let clip = AudioClip {
+        path: input.clone(),
+        start: 0.0,
+        duration: 0.5,
+        trim_in: 0.0,
+        speed: 1.0,
+        volume: 1.0,
+        fade_in: 0.0,
+        fade_out: 0.0,
+    };
+    let mut enc = Encoder::start(&t, &config(output.clone(), vec![clip])).unwrap();
+    for _ in 0..30 {
+        enc.write_frame(&red_frames(64, 64)).unwrap();
+    }
+    enc.finish().unwrap();
+    assert!(output.exists());
+    assert!(probe(&t, &output).unwrap().has_audio);
 }

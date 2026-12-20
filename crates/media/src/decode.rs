@@ -10,7 +10,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 
 use fastframes_doc::time::{Fps, Ticks};
 
-use crate::{kill_and_wait, MediaError, StderrDrain, Tools, VideoInfo};
+use crate::{kill_and_wait, safe_path, MediaError, StderrDrain, Tools, VideoInfo};
 
 /// Index of the source frame shown at `source_time`:
 /// `floor(time * fps)` in exact integer math (negative times give 0).
@@ -54,8 +54,8 @@ impl VideoDecoder {
                 .arg(format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000));
         }
         cmd.arg("-i")
-            .arg(path)
-            .args(["-an", "-sn", "-dn"])
+            .arg(safe_path(path))
+            .args(["-map", "0:v:0", "-an", "-sn", "-dn"])
             .arg("-vf")
             .arg(format!("fps={}/{}", info.fps_num, info.fps_den))
             .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])

@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::{MediaError, Tools};
+use crate::{safe_path, MediaError, Tools};
 
 /// The primary video stream of a file.
 ///
@@ -45,7 +45,7 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, MediaError> {
             "-show_streams",
             "-i",
         ])
-        .arg(path)
+        .arg(safe_path(path))
         .stdin(Stdio::null())
         .output()?;
     if !output.status.success() {

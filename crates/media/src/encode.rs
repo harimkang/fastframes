@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use fastframes_doc::time::Fps;
 
 use crate::audio::{self, SAMPLE_RATE};
-use crate::{kill_and_wait, AudioClip, MediaError, StderrDrain, Tools};
+use crate::{kill_and_wait, probe, safe_path, AudioClip, MediaError, StderrDrain, Tools};
 
 /// Encoder settings.
 #[derive(Clone, Debug)]
@@ -24,13 +24,15 @@ pub struct EncodeConfig {
     /// x264 preset (default `"fast"`).
     pub preset: String,
     pub audio: Vec<AudioClip>,
-    /// Total duration in seconds; the audio track is padded or cut to it.
-    pub duration: f64,
+    /// The number of frames the render is expected to write. Writing more is
+    /// an error; writing fewer (a partial range) is allowed. The audio track
+    /// is padded or cut to `frames / fps` seconds.
+    pub frames: u64,
 }
 
 impl EncodeConfig {
     /// A configuration with the default quality settings and no audio.
-    pub fn new(width: u32, height: u32, fps: Fps, output: PathBuf, duration: f64) -> EncodeConfig {
+    pub fn new(width: u32, height: u32, fps: Fps, output: PathBuf, frames: u64) -> EncodeConfig {
         EncodeConfig {
             width,
             height,
@@ -39,10 +41,32 @@ impl EncodeConfig {
             crf: 20,
             preset: "fast".to_string(),
             audio: Vec::new(),
-            duration,
+            frames,
         }
     }
+
+    /// The length of the timeline in seconds, `frames / fps`.
+    pub fn duration(&self) -> f64 {
+        if self.fps.num == 0 {
+            return 0.0;
+        }
+        self.frames as f64 * self.fps.den as f64 / self.fps.num as f64
+    }
 }
+
+/// The x264 presets.
+const PRESETS: [&str; 10] = [
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+    "placebo",
+];
 
 fn validate(cfg: &EncodeConfig) -> Result<(), MediaError> {
     let bad = |m: String| Err(MediaError::Encode(m));
@@ -58,22 +82,41 @@ fn validate(cfg: &EncodeConfig) -> Result<(), MediaError> {
     if cfg.fps.num == 0 || cfg.fps.den == 0 {
         return bad("invalid frame rate".to_string());
     }
-    if !(cfg.duration.is_finite() && cfg.duration > 0.0) {
-        return bad("duration must be positive".to_string());
+    if cfg.frames == 0 {
+        return bad("the frame count must be positive".to_string());
     }
+    if cfg.crf > 51 {
+        return bad(format!("crf {} is out of range 0..=51", cfg.crf));
+    }
+    if !PRESETS.contains(&cfg.preset.as_str()) {
+        return bad(format!(
+            "unknown x264 preset {:?} (expected one of {})",
+            cfg.preset,
+            PRESETS.join(", ")
+        ));
+    }
+    let total = cfg.duration();
     for (i, c) in cfg.audio.iter().enumerate() {
-        let ok = c.speed.is_finite()
-            && c.speed > 0.0
-            && c.duration.is_finite()
-            && c.duration > 0.0
-            && c.start.is_finite()
-            && c.start >= 0.0
-            && c.trim_in.is_finite()
-            && c.trim_in >= 0.0
-            && c.fade_in >= 0.0
-            && c.fade_out >= 0.0;
-        if !ok {
-            return bad(format!("audio clip {i} has invalid timing or speed"));
+        let name = c.path.display();
+        let fail = |what: &str| bad(format!("audio clip {i} ({name}): {what}"));
+        let nonneg = |v: f64| v.is_finite() && v >= 0.0;
+        if !(c.speed.is_finite() && c.speed > 0.0) {
+            return fail("speed must be positive");
+        }
+        if !(c.duration.is_finite() && c.duration > 0.0) {
+            return fail("duration must be positive");
+        }
+        if !nonneg(c.start) || !nonneg(c.trim_in) || !nonneg(c.fade_in) || !nonneg(c.fade_out) {
+            return fail("start, trim_in and the fades must be finite and not negative");
+        }
+        if !(c.volume.is_finite() && c.volume >= 0.0) {
+            return fail("volume must be finite and not negative");
+        }
+        if c.start >= total {
+            return fail(&format!(
+                "starts at {:.3} s, at or after the end of the timeline ({total:.3} s)",
+                c.start
+            ));
         }
     }
     Ok(())
@@ -100,12 +143,12 @@ pub fn encode_args(cfg: &EncodeConfig) -> Vec<String> {
     } else {
         push(&[
             "-filter_complex",
-            &audio::filter_graph(&cfg.audio, 1, cfg.duration),
+            &audio::filter_graph(&cfg.audio, 1, cfg.duration()),
         ]);
         push(&["-map", "0:v", "-map", "[aout]"]);
         push(&["-c:a", "aac", "-b:a", "192k"]);
         push(&["-ar", &SAMPLE_RATE.to_string(), "-ac", "2"]);
-        push(&["-t", &format!("{:.6}", cfg.duration)]);
+        push(&["-t", &format!("{:.6}", cfg.duration())]);
     }
     push(&[
         "-vf",
@@ -141,10 +184,14 @@ pub struct Encoder {
     stderr: StderrDrain,
     output: PathBuf,
     frame_len: usize,
+    frames_expected: u64,
+    frames_written: u64,
     /// Set once the process has been waited on.
     reaped: bool,
     /// Set after a failed write: the process is gone and the output is unusable.
     failure: Option<String>,
+    /// Set only when `finish` succeeded; otherwise the output is removed on drop.
+    succeeded: bool,
 }
 
 impl Encoder {
@@ -152,6 +199,30 @@ impl Encoder {
     /// spawned) and starts FFmpeg.
     pub fn start(tools: &Tools, cfg: &EncodeConfig) -> Result<Self, MediaError> {
         validate(cfg)?;
+        for (i, clip) in cfg.audio.iter().enumerate() {
+            let name = clip.path.display();
+            match probe(tools, &clip.path) {
+                Ok(info) if info.has_audio => {}
+                Ok(_) => {
+                    return Err(MediaError::Encode(format!(
+                        "audio clip {i}: {name} has no audio stream"
+                    )))
+                }
+                Err(MediaError::Probe(m)) => {
+                    return Err(MediaError::Encode(format!(
+                        "audio clip {i}: cannot read {name}: {m}"
+                    )))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // Absolute paths can never be parsed as options or protocols.
+        let mut cfg = cfg.clone();
+        cfg.output = safe_path(&cfg.output);
+        for clip in &mut cfg.audio {
+            clip.path = safe_path(&clip.path);
+        }
+        let cfg = &cfg;
         let mut child = Command::new(&tools.ffmpeg)
             .args(encode_args(cfg))
             .stdin(Stdio::piped())
@@ -166,8 +237,11 @@ impl Encoder {
             stderr,
             output: cfg.output.clone(),
             frame_len: cfg.width as usize * cfg.height as usize * 4,
+            frames_expected: cfg.frames,
+            frames_written: 0,
             reaped: false,
             failure: None,
+            succeeded: false,
         })
     }
 
@@ -184,12 +258,22 @@ impl Encoder {
         if let Some(msg) = &self.failure {
             return Err(MediaError::Encode(msg.clone()));
         }
+        if self.frames_written >= self.frames_expected {
+            // Nothing is sent to the process, so a valid output stays valid.
+            return Err(MediaError::Encode(format!(
+                "too many frames: expected at most {}",
+                self.frames_expected
+            )));
+        }
         let result = match self.stdin.as_mut() {
             Some(stdin) => stdin.write_all(rgba_premul),
             None => Err(std::io::ErrorKind::BrokenPipe.into()),
         };
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.frames_written += 1;
+                Ok(())
+            }
             Err(e) => {
                 let msg = self.collect_failure(&e);
                 self.failure = Some(msg.clone());
@@ -210,7 +294,10 @@ impl Encoder {
         self.reaped = true;
         let tail = self.stderr.finish();
         match status {
-            Ok(s) if s.success() => Ok(()),
+            Ok(s) if s.success() => {
+                self.succeeded = true;
+                Ok(())
+            }
             Ok(s) => {
                 self.remove_output();
                 Err(MediaError::Encode(describe(
@@ -276,10 +363,12 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        // Reached when neither `finish` nor `abort` consumed the encoder, or
-        // after they ran (`reaped` is then already set).
+        // Reached when `finish` or `abort` consumed the encoder, or when it
+        // was simply dropped. The output only survives a successful `finish`.
         if !self.reaped {
             self.shutdown();
+        } else if !self.succeeded {
+            self.remove_output();
         }
     }
 }
@@ -307,7 +396,7 @@ mod tests {
                     den: 1001,
                 },
                 "out.mp4".into(),
-                3.0,
+                90,
             )
         }
     }
@@ -358,7 +447,7 @@ mod tests {
         assert!(audio_in < position(&a, "-filter_complex"));
         assert!(a.contains(&"[aout]".to_string()));
         assert_eq!(a[position(&a, "-b:a") + 1], "192k");
-        assert_eq!(a[position(&a, "-t") + 1], "3.000000");
+        assert_eq!(a[position(&a, "-t") + 1], "3.003000");
         let graph = &a[position(&a, "-filter_complex") + 1];
         assert!(graph.starts_with("[1:a]"), "{graph}");
         assert!(
@@ -395,5 +484,38 @@ mod tests {
         assert!(validate(&c).is_err());
         c.audio[0].speed = 1.0;
         assert!(validate(&c).is_ok());
+    }
+
+    #[test]
+    fn validation_covers_clip_fields_and_quality_settings() {
+        let msg = |c: &EncodeConfig| match validate(c) {
+            Err(MediaError::Encode(m)) => m,
+            other => panic!("expected an encode error, got {other:?}"),
+        };
+        let with = |f: &dyn Fn(&mut AudioClip)| {
+            let mut c = cfg(vec![clip(1.0)]);
+            f(&mut c.audio[0]);
+            c
+        };
+        assert!(msg(&with(&|a| a.volume = f32::NAN)).contains("volume"));
+        assert!(msg(&with(&|a| a.volume = -1.0)).contains("volume"));
+        assert!(msg(&with(&|a| a.fade_in = f64::INFINITY)).contains("fades"));
+        assert!(msg(&with(&|a| a.fade_out = -0.1)).contains("fades"));
+        assert!(msg(&with(&|a| a.start = f64::NAN)).contains("start"));
+        let late = msg(&with(&|a| a.start = 3.5));
+        assert!(
+            late.contains("music.wav") && late.contains("end of the timeline"),
+            "{late}"
+        );
+        let mut c = cfg(vec![]);
+        c.crf = 52;
+        assert!(msg(&c).contains("crf"));
+        c.crf = 51;
+        c.preset = "turbo".to_string();
+        assert!(msg(&c).contains("preset"));
+        c.preset = "placebo".to_string();
+        assert!(validate(&c).is_ok());
+        c.frames = 0;
+        assert!(msg(&c).contains("frame count"));
     }
 }
