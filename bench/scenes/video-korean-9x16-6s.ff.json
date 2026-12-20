@@ -1,0 +1,64 @@
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": { "width": 1080, "height": 1920, "fps": 30, "background": "#0b0b0f" },
+  "assets": {
+    "fonts": {
+      "bold": { "src": "Pretendard-Bold.otf" },
+      "regular": { "src": "Pretendard-Regular.otf" }
+    }
+  },
+  "tracks": [
+    {
+      "id": "video",
+      "clips": [
+        { "id": "bg", "type": "video", "src": "clip.mp4", "dur": 6, "fit": "cover" }
+      ]
+    },
+    {
+      "id": "plates",
+      "clips": [
+        {
+          "id": "plate", "type": "rect", "dur": 6,
+          "box": { "x": 60, "y": 1280, "w": 960, "h": 360 }, "radius": 32,
+          "fill": {
+            "type": "linear", "from": [0, 0], "to": [1, 1],
+            "stops": [
+              { "offset": 0, "color": "#7c3aede0" },
+              { "offset": 1, "color": "#ec4899e0" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "headline",
+      "clips": [
+        {
+          "id": "title", "type": "text", "dur": 6,
+          "box": { "x": 0, "y": 228, "w": 1080 },
+          "text": "신제품 출시", "font": "bold", "size": 120, "fill": "#ffffff",
+          "align": "center", "line_height": 1.2,
+          "stagger": {
+            "unit": "char", "each": 0.06,
+            "animate": [
+              { "prop": "opacity", "from": 0, "to": 1, "dur": 0.3 },
+              { "prop": "transform.translate.y", "from": 60, "to": 0, "dur": 0.5, "ease": "out-cubic" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "copy",
+      "clips": [
+        {
+          "id": "body", "type": "text", "dur": 6,
+          "box": { "x": 100, "y": 1320, "w": 880 },
+          "text": "브라우저 없이 그리는 영상 엔진은 한글 줄바꿈을 단어 단위로 자연스럽게 처리해야 합니다.",
+          "font": "regular", "size": 56, "fill": "#ffffff", "line_height": 1.36
+        }
+      ]
+    }
+  ]
+}

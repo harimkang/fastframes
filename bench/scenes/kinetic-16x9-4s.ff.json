@@ -1,0 +1,81 @@
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": { "width": 1920, "height": 1080, "fps": 30, "background": "#0b0b0f" },
+  "assets": {
+    "fonts": {
+      "bold": { "src": "Pretendard-Bold.otf" },
+      "regular": { "src": "Pretendard-Regular.otf" }
+    }
+  },
+  "tracks": [
+    {
+      "id": "main",
+      "clips": [
+        {
+          "id": "all", "type": "group", "dur": 4,
+          "animate": [
+            { "prop": "opacity", "from": 1, "to": 0, "at": 3.3, "dur": 0.6, "ease": "in-quad" },
+            { "prop": "transform.scale", "from": 1, "to": 1.08, "at": 3.3, "dur": 0.6, "ease": "in-quad" }
+          ],
+          "children": [
+            {
+              "id": "l1", "type": "text", "dur": 4,
+              "box": { "x": 0, "y": 160, "w": 1920 },
+              "text": "RENDER", "font": "bold", "size": 220, "fill": "#f8fafc",
+              "align": "center", "line_height": 1.2,
+              "stagger": {
+                "unit": "char", "each": 0.07,
+                "animate": [
+                  { "prop": "transform.translate.y", "from": -220, "to": 0, "dur": 0.9,
+                    "ease": { "type": "spring", "stiffness": 220, "damping": 16, "mass": 1 } },
+                  { "prop": "transform.rotate", "from": -25, "to": 0, "dur": 0.7, "ease": "out-cubic" },
+                  { "prop": "opacity", "from": 0, "to": 1, "dur": 0.2 }
+                ]
+              }
+            },
+            {
+              "id": "l2", "type": "text", "at": 0.8, "end": 4,
+              "box": { "x": 0, "y": 445, "w": 1920 },
+              "text": "EVERY FRAME", "font": "bold", "size": 150, "fill": "#f472b6",
+              "align": "center", "line_height": 1.2,
+              "stagger": {
+                "unit": "char", "each": 0.045,
+                "animate": [
+                  { "prop": "transform.scale", "from": 0, "to": 1, "dur": 0.45,
+                    "ease": "cubic-bezier(0.34, 1.56, 0.64, 1)" },
+                  { "prop": "opacity", "from": 0, "to": 1, "dur": 0.15 }
+                ]
+              }
+            },
+            {
+              "id": "underline", "type": "group", "at": 1.4, "end": 4,
+              "box": { "x": 470, "y": 640, "w": 980, "h": 12 },
+              "transform": { "origin": { "x": 0, "y": 0.5 } },
+              "animate": [
+                { "prop": "transform.scale.x", "from": 0, "to": 1, "dur": 0.6,
+                  "ease": "cubic-bezier(0.65, 0, 0.35, 1)" }
+              ],
+              "children": [
+                { "id": "u", "type": "rect", "end": "underline.end", "fill": "#f472b6", "radius": 6 }
+              ]
+            },
+            {
+              "id": "l3", "type": "text", "at": 1.7, "end": 4,
+              "box": { "x": 0, "y": 725, "w": 1920 },
+              "text": "deterministic · random access · no browser", "font": "regular",
+              "size": 58, "fill": "#94a3b8", "align": "center", "line_height": 1.2,
+              "stagger": {
+                "unit": "char", "each": 0.012,
+                "animate": [
+                  { "prop": "opacity", "from": 0, "to": 1, "dur": 0.2 },
+                  { "prop": "transform.translate.y", "from": 14, "to": 0, "dur": 0.3, "ease": "out-cubic" }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

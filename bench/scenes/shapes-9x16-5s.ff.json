@@ -1,0 +1,41 @@
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": { "width": 1080, "height": 1920, "fps": 30, "background": "#101010" },
+  "tracks": [
+    {
+      "id": "main",
+      "clips": [
+        {
+          "id": "box", "type": "rect", "dur": 5,
+          "box": { "x": 50, "y": 810, "w": 300, "h": 300 },
+          "fill": "#7c3aed",
+          "animate": [
+            {
+              "prop": "box.x",
+              "keyframes": [
+                { "t": 0, "value": 50 },
+                { "t": 5, "value": 730, "ease": "in-out-cubic" }
+              ]
+            },
+            {
+              "prop": "transform.scale",
+              "keyframes": [
+                { "t": 0, "value": 0.5 },
+                { "t": 2.5, "value": 1.2, "ease": "out-cubic" },
+                { "t": 5, "value": 0.8, "ease": "in-quad" }
+              ]
+            },
+            {
+              "prop": "opacity",
+              "keyframes": [
+                { "t": 0, "value": 0.3 },
+                { "t": 5, "value": 1 }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
