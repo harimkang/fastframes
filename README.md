@@ -77,6 +77,7 @@ diagnostics) is described in [docs/format.md](docs/format.md).
 | `fastframes edit <doc> --cmd <json>` | Applies typed edit commands; `--plan` previews them. |
 | `fastframes schema [document\|component\|job\|edit]` | Prints a JSON Schema. |
 | `fastframes hash <doc>` | Prints a SHA-256 of every frame's pixels. |
+| `fastframes import-html <dir>` | Writes a document that plays an HTML composition, such as a HyperFrames project, in an `html` layer; see [docs/hyperframes.md](docs/hyperframes.md). |
 
 Every command takes `--json`. Exit codes, flags and output formats are in
 [docs/cli.md](docs/cli.md); the design checks are in

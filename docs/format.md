@@ -1571,7 +1571,17 @@ start), fastframes then:
 4. sets every `<video>` and `<audio>` with a `data-start` attribute to
    `t - data-start` (plus `data-media-start`, if present) and waits until it
    has seeked;
-5. waits for two animation frames and captures the viewport.
+5. inside every element with `data-composition-id` (an HTML composition
+   root, as HyperFrames writes them), hides each element with a numeric
+   `data-start` while `t` is outside `[data-start, data-start +
+   data-duration)` (without a positive `data-duration`, from `data-start`
+   on). Both must be plain decimal numbers: `2s` or `intro + 0.5` is no
+   timing, and such an element is left alone. The top-level root itself is
+   never hidden. Hiding uses `visibility: hidden` through an attribute and a
+   style sheet of its own, so the page's inline styles are left alone. This
+   step is skipped with `seek` `function`, where the page's own seek is in
+   charge;
+6. waits for two animation frames and captures the viewport.
 
 **`seek(t)` must depend on `t` only.** Frames are captured in no particular
 order, on several tabs at once, and a tab that captured one frame goes on to
@@ -1582,6 +1592,8 @@ from the previous frame) draws differently for different `--workers`,
 
 A page that animates only from `requestAnimationFrame` or timers does not
 follow the frame time; `check` warns about it (`html_no_seek_target`).
+`fastframes import-html` writes a document for an existing HTML
+composition; see [hyperframes.md](hyperframes.md).
 Shared workers and service workers are refused. A dedicated worker's clock is
 the frame time at which it started and does not move afterwards; pass the
 time from the page if a worker needs it.
@@ -1685,10 +1697,13 @@ depends on `t` only (see above).
 | `html_path_outside_project` | error | The page requested a file outside the document's directory, or a `file://` URL. |
 | `html_network_blocked` | warning | A network request was refused; the message names the URL. |
 | `html_script_error` | warning | An uncaught exception in the page, or a refused shared or service worker. |
-| `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move; the message counts its animation frame and timer calls. |
+| `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move (with `auto`, timed `data-start` clips and media count); the message counts its animation frame and timer calls. |
 | `html_unregistered_tweens` | warning | (`check`) GSAP tweens run outside `window.__timelines`. |
 | `html_files_changed_during_render` | error | A file the page loaded (or tried to load) had different contents in different parts of the run: edited while the run captured frames or between the cache being read and the run's end. The run stops, writes no output, and what it stored in the cache for the node is deleted. |
 | `html_cache_disabled` | warning | The node's frame cache could not be opened or written (for example, a read-only directory); its new frames are not stored for the rest of the run, cached ones are still used. |
+| `html_nested_composition_unsupported` | warning | (`import-html`) The composition holds a nested composition (`data-composition-src`, or a second `data-composition-id` inside the root), which html layers do not mount or time. |
+| `import_no_composition` | error | (`import-html`) No element of the page has `data-composition-id`. |
+| `import_no_duration` | error | (`import-html`) The root has no `data-duration` and no `--duration` was given. |
 
 `check` opens each page once, waits until it is ready and captures it at
 60 % of its duration to find these; `render`, `hash`, `frame` and `sheet`
@@ -2043,7 +2058,9 @@ Codes by stage:
   `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
   `html_network_blocked` (warning), `html_script_error` (warning),
   `html_no_seek_target` (warning), `html_unregistered_tweens` (warning),
-  `html_files_changed_during_render`, `html_cache_disabled` (warning).
+  `html_files_changed_during_render`, `html_cache_disabled` (warning); from
+  `import-html`: `html_nested_composition_unsupported` (warning),
+  `import_no_composition`, `import_no_duration`.
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`,
   `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,

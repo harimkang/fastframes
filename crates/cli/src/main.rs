@@ -10,6 +10,7 @@ mod cmd_check;
 mod cmd_edit;
 mod cmd_frame;
 mod cmd_hash;
+mod cmd_import_html;
 mod cmd_inspect;
 mod cmd_measure;
 mod cmd_render;
@@ -84,6 +85,7 @@ fn run(command: Command) -> Result<Outcome, Failure> {
         Command::Schema(a) => cmd_schema::run(&a),
         Command::Hash(a) => cmd_hash::run(&a),
         Command::Render(a) => cmd_render::run(&a),
+        Command::ImportHtml(a) => cmd_import_html::run(&a),
     }
 }
 

@@ -204,6 +204,7 @@
       timelines: timelines.length,
       animations: document.getAnimations ? document.getAnimations().length : 0,
       media: mediaElements().length,
+      clips: mode === "function" ? 0 : timedClips().length,
       raf_calls: counts.raf,
       timer_calls: counts.timer,
       unregistered_tweens: unregistered
@@ -315,6 +316,75 @@
     return settled;
   }
 
+  // Elements with a `data-start` inside a `[data-composition-id]` root
+  // (other than the root itself) are visible only in
+  // [data-start, data-start + data-duration); a missing, unreadable or
+  // non-positive duration leaves them visible to the end. Both are read as
+  // plain decimal numbers, like `import-html` reads them: "2s" or
+  // "intro + 0.5" are no timing at all (the element is left alone). Not done
+  // with seek "function", where the page's own seek is in charge. Hidden elements get an
+  // attribute matched by an `!important` rule in an adopted style sheet, so
+  // the page's own inline styles (a GSAP `autoAlpha`, say) are never
+  // overwritten and come back unchanged when the clip is shown again.
+  var hiddenAttr = "data-ff-hidden";
+  var hideSheetAdded = false;
+  function addHideSheet() {
+    if (hideSheetAdded) return;
+    hideSheetAdded = true;
+    var rule = "[" + hiddenAttr + "]{visibility:hidden!important}";
+    try {
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync(rule);
+      document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+    } catch (e) {
+      var style = document.createElement("style");
+      style.textContent = rule;
+      (document.head || document.documentElement).appendChild(style);
+    }
+  }
+  var plainNumber = /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/;
+  function seconds(el, name) {
+    var raw = el.getAttribute(name);
+    if (raw === null || !plainNumber.test(raw)) return NaN;
+    var v = Number(raw);
+    return isFinite(v) ? v : NaN;
+  }
+  function timedClips() {
+    var out = [];
+    var seen = new Set();
+    var roots = document.querySelectorAll("[data-composition-id]");
+    for (var r = 0; r < roots.length; r++) {
+      var clips = roots[r].querySelectorAll("[data-start]");
+      for (var c = 0; c < clips.length; c++) {
+        var el = clips[c];
+        // The top-level root is never hidden; nested roots are clips of
+        // their host composition.
+        if (el.hasAttribute("data-composition-id") && !el.parentElement.closest("[data-composition-id]")) continue;
+        if (!seen.has(el) && isFinite(seconds(el, "data-start"))) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+    }
+    return out;
+  }
+  function clipVisibility(t) {
+    if (mode === "function") return;
+    var clips = timedClips();
+    for (var c = 0; c < clips.length; c++) {
+      var el = clips[c];
+      var start = seconds(el, "data-start");
+      var dur = seconds(el, "data-duration");
+      var shown = t >= start && (!(dur > 0) || t < start + dur);
+      if (shown) {
+        if (el.hasAttribute(hiddenAttr)) el.removeAttribute(hiddenAttr);
+      } else if (!el.hasAttribute(hiddenAttr)) {
+        addHideSheet();
+        el.setAttribute(hiddenAttr, "");
+      }
+    }
+  }
+
   async function frame(t) {
     clock.set(t);
     var ff = window.__ff || {};
@@ -349,6 +419,8 @@
     var waits = [];
     for (var k = 0; k < media.length; k++) waits.push(seekMedia(media[k], t));
     await Promise.all(waits);
+    // 5. Clip visibility of HTML compositions.
+    clipVisibility(t);
     // 6. Let style, layout and paint settle.
     await twoFrames();
     return true;

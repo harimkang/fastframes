@@ -13,6 +13,9 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
+mod support;
+use support::chrome_or_skip;
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -360,4 +363,219 @@ fn readme_embeds_doc_examples_verbatim() {
             "the README block {title} differs from the file"
         );
     }
+}
+
+// --- HTML layer examples ------------------------------------------------------------
+
+/// A fresh copy of `examples/<name>` (without generated files) in a
+/// temporary directory, removed on drop.
+struct ExampleCopy(PathBuf);
+
+impl ExampleCopy {
+    fn new(name: &str) -> ExampleCopy {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "fastframes-html-example-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&repo().join("examples").join(name), &dir);
+        for generated in [".fastframes", "vendor", "fonts"] {
+            let _ = std::fs::remove_dir_all(dir.join(generated));
+        }
+        ExampleCopy(dir)
+    }
+}
+
+impl Drop for ExampleCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Renders the frames at `times` of `doc` in `dir` and returns them as RGBA.
+fn html_frames(dir: &Path, doc: &str, chrome: &Path, times: &[f64]) -> Vec<image::RgbaImage> {
+    times
+        .iter()
+        .map(|t| {
+            let out = format!("{doc}-{t}.png");
+            let at = t.to_string();
+            let o = run(
+                dir,
+                &[
+                    "frame",
+                    doc,
+                    "--at",
+                    &at,
+                    "-o",
+                    &out,
+                    "--chrome-path",
+                    chrome.to_str().unwrap(),
+                ],
+            );
+            assert!(
+                o.status.success(),
+                "{doc} at {t}: {}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            image::open(dir.join(&out)).unwrap().to_rgba8()
+        })
+        .collect()
+}
+
+#[test]
+fn html_layer_examples_render() {
+    let Some(chrome) = chrome_or_skip("html_layer_examples_render") else {
+        return;
+    };
+    let copy = ExampleCopy::new("html-layer");
+    let dir = &copy.0;
+    std::fs::create_dir_all(dir.join("fonts")).unwrap();
+    std::fs::copy(
+        example_dir().join("fonts/Pretendard-Bold.otf"),
+        dir.join("fonts/Pretendard-Bold.otf"),
+    )
+    .unwrap();
+    for doc in ["webgl.ff.json", "canvas.ff.json"] {
+        let o = run(
+            dir,
+            &[
+                "check",
+                doc,
+                "--chrome-path",
+                chrome.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        let report = json(&o);
+        assert_eq!(report["errors"], 0, "{doc}: {report:#}");
+        assert_eq!(report["warnings"], 0, "{doc}: {report:#}");
+        let frames = html_frames(dir, doc, &chrome, &[1.0, 1.5]);
+        assert_eq!(frames[0].dimensions(), (1080, 1920));
+        // The page follows the frame time.
+        assert_ne!(frames[0].as_raw(), frames[1].as_raw(), "{doc}");
+        // The native title is drawn over the page: white pixels near the top.
+        let white = frames[0]
+            .enumerate_pixels()
+            .filter(|(_, y, p)| *y < 400 && p.0[0] > 240 && p.0[1] > 240 && p.0[2] > 240)
+            .count();
+        assert!(white > 500, "{doc}: {white} title pixels");
+    }
+    // The page's picture: the cube covers the middle at 1 s.
+    let cube = html_frames(dir, "webgl.ff.json", &chrome, &[1.0]).remove(0);
+    let bg = cube.get_pixel(40, 960).0;
+    assert_ne!(cube.get_pixel(540, 960).0, bg);
+}
+
+#[test]
+fn lottie_example_needs_its_vendor_files() {
+    let copy = ExampleCopy::new("lottie");
+    let dir = &copy.0;
+    // Without Chrome the page is not opened: a clean check with html skipped.
+    let o = run(
+        dir,
+        &[
+            "check",
+            "lottie.ff.json",
+            "--chrome-path",
+            "/nonexistent/chrome",
+            "--json",
+        ],
+    );
+    let report = json(&o);
+    assert_eq!(report["errors"], 0, "{report:#}");
+    assert_eq!(report["skipped"][0]["check"], "html", "{report:#}");
+
+    let Some(chrome) = chrome_or_skip("lottie_example_needs_its_vendor_files") else {
+        return;
+    };
+    let chrome = chrome.to_str().unwrap();
+    let o = run(
+        dir,
+        &["check", "lottie.ff.json", "--chrome-path", chrome, "--json"],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    let report = json(&o);
+    let failed: Vec<&Value> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "html_seek_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{report:#}");
+    let message = failed[0]["message"].as_str().unwrap();
+    assert!(message.contains("vendor/lottie.min.js"), "{message}");
+    assert!(message.contains("examples/lottie/README.md"), "{message}");
+
+    // With the files (FASTFRAMES_TEST_LOTTIE_DIR holds lottie.min.js and an
+    // animation.json at least 1.5 s long), it renders a moving animation.
+    let Some(vendor) = std::env::var_os("FASTFRAMES_TEST_LOTTIE_DIR").map(PathBuf::from) else {
+        println!(
+            "skipping the rest of lottie_example_needs_its_vendor_files: set \
+             FASTFRAMES_TEST_LOTTIE_DIR to a directory with lottie.min.js and animation.json"
+        );
+        return;
+    };
+    std::fs::create_dir_all(dir.join("vendor")).unwrap();
+    for f in ["lottie.min.js", "animation.json"] {
+        std::fs::copy(vendor.join(f), dir.join("vendor").join(f))
+            .unwrap_or_else(|e| panic!("{}: {e}", vendor.join(f).display()));
+    }
+    let o = run(
+        dir,
+        &["check", "lottie.ff.json", "--chrome-path", chrome, "--json"],
+    );
+    let report = json(&o);
+    assert_eq!(report["errors"], 0, "{report:#}");
+    let frames = html_frames(dir, "lottie.ff.json", Path::new(chrome), &[0.0, 1.5]);
+    assert_ne!(frames[0].as_raw(), frames[1].as_raw());
+}
+
+/// The fenced blocks of `lang` in a Markdown text, in order.
+fn fenced_blocks(text: &str, lang: &str) -> Vec<String> {
+    let open = format!("```{lang}\n");
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        let body = &rest[start + open.len()..];
+        let end = body.find("```\n").expect("a closed code block");
+        out.push(body[..end].to_string());
+        rest = &body[end..];
+    }
+    out
+}
+
+#[test]
+fn hyperframes_guide_scenes_check_and_import() {
+    let text = std::fs::read_to_string(repo().join("docs/hyperframes.md")).unwrap();
+    let json_blocks = fenced_blocks(&text, "json");
+    let html_blocks = fenced_blocks(&text, "html");
+    assert_eq!(json_blocks.len(), 1);
+    assert_eq!(html_blocks.len(), 1);
+    let dir = std::env::temp_dir().join(format!("fastframes-hf-guide-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["fonts", "page/fonts"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+        std::fs::copy(
+            example_dir().join("fonts/Pretendard-Bold.otf"),
+            dir.join(sub).join("Pretendard-Bold.otf"),
+        )
+        .unwrap();
+    }
+    std::fs::write(dir.join("native.ff.json"), &json_blocks[0]).unwrap();
+    let report = json(&run(&dir, &["check", "native.ff.json", "--json"]));
+    assert_eq!(report["errors"], 0, "{report:#}");
+    std::fs::write(dir.join("page/index.html"), &html_blocks[0]).unwrap();
+    let o = run(&dir, &["import-html", "page", "--skip-html", "--json"]);
+    let report = json(&o);
+    assert_eq!(o.status.code(), Some(0), "{report:#}");
+    let doc: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("page/composition.ff.json")).unwrap())
+            .unwrap();
+    assert_eq!(doc["canvas"]["width"], 1080);
+    assert_eq!(doc["canvas"]["height"], 1920);
+    assert_eq!(doc["tracks"][0]["clips"][0]["dur"], 3);
+    let _ = std::fs::remove_dir_all(&dir);
 }

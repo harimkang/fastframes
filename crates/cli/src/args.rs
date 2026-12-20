@@ -36,6 +36,8 @@ pub enum Command {
     Hash(HashArgs),
     /// Render a document to an MP4 file (H.264, with AAC audio when there is sound)
     Render(RenderArgs),
+    /// Write a document that plays an HTML composition (a HyperFrames project)
+    ImportHtml(ImportHtmlArgs),
 }
 
 impl Command {
@@ -51,6 +53,7 @@ impl Command {
             Command::Schema(a) => a.json,
             Command::Hash(a) => a.json,
             Command::Render(a) => a.json,
+            Command::ImportHtml(a) => a.json,
         }
     }
 }
@@ -343,6 +346,34 @@ pub struct RenderArgs {
     #[arg(long)]
     pub force: bool,
     /// Print one JSON summary instead of text, and no progress
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ImportHtmlArgs {
+    /// The composition: a directory with an `index.html`, or an HTML file
+    pub path: PathBuf,
+    /// The document to write (default: `composition.ff.json` next to the
+    /// HTML); it must be in the composition's directory or above it
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+    /// Frames per second of the document
+    #[arg(long, default_value_t = 30.0)]
+    pub fps: f64,
+    /// Length in seconds, when the root has no `data-duration` (or to
+    /// override it)
+    #[arg(long, value_name = "SECONDS")]
+    pub duration: Option<f64>,
+    /// Replace the output file if it exists
+    #[arg(long)]
+    pub force: bool,
+    /// Do not open the page in Chrome when checking the result
+    #[arg(long)]
+    pub skip_html: bool,
+    #[command(flatten)]
+    pub html: HtmlArgs,
+    /// Print one JSON document instead of text
     #[arg(long)]
     pub json: bool,
 }

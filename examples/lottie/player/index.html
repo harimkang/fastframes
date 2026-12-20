@@ -1,0 +1,52 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Lottie player</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+  #stage { width: 100vw; height: 100vh; }
+</style>
+<!-- Supplied by you, not part of the repository: see ../README.md. -->
+<script src="../vendor/lottie.min.js"></script>
+</head>
+<body>
+<div id="stage"></div>
+<script>
+"use strict";
+// Plays ../vendor/animation.json with lottie-web, driven by the frame time:
+// the animation never plays by itself, and window.__ff.seek(t) shows the
+// frame at t seconds.
+window.__ff = window.__ff || {};
+const help = "see examples/lottie/README.md";
+let anim = null;
+
+window.__ff.ready = (async () => {
+  if (typeof window.lottie === "undefined") {
+    throw new Error(`vendor/lottie.min.js is missing or failed to load (${help})`);
+  }
+  const res = await fetch("../vendor/animation.json");
+  if (!res.ok) {
+    throw new Error(`vendor/animation.json is missing (HTTP ${res.status}; ${help})`);
+  }
+  const animationData = await res.json();
+  anim = lottie.loadAnimation({
+    container: document.getElementById("stage"),
+    renderer: "svg",
+    loop: false,
+    autoplay: false,
+    animationData,
+    rendererSettings: { preserveAspectRatio: "xMidYMid meet" },
+  });
+  if (!anim.isLoaded) {
+    await new Promise((resolve) => anim.addEventListener("DOMLoaded", resolve));
+  }
+  anim.goToAndStop(0, false);
+})();
+
+window.__ff.seek = (t) => {
+  if (anim) anim.goToAndStop(t * 1000, false);
+};
+</script>
+</body>
+</html>

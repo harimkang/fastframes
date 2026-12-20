@@ -1,7 +1,8 @@
 # Command-line reference
 
 `fastframes` checks, inspects and edits scene documents and renders them,
-frame by frame or to an MP4 file, without a browser.
+frame by frame or to an MP4 file, without a browser (except for the pages of
+`html` nodes), and imports HTML compositions (`import-html`).
 
 ```
 fastframes <command> [arguments] [--json]
@@ -501,6 +502,106 @@ processes started: 0 when every html frame came from the cache) and
 `html_page_loads` (html pages opened in tabs). The stats file is written after
 the video; if it cannot be written, a warning goes to stderr and the exit code
 stays 0.
+
+## import-html
+
+```
+fastframes import-html <dir | file.html> [-o <out.ff.json>] [--fps N]
+    [--duration S] [--force] [--skip-html] [html flags] [--json]
+```
+
+Writes a document that plays an HTML composition, such as a
+[HyperFrames](hyperframes.md) project, through an
+[`html` node](format.md#html-layers), and checks it. The argument is the
+composition's directory (its `index.html` is read) or its HTML file. The page
+is read as text (UTF-8, or UTF-16 with a byte order mark; at most 32 MiB)
+and never run; nothing outside its directory is read except the media files
+it names.
+
+The composition's root is the first element with `data-composition-id`
+outside a `<template>` (the contents of `<template>` and `<noscript>` are
+not read); its
+`data-width` and `data-height` become the canvas size and its
+`data-duration` the length. The document has one track `html` with one node
+`composition` (`"seek": "auto"`) showing the page for the whole length, and,
+since html layers capture pictures only, an `audio` node for every
+`<audio>` with a numeric `data-start` and for every `<video>` without
+`muted` whose file has an audio stream (found with ffprobe; when ffprobe is
+missing, every such video is imported, with a note). The audio node takes
+`at` from `data-start`, `dur` from `data-duration` (when present),
+`trim.in` from `data-media-start`, `volume` from `data-volume` (default
+1, kept within 0 to 3.98), and `fade_in` and `fade_out` from `data-fade-in`
+and `data-fade-out` (scaled down to fit together within a known
+`data-duration`). Audio nodes that overlap go on separate tracks
+(`audio`, `audio_2`, ...). The node id is the element's `id` when that is a
+valid, unused node id, else `<tag>-<n>`. The same page always gives the same
+file, byte for byte.
+
+| Flag | Meaning |
+| --- | --- |
+| `-o, --output <file>` | The document to write. Default `composition.ff.json` in the composition's directory. It must be in that directory or one above it (so the page is inside the document's project), else a usage error (exit 2). An existing file is an error (exit 3) unless `--force` is given. |
+| `--fps <n>` | The document's frame rate. Default 30. |
+| `--duration <s>` | The length in seconds, instead of (or without) the root's `data-duration`. |
+| `--force` | Replace an existing output file. |
+| `--skip-html` | Check the result without opening the page in Chrome. |
+| html flags | As for `check`; they only affect the check of the result. |
+
+Not everything can be carried over. Each of these is reported, never
+dropped silently: a nested composition is the warning
+`html_nested_composition_unsupported`. These are notes: a second root
+composition after the first (ignored); an element whose `data-start` or
+`data-duration` is not a plain number of seconds (`2s`, or a start relative
+to another clip: such an element is always shown); a media element without a
+numeric `data-start`, without a `src`, whose `src` is a URL, leaves the
+project (also through a symbolic link), names no file or a directory, or
+carries a `#t=` media fragment (ignored); a muted `<audio>`; a
+`data-playback-rate` other than 1 (played at normal speed); more than 1,000
+media elements with sound (the rest are not imported); a page that calls
+`requestAnimationFrame` (the check with Chrome tells whether it follows the
+frame time). At most 100 notes are listed, then a count of the rest; nested
+compositions get one warning each for the first 20, then one that counts
+the rest.
+
+Every file the page loads from another host (`<script>`, `<img>`,
+`<source>`, `<video>`, `<audio>`, `<iframe>`, `<embed>` and `<track>`
+`src`, `<link href>` other than `preconnect` and `dns-prefetch`, and
+`url(...)` and `@import` in `<style>` text and `style` attributes, outside
+CSS comments and strings) gets a ready-to-paste `--map-url` argument naming
+a file under `vendor/` next to the document, with the URL as Chrome requests
+it: a scheme-relative `//host` URL is `http:`, because pages are served over
+`http:`; `\` reads as `/`; scheme and host are lowercased (a non-ASCII host
+in punycode); the default port, the fragment and any user name are dropped;
+`.` and `..` segments are resolved; and the characters Chrome escapes are
+percent-encoded. Download each file there and pass the arguments to `check`,
+`frame`, `sheet`, `hash` and `render`. A URL already given to `import-html`
+with a `--map-url` is not listed when it is written exactly as listed (the
+match is exact, as when rendering). The first 100 URLs are listed and the
+rest counted. Files that those files load in turn (a font named by a remote
+stylesheet) cannot be seen without fetching them; `check` with Chrome
+reports them as `html_network_blocked`.
+
+The output is the written path, the notes, the `--map-url` lines, then the
+report of `check` on the new document. With `--json` it is the check's report
+with `output`, `notes` (strings) and `map_url` (`[{"url", "file", "arg"}]`)
+added (`map_url` entries also have `what`, the element that loads the URL).
+No composition root is the error `import_no_composition` (also when the only
+root is inside a `<template>`: a sub-composition file, which is imported
+through the page that uses it), a root without `data-duration` and no
+`--duration` is `import_no_duration`, and a root whose `data-width`,
+`data-height` or `data-duration` is not a positive number (the size a whole
+one, at most 16384) is `invalid_value`; nothing is written then (exit 2). A
+file larger than 32 MiB, one that is neither UTF-8 nor UTF-16 with a byte
+order mark, and `--fps` outside 0 to 1000 are usage errors (exit 2). Otherwise the exit code is that of the check: 0, or 2 when the
+written document has errors (a missing audio file, for example).
+
+```
+$ fastframes import-html bench/hyperframes/shapes-9x16-5s
+wrote bench/hyperframes/shapes-9x16-5s/composition.ff.json
+note: the page loads 1 file(s) from the network, which html layers refuse by default: ...
+  <script src> loads https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js:
+    --map-url 'https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js=bench/hyperframes/shapes-9x16-5s/vendor/gsap.min.js'
+...
+```
 
 ## Environment
 

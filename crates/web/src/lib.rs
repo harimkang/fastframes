@@ -55,6 +55,7 @@ pub mod cdp;
 pub mod discover;
 mod launch;
 mod page;
+pub mod scan;
 mod server;
 
 use std::fmt;

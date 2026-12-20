@@ -111,6 +111,9 @@ pub struct PageProbe {
     pub timelines: u32,
     pub animations: u32,
     pub media: u32,
+    /// Elements with a numeric `data-start` inside a composition root, which
+    /// the shim shows and hides by time (0 with seek "function").
+    pub clips: u32,
     pub raf_calls: u32,
     pub timer_calls: u32,
     pub unregistered_tweens: u32,
@@ -667,6 +670,7 @@ impl Page {
             timelines: n("timelines"),
             animations: n("animations"),
             media: n("media"),
+            clips: n("clips"),
             raf_calls: n("raf_calls"),
             timer_calls: n("timer_calls"),
             unregistered_tweens: n("unregistered_tweens"),

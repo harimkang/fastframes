@@ -1422,7 +1422,9 @@ fn probe_node(
 fn probe_diags(info: &HtmlNodeInfo, p: &PageProbe) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let found = match info.seek {
-        HtmlSeek::Auto => p.has_ff_seek || p.timelines > 0 || p.animations > 0 || p.media > 0,
+        HtmlSeek::Auto => {
+            p.has_ff_seek || p.timelines > 0 || p.animations > 0 || p.media > 0 || p.clips > 0
+        }
         HtmlSeek::Function => p.has_ff_seek,
         HtmlSeek::Timelines => p.timelines > 0,
         HtmlSeek::Animations => p.animations > 0,
