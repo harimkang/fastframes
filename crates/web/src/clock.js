@@ -1,7 +1,9 @@
 // fastframes virtual clock. A function of a global object (a window or a
-// worker's global scope) that installs the virtual clock and deterministic
-// random numbers there and returns a handle to move them:
-// `clock.set(t)` sets the time to t seconds and reseeds `Math.random`.
+// worker's global scope) and a salt (0 for the top frame and workers, a
+// number derived from the frame's place in the frame tree for iframes) that
+// installs the virtual clock and deterministic random numbers there and
+// returns a handle to move them: `clock.set(t)` sets the time to t seconds
+// and reseeds `Math.random` from (t, salt).
 //
 // The global sees the seek time: `Date.now()`, `new Date()`, `Date()`, the
 // argument-less `Intl.DateTimeFormat` methods and `Temporal.Now` give
@@ -9,10 +11,11 @@
 // and `performance.timeOrigin` is 2000-01-01T00:00:00Z.
 // Frames are independent captures, so the clock moves backwards when a render
 // seeks backwards.
-(function (g) {
+(function (g, salt) {
   "use strict";
+  salt = salt >>> 0;
   var EPOCH_MS = 946684800000;
-  var state = { seconds: 0, seed: 0x5eed >>> 0 };
+  var state = { seconds: 0, seed: (0x5eed ^ salt) >>> 0 };
   // Whole milliseconds, like the real Date.now().
   var virtualNow = function () { return Math.floor(EPOCH_MS + state.seconds * 1000); };
 
@@ -125,7 +128,7 @@
   };
 
   return {
-    set: function (t) { state.seconds = t; state.seed = seedFor(t); },
+    set: function (t) { state.seconds = t; state.seed = (seedFor(t) ^ salt) >>> 0; },
     seconds: function () { return state.seconds; }
   };
 })

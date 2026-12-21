@@ -19,9 +19,36 @@
   var origSetTimeout = window.setTimeout.bind(window);
   var origSetInterval = window.setInterval.bind(window);
 
+  // This frame's place in the frame tree ("" for the top frame, "0.2" for
+  // the third frame of the first frame), read through window proxies, which
+  // also works across origins. It salts Math.random, so two frames do not
+  // draw the same numbers.
+  function framePath() {
+    var path = [];
+    try {
+      var w = window;
+      while (w.parent && w.parent !== w) {
+        var parent = w.parent, i = 0, n = parent.frames.length;
+        while (i < n && parent.frames[i] !== w) i++;
+        path.unshift(i);
+        w = parent;
+      }
+    } catch (e) {}
+    return path.join(".");
+  }
+  function saltOf(text) {
+    if (text === "") return 0;
+    var h = 0x811c9dc5;
+    for (var i = 0; i < text.length; i++) {
+      h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    return h;
+  }
+
   // The virtual clock and deterministic Math.random (see clock.js); the time
-  // is the seek time, 0 until the first frame.
-  var clock = (__FF_CLOCK__)(window);
+  // is the seek time, 0 until the first frame. The driver sets it in every
+  // frame and worker before each seek; the top frame's `frame` sets it too.
+  var clock = (__FF_CLOCK__)(window, saltOf(framePath()));
 
   // Frame callbacks get the seek time; timers keep running but are counted.
   window.requestAnimationFrame = function (cb) {
@@ -385,6 +412,14 @@
     }
   }
 
+  // Sets this frame's time (the driver calls it in every frame but the top
+  // one before each seek), then lets this frame render two frames with it,
+  // at most 200 ms (a hidden or throttled frame may render none).
+  function setTime(t) {
+    clock.set(t);
+    return Promise.race([twoFrames(), sleep(200)]).then(function () { return true; });
+  }
+
   async function frame(t) {
     clock.set(t);
     var ff = window.__ff || {};
@@ -427,7 +462,7 @@
   }
 
   Object.defineProperty(window, "__ffShim", {
-    value: Object.freeze({ ready: ready, frame: frame, probe: probe }),
+    value: Object.freeze({ ready: ready, frame: frame, probe: probe, setTime: setTime }),
     enumerable: false,
     configurable: false,
     writable: false

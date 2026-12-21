@@ -38,16 +38,26 @@ fn page_shim(config: &Value) -> String {
 }
 
 /// What a worker evaluates before it starts: the virtual clock, at the
-/// page's seek time when the worker started (it does not follow later
-/// seeks).
+/// page's seek time when the worker started. The driver moves it on every
+/// later seek through `self.__ffClockSet` (see [`WORKER_SET_TIME`]).
 fn worker_clock(t_seconds: f64) -> String {
     let t = if t_seconds.is_finite() {
         t_seconds
     } else {
         0.0
     };
-    format!("(function () {{ try {{ ({CLOCK})(self).set({t:?}); }} catch (e) {{}} }})();")
+    format!(
+        "(function () {{ try {{ var c = ({CLOCK})(self, 0); c.set({t:?}); \
+         Object.defineProperty(self, '__ffClockSet', {{ value: function (t) {{ c.set(t); return true; }} }}); \
+         }} catch (e) {{}} }})();"
+    )
 }
+
+/// Sets the time of a worker (`{t}` is replaced by the time in seconds).
+const WORKER_SET_TIME: &str = "self.__ffClockSet && self.__ffClockSet({t})";
+/// Sets the time of a frame other than the top one and waits until it has
+/// rendered with it.
+const FRAME_SET_TIME: &str = "self.__ffShim && self.__ffShim.setTime({t})";
 
 /// The DevTools binding the shim reports network use through.
 const REPORT_BINDING: &str = "__ffReport";
@@ -142,9 +152,26 @@ pub enum PageEvent {
     FileMissing(String, String),
 }
 
+/// The main-world script context of a frame other than the top one: the
+/// session it lives in (the page's, or an out-of-process frame's) and its
+/// ids there.
+#[derive(Debug, Clone)]
+struct FrameContext {
+    session: String,
+    id: i64,
+    unique: Option<String>,
+}
+
 #[derive(Default)]
 struct StateInner {
     events: Vec<PageEvent>,
+    /// Sessions of the page's dedicated workers (and theirs).
+    workers: Vec<String>,
+    /// Every attached target's session with the session it was attached
+    /// from: when a session goes, so do those attached from it.
+    parents: Vec<(String, String)>,
+    /// Every frame but the top one, in the page's process or its own.
+    frames: Vec<FrameContext>,
     loaded: bool,
     crashed: bool,
     /// The tab went away or the connection closed.
@@ -408,6 +435,13 @@ impl Page {
         let rx = conn.subscribe(&session);
         let base = server.base_url().to_string();
         let origin = origin_of(&base);
+        let config = json!({
+            "vars": spec.vars,
+            "mode": spec.seek.as_str(),
+            "network": spec.network.allow,
+            "base": base,
+        });
+        let shim = page_shim(&config);
         {
             let conn = Arc::clone(&conn);
             let state = Arc::clone(&state);
@@ -418,6 +452,8 @@ impl Page {
                 origin,
                 csp: csp.clone(),
                 time: Arc::clone(&time),
+                shim: shim.clone(),
+                top_frame: target_id.clone(),
             };
             std::thread::Builder::new()
                 .name("fastframes-page-events".into())
@@ -439,13 +475,6 @@ impl Page {
             origin: origin_of(&base),
         };
 
-        let config = json!({
-            "vars": spec.vars,
-            "mode": spec.seek.as_str(),
-            "network": spec.network.allow,
-            "base": base,
-        });
-        let shim = page_shim(&config);
         let deadline = Instant::now() + budget;
         page.cmd("Page.enable", json!({}), deadline, "open")?;
         page.cmd("Runtime.enable", json!({}), deadline, "open")?;
@@ -453,8 +482,9 @@ impl Page {
         // WebSockets bypass request interception; their creation is reported
         // through the Network domain.
         page.cmd("Network.enable", json!({}), deadline, "open")?;
-        // Workers: attach to them, paused before their first line, so their
-        // WebSockets are seen and their clock is virtual (see the event loop).
+        // Workers and out-of-process frames: attach to them, paused before
+        // their first line, so their WebSockets and requests are seen and
+        // their clock is virtual (see `attach_child`).
         page.cmd(
             "Target.setAutoAttach",
             json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
@@ -706,6 +736,7 @@ impl Page {
         let deadline = Instant::now() + self.timeouts.frame;
         let t = serde_json::to_string(&t_seconds).map_err(|e| WebError::Protocol(e.to_string()))?;
         self.time.store(t_seconds.to_bits(), Ordering::SeqCst);
+        self.set_others_time(&t, deadline)?;
         match self.evaluate(&format!("window.__ffShim.frame({t})"), deadline, "frame")? {
             Ok(_) => {}
             Err(msg) => return Err(WebError::SeekFailed(self.relative(&msg))),
@@ -726,6 +757,64 @@ impl Page {
             .and_then(Value::as_str)
             .ok_or_else(|| WebError::Protocol("Page.captureScreenshot returned no data".into()))?;
         b64::decode(data).map_err(WebError::Protocol)
+    }
+
+    /// Sets the time `t` (seconds, as JSON) in every worker and in every
+    /// frame but the top one, waiting until each has done so (a frame also
+    /// renders twice with it), so that what the top frame's seek asks of
+    /// them is answered at that time and with numbers that depend only on
+    /// it. A target that went away meanwhile is skipped; one that does not
+    /// answer by `deadline` is a frame timeout.
+    fn set_others_time(&mut self, t: &str, deadline: Instant) -> Result<(), WebError> {
+        let (workers, frames) = {
+            let s = self.state.lock();
+            (s.workers.clone(), s.frames.clone())
+        };
+        let mut pending = Vec::new();
+        for w in &workers {
+            let expression = WORKER_SET_TIME.replace("{t}", t);
+            let p = self.conn.send(
+                "Runtime.evaluate",
+                json!({"expression": expression, "returnByValue": true}),
+                Some(w),
+            )?;
+            pending.push((p, w.clone(), None));
+        }
+        for f in &frames {
+            let mut params = json!({
+                "expression": FRAME_SET_TIME.replace("{t}", t),
+                "awaitPromise": true,
+                "returnByValue": true,
+            });
+            match &f.unique {
+                Some(u) => params["uniqueContextId"] = json!(u),
+                None => params["contextId"] = json!(f.id),
+            }
+            let p = self
+                .conn
+                .send("Runtime.evaluate", params, Some(&f.session))?;
+            pending.push((p, f.session.clone(), Some(f.id)));
+        }
+        for (p, session, context) in pending {
+            // A target that goes away while it is asked never answers.
+            let gone = || {
+                let s = self.state.lock();
+                let here = match context {
+                    None => s.workers.contains(&session),
+                    Some(id) => s.frames.iter().any(|f| f.session == session && f.id == id),
+                };
+                (!here).then(|| WebError::Protocol("the target went away".into()))
+            };
+            match self
+                .conn
+                .wait(p, deadline, "frame", self.timeouts.frame, &|| {
+                    self.broken().or_else(gone)
+                }) {
+                Ok(_) | Err(WebError::Protocol(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Everything recorded since the last call.
@@ -840,6 +929,10 @@ struct Intercept {
     csp: Option<String>,
     /// The page's current seek time (`f64` bits).
     time: Arc<AtomicU64>,
+    /// The page shim, also installed in out-of-process frames.
+    shim: String,
+    /// The top frame's id (the page target's id).
+    top_frame: String,
 }
 
 fn event_loop(
@@ -854,9 +947,16 @@ fn event_loop(
     while let Ok(msg) = rx.recv() {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        // The page's own session, or that of one of its frames or workers.
+        let from = msg
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or(session)
+            .to_string();
+        let own = from == session;
         match method {
-            "Fetch.requestPaused" => handle_request(conn, session, state, ctx, &params),
-            "Page.loadEventFired" => {
+            "Fetch.requestPaused" => handle_request(conn, &from, state, ctx, &params),
+            "Page.loadEventFired" if own => {
                 state.lock().loaded = true;
                 state.changed.notify_all();
             }
@@ -919,17 +1019,70 @@ fn event_loop(
                     push_event(state, PageEvent::Console(text.to_string()));
                 }
             }
-            "Inspector.targetCrashed" => {
+            "Runtime.executionContextCreated" => {
+                let c = &params["context"];
+                let aux = &c["auxData"];
+                let top = own && aux["frameId"].as_str() == Some(ctx.top_frame.as_str());
+                if aux["isDefault"] == true && !top {
+                    if let Some(id) = c["id"].as_i64() {
+                        state.lock().frames.push(FrameContext {
+                            session: from.clone(),
+                            id,
+                            unique: c["uniqueId"].as_str().map(str::to_string),
+                        });
+                    }
+                }
+            }
+            "Runtime.executionContextDestroyed" => {
+                let id = params["executionContextId"].as_i64();
+                state
+                    .lock()
+                    .frames
+                    .retain(|f| !(f.session == from && Some(f.id) == id));
+            }
+            "Runtime.executionContextsCleared" => {
+                state.lock().frames.retain(|f| f.session != from);
+            }
+            "Inspector.targetCrashed" if own => {
                 state.lock().crashed = true;
                 state.changed.notify_all();
             }
             "Target.attachedToTarget" => {
                 if let Some(child) = params["sessionId"].as_str() {
-                    attach_child(conn, session, child, &params["targetInfo"], ctx);
+                    let info = &params["targetInfo"];
+                    let mut st = state.lock();
+                    st.parents.push((child.to_string(), from.clone()));
+                    if info["type"] == "worker" {
+                        st.workers.push(child.to_string());
+                    }
+                    drop(st);
+                    attach_child(conn, session, child, info, ctx);
                 }
             }
             "Target.detachedFromTarget" => match params["sessionId"].as_str() {
-                Some(s) if s != session => conn.unalias(s),
+                Some(s) if s != session => {
+                    let mut st = state.lock();
+                    let mut gone = vec![s.to_string()];
+                    let mut i = 0;
+                    while i < gone.len() {
+                        let parent = gone[i].clone();
+                        gone.extend(
+                            st.parents
+                                .iter()
+                                .filter(|(_, p)| *p == parent)
+                                .map(|(c, _)| c.clone()),
+                        );
+                        st.parents.retain(|(_, p)| *p != parent);
+                        i += 1;
+                    }
+                    st.parents.retain(|(c, _)| !gone.contains(c));
+                    st.workers.retain(|w| !gone.contains(w));
+                    st.frames.retain(|f| !gone.contains(&f.session));
+                    drop(st);
+                    for g in &gone {
+                        conn.unalias(g);
+                    }
+                }
                 _ => {
                     state.lock().gone = true;
                     state.changed.notify_all();
@@ -943,16 +1096,37 @@ fn event_loop(
     state.changed.notify_all();
 }
 
-/// A target of this page was auto-attached (a worker, or a nested worker of
-/// one): it waits before its first line until resumed. Route its events here,
-/// watch its WebSockets, attach to its own workers, install the virtual
-/// clock in workers, then resume it. Every command is sent without waiting
-/// and the resume is sent whatever happened before it, so a target that
-/// exits at once or refuses a command is never left paused.
+/// A target of this page was auto-attached (a worker or an out-of-process
+/// frame, or one of theirs): it waits before its first line until resumed.
+/// Route its events here, watch its WebSockets, attach to its own targets;
+/// give a frame what the page has (the report binding, request
+/// interception, the shim with its clock) and a worker the virtual clock;
+/// then resume it. Every command is sent without waiting, in order, and the
+/// resume is sent whatever happened before it, so a target that exits at
+/// once or refuses a command is never left paused.
 fn attach_child(conn: &Connection, session: &str, child: &str, info: &Value, ctx: &Intercept) {
     conn.alias(child, session);
     let _ = conn.notify("Network.enable", json!({}), Some(child));
-    if info["type"] == "worker" {
+    if info["type"] == "iframe" {
+        let _ = conn.notify(
+            "Target.setAutoAttach",
+            json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+            Some(child),
+        );
+        for (method, params) in [
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            ("Log.enable", json!({})),
+            ("Runtime.addBinding", json!({"name": REPORT_BINDING})),
+            ("Fetch.enable", json!({"patterns": [{"urlPattern": "*"}]})),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"source": ctx.shim}),
+            ),
+        ] {
+            let _ = conn.notify(method, params, Some(child));
+        }
+    } else if info["type"] == "worker" {
         let _ = conn.notify(
             "Target.setAutoAttach",
             json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),

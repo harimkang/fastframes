@@ -1589,6 +1589,15 @@ Before any script of the page runs, fastframes installs a small shim:
   generator (reseeded from the time at every frame), so a frame looks the
   same however often and in whatever order it is captured. Timers and
   animation frames still run, but they are not advanced by the frame time.
+- The same holds in every frame of the page (iframes of any origin,
+  sandboxed or not, `srcdoc` and `data:` frames) and in its dedicated
+  workers: before each seek fastframes sets their clock to the frame time,
+  which also reseeds their `Math.random` (each frame draws its own numbers),
+  and lets each frame render twice. A worker or frame that is busy and does
+  not answer makes the frame time out (`html_frame_timeout`). Every frame of
+  the page is kept in the page's own browser process (Chrome's site
+  isolation is off for html layers), where the shim and the network rules
+  reach it.
 
 The page is ready when it has loaded, its fonts are ready and
 `window.__ff.ready` (if set) has resolved; a global GSAP timeline is then
@@ -1627,9 +1636,7 @@ A page that animates only from `requestAnimationFrame` or timers does not
 follow the frame time; `check` warns about it (`html_no_seek_target`).
 `fastframes import-html` writes a document for an existing HTML
 composition; see [hyperframes.md](hyperframes.md).
-Shared workers and service workers are refused. A dedicated worker's clock is
-the frame time at which it started and does not move afterwards; pass the
-time from the page if a worker needs it.
+Shared workers and service workers are refused.
 
 ### Files and the network
 

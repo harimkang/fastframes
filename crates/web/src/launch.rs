@@ -37,6 +37,12 @@ pub fn extra_args_from_env() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Chrome features turned off (one flag: a later `--disable-features`
+/// replaces an earlier one). Site isolation of sandboxed frames and of other
+/// sites: every frame stays in the page's process (see `Page::open`).
+const DISABLED_FEATURES: &str =
+    "--disable-features=IsolateSandboxedIframes,site-per-process,IsolateOrigins";
+
 /// The command-line flags for `cfg` with profile directory `profile`.
 pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
     let headless_shell = cfg
@@ -68,6 +74,10 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
         "--font-render-hinting=none",
         "--use-angle=swiftshader",
         "--enable-unsafe-swiftshader",
+        // Every frame in the page's own process, where the page's request
+        // interception, shim and clock reach it (see `Page::open`).
+        "--disable-site-isolation-trials",
+        DISABLED_FEATURES,
     ] {
         args.push(flag.to_string());
     }

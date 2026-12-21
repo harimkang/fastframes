@@ -1426,3 +1426,182 @@ fn own_page_policy_refusals_of_eval_and_inline_are_not_network() {
         "{events:?}"
     );
 }
+
+/// Counts UDP datagrams that reach a loopback port.
+struct UdpListener {
+    port: u16,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn udp_listener() -> UdpListener {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = s.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while s.recv_from(&mut buf).is_ok() {
+            h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    UdpListener { port, hits }
+}
+
+/// A sandboxed iframe (its own origin, and in current Chrome its own
+/// process) draws two bars from its clock on every animation frame, and
+/// tries the network in every way it can.
+fn sandboxed_frame_page(tcp: u16, udp: u16) -> Vec<u8> {
+    let inner = format!(
+        "<style>html,body{{margin:0;background:transparent}}</style>\
+         <canvas id=c width=400 height=40></canvas><script>\
+         const EPOCH = 946684800000;\
+         const ctx = document.getElementById('c').getContext('2d');\
+         fetch('http://127.0.0.1:{tcp}/oop-fetch').catch(() => {{}});\
+         try {{ new WebSocket('ws://127.0.0.1:{tcp}/oop-ws'); }} catch (e) {{}}\
+         try {{ const p = new RTCPeerConnection({{iceServers: [{{urls: 'stun:127.0.0.1:{udp}'}}]}});\
+           p.createDataChannel('x'); p.createOffer().then(o => p.setLocalDescription(o)); }} catch (e) {{}}\
+         const img = new Image(); img.src = 'http://127.0.0.1:{tcp}/oop-img';\
+         function draw() {{\
+           ctx.clearRect(0, 0, 400, 40); ctx.fillStyle = 'rgb(255,0,0)';\
+           ctx.fillRect(0, 0, Math.round((Date.now() - EPOCH) / 10), 20);\
+           ctx.fillRect(0, 20, Math.round(performance.now() / 10), 20);\
+           requestAnimationFrame(draw);\
+         }}\
+         draw();</script>"
+    );
+    let inner = inner.replace('&', "&amp;").replace('"', "&quot;");
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <style>html,body{{margin:0;background:transparent}} iframe{{border:0;display:block}}</style>\
+         </head><body><iframe sandbox=\"allow-scripts\" width=400 height=40 srcdoc=\"{inner}\"></iframe>\
+         <script>window.__ff.ready = new Promise(r => setTimeout(r, 500));</script></body></html>"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn sandboxed_frames_are_driven_and_confined() {
+    let Some(chrome) = common::chrome_or_skip("sandboxed_frames_are_driven_and_confined") else {
+        return;
+    };
+    let t = TempDir::new("chrome-oop");
+    let tcp = listener();
+    let udp = udp_listener();
+    common::write(
+        &t.path().join("oop.html"),
+        &sandboxed_frame_page(tcp.port, udp.port),
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser.open(&spec("oop.html", [400, 40]), &server).unwrap();
+    page.wait_ready().unwrap();
+    let one = Image::decode(&page.capture(1.0).unwrap());
+    let half = Image::decode(&page.capture(0.5).unwrap());
+    let one_again = Image::decode(&page.capture(1.0).unwrap());
+    assert_near(
+        one.span(5, red).unwrap_or((0, 0)),
+        (0, 100),
+        "Date.now at t=1",
+    );
+    assert_near(
+        one.span(25, red).unwrap_or((0, 0)),
+        (0, 100),
+        "performance.now at t=1",
+    );
+    assert_near(
+        half.span(5, red).unwrap_or((0, 0)),
+        (0, 50),
+        "Date.now at t=0.5",
+    );
+    assert_same(&one_again, &one, "t=1 after seeking back");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let events = page.take_events();
+    assert_eq!(
+        tcp.hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a request left the frame: {events:?}"
+    );
+    assert_eq!(
+        udp.hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a STUN packet left the frame: {events:?}"
+    );
+    for url in [
+        format!("http://127.0.0.1:{}/oop-fetch", tcp.port),
+        format!("ws://127.0.0.1:{}/oop-ws", tcp.port),
+        "webrtc:RTCPeerConnection".to_string(),
+    ] {
+        assert!(
+            events.contains(&PageEvent::NetworkBlocked(url.clone())),
+            "{url} not reported in {events:?}"
+        );
+    }
+}
+
+/// A same-origin iframe and a long-lived worker answer every seek with
+/// their clock and a random number.
+const FRAMES_AND_WORKERS_PAGE: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8">
+<style>html,body{margin:0;background:transparent}</style></head><body>
+<canvas id="c" width="400" height="30"></canvas>
+<iframe id="f" width="10" height="10" srcdoc="<script>function vals() { return [Date.now(), performance.now(), Math.random()]; }</script>"></iframe>
+<script>
+const EPOCH = 946684800000;
+const ctx = document.getElementById("c").getContext("2d");
+const w = new Worker(URL.createObjectURL(new Blob(
+  ["onmessage = () => postMessage([Date.now(), performance.now(), Math.random()]);"])));
+const ask = () => new Promise(r => { w.onmessage = e => r(e.data); w.postMessage(0); });
+window.__ff.seek = async t => {
+  const f = document.getElementById("f").contentWindow.vals();
+  const k = await ask();
+  const ok = [f[0] === EPOCH + t * 1000, f[1] === t * 1000,
+              k[0] === EPOCH + t * 1000, k[1] === t * 1000].filter(x => x).length;
+  ctx.clearRect(0, 0, 400, 30);
+  ctx.fillStyle = "rgb(255,0,0)";
+  ctx.fillRect(0, 0, Math.round(f[2] * 400), 10);
+  ctx.fillRect(0, 10, Math.round(k[2] * 400), 10);
+  ctx.fillRect(0, 20, ok * 10, 10);
+};
+</script></body></html>"#;
+
+#[test]
+fn frames_and_workers_follow_every_seek() {
+    let Some(chrome) = common::chrome_or_skip("frames_and_workers_follow_every_seek") else {
+        return;
+    };
+    let t = TempDir::new("chrome-frames-workers");
+    common::write(&t.path().join("fw.html"), FRAMES_AND_WORKERS_PAGE);
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut a = browser.open(&spec("fw.html", [400, 30]), &server).unwrap();
+    a.wait_ready().unwrap();
+    let mut b = browser.open(&spec("fw.html", [400, 30]), &server).unwrap();
+    b.wait_ready().unwrap();
+    let a_frames = capture_all(&mut a, &[0.5, 1.0, 0.25]);
+    let b_frames = capture_all(&mut b, &[0.25, 1.0, 0.5, 0.5]);
+    for (img, time) in a_frames.iter().zip([0.5, 1.0, 0.25]) {
+        let img = Image {
+            w: 400,
+            h: 30,
+            px: img.clone(),
+        };
+        assert_near(
+            img.span(25, red).unwrap_or((0, 0)),
+            (0, 40),
+            &format!("clocks at t={time}"),
+        );
+    }
+    assert!(
+        a_frames[0] == b_frames[2],
+        "t=0.5 depends on earlier frames"
+    );
+    assert!(a_frames[0] == b_frames[3], "t=0.5 differs when repeated");
+    assert!(a_frames[1] == b_frames[1], "t=1 depends on earlier frames");
+    assert!(
+        a_frames[2] == b_frames[0],
+        "t=0.25 depends on earlier frames"
+    );
+    assert!(
+        a_frames[0] != a_frames[1],
+        "different times should draw differently"
+    );
+}
