@@ -1663,7 +1663,9 @@ what the browser would fetch on its own on a page's behalf (prerendering,
 network access Chrome connects to nothing but the project server, which
 refuses every other address. So that such a refusal can be blamed on its
 page, files are then served with `Referrer-Policy: unsafe-url` (a page's
-own policy still applies to its requests). Two command-line
+own policy still applies to its requests). Downloads are refused: a page
+that clicks an `<a download>` link or opens a file the browser cannot show
+saves nothing anywhere. Two command-line
 options open it up (see [cli.md](cli.md)):
 
 - `--map-url <URL>=<FILE>` answers requests for exactly that URL with a

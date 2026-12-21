@@ -2023,3 +2023,76 @@ fn speculation_and_hints_reach_no_other_address() {
         "{v:#}"
     );
 }
+
+/// Every file below `dir` whose name contains `needle`.
+fn files_named(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.file_name()
+            .is_some_and(|n| n.to_string_lossy().contains(needle))
+        {
+            out.push(p.clone());
+        }
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            out.extend(files_named(&p, needle));
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn pages_cannot_download_files() {
+    let Some(chrome) = chrome_or_skip("pages_cannot_download_files") else {
+        return;
+    };
+    // The file names are unique, so the user's own downloads directory can
+    // be checked (and cleaned if this fails) without touching anything else.
+    // Chrome does not start with another HOME, so that cannot be used.
+    let p = Project::new();
+    let needle = format!(
+        "ff-download-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    p.write(
+        "dl.html",
+        &format!(
+            "<!doctype html><html><body>x<script>\
+             const a = document.createElement('a');\
+             a.href = URL.createObjectURL(new Blob(['probe'])); a.download = '{needle}-blob.txt';\
+             document.body.appendChild(a); a.click();\
+             const b = document.createElement('a'); b.href = 'dl.html'; b.download = '{needle}-file.txt';\
+             document.body.appendChild(b); b.click();\
+             window.__ff.ready = new Promise(r => setTimeout(r, 1500));\
+             window.__ff.seek = () => {{}};</script></body></html>"
+        ),
+    );
+    p.doc("doc.ff.json", &html_doc("dl.html", 0.1, json!({})));
+    let o = p.run(&[
+        "hash",
+        "doc.ff.json",
+        "--no-cache",
+        "--chrome-path",
+        chrome.arg(),
+    ]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    std::thread::sleep(Duration::from_millis(500));
+    let mut found = files_named(&p.dir, &needle);
+    if let Some(real) = std::env::var_os("HOME") {
+        let real = PathBuf::from(real).join("Downloads");
+        let stray = files_named(&real, &needle);
+        for f in &stray {
+            let _ = std::fs::remove_file(f);
+        }
+        found.extend(stray);
+    }
+    assert!(found.is_empty(), "a page downloaded files: {found:?}");
+}

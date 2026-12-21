@@ -120,7 +120,8 @@ struct Process {
 }
 
 impl Browser {
-    /// Start the browser and wait for it to answer `Browser.getVersion`.
+    /// Start the browser, wait for it to answer `Browser.getVersion` and
+    /// turn downloads off.
     pub fn launch(cfg: &ChromeConfig) -> Result<Browser, WebError> {
         launch_impl(cfg)
     }
@@ -388,13 +389,27 @@ fn launch_impl(cfg: &ChromeConfig) -> Result<Browser, WebError> {
         stderr_thread,
     };
 
-    match conn.call(
-        "Browser.getVersion",
-        json!({}),
-        None,
-        "start",
-        cfg.timeouts.start,
-    ) {
+    // Pages never save files: a download (`<a download>`, a file the
+    // browser cannot show) is refused, not written to the user's downloads.
+    let answer = conn
+        .call(
+            "Browser.getVersion",
+            json!({}),
+            None,
+            "start",
+            cfg.timeouts.start,
+        )
+        .and_then(|v| {
+            conn.call(
+                "Browser.setDownloadBehavior",
+                json!({"behavior": "deny", "eventsEnabled": false}),
+                None,
+                "start",
+                cfg.timeouts.start,
+            )
+            .map(|_| v)
+        });
+    match answer {
         Ok(v) => {
             let product = v
                 .get("product")
