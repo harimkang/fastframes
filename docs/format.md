@@ -1692,7 +1692,9 @@ Chrome at all. `--no-cache` turns the cache off.
 
 Inside that directory, frames are grouped by the exact contents of every
 file the page loaded (stylesheets, scripts, images, and files it asked for
-that did not exist or could not be read): each group lists those files with their hashes and holds
+that did not exist or could not be read), by the path the page asked for (a
+symbolic link is followed again at every check, so pointing it at another
+file counts as a change): each group lists those files with their hashes and holds
 only frames captured from exactly those contents. When a run starts it checks
 every group against the files on disk and uses only the groups that still
 match; the others are deleted and their frames captured again. Frames

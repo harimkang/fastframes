@@ -2096,3 +2096,41 @@ fn pages_cannot_download_files() {
     }
     assert!(found.is_empty(), "a page downloaded files: {found:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_pointed_elsewhere_invalidates_the_cache() {
+    let Some(chrome) = chrome_or_skip("a_symlink_pointed_elsewhere_invalidates_the_cache") else {
+        return;
+    };
+    let p = Project::new();
+    let wrapper = logging_wrapper(&p.dir, &chrome.0);
+    let w = wrapper.to_str().unwrap();
+    p.write(
+        "v1.css",
+        "html,body{margin:0;height:100%;background:rgb(255,0,0)}\n",
+    );
+    p.write(
+        "v2.css",
+        "html,body{margin:0;height:100%;background:rgb(0,0,255)}\n",
+    );
+    std::os::unix::fs::symlink("v1.css", p.path("current.css")).unwrap();
+    p.write(
+        "link.html",
+        "<!doctype html><html><head><link rel=stylesheet href=current.css></head><body>\
+         <script>window.__ff.seek = () => {};</script></body></html>\n",
+    );
+    p.doc("doc.ff.json", &html_doc("link.html", 0.1, json!({})));
+    let red = hashes(&p, &["hash", "doc.ff.json", "--chrome-path", w]);
+    assert_eq!(launches(&p.dir), 1);
+    std::fs::remove_file(p.path("current.css")).unwrap();
+    std::os::unix::fs::symlink("v2.css", p.path("current.css")).unwrap();
+    let blue = hashes(&p, &["hash", "doc.ff.json", "--chrome-path", w]);
+    assert_eq!(launches(&p.dir), 2, "the cached frames were reused");
+    assert_ne!(red, blue);
+    let fresh = hashes(
+        &p,
+        &["hash", "doc.ff.json", "--no-cache", "--chrome-path", w],
+    );
+    assert_eq!(blue, fresh);
+}

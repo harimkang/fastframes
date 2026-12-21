@@ -670,41 +670,31 @@ fn resolve(sh: &Shared, path: &str) -> Result<(PathBuf, String), Refusal> {
     if !canonical.starts_with(&sh.root) {
         return Err(Refusal::Outside);
     }
-    let canonical = if canonical.is_dir() {
+    // Files are recorded by the path that was asked for, not where a
+    // symbolic link led, so a later check follows the links as they are
+    // then (and sees a link pointed elsewhere as a change).
+    let lexical = parts.join("/");
+    let with_index = |dir: &str| {
+        if dir.is_empty() {
+            "index.html".to_string()
+        } else {
+            format!("{dir}/index.html")
+        }
+    };
+    let (canonical, rel) = if canonical.is_dir() {
         let index = canonical.join("index.html");
         match index.canonicalize() {
-            Ok(c) if c.starts_with(&sh.root) => c,
+            Ok(c) if c.starts_with(&sh.root) => (c, with_index(&lexical)),
             Ok(_) => return Err(Refusal::Outside),
-            Err(_) => {
-                let dir = relative(&canonical, &sh.root).ok_or(Refusal::Outside)?;
-                let rel = if dir.is_empty() {
-                    "index.html".to_string()
-                } else {
-                    format!("{dir}/index.html")
-                };
-                return Err(Refusal::Missing(rel));
-            }
+            Err(_) => return Err(Refusal::Missing(with_index(&lexical))),
         }
     } else {
-        canonical
+        (canonical, lexical)
     };
     if !canonical.is_file() {
         return Err(Refusal::NotFound);
     }
-    let rel = relative(&canonical, &sh.root).ok_or(Refusal::Outside)?;
     Ok((canonical, rel))
-}
-
-/// `path` relative to `root` with `/` separators.
-fn relative(path: &Path, root: &Path) -> Option<String> {
-    Some(
-        path.strip_prefix(root)
-            .ok()?
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/"),
-    )
 }
 
 fn lexically_inside(p: &Path, root: &Path) -> bool {

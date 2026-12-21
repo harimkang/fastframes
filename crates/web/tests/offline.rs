@@ -592,6 +592,31 @@ fn server_scopes_record_their_own_requests() {
     assert_eq!(http(&b, &format!("{pb}ok.txt"), "").0, 200);
 }
 
+#[cfg(unix)]
+#[test]
+fn server_records_the_path_that_was_asked_for() {
+    let t = TempDir::new("srv-link");
+    let root = t.path().join("doc");
+    write(&root.join("v1.css"), b"one");
+    write(&root.join("sub/index.html"), b"<p>");
+    std::os::unix::fs::symlink("v1.css", root.join("current.css")).unwrap();
+    let server = ProjectServer::start(&root).unwrap();
+    let pre = token_prefix(&server);
+    assert_eq!(http(&server, &format!("{pre}current.css"), "").0, 200);
+    assert_eq!(http(&server, &format!("{pre}sub/"), "").0, 200);
+    let served = server.served();
+    // By the name the page used, so a later run follows the link again.
+    assert_eq!(
+        served.keys().collect::<Vec<_>>(),
+        vec!["current.css", "sub/index.html"],
+        "{served:?}"
+    );
+    assert_eq!(
+        served["current.css"],
+        fastframes_web::file_state(&root.join("v1.css"))
+    );
+}
+
 #[test]
 fn server_refuses_requests_for_other_hosts() {
     let t = TempDir::new("srv-proxy");
