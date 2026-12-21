@@ -229,7 +229,7 @@
     return {
       has_ff_seek: typeof ff.seek === "function",
       timelines: timelines.length,
-      animations: document.getAnimations ? document.getAnimations().length : 0,
+      animations: document.getAnimations ? timeAnimations().length : 0,
       media: mediaElements().length,
       clips: mode === "function" ? 0 : timedClips().length,
       raf_calls: counts.raf,
@@ -250,8 +250,23 @@
   // until the main thread sends a different one, so freshly paused
   // animations are moved to `nudgeMs` for one frame first; the caller then
   // sets the real time, which differs from it.
+  // The animations that run on time: those of the document's timeline (or
+  // of none). Scroll- and view-driven animations follow the page's
+  // scrolling, which its own seek sets; they are left alone.
+  function timeAnimations() {
+    var all = document.getAnimations();
+    var out = [];
+    for (var i = 0; i < all.length; i++) {
+      var tl = all[i].timeline;
+      if (!tl || (typeof DocumentTimeline === "function" && tl instanceof DocumentTimeline)) {
+        out.push(all[i]);
+      }
+    }
+    return out;
+  }
+
   async function pauseAnimations(nudgeMs) {
-    var anims = document.getAnimations();
+    var anims = timeAnimations();
     var fresh = [];
     for (var j = 0; j < anims.length; j++) {
       if (anims[j].playState !== "paused" || anims[j].pending) {
@@ -261,7 +276,9 @@
     }
     if (fresh.length === 0) return anims;
     await Promise.all(fresh.map(function (a) { return a.ready.catch(function () {}); }));
-    for (var k = 0; k < fresh.length; k++) fresh[k].currentTime = nudgeMs;
+    for (var k = 0; k < fresh.length; k++) {
+      try { fresh[k].currentTime = nudgeMs; } catch (e) {}
+    }
     await twoFrames();
     return anims;
   }
@@ -446,7 +463,7 @@
     if (uses("animations") && document.getAnimations) {
       var anims = await pauseAnimations(t * 1000 + 1);
       for (var m = 0; m < anims.length; m++) {
-        anims[m].currentTime = t * 1000;
+        try { anims[m].currentTime = t * 1000; } catch (e) {}
       }
     }
     // 4. Media elements placed on the timeline.

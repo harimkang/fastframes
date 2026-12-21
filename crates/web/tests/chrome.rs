@@ -1750,3 +1750,45 @@ window.__ff.seek = () => drawChecks();
     let results = page.take_events();
     assert_eq!(checks_passed(&img), 17, "{results:?}");
 }
+
+/// A scroll-driven animation follows the page's scrolling, which its seek
+/// sets; only time-driven animations are set to the frame time.
+#[test]
+fn scroll_driven_animations_are_left_to_the_page() {
+    let Some(chrome) = common::chrome_or_skip("scroll_driven_animations_are_left_to_the_page")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-scroll-tl");
+    common::write(
+        &t.path().join("scroll.html"),
+        br#"<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;background:transparent}
+@keyframes grow { from { width: 0 } to { width: 200px } }
+@keyframes slide { from { transform: translateX(0) } to { transform: translateX(200px) } }
+#bar { position: fixed; top: 0; left: 0; height: 10px; background: rgb(255,0,0);
+       animation: grow linear both; animation-timeline: scroll(); }
+#box { position: fixed; top: 20px; left: 0; width: 100px; height: 10px; background: rgb(255,0,0);
+       animation: slide 2s linear both; }
+</style></head><body><div id="bar"></div><div id="box"></div><div style="height:2000px"></div>
+<script>window.__ff.seek = t => { window.scrollTo(0, t * 950); };</script></body></html>"#,
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("scroll.html", [400, 100]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    let img = Image::decode(&page.capture(1.0).unwrap());
+    // Scrolled halfway (950 of 1900 px): the bar is half grown.
+    assert_near(
+        img.span(5, red).unwrap_or((0, 0)),
+        (0, 100),
+        "scroll-driven bar",
+    );
+    assert_near(
+        img.span(25, red).unwrap_or((0, 0)),
+        (100, 200),
+        "time-driven box",
+    );
+}

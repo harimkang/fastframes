@@ -1608,8 +1608,10 @@ start), fastframes then:
    `function`);
 2. pauses every timeline in `window.__timelines` and seeks it to `t`
    (`auto` or `timelines`);
-3. pauses every CSS and Web Animation of the document and sets it to `t`
-   (`auto` or `animations`);
+3. pauses every CSS and Web Animation of the document that runs on time
+   and sets it to `t` (`auto` or `animations`); scroll- and view-driven
+   animations (`animation-timeline: scroll()` or `view()`) follow the
+   page's scrolling, which its own seek sets, and are left alone;
 4. sets every `<video>` and `<audio>` with a `data-start` attribute to
    `t - data-start` (plus `data-media-start`, if present) and waits until it
    has seeked;
