@@ -1679,3 +1679,74 @@ fn hints_and_speculation_open_no_connection() {
     );
     assert!(server.violations().is_empty(), "{:?}", server.violations());
 }
+
+/// Pages see one environment whatever the machine's time zone, language and
+/// colour scheme: the wrapper starts Chrome with others.
+#[cfg(unix)]
+#[test]
+fn pages_see_a_fixed_environment() {
+    let Some(chrome) = common::chrome_or_skip("pages_see_a_fixed_environment") else {
+        return;
+    };
+    let t = TempDir::new("chrome-env");
+    let wrapper = t.path().join("seoul-chrome.sh");
+    common::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nTZ=Asia/Seoul LANG=ko_KR.UTF-8 LC_ALL=ko_KR.UTF-8 exec '{}' \"$@\" --lang=ko --force-dark-mode --force-prefers-reduced-motion\n",
+            chrome.display()
+        )
+        .as_bytes(),
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    common::write(
+        &t.path().join("env.html"),
+        &checks_page(
+            r#"<script>
+const probe = `postMessage([Intl.DateTimeFormat().resolvedOptions().timeZone,
+  new Date(0).getTimezoneOffset(), navigator.language, navigator.hardwareConcurrency,
+  Intl.NumberFormat().resolvedOptions().locale])`;
+let w = null;
+window.__ff.ready = new Promise(r => {
+  const k = new Worker(URL.createObjectURL(new Blob([probe])));
+  k.onmessage = e => { w = e.data; r(); };
+});
+function checks() {
+  return [
+    Intl.DateTimeFormat().resolvedOptions().timeZone === "UTC",
+    new Date(0).getTimezoneOffset() === 0,
+    new Date(0).toString().includes("GMT+0000"),
+    navigator.language === "en-US",
+    navigator.languages.join(",") === "en-US",
+    Intl.NumberFormat().resolvedOptions().locale === "en-US",
+    (1234.5).toLocaleString() === "1,234.5",
+    matchMedia("(prefers-color-scheme: light)").matches,
+    !matchMedia("(prefers-color-scheme: dark)").matches,
+    matchMedia("(prefers-reduced-motion: no-preference)").matches,
+    navigator.hardwareConcurrency === 4,
+    navigator.deviceMemory === 8,
+    w[0] === "UTC", w[1] === 0, w[2] === "en-US", w[3] === 4, w[4] === "en-US",
+  ];
+}
+window.__ff.seek = () => drawChecks();
+</script>"#,
+        ),
+    );
+    let browser = Browser::launch(&ChromeConfig {
+        path: wrapper.clone(),
+        extra_args: fastframes_web::extra_args_from_env(),
+        allow_network: false,
+        proxy: None,
+        timeouts: Timeouts::scaled(1.0),
+    })
+    .expect("Chrome launches");
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser.open(&spec("env.html", [400, 10]), &server).unwrap();
+    page.wait_ready().unwrap();
+    let img = Image::decode(&page.capture(0.0).unwrap());
+    let results = page.take_events();
+    assert_eq!(checks_passed(&img), 17, "{results:?}");
+}

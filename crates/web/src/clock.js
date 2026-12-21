@@ -110,6 +110,27 @@
     });
   }
 
+  // The machine is not the page's business: a fixed language list, number
+  // of processors and memory size, the same in every page and worker
+  // (time zone and locale are fixed by the driver).
+  var fixed = {
+    language: "en-US",
+    languages: Object.freeze(["en-US"]),
+    hardwareConcurrency: 4,
+    deviceMemory: 8
+  };
+  var nav = g.navigator;
+  if (nav) {
+    Object.keys(fixed).forEach(function (k) {
+      try {
+        Object.defineProperty(nav, k, {
+          configurable: true, enumerable: true,
+          get: function () { return fixed[k]; }
+        });
+      } catch (e) {}
+    });
+  }
+
   // Deterministic random numbers: Mulberry32 seeded with 0x5EED at start, and
   // reseeded from the time by `set`, so a frame's pixels do not depend on
   // which frames were captured before.

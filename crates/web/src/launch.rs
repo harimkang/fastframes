@@ -78,6 +78,7 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
         "--hide-scrollbars",
         "--mute-audio",
         "--force-color-profile=srgb",
+        "--lang=en-US",
         "--font-render-hinting=none",
         "--use-angle=swiftshader",
         "--enable-unsafe-swiftshader",
@@ -344,6 +345,9 @@ fn launch_impl(cfg: &ChromeConfig) -> Result<Browser, WebError> {
         .arg(r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#)
         .arg(&cfg.path)
         .args(chrome_args(cfg, &profile))
+        // The page environment does not follow the machine's (the time zone
+        // is also set per page; see `Page::open`).
+        .env("TZ", "UTC")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

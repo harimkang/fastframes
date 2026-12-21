@@ -59,6 +59,30 @@ const WORKER_SET_TIME: &str = "self.__ffClockSet && self.__ffClockSet({t})";
 /// rendered with it.
 const FRAME_SET_TIME: &str = "self.__ffShim && self.__ffShim.setTime({t})";
 
+/// What every page and frame sees of its environment, whatever the machine:
+/// the time zone, the language and the user's display preferences. The
+/// shim and the worker clock fix the rest (`navigator.language`,
+/// `hardwareConcurrency`, `deviceMemory`; see `clock.js`).
+fn environment() -> [(&'static str, Value); 3] {
+    [
+        (
+            "Emulation.setTimezoneOverride",
+            json!({"timezoneId": "UTC"}),
+        ),
+        ("Emulation.setLocaleOverride", json!({"locale": "en-US"})),
+        (
+            "Emulation.setEmulatedMedia",
+            json!({"features": [
+                {"name": "prefers-color-scheme", "value": "light"},
+                {"name": "prefers-reduced-motion", "value": "no-preference"},
+                {"name": "prefers-reduced-transparency", "value": "no-preference"},
+                {"name": "prefers-contrast", "value": "no-preference"},
+                {"name": "forced-colors", "value": "none"},
+            ]}),
+        ),
+    ]
+}
+
 /// The DevTools binding the shim reports network use through.
 const REPORT_BINDING: &str = "__ffReport";
 
@@ -516,6 +540,9 @@ impl Page {
             deadline,
             "open",
         )?;
+        for (method, params) in environment() {
+            page.cmd(method, params, deadline, "open")?;
+        }
         if spec.transparent {
             page.cmd(
                 "Emulation.setDefaultBackgroundColorOverride",
@@ -1123,7 +1150,10 @@ fn attach_child(conn: &Connection, session: &str, child: &str, info: &Value, ctx
                 "Page.addScriptToEvaluateOnNewDocument",
                 json!({"source": ctx.shim}),
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(environment())
+        {
             let _ = conn.notify(method, params, Some(child));
         }
     } else if info["type"] == "worker" {

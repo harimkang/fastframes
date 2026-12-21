@@ -1739,6 +1739,15 @@ lists the html nodes as skipped and the rendering commands fail with exit
 code 3. HTML layers are not supported on Windows in this version. Documents
 without `html` nodes never look for Chrome.
 
+Pages see the same environment on every machine: the time zone is UTC, the
+language and locale are `en-US` (`navigator.language`, `Intl`,
+`toLocaleString`), the colour scheme is light with no reduced motion,
+transparency or contrast preference and no forced colours, and
+`navigator.hardwareConcurrency` and `navigator.deviceMemory` are 4 and 8.
+This holds in every frame and dedicated worker of the page. A page sees the
+host's installed fonts; declare every font with `@font-face` from a project
+file, or frames differ between machines.
+
 The pixels of an html layer depend on the Chrome build and the platform:
 another Chrome version may draw text or anti-aliasing slightly differently.
 With one Chrome on one machine they are the same for any `--workers` and

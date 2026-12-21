@@ -40,8 +40,9 @@ type Files = BTreeMap<String, String>;
 type Decoded = (u32, u32, Vec<u8>);
 
 const FORMAT: &str = "fastframes-html-cache";
-/// The cache format and key version. 3: frames live in generations.
-const VERSION: u64 = 3;
+/// The cache format and key version. 3: frames live in generations. 4:
+/// pages see a fixed time zone, locale and display preferences.
+const VERSION: u64 = 4;
 /// The marker of a key whose page used the network.
 const NETWORK_USED: &str = "network-used";
 /// Prefix of generation directories.
