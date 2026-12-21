@@ -592,3 +592,91 @@ fn source_markers_land_where_trim_at_and_speed_put_them() {
         assert_placed_within(case, &out, canvas, &expected, tolerance);
     }
 }
+
+/// RMS of each [`WINDOW`] of `samples`.
+fn envelope(samples: &[f64]) -> Vec<f64> {
+    samples
+        .chunks(WINDOW)
+        .map(|w| (w.iter().map(|x| x * x).sum::<f64>() / w.len() as f64).sqrt())
+        .collect()
+}
+
+#[test]
+fn a_range_render_sounds_like_the_same_span_of_the_full_render() {
+    if !ffmpeg_or_skip("a_range_render_sounds_like_the_same_span_of_the_full_render") {
+        return;
+    }
+    let w = Work::new();
+    w.sources();
+    // A long fade-in that a range starts inside (with trim and speed), and a
+    // fade-out that a range ends inside.
+    let tracks = vec![
+        track(
+            "t1",
+            vec![audio(
+                "a",
+                "t44.wav",
+                json!({"at": 1, "dur": 2, "trim": {"in": 1.5}, "speed": 2, "fade_in": 1}),
+            )],
+        ),
+        track(
+            "t2",
+            vec![audio(
+                "b",
+                "t48.wav",
+                json!({"at": 0.5, "dur": 3, "trim": {"in": 0.5}, "fade_out": 1, "volume": 0.5}),
+            )],
+        ),
+    ];
+    let full = decode(&w.render("full", 5.0, tracks.clone()));
+    let fps = 30.0;
+    for (range, from, to) in [
+        ("36..", 36.0, 150.0),
+        ("45..96", 45.0, 96.0),
+        ("0..90", 0.0, 90.0),
+    ] {
+        let out = w.path(&format!("r{from}.mp4"));
+        w.fastframes(&[
+            "render",
+            "full.ff.json",
+            "-o",
+            out.to_str().unwrap(),
+            "--range",
+            range,
+        ]);
+        let part = decode(&out);
+        let start = (from / fps * RATE as f64).round() as usize;
+        let len = ((to - from) / fps * RATE as f64).round() as usize;
+        let (a, b) = (
+            envelope(&part[..len.min(part.len())]),
+            envelope(&full[start..start + len]),
+        );
+        // Each window is compared with the full render's windows up to 10 ms
+        // either side: atempo may place a hard clip edge a few ms apart in
+        // the two renders, while a wrong fade differs for its whole length.
+        let worst = a
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let near = &b[i.saturating_sub(2)..(i + 3).min(b.len())];
+                let d = near.iter().map(|y| (x - y).abs()).fold(f64::MAX, f64::min);
+                (d, i)
+            })
+            .fold((0.0, 0), |m, d| if d.0 > m.0 { d } else { m });
+        println!(
+            "--range {range}: largest envelope difference {:.4} at {:.3} s",
+            worst.0,
+            (from / fps) + worst.1 as f64 * WINDOW as f64 / RATE as f64
+        );
+        assert!(
+            // AAC coding noise between two encodes stays below 0.01; a fade
+            // that restarts at the range start differs by over 0.05.
+            worst.0 < 0.02,
+            "--range {range}: envelope differs by {:.4} at timeline {:.3} s (range {:.4}, full {:.4})",
+            worst.0,
+            (from / fps) + worst.1 as f64 * WINDOW as f64 / RATE as f64,
+            a[worst.1],
+            b[worst.1]
+        );
+    }
+}
