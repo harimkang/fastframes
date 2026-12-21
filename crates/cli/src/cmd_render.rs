@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::args::RenderArgs;
 use crate::cmd_frame::ensure_frames;
 use crate::cmd_hash::parse_range;
-use crate::html::{default_pages, HtmlOptions};
+use crate::html::HtmlOptions;
 use crate::load::{self, FsLoader};
 use crate::output::{error_diag, format_report, panicked, round3, write_stderr, Failure, Outcome};
 use crate::pipeline::Pipeline;
@@ -84,7 +84,7 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     let frames: Vec<u64> = (from..to).collect();
     let pages = args
         .html_pages
-        .map_or(default_pages(workers), |n| n as usize);
+        .map_or(default_render_pages(workers), |n| n as usize);
     let html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
     let mut pipeline = Pipeline::new(&renderer, &loaded.loader, workers, !args.no_cache, html)?;
 
@@ -243,6 +243,16 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
 /// each) without making renders faster.
 pub fn default_workers(cpus: usize) -> usize {
     (cpus / 2).clamp(1, 8)
+}
+
+/// Chrome tabs for html layers when `--html-pages` is not given: two per
+/// render worker, at most 8 (with the default workers, about one per CPU).
+/// Tabs capture frames ahead of the workers, so more tabs than workers keep
+/// the workers fed; on a 10-CPU machine 8 tabs rendered the html benchmark
+/// scenes up to a fifth faster than 4 and no scene slower, while 10 were
+/// slower than 8.
+pub fn default_render_pages(workers: usize) -> usize {
+    (workers * 2).clamp(1, 8)
 }
 
 /// Ctrl-C makes FFmpeg (in the same process group) fail too; report the
@@ -450,7 +460,16 @@ fn video_too_short(node: &SNode, src: &str, needed: f64, available: f64) -> Fail
 
 #[cfg(test)]
 mod tests {
-    use super::default_workers;
+    use super::{default_render_pages, default_workers};
+
+    #[test]
+    fn render_pages_default_to_two_per_worker_up_to_eight() {
+        assert_eq!(default_render_pages(1), 2);
+        assert_eq!(default_render_pages(2), 4);
+        assert_eq!(default_render_pages(4), 8);
+        assert_eq!(default_render_pages(5), 8);
+        assert_eq!(default_render_pages(8), 8);
+    }
 
     #[test]
     fn default_workers_are_half_the_cpus_from_one_to_eight() {

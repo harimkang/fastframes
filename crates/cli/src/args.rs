@@ -340,7 +340,7 @@ pub struct RenderArgs {
     /// Render without the frame cache (and the html frame cache)
     #[arg(long)]
     pub no_cache: bool,
-    /// Chrome tabs for html layers, 1 to 16 (default: workers, at most 4)
+    /// Chrome tabs for html layers, 1 to 16 (default: two per worker, at most 8)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
     pub html_pages: Option<u32>,
     #[command(flatten)]

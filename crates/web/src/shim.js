@@ -160,6 +160,55 @@
     } catch (e) {}
   }
 
+  // Whether this frame ever made an observer: their callbacks run after a
+  // rendering update and may change what the next one draws, so a frame
+  // that has any gets a second settling round (see `settle`). Wrapped by a
+  // Proxy, so `instanceof`, statics and subclasses work as before.
+  var observedHere = false;
+  var OwnMutationObserver = window.MutationObserver;
+  ["IntersectionObserver", "ResizeObserver", "MutationObserver",
+   "PerformanceObserver", "ReportingObserver"].forEach(function (name) {
+    var Orig = window[name];
+    if (typeof Orig !== "function") return;
+    var Counted = new Proxy(Orig, {
+      construct: function (target, args, newTarget) {
+        observedHere = true;
+        return Reflect.construct(target, args, newTarget === Counted ? target : newTarget);
+      }
+    });
+    try {
+      Object.defineProperty(window, name, { value: Counted, configurable: true, writable: true });
+    } catch (e) { observedHere = true; }
+  });
+  // Web fonts that started loading during the current seek.
+  var fontsLoadedInSeek = false;
+  if (document.fonts && typeof document.fonts.addEventListener === "function") {
+    document.fonts.addEventListener("loading", function () { fontsLoadedInSeek = true; });
+  }
+
+  // Whether this frame, or any frame inside it, may still change after the
+  // first rendering round: it made an observer, has lazily loaded content
+  // (whose loading starts from an intersection), or has a frame whose state
+  // cannot be read (another origin, or a document the shim is not in).
+  // When unsure: yes.
+  function observed() {
+    if (observedHere) return true;
+    try {
+      if (document.querySelector("[loading=lazy], [loading=LAZY], [loading=Lazy]")) return true;
+    } catch (e) { return true; }
+    var n;
+    try { n = window.frames.length; } catch (e) { return true; }
+    for (var i = 0; i < n; i++) {
+      try {
+        var other = window.frames[i].__ffShim;
+        if (!other || typeof other.observed !== "function" || other.observed()) return true;
+      } catch (e) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Shared and service workers outlive a frame and cannot be made
   // deterministic, so HTML layers do not support them, with or without
   // network access: constructing a SharedWorker throws and registering a
@@ -461,6 +510,7 @@
 
   async function frame(t, sub) {
     var frames = sub ? twoFramesBounded : twoFrames;
+    fontsLoadedInSeek = false;
     clock.set(t);
     var ff = window.__ff || {};
     // 1. The page's own seek function.
@@ -499,27 +549,52 @@
     // 6. Let style, layout and paint settle, loading the web fonts this
     // frame uses for the first time (a font starts loading when layout
     // first needs it), and give observers (intersection, resize, mutation)
-    // a task and a frame to apply what they saw.
+    // a task and a frame to apply what they saw, when there are any.
     await settle(frames);
     return true;
   }
 
   // Lets style, layout and paint settle (see step 6 of `frame`).
+  //
+  // The second round (a task, then two more frames) lets observers apply
+  // what they saw in the first and is skipped when nothing needs it: no
+  // observer was ever made in the frame or the frames inside it, no web
+  // font loaded during the seek, the document did not change during the
+  // first round, and every frame inside it can be checked.
   async function settle(frames) {
     frames = frames || twoFrames;
+    // Whether the page changes its document by itself while the first round
+    // runs (work it queued in the seek, a scheduler of its own): then it
+    // gets the second round too.
+    var changed = false;
+    var watch = null;
+    try {
+      watch = new OwnMutationObserver(function () { changed = true; });
+      watch.observe(document, {
+        subtree: true, childList: true, attributes: true, characterData: true
+      });
+    } catch (e) { changed = true; }
     await frames();
     for (var f = 0; f < 10 && document.fonts && document.fonts.status === "loading"; f++) {
+      fontsLoadedInSeek = true;
       await document.fonts.ready;
       await frames();
     }
-    await sleep(0);
-    await frames();
+    if (watch) {
+      if (watch.takeRecords().length) changed = true;
+      watch.disconnect();
+    }
+    if (changed || fontsLoadedInSeek || observed()) {
+      await sleep(0);
+      await frames();
+    }
     return true;
   }
 
   Object.defineProperty(window, "__ffShim", {
     value: Object.freeze({
-      ready: ready, frame: frame, subFrame: subFrame, settle: settle, probe: probe, setTime: setTime
+      ready: ready, frame: frame, subFrame: subFrame, settle: settle, probe: probe, setTime: setTime,
+      observed: observed
     }),
     enumerable: false,
     configurable: false,

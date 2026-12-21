@@ -1681,8 +1681,14 @@ start), fastframes then:
    charge;
 6. waits for two animation frames; if that layout started loading web
    fonts (a font loads when it is first used), waits for them and two more
-   frames; then gives observers (intersection, resize, mutation) a task
-   and two more frames to apply what they saw, and captures the viewport.
+   frames; then, when the page may have observers, gives them a task and
+   two more frames to apply what they saw, and captures the viewport. A
+   page may have observers when it or a frame in it ever created an
+   intersection, resize, mutation, performance or reporting observer, has
+   an element with `loading="lazy"`, loaded a web font in this seek,
+   changed its document by itself during those frames (work it queued in
+   the seek), or has a frame whose state cannot be read (another origin);
+   other pages skip this round, which makes each frame faster.
 
 **`seek(t)` must depend on `t` only.** Frames are captured in no particular
 order, on several tabs at once, and a tab that captured one frame goes on to
@@ -1818,7 +1824,9 @@ whenever no render is running; it is rebuilt as needed.
 
 HTML layers need Chrome, Chromium or chrome-headless-shell (`npx
 @puppeteer/browsers install chrome-headless-shell@stable` installs one);
-`--chrome-path` and `FASTFRAMES_CHROME` choose it. Without one, `check`
+`--chrome-path` and `FASTFRAMES_CHROME` choose it. Otherwise a
+chrome-headless-shell is preferred over a full Chrome when both are found,
+since it starts faster (see [cli.md](cli.md) for the search order). Without one, `check`
 lists the html nodes as skipped and the rendering commands fail with exit
 code 3. HTML layers are not supported on Windows in this version. Documents
 without `html` nodes never look for Chrome.
