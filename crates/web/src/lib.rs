@@ -93,6 +93,8 @@ pub enum WebError {
     LoadTimeout,
     /// The page's seek function threw or rejected, or a seek step failed.
     SeekFailed(String),
+    /// The page left itself after loading (URL of where it went).
+    Navigated(String),
     /// The browser answered something unexpected or reported an error.
     Protocol(String),
     Io(io::Error),
@@ -127,6 +129,7 @@ impl fmt::Display for WebError {
             }
             WebError::LoadTimeout => write!(f, "the page did not become ready in time"),
             WebError::SeekFailed(m) => write!(f, "seeking the page failed: {m}"),
+            WebError::Navigated(u) => write!(f, "the page navigated away to {u}"),
             WebError::Protocol(m) => write!(f, "DevTools protocol error: {m}"),
             WebError::Io(e) => write!(f, "{e}"),
             WebError::Unsupported(m) => write!(f, "{m}"),

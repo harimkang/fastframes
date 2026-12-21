@@ -2465,3 +2465,47 @@ fn form_controls_do_not_follow_the_machine_language() {
     );
     assert_eq!(code(&o), 3, "{}", stderr(&o));
 }
+
+/// A page that leaves itself after loading (a link of another host that
+/// Chrome cannot download, a `location` change) is an error in `check` and
+/// when rendering, not a capture of whatever page came next.
+#[cfg(unix)]
+#[test]
+fn a_page_that_navigates_away_is_an_error() {
+    let Some(chrome) = chrome_or_skip("a_page_that_navigates_away_is_an_error") else {
+        return;
+    };
+    let p = Project::new();
+    let ready = "<script>window.__ff.ready = new Promise(r => setTimeout(r, 800));\
+                 window.__ff.seek = function () {};</script>";
+    p.write(
+        "away.html",
+        &format!(
+            "<!doctype html><body>{ready}<script>setTimeout(function () \
+             {{ location.href = 'other.html'; }}, 100);</script></body>"
+        ),
+    );
+    p.write("other.html", "<!doctype html><body>other</body>");
+    p.write(
+        "download.html",
+        &format!(
+            "<!doctype html><body>{ready}<script>var a = document.createElement('a');\
+             a.href = 'http://127.0.0.1:9/file'; a.download = 'f.txt';\
+             document.body.appendChild(a); a.click();</script></body>"
+        ),
+    );
+    for page in ["away.html", "download.html"] {
+        p.doc("doc.ff.json", &html_doc(page, 0.2, json!({})));
+        let w = chrome.0.to_str().unwrap();
+        for args in [
+            ["check", "doc.ff.json", "--json", "--chrome-path", w],
+            ["hash", "doc.ff.json", "--no-cache", "--chrome-path", w],
+        ] {
+            let cmd = args[0];
+            let o = p.run(&args);
+            assert_eq!(code(&o), 2, "{page} {cmd}: {}{}", stdout(&o), stderr(&o));
+            let all = format!("{}{}", stdout(&o), stderr(&o));
+            assert!(all.contains("html_page_navigated"), "{page} {cmd}: {all}");
+        }
+    }
+}

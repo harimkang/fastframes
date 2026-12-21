@@ -1835,6 +1835,7 @@ depends on `t` only (see above).
 | `html_load_timeout` | error | The page was not ready within the load time limit (30 s). |
 | `html_frame_timeout` | error | Seeking and capturing one frame took longer than the frame limit (10 s), including media seeks. |
 | `html_seek_failed` | error | `window.__ff.seek` threw or rejected (or `window.__ff.ready` rejected); the message has the error. |
+| `html_page_navigated` | error | The page left itself for another document (a `location` change, a link or form it follows, a download link to another host, which Chrome opens as a page), while loading or later; the message names where it went. Changes within the page (`history.pushState`, `#fragment`) are fine. |
 | `html_path_outside_project` | error | The page requested a file outside the document's directory, or a `file://` URL. |
 | `html_network_blocked` | warning | A network request was refused; the message names the URL. |
 | `html_file_missing` | warning | The page asked for a file below the document's directory that does not exist; the message names the file and the page, as project paths. |
@@ -2197,7 +2198,7 @@ Codes by stage:
   legibility), `letter_spacing_in_cursive_script` (warning),
   `color_glyph_fallback` (warning, legibility), `color_glyphs_too_heavy`.
 - **HTML layers** (see [HTML layers](#html-layers)): `html_load_timeout`,
-  `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
+  `html_frame_timeout`, `html_seek_failed`, `html_page_navigated`, `html_path_outside_project`,
   `html_network_blocked` (warning), `html_file_missing` (warning),
   `html_script_error` (warning), `html_no_seek_target` (warning), `html_unregistered_tweens` (warning),
   `html_files_changed_during_render`, `html_cache_disabled` (warning); from

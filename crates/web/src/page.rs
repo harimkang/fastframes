@@ -200,6 +200,10 @@ struct StateInner {
     /// Every frame but the top one, in the page's process or its own.
     frames: Vec<FrameContext>,
     loaded: bool,
+    /// Whether the entry page has committed in the top frame.
+    entered: bool,
+    /// Where the top frame went after the entry page.
+    navigated: Option<String>,
     crashed: bool,
     /// The tab went away or the connection closed.
     gone: bool,
@@ -600,6 +604,9 @@ impl Page {
             return Some(WebError::Cancelled);
         }
         let s = self.state.lock();
+        if let Some(url) = &s.navigated {
+            return Some(WebError::Navigated(self.relative(url)));
+        }
         if s.crashed {
             return Some(WebError::PageCrashed);
         }
@@ -673,6 +680,37 @@ impl Page {
     /// `window.__ff.ready` (if any) has resolved, within the load timeout
     /// counted from navigation. Returns what the page offers to seek.
     pub fn wait_ready(&mut self) -> Result<PageProbe, WebError> {
+        let r = self.wait_ready_inner();
+        self.unless_navigated(r)
+    }
+
+    /// `r`, unless the page left itself meanwhile: then
+    /// [`WebError::Navigated`]. A seek or load that failed because its
+    /// document went away waits a moment for the navigation's event.
+    fn unless_navigated<T>(&self, r: Result<T, WebError>) -> Result<T, WebError> {
+        let failed_by_navigation = matches!(
+            &r,
+            Err(WebError::Protocol(_) | WebError::SeekFailed(_) | WebError::PageCrashed)
+        );
+        let mut s = self.state.lock();
+        if failed_by_navigation {
+            let until = Instant::now() + Duration::from_millis(300);
+            while s.navigated.is_none() && Instant::now() < until {
+                s = self
+                    .state
+                    .changed
+                    .wait_timeout(s, Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        match &s.navigated {
+            Some(url) => Err(WebError::Navigated(self.relative(url))),
+            None => r,
+        }
+    }
+
+    fn wait_ready_inner(&mut self) -> Result<PageProbe, WebError> {
         let deadline = self.nav_started + self.timeouts.load;
         {
             let mut s = self.state.lock();
@@ -757,7 +795,11 @@ impl Page {
             ));
         }
         let r = self.capture_inner(t_seconds);
-        if matches!(r, Err(WebError::Timeout { .. } | WebError::Cancelled)) {
+        let r = self.unless_navigated(r);
+        if matches!(
+            r,
+            Err(WebError::Timeout { .. } | WebError::Cancelled | WebError::Navigated(_))
+        ) {
             self.poisoned = true;
         }
         r
@@ -1057,6 +1099,32 @@ fn event_loop(
             "Page.loadEventFired" if own => {
                 state.lock().loaded = true;
                 state.changed.notify_all();
+            }
+            // A document in the top frame after the entry page: the page
+            // left itself (a link, a `location` change, a form, a download
+            // Chrome turned into a navigation), also while it was loading.
+            // A refused one commits Chrome's error page, whose
+            // `unreachableUrl` names the target. The tab's first
+            // `about:blank` is no page.
+            "Page.frameNavigated" if own => {
+                let frame = &params["frame"];
+                let top = frame["parentId"].as_str().is_none_or(str::is_empty);
+                let url = frame["unreachableUrl"]
+                    .as_str()
+                    .filter(|u| !u.is_empty())
+                    .or(frame["url"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut s = state.lock();
+                if top && url != "about:blank" {
+                    if !s.entered {
+                        s.entered = true;
+                    } else if s.navigated.is_none() {
+                        s.navigated = Some(url);
+                        drop(s);
+                        state.changed.notify_all();
+                    }
+                }
             }
             "Runtime.bindingCalled" if params["name"] == REPORT_BINDING => {
                 let report: Value = serde_json::from_str(params["payload"].as_str().unwrap_or(""))

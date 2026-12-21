@@ -242,6 +242,16 @@ fn web_diag(node: &HtmlNodeInfo, e: &WebError, timeouts: &Timeouts) -> Option<Di
                 scale,
             ],
         ),
+        WebError::Navigated(url) => diag(
+            node,
+            "html_page_navigated",
+            Severity::Error,
+            format!(
+                "the page of html node \"{}\" ({}) navigated away to {url}; html layers capture one page",
+                node.id, node.src
+            ),
+            &["Remove what navigates the page: a `location` change, a link or form it follows, or a download link to another host (Chrome opens those as pages)."],
+        ),
         WebError::SeekFailed(m) => diag(
             node,
             "html_seek_failed",
@@ -1351,7 +1361,7 @@ pub fn skip_html(renderer: &Renderer, reason: &str) -> Report {
 
 /// The `html` stage of `check`: every html node's page is opened once,
 /// awaited, and captured at 60 % of the node's duration. Page problems are
-/// reported (`html_load_timeout`, `html_frame_timeout`, `html_seek_failed`,
+/// reported (`html_load_timeout`, `html_frame_timeout`, `html_seek_failed`, `html_page_navigated`,
 /// `html_path_outside_project`, `html_network_blocked`, `html_file_missing`,
 /// `html_script_error`, `html_no_seek_target`, `html_unregistered_tweens`).
 /// Without a usable Chrome every node gets a `skipped` entry instead.
