@@ -1733,7 +1733,11 @@ be read but not written (a read-only checkout, for example) still serves the
 frames it holds; when a frame has to be stored and cannot be, the run warns
 once with `html_cache_disabled` for that node and goes on without storing.
 Only when the `.fastframes/cache/html/` directory cannot be created at all is
-the run stopped with exit code 3 (pass `--no-cache`).
+the run stopped with exit code 3 (pass `--no-cache`). The cache is only kept
+in real directories: if `.fastframes`, `cache`, `html` or a page's directory
+in it is a symbolic link, the node's cache is not used at all (nothing is
+read, written or deleted through the link) and the run warns with
+`html_cache_disabled`.
 
 The cache has no size limit and old directories are not removed
 automatically. It is safe to delete `.fastframes/` (or any directory in it)
@@ -1777,7 +1781,7 @@ depends on `t` only (see above).
 | `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move (with `auto`, timed `data-start` clips and media count); the message counts its animation frame and timer calls. |
 | `html_unregistered_tweens` | warning | (`check`) GSAP tweens run outside `window.__timelines`. |
 | `html_files_changed_during_render` | error | A file the page loaded (or tried to load) had different contents in different parts of the run: edited while the run captured frames or between the cache being read and the run's end. The run stops, writes no output, and what it stored in the cache for the node is deleted. |
-| `html_cache_disabled` | warning | The node's frame cache could not be opened or written (for example, a read-only directory); its new frames are not stored for the rest of the run, cached ones are still used. |
+| `html_cache_disabled` | warning | The node's frame cache could not be opened or written (for example, a read-only directory, or a directory in `.fastframes` that is a symbolic link); its new frames are not stored for the rest of the run, cached ones are still used where the cache could be opened. |
 | `html_nested_composition_unsupported` | warning | (`import-html`) The composition holds a nested composition (`data-composition-src`, or a second `data-composition-id` inside the root), which html layers do not mount or time. |
 | `import_no_composition` | error | (`import-html`) No element of the page has `data-composition-id`. |
 | `import_no_duration` | error | (`import-html`) The root has no `data-duration` and no `--duration` was given. |

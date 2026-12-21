@@ -185,6 +185,49 @@ fn unique(prefix: &str) -> String {
     )
 }
 
+/// An error for a cache path that is a symbolic link (kind
+/// [`io::ErrorKind::Unsupported`]): the cache is not used through it.
+fn linked(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{} is a symbolic link; the frame cache is only used in a real directory inside the project",
+            path.display()
+        ),
+    )
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// `.fastframes/cache/html` below the canonical `doc_dir`, each part a real
+/// directory (created one at a time when missing, never through a link).
+/// A part that is a symbolic link is an [`io::ErrorKind::Unsupported`]
+/// error: the cache could lead out of the project.
+pub fn cache_root(doc_dir: &Path) -> io::Result<PathBuf> {
+    let mut p = doc_dir.canonicalize()?;
+    for part in [".fastframes", "cache", "html"] {
+        p.push(part);
+        match std::fs::create_dir(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let m = std::fs::symlink_metadata(&p)?;
+        if m.file_type().is_symlink() {
+            return Err(linked(&p));
+        }
+        if !m.is_dir() {
+            return Err(io::Error::other(format!(
+                "{} is not a directory",
+                p.display()
+            )));
+        }
+    }
+    Ok(p)
+}
+
 /// Moves `dir` aside (atomically, so others see it whole or gone) and
 /// deletes it. A directory that is already gone is fine.
 fn discard_dir(dir: &Path) -> io::Result<()> {
@@ -257,11 +300,10 @@ impl HtmlCache {
         key: &CacheKey,
         chrome_product: Option<&str>,
     ) -> io::Result<HtmlCache> {
-        let dir = doc_dir
-            .join(".fastframes")
-            .join("cache")
-            .join("html")
-            .join(key.hex());
+        let dir = cache_root(doc_dir)?.join(key.hex());
+        if is_link(&dir) {
+            return Err(linked(&dir));
+        }
         let cache = HtmlCache {
             doc_dir: doc_dir.to_path_buf(),
             dir,
@@ -361,6 +403,11 @@ impl HtmlCache {
         let mut readable = Vec::new();
         for name in names {
             let gen = self.dir.join(&name);
+            if is_link(&gen) {
+                // Removes the link only.
+                let _ = std::fs::remove_file(&gen);
+                continue;
+            }
             let files = read_json(&gen.join("manifest.json")).and_then(|v| manifest_files(&v));
             let valid = files
                 .as_ref()
@@ -545,6 +592,9 @@ impl HtmlCache {
     pub fn generation(&self, files: &BTreeMap<String, String>) -> io::Result<Generation> {
         let name = generation_name(files);
         let dir = self.dir.join(&name);
+        if is_link(&dir) {
+            return Err(linked(&dir));
+        }
         if !dir.join("manifest.json").is_file() {
             let tmp = self.dir.join(unique(TEMP_DIR));
             std::fs::create_dir(&tmp)?;

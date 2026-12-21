@@ -565,8 +565,13 @@ impl<'a> HtmlPool<'a> {
                 match HtmlCache::open(loader.root(), &key, None) {
                     Ok(c) => Some(c),
                     Err(e) => {
+                        // A cache directory that is a symbolic link is not
+                        // used (it could lead out of the project): the run
+                        // goes on without it, with a warning. One that
+                        // cannot be created stops the run.
                         let base = loader.root().join(".fastframes/cache/html");
-                        if !base.is_dir() && std::fs::create_dir_all(&base).is_err() {
+                        let real_dir = std::fs::symlink_metadata(&base).is_ok_and(|m| m.is_dir());
+                        if e.kind() != std::io::ErrorKind::Unsupported && !real_dir {
                             return Err(cache_failure(loader, &e));
                         }
                         trouble = Some(e);
@@ -1143,7 +1148,7 @@ impl<'a> HtmlPool<'a> {
                 node.info.id,
                 dir.display()
             ),
-            &["Check that the document's directory is writable, or pass --no-cache."],
+            &["Check that the document's directory is writable and that `.fastframes` and the directories in it are no symbolic links, or pass --no-cache."],
         );
         self.warn(d);
     }

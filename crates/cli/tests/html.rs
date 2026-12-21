@@ -2134,3 +2134,46 @@ fn a_symlink_pointed_elsewhere_invalidates_the_cache() {
     );
     assert_eq!(blue, fresh);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_linked_cache_directory_is_not_used() {
+    let Some(chrome) = chrome_or_skip("a_linked_cache_directory_is_not_used") else {
+        return;
+    };
+    let p = Project::new();
+    let victim = p.path("victim");
+    std::fs::create_dir_all(victim.join("g-important")).unwrap();
+    std::fs::write(victim.join("g-important/file.txt"), "keep").unwrap();
+    std::fs::create_dir_all(p.path("doc/.fastframes/cache")).unwrap();
+    std::os::unix::fs::symlink("../../../victim", p.path("doc/.fastframes/cache/html")).unwrap();
+    p.write(
+        "doc/counter.html",
+        &std::fs::read_to_string(p.path("counter.html")).unwrap(),
+    );
+    p.doc("doc/doc.ff.json", &html_doc("counter.html", 0.1, json!({})));
+    for _ in 0..2 {
+        let o = p.run(&[
+            "hash",
+            "doc/doc.ff.json",
+            "--json",
+            "--chrome-path",
+            chrome.arg(),
+        ]);
+        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        let v = json_of(&o);
+        let w = json!({ "diagnostics": v["warnings"] });
+        assert_eq!(diags(&w, "html_cache_disabled").len(), 1, "{v:#}");
+    }
+    let mut left: Vec<String> = std::fs::read_dir(&victim)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, vec!["g-important"]);
+    assert_eq!(
+        std::fs::read_to_string(victim.join("g-important/file.txt")).unwrap(),
+        "keep"
+    );
+}

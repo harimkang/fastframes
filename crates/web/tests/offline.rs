@@ -1130,3 +1130,77 @@ fn server_records_unreadable_files_and_hashes_every_send() {
     assert_ne!(server.served()["same.css"], first);
     assert_eq!(server.changed_file().as_deref(), Some("same.css"));
 }
+
+/// Every file and directory below `dir`, with file contents.
+#[cfg(unix)]
+fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(dir).unwrap().display().to_string();
+            if e.file_type().unwrap().is_dir() {
+                out.push((rel, Vec::new()));
+                stack.push(p);
+            } else {
+                out.push((rel, std::fs::read(&p).unwrap_or_default()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn html_cache_never_follows_a_link_out() {
+    use std::os::unix::fs::symlink;
+    let t = TempDir::new("cache-link");
+    let key = base_key(t.path());
+    let victim = t.path().join("victim");
+    write(&victim.join("g-important/file.txt"), b"keep");
+    write(&victim.join(format!("{}/meta.json", key.hex())), b"{}");
+    let before = tree(&victim);
+    // Each place a link could be planted, `..` relative like in a checkout.
+    let cases: [(&str, &str); 4] = [
+        (".fastframes", "../victim"),
+        (".fastframes/cache", "../../victim"),
+        (".fastframes/cache/html", "../../../victim"),
+        ("KEY", "../../../../victim"),
+    ];
+    for (i, (at, to)) in cases.iter().enumerate() {
+        let doc = t.path().join(format!("doc{i}"));
+        write(&doc.join("page.html"), b"<p>");
+        let at = at.replace("KEY", &format!(".fastframes/cache/html/{}", key.hex()));
+        let link = doc.join(&at);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(to, &link).unwrap();
+        assert!(link.canonicalize().unwrap() == victim.canonicalize().unwrap());
+        let err = HtmlCache::open(&doc, &key, Some("HeadlessChrome/1"))
+            .err()
+            .unwrap_or_else(|| panic!("{at}: a linked cache was opened"));
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{at}: {err}");
+        assert_eq!(tree(&victim), before, "{at}: the link's target changed");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+    // A generation that is a link is dropped (the link, not its target).
+    let doc = t.path().join("docg");
+    write(&doc.join("page.html"), b"<p>");
+    let cache = HtmlCache::open(&doc, &key, Some("HeadlessChrome/1")).unwrap();
+    let files = BTreeMap::from([(
+        "page.html".to_string(),
+        fastframes_web::file_state(&doc.join("page.html")),
+    )]);
+    let gen = cache.generation(&files).unwrap();
+    let gen_dir = gen.dir().to_path_buf();
+    drop((gen, cache));
+    std::fs::remove_dir_all(&gen_dir).unwrap();
+    symlink(victim.join("g-important"), &gen_dir).unwrap();
+    let cache = HtmlCache::open(&doc, &key, Some("HeadlessChrome/1")).unwrap();
+    assert!(cache.generation(&files).is_ok());
+    assert_eq!(tree(&victim), before, "a generation link's target changed");
+}
