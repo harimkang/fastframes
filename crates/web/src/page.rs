@@ -3,6 +3,7 @@
 use crate::cdp::Connection;
 use crate::launch::Browser;
 use crate::server::{mime_for, ProjectServer};
+use crate::video::VideoMode;
 use crate::{b64, Timeouts, WebError};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -29,6 +30,13 @@ pub(crate) fn scripts_digest() -> String {
     h.update([0u8]);
     h.update(CLOCK.as_bytes());
     crate::server::hex(&h.finalize())
+}
+
+/// `Network.enable` parameters: no response bodies are kept for DevTools
+/// (nothing reads them), which would otherwise hold on to every picture a
+/// page loads, decoded video pictures included, up to Chrome's buffer limit.
+fn network_enable() -> Value {
+    json!({"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
 }
 
 /// The page shim with its configuration.
@@ -139,6 +147,8 @@ pub struct PageSpec {
     pub vars: Value,
     pub seek: SeekMode,
     pub network: NetworkPolicy,
+    /// Where `<video>` pictures come from.
+    pub video: VideoMode,
 }
 
 /// What the page offers to seek, reported once it is ready.
@@ -177,6 +187,10 @@ pub enum PageEvent {
     /// A file inside the project that the page asked for is not there:
     /// `(path, path of the asking page)`, both project-relative.
     FileMissing(String, String),
+    /// A `<video>` element is sought and shows Chrome's own picture because
+    /// its clip cannot be decoded outside the browser (see
+    /// [`VideoMode::Decoded`]): `(element, reason)`.
+    VideoSought(String, String),
 }
 
 /// The main-world script context of a frame other than the top one: the
@@ -231,6 +245,9 @@ pub struct Page {
     nav_started: Instant,
     /// A frame timed out: the page may still be busy with that seek.
     poisoned: bool,
+    /// The time of the frame this page captures next, if known (see
+    /// [`Page::set_next`]).
+    next: Option<f64>,
     /// The current seek time (`f64` bits), for workers that start.
     time: Arc<AtomicU64>,
     /// When set, every wait ends early with [`WebError::Cancelled`].
@@ -271,6 +288,7 @@ impl PageEvent {
             PageEvent::ScriptError(t) => PageEvent::ScriptError(f(&t)),
             PageEvent::Console(t) => PageEvent::Console(f(&t)),
             PageEvent::FileMissing(p, from) => PageEvent::FileMissing(p, from),
+            PageEvent::VideoSought(el, why) => PageEvent::VideoSought(f(&el), f(&why)),
         }
     }
 }
@@ -474,6 +492,14 @@ impl Page {
             "mode": spec.seek.as_str(),
             "network": spec.network.allow,
             "base": base,
+            "video": match &spec.video {
+                VideoMode::Element => json!({"mode": "element"}),
+                VideoMode::Decoded => json!({
+                    "mode": "decoded",
+                    "endpoint": format!("{base}{}", crate::server::VIDEO_PREFIX),
+                }),
+                VideoMode::Unavailable(reason) => json!({"mode": "report", "reason": reason}),
+            },
         });
         let shim = page_shim(&config);
         {
@@ -503,6 +529,7 @@ impl Page {
             state,
             nav_started: Instant::now(),
             poisoned: false,
+            next: None,
             time,
             stop: None,
             base: base.clone(),
@@ -516,7 +543,7 @@ impl Page {
         page.cmd("Log.enable", json!({}), deadline, "open")?;
         // WebSockets bypass request interception; their creation is reported
         // through the Network domain.
-        page.cmd("Network.enable", json!({}), deadline, "open")?;
+        page.cmd("Network.enable", network_enable(), deadline, "open")?;
         // Workers and out-of-process frames: attach to them, paused before
         // their first line, so their WebSockets and requests are seen and
         // their clock is virtual (see `attach_child`).
@@ -798,6 +825,13 @@ impl Page {
         })
     }
 
+    /// The time of the frame this page will capture after the next one, if
+    /// known: decoded video pictures for it are loaded while the next one
+    /// is captured. A hint only; captures do not depend on it.
+    pub fn set_next(&mut self, t_seconds: Option<f64>) {
+        self.next = t_seconds.filter(|t| t.is_finite());
+    }
+
     /// Seek to `t_seconds` of local time and capture the viewport as PNG,
     /// within the frame timeout.
     ///
@@ -833,7 +867,16 @@ impl Page {
             (s.workers.clone(), s.frames.clone())
         };
         self.set_others_time(&seen.0, &seen.1, &t, deadline)?;
-        match self.evaluate(&format!("window.__ffShim.frame({t})"), deadline, "frame")? {
+        let next = match self.next {
+            Some(n) => serde_json::to_string(&n).unwrap_or_else(|_| "null".into()),
+            None => "null".into(),
+        };
+        let r = self.evaluate(
+            &format!("window.__ffShim.frame({t}, false, {next})"),
+            deadline,
+            "frame",
+        )?;
+        match r {
             Ok(_) => {}
             Err(msg) => return Err(WebError::SeekFailed(self.relative(&msg))),
         }
@@ -1172,6 +1215,10 @@ fn event_loop(
                     Some("blocked") => push_event(state, request_event(url, false, server)),
                     Some("used") => push_event(state, request_event(url, true, server)),
                     Some("unsupported") => push_event(state, PageEvent::Unsupported(url)),
+                    Some("video") => {
+                        let reason = report["reason"].as_str().unwrap_or("").to_string();
+                        push_event(state, PageEvent::VideoSought(url, reason));
+                    }
                     _ => {}
                 }
             }
@@ -1310,7 +1357,7 @@ fn event_loop(
 /// once or refuses a command is never left paused.
 fn attach_child(conn: &Connection, session: &str, child: &str, info: &Value, ctx: &Intercept) {
     conn.alias(child, session);
-    let _ = conn.notify("Network.enable", json!({}), Some(child));
+    let _ = conn.notify("Network.enable", network_enable(), Some(child));
     if info["type"] == "iframe" {
         let _ = conn.notify(
             "Target.setAutoAttach",

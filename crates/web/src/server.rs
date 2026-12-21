@@ -25,6 +25,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
+use crate::video::{bmp_header, info_json, refusal_json, VideoFrames};
+
 /// The value [`ProjectServer::served`] gives a requested file that does not
 /// exist (inside the directory).
 pub const ABSENT: &str = "absent";
@@ -106,6 +108,8 @@ impl Record {
 
 struct Shared {
     root: PathBuf,
+    /// `127.0.0.1:<port>`.
+    addr: String,
     stop: AtomicBool,
     /// The whole server's record.
     all: Arc<Record>,
@@ -115,6 +119,15 @@ struct Shared {
     slot_free: Condvar,
     /// `Content-Security-Policy` sent with every file, if any.
     csp: Mutex<Option<String>>,
+    /// Where video pictures come from (see [`crate::video`]), if anywhere.
+    video: Mutex<Option<VideoSource>>,
+}
+
+/// A [`VideoFrames`] provider and the mapped URLs it may decode.
+#[derive(Clone)]
+struct VideoSource {
+    frames: Arc<dyn VideoFrames>,
+    map: BTreeMap<String, PathBuf>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -141,12 +154,14 @@ impl ProjectServer {
         scopes.insert(token.clone(), Arc::clone(&all));
         let shared = Arc::new(Shared {
             root,
+            addr: addr.to_string(),
             stop: AtomicBool::new(false),
             all: Arc::clone(&all),
             scopes: Mutex::new(scopes),
             active: Mutex::new(0),
             slot_free: Condvar::new(),
             csp: Mutex::new(None),
+            video: Mutex::new(None),
         });
         let sh = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -230,6 +245,17 @@ impl ProjectServer {
     /// interception cannot see it (WebSockets, workers).
     pub(crate) fn set_content_security_policy(&self, csp: Option<String>) {
         *lock(&self.shared.csp) = csp;
+    }
+
+    /// Serve video pictures from `frames` (see [`crate::video`]): of files
+    /// inside the directory, and of the local files `map` gives for exact
+    /// URLs (the `--map-url` files a page may load). `None` stops.
+    pub fn set_video_frames(
+        &self,
+        frames: Option<Arc<dyn VideoFrames>>,
+        map: BTreeMap<String, PathBuf>,
+    ) {
+        *lock(&self.shared.video) = frames.map(|frames| VideoSource { frames, map });
     }
 
     /// Request targets refused because they lead outside the directory (for
@@ -482,6 +508,11 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
         }
         r
     };
+    if let Some(kind) = token_of(sh, &path_part)
+        .and_then(|(_, rest)| rest.strip_prefix(VIDEO_PREFIX).map(str::to_string))
+    {
+        return handle_video(&mut stream, sh, &kind, &req.target, &records(), head_only);
+    }
     let (file_path, rel) = match resolve(sh, &path_part) {
         Ok(v) => v,
         Err(Refusal::Outside) => {
@@ -567,6 +598,125 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
                 r.mark_changed(&rel);
             }
         }
+    }
+    stream.flush()
+}
+
+/// Where video descriptions and pictures are served, after the token:
+/// `<prefix>info?src=<url>` and `<prefix>frame?src=<url>&i=<index>`.
+pub(crate) const VIDEO_PREFIX: &str = "__fastframes__/video/";
+
+/// The value of `name` in the query of `target`, percent-decoded.
+fn query_value(target: &str, name: &str) -> Option<String> {
+    let query = target.split_once('?')?.1.split('#').next()?;
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then(|| percent_decode(v).and_then(|b| String::from_utf8(b).ok()))?
+    })
+}
+
+/// The local file behind the clip URL `url`, which the page asked for:
+/// the mapped file for a mapped URL, else a file inside the directory
+/// (resolved like any request, so the same refusals hold). With `record`,
+/// a project file is recorded as served (it is what the pictures are
+/// made of).
+fn clip_file(
+    sh: &Shared,
+    source: &VideoSource,
+    url: &str,
+    record: Option<&[Arc<Record>]>,
+) -> Result<PathBuf, String> {
+    if let Some(file) = source.map.get(url) {
+        return Ok(file.clone());
+    }
+    let not_local = || "it is not a file of the project or a mapped URL".to_string();
+    let after_scheme = url.strip_prefix("http://").ok_or_else(not_local)?;
+    let slash = after_scheme.find('/').ok_or_else(not_local)?;
+    let host = &after_scheme[..slash];
+    if host != sh.addr {
+        return Err(not_local());
+    }
+    let path = after_scheme[slash..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    match resolve(sh, &path) {
+        Ok((file, rel)) => {
+            if let Some(records) = record {
+                let state = file_state(&file);
+                for r in records {
+                    r.serve(&rel, &state);
+                }
+            }
+            Ok(file)
+        }
+        Err(Refusal::Missing(_)) | Err(Refusal::NotFound) => {
+            Err("the file is not there".to_string())
+        }
+        Err(Refusal::Outside) => Err("it is outside the project".to_string()),
+    }
+}
+
+/// Answers a request for a clip's description or picture.
+fn handle_video(
+    stream: &mut TcpStream,
+    sh: &Shared,
+    kind: &str,
+    target: &str,
+    records: &[Arc<Record>],
+    head_only: bool,
+) -> io::Result<()> {
+    let Some(source) = lock(&sh.video).clone() else {
+        return respond_status(stream, "404 Not Found", "");
+    };
+    let Some(url) = query_value(target, "src") else {
+        return respond_status(stream, "400 Bad Request", "");
+    };
+    let (body, mime, cache) = match kind.split(['?', '#']).next().unwrap_or("") {
+        "info" => {
+            let text = clip_file(sh, &source, &url, Some(records))
+                .and_then(|file| source.frames.info(&file))
+                .map(|info| info_json(&info))
+                .unwrap_or_else(|reason| refusal_json(&reason));
+            (text.into_bytes(), "application/json", "no-store")
+        }
+        "frame" => {
+            let Some(index) = query_value(target, "i").and_then(|i| i.parse::<u64>().ok()) else {
+                return respond_status(stream, "400 Bad Request", "");
+            };
+            let picture = clip_file(sh, &source, &url, None).and_then(|file| {
+                let info = source.frames.info(&file)?;
+                let rgba = source.frames.frame(&file, index)?;
+                Ok((bmp_header(info.width, info.height), rgba))
+            });
+            match picture {
+                Ok((head, rgba)) => {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: {}\r\n\
+                         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        head.len() + rgba.len()
+                    )?;
+                    if !head_only {
+                        stream.write_all(&head)?;
+                        stream.write_all(&rgba)?;
+                    }
+                    return stream.flush();
+                }
+                Err(_) => return respond_status(stream, "404 Not Found", ""),
+            }
+        }
+        _ => return respond_status(stream, "404 Not Found", ""),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
+         Cache-Control: {cache}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    if !head_only {
+        stream.write_all(&body)?;
     }
     stream.flush()
 }

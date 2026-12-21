@@ -207,6 +207,9 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
             obj.insert("decoder_opens".into(), json!(stats.decoder_opens));
             obj.insert("html_browsers".into(), json!(pipeline.html_launches()));
             obj.insert("html_page_loads".into(), json!(pipeline.html_page_loads()));
+            let video = pipeline.html_video_stats();
+            obj.insert("html_video_decoder_opens".into(), json!(video.opens));
+            obj.insert("html_video_peak_bytes".into(), json!(video.peak_bytes));
         }
         // The video is done; a stats file that cannot be written is only
         // worth a warning.

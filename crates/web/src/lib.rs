@@ -57,6 +57,7 @@ mod launch;
 mod page;
 pub mod scan;
 mod server;
+pub mod video;
 
 use std::fmt;
 use std::io;
@@ -67,6 +68,7 @@ pub use discover::find_chrome;
 pub use launch::{check_extra_args, extra_args_from_env, Browser, ChromeConfig};
 pub use page::{NetworkPolicy, Page, PageEvent, PageProbe, PageSpec, SeekMode};
 pub use server::{file_state, ProjectServer, ABSENT, UNREADABLE};
+pub use video::{ClipInfo, VideoFrames, VideoMode};
 
 /// The command that installs a Chrome fastframes can use.
 pub const INSTALL_HINT: &str = "npx @puppeteer/browsers install chrome-headless-shell@stable";

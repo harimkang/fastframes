@@ -18,6 +18,9 @@
   var origRaf = window.requestAnimationFrame.bind(window);
   var origSetTimeout = window.setTimeout.bind(window);
   var origSetInterval = window.setInterval.bind(window);
+  var origFetch = window.fetch ? window.fetch.bind(window) : null;
+  var OrigImage = window.Image;
+  var origSetAttribute = Element.prototype.setAttribute;
 
   // This frame's place in the frame tree ("" for the top frame, "0.2" for
   // the third frame of the first frame), read through window proxies, which
@@ -72,10 +75,12 @@
   // the page's reach, so a page can neither silence nor forge reports.
   var reportBinding = window.__ffReport;
   try { delete window.__ffReport; } catch (e) {}
-  function report(kind, url) {
+  function report(kind, url, reason) {
     try {
       if (typeof reportBinding === "function") {
-        reportBinding(JSON.stringify({ kind: kind, url: String(url) }));
+        var r = { kind: kind, url: String(url) };
+        if (reason !== undefined) r.reason = String(reason);
+        reportBinding(JSON.stringify(r));
       }
     } catch (e) {}
   }
@@ -420,6 +425,194 @@
     return settled;
   }
 
+  // Where a media element is in its own time at frame time `t`: from
+  // `data-start` (or the start) on, plus `data-media-start`; a looping
+  // element wraps around `duration`. NaN when its `data-start` is unusable.
+  function mediaTime(el, t, duration) {
+    var start = el.hasAttribute("data-start") ? parseFloat(el.getAttribute("data-start")) : 0;
+    if (!isFinite(start)) return NaN;
+    var offset = parseFloat(el.getAttribute("data-media-start"));
+    if (!isFinite(offset)) offset = 0;
+    var at = Math.max(0, t - start + offset);
+    if (el.loop && isFinite(duration) && duration > 0) at = at % duration;
+    return at;
+  }
+
+  // Video pictures decoded outside the browser (`cfg.video.mode` "decoded").
+  //
+  // Such an element is never sought or played. For every frame the shim
+  // loads the picture shown at the element's time from the project server
+  // and makes it the element's poster, which the element draws itself, as
+  // it would draw its own picture: with its `object-fit` and
+  // `object-position`, inside its content box, and with everything else
+  // about the element (layout, border radius, transforms, filters, opacity,
+  // stacking, clipping by ancestors) as it is. A poster is drawn only until
+  // the element has played or been sought, so an element that already was
+  // (autoplay, or a script) is loaded again first, and `play()` and
+  // `fastSeek()` do nothing on it from then on. Its `currentTime` reads the
+  // element's time at the frame, it stays paused, and each frame fires
+  // `seeking`, `seeked` and `timeupdate` as a seek would; `duration`,
+  // `videoWidth`, `videoHeight` and `readyState` are the element's own.
+  //
+  // Picture `i` is shown from `i / fps` seconds of the clip (the provider's
+  // numbering, the same as the native video layer's), so the picture at
+  // time `s` is `floor(s * fps)`, with a microsecond of slack for times that
+  // are picture starts in floating point.
+  //
+  // An element whose clip the server cannot serve (no source, a `blob:` or
+  // `data:` URL or a media stream, a file outside the project and not
+  // mapped, a file FFmpeg cannot read) is sought as before and reported
+  // once per reason.
+  var videoCfg = cfg.video || { mode: "element" };
+  var videoStates = new WeakMap();
+  var videoReported = {};
+  // Elements that played or were sought by the page: they show no poster.
+  var videoMoved = new WeakSet();
+  if (videoCfg.mode === "decoded") {
+    var markMoved = function (e) {
+      if (e.isTrusted && e.target && e.target.tagName === "VIDEO") videoMoved.add(e.target);
+    };
+    window.addEventListener("play", markMoved, true);
+    window.addEventListener("seeking", markMoved, true);
+    var proto = window.HTMLMediaElement && HTMLMediaElement.prototype;
+    var wrapInert = function (name, result) {
+      var orig = proto && proto[name];
+      if (typeof orig !== "function") return;
+      proto[name] = function () {
+        var st = videoStates.get(this);
+        if (st && st.decoded) return result();
+        return orig.apply(this, arguments);
+      };
+    };
+    wrapInert("play", function () { return Promise.resolve(); });
+    wrapInert("fastSeek", function () { return undefined; });
+  }
+
+  function describeVideo(el, url) {
+    var d = "<video";
+    if (el.id) d += ' id="' + el.id + '"';
+    else if (el.className && typeof el.className === "string") d += ' class="' + el.className + '"';
+    return d + ">" + (url ? " (" + url + ")" : "");
+  }
+
+  function reportVideo(el, url, reason) {
+    var key = describeVideo(el, url) + "\u0000" + reason;
+    if (videoReported[key]) return;
+    videoReported[key] = true;
+    report("video", describeVideo(el, url), reason);
+  }
+
+  function videoSource(el) {
+    if (el.srcObject) return { url: "", why: "it plays a media stream (srcObject)" };
+    var url = el.currentSrc || el.src || "";
+    if (!url) return { url: "", why: "it has no source" };
+    var lower = url.slice(0, 5).toLowerCase();
+    if (lower === "blob:") return { url: url, why: "its source is a blob: URL (a MediaSource or a made-up file)" };
+    if (lower === "data:") return { url: url, why: "its source is a data: URL" };
+    return { url: url, why: null };
+  }
+
+  // The element's state for its current source, decided once per source.
+  async function videoState(el) {
+    var src = videoSource(el);
+    var st = videoStates.get(el);
+    if (st && st.url === src.url && st.srcObject === el.srcObject) return st;
+    st = { url: src.url, srcObject: el.srcObject, decoded: false, info: null, index: -1, img: null, time: 0, next: null };
+    videoStates.set(el, st);
+    var why = src.why;
+    if (!why && videoCfg.mode === "report") why = videoCfg.reason || "its pictures cannot be decoded outside the browser";
+    if (!why) {
+      try {
+        var res = await origFetch(videoCfg.endpoint + "info?src=" + encodeURIComponent(src.url));
+        var info = await res.json();
+        if (info && info.ok) st.info = info;
+        else why = (info && info.reason) || "the clip could not be described";
+      } catch (e) {
+        why = "the clip could not be described (" + message(e) + ")";
+      }
+    }
+    if (!st.info) {
+      reportVideo(el, src.url, why);
+      return st;
+    }
+    st.decoded = true;
+    if (videoMoved.has(el) || !el.paused) {
+      // Back to the state that shows the poster: loaded again, and paused
+      // at once, which also cancels autoplay.
+      videoMoved.delete(el);
+      var loaded = firstEvent(el, ["loadeddata", "error"]);
+      try { el.load(); el.pause(); } catch (e) {}
+      await Promise.race([loaded, sleep(2000)]);
+    }
+    try {
+      Object.defineProperty(el, "currentTime", {
+        configurable: true,
+        get: function () { return st.time; },
+        set: function (v) { st.time = Number(v); }
+      });
+    } catch (e) {}
+    return st;
+  }
+
+  async function placeMedia(el, t, next) {
+    if (videoCfg.mode !== "element" && el.tagName === "VIDEO" && !mediaDead(el)) {
+      var st = await videoState(el);
+      if (st.decoded) return showPicture(el, st, t, next);
+    }
+    return seekMedia(el, t);
+  }
+
+  async function showPicture(el, st, t, next) {
+    try { el.pause(); } catch (e) {}
+    var info = st.info;
+    var at = mediaTime(el, t, info.duration);
+    if (!isFinite(at)) return;
+    var index = pictureIndex(info, at);
+    if (index !== st.index) {
+      var load = st.next && st.next.index === index ? st.next : loadPicture(st, index);
+      st.next = null;
+      var img = await load.done;
+      if (!img) throw new Error("the picture " + index + " of " + st.url + " could not be loaded");
+      st.img = img;
+      st.index = index;
+    }
+    st.time = at;
+    // The poster comes from the image just decoded, which the document
+    // already holds under the same URL.
+    if (el.getAttribute("poster") !== st.img.src) origSetAttribute.call(el, "poster", st.img.src);
+    // Load the picture of this tab's next frame while this one is captured.
+    if (typeof next === "number" && isFinite(next)) {
+      var nextAt = mediaTime(el, next, info.duration);
+      var nextIndex = isFinite(nextAt) ? pictureIndex(info, nextAt) : index;
+      if (nextIndex !== index) st.next = loadPicture(st, nextIndex);
+    }
+    var events = ["seeking", "seeked", "timeupdate"];
+    for (var i = 0; i < events.length; i++) {
+      try { el.dispatchEvent(new Event(events[i])); } catch (e) {}
+    }
+  }
+
+  // The picture shown at `at` seconds of the clip: the last one that starts
+  // at or before it.
+  function pictureIndex(info, at) {
+    return Math.max(0, Math.floor(at * info.fps_num / info.fps_den + 1e-6));
+  }
+
+  // Starts loading and decoding picture `index`; `done` resolves to the
+  // image, or null when it cannot be loaded. Each element loads into two
+  // images in turn, the one it does not show: a picture is let go as soon
+  // as the next but one is loaded, not when the page's garbage is
+  // collected, so a tab holds a few pictures at most.
+  function loadPicture(st, index) {
+    if (!st.images) st.images = [new OrigImage(), new OrigImage()];
+    var img = st.images[0] === st.img ? st.images[1] : st.images[0];
+    img.src = videoCfg.endpoint + "frame?src=" + encodeURIComponent(st.url) + "&i=" + index;
+    return {
+      index: index,
+      done: img.decode().then(function () { return img; }, function () { return null; })
+    };
+  }
+
   // Elements with a `data-start` inside a `[data-composition-id]` root
   // (other than the root itself) are visible only in
   // [data-start, data-start + data-duration); a missing, unreadable or
@@ -543,7 +736,9 @@
     return frame(t, true);
   }
 
-  async function frame(t, sub) {
+  // `next`, when given, is the time of the frame this tab captures after
+  // this one: decoded video pictures for it start loading meanwhile.
+  async function frame(t, sub, next) {
     var frames = sub ? twoFramesBounded : twoFrames;
     fontsLoadedInSeek = false;
     if (!sub) setVeil(true);
@@ -582,7 +777,7 @@
     // 4. Media elements placed on the timeline.
     var media = mediaElements();
     var waits = [];
-    for (var k = 0; k < media.length; k++) waits.push(seekMedia(media[k], t));
+    for (var k = 0; k < media.length; k++) waits.push(placeMedia(media[k], t, next));
     await Promise.all(waits);
     // 5. Clip visibility of HTML compositions.
     clipVisibility(t);

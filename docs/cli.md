@@ -538,7 +538,10 @@ three stages overlap, so they can add up to more than `elapsed_seconds`),
 html captures held for rendering at once) and `decoder_opens`
 (video decoders started, including seeks), `html_browsers` (Chrome
 processes started: 0 when every html frame came from the cache) and
-`html_page_loads` (html pages opened in tabs). The stats file is written after
+`html_page_loads` (html pages opened in tabs), `html_video_decoder_opens`
+(FFmpeg decoders started for the videos of html pages, including restarts)
+and `html_video_peak_bytes` (the most bytes of decoded pictures one such
+video held at once). The stats file is written after
 the video; if it cannot be written, a warning goes to stderr and the exit code
 stays 0.
 
@@ -649,9 +652,12 @@ FFmpeg and ffprobe are found on `PATH`. They are only needed for video and
 audio: `ffprobe` reads the length of media files while a document is
 resolved (a video without `dur` reports `missing_duration` when it cannot, with
 a note saying ffprobe was not found), and `ffmpeg` decodes video frames for
-`frame`, `sheet` and `hash`. Without FFmpeg, a scene that needs video frames
-exits with code 3 and install instructions. `render` always needs both; use
-`--ffmpeg-path` and `--ffprobe-path` to pick other builds.
+`frame`, `sheet` and `hash`, and for the `<video>` elements of html pages.
+Without FFmpeg, a scene that needs video frames exits with code 3 and
+install instructions; html pages still render, with their videos sought in
+Chrome and a `html_video_sought` warning for each. `render` always needs
+both; use `--ffmpeg-path` and `--ffprobe-path` to pick other builds (for
+`render` they also decode the videos of html pages).
 
 **HTML layers.** Pages of `html` nodes are captured by Chrome in the decode
 stage, next to video frames. Captures come from the html frame cache
@@ -666,7 +672,11 @@ closed it is first one of a node that needs nothing more in this batch, least
 recently used first. While a node's page is open, its frames for the next 64
 frames are captured as well (kept in the cache, and in memory up to 256 MiB),
 so with more html nodes than tabs each page is still loaded only about once
-per 64 frames. A page error (`html_load_timeout`,
+per 64 frames. The pictures of a page's `<video>` elements come from FFmpeg,
+which decodes each file once for all tabs, so they have the colours of a
+`video` layer of the same file and not those of Chrome's own video decoding;
+a tab loads the picture of its next frame while it captures the current one
+(see [format.md](format.md#video-in-pages)). A page error (`html_load_timeout`,
 `html_frame_timeout`, `html_seek_failed`, `html_page_navigated`, `html_path_outside_project`,
 `html_files_changed_during_render`) stops
 `render`, `hash`, `frame` and `sheet` with exit 2; page warnings are printed on

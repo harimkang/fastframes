@@ -145,6 +145,11 @@ impl<'a> Pipeline<'a> {
         self.html.page_loads()
     }
 
+    /// What decoding the videos of html pages took so far.
+    pub fn html_video_stats(&self) -> crate::html_video::DecodeStats {
+        self.html.video_stats()
+    }
+
     /// Warnings the html pages produced so far (each once).
     pub fn take_html_warnings(&mut self) -> Vec<fastframes_doc::Diagnostic> {
         self.html.take_warnings()

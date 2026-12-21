@@ -17,9 +17,10 @@ use fastframes_render::{HtmlNodeInfo, Image, Renderer};
 use fastframes_web::{
     decode_png_premultiplied, extra_args_from_env, file_state, find_chrome, Browser, CacheKey,
     ChromeConfig, ChromeIdentity, HtmlCache, NetworkPolicy, Page, PageEvent, PageProbe, PageSpec,
-    ProjectServer, SeekMode, Timeouts, WebError,
+    ProjectServer, SeekMode, Timeouts, VideoFrames, VideoMode, WebError,
 };
 
+use crate::html_video::MediaFrames;
 use crate::load::{sha256_hex, FsLoader, Loaded};
 use crate::output::Failure;
 
@@ -153,6 +154,7 @@ fn diag(
 const NEXT_NETWORK: &str = "Pass --allow-network to let the page use the network, or --map-url <URL>=<FILE> to answer that URL from a local file.";
 const NEXT_OUTSIDE: &str = "Put every file the page loads below the document's directory and refer to it with a relative URL (no `..`, no file:// URLs).";
 const NEXT_MISSING: &str = "Add the file to the project, or fix the path the page uses for it.";
+const NEXT_VIDEO: &str = "Install FFmpeg, and give the video a file of the project (or a --map-url file) that FFmpeg can read, so its pictures follow FFmpeg's decoding like a video layer's.";
 const NEXT_SCRIPT: &str = "Fix the error in the page's script; it is captured as it is.";
 
 /// The diagnostic a page event stands for, if any.
@@ -201,6 +203,16 @@ fn event_diag(node: &HtmlNodeInfo, e: &PageEvent) -> Option<Diagnostic> {
                 node.id
             ),
             &["Do the work in the page or in a dedicated Worker instead."],
+        ),
+        PageEvent::VideoSought(element, reason) => diag(
+            node,
+            "html_video_sought",
+            Severity::Warning,
+            format!(
+                "the page of html node \"{}\" shows {element} with Chrome's own decoding, sought for every frame, because {reason}",
+                node.id
+            ),
+            &[NEXT_VIDEO],
         ),
         PageEvent::NetworkUsed(_)
         | PageEvent::Mapped(_)
@@ -313,7 +325,7 @@ fn locate_chrome(explicit: Option<&std::path::Path>) -> Result<Chrome, WebError>
 }
 
 /// The page spec of `node`.
-fn page_spec(node: &HtmlNodeInfo, network: &NetworkPolicy) -> PageSpec {
+fn page_spec(node: &HtmlNodeInfo, network: &NetworkPolicy, video: &VideoMode) -> PageSpec {
     PageSpec {
         entry: node.src.clone(),
         viewport: node.viewport,
@@ -321,6 +333,44 @@ fn page_spec(node: &HtmlNodeInfo, network: &NetworkPolicy) -> PageSpec {
         vars: node.vars.clone(),
         seek: seek_mode(node.seek),
         network: network.clone(),
+        video: video.clone(),
+    }
+}
+
+/// How this run's html pages show their videos: decoded by FFmpeg when it
+/// is there (see [`crate::html_video`]), else with Chrome's own seeks and a
+/// warning for each video. Also what the cache key records about it: the
+/// path, size and modification time of the `ffmpeg` and `ffprobe` programs,
+/// or that there were none.
+fn video_source(loader: &FsLoader) -> (VideoMode, Option<Arc<MediaFrames>>, String) {
+    let identity = |p: &std::path::Path| {
+        let (len, mtime_ns) = match std::fs::metadata(p) {
+            Ok(m) => (
+                m.len(),
+                m.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos()),
+            ),
+            Err(_) => (0, 0),
+        };
+        format!("{}:{len}:{mtime_ns}", p.display())
+    };
+    match loader.tools() {
+        Some(tools) => (
+            VideoMode::Decoded,
+            Some(Arc::new(MediaFrames::new(tools.clone()))),
+            format!(
+                "ffmpeg:{} ffprobe:{}",
+                identity(&tools.ffmpeg),
+                identity(&tools.ffprobe)
+            ),
+        ),
+        None => (
+            VideoMode::Unavailable("FFmpeg was not found".to_string()),
+            None,
+            "chrome".to_string(),
+        ),
     }
 }
 
@@ -443,6 +493,11 @@ fn note_of(e: &PageEvent) -> Option<Value> {
         PageEvent::FileMissing(path, page) => {
             return Some(serde_json::json!({ "kind": "file_missing", "text": path, "page": page }))
         }
+        PageEvent::VideoSought(element, reason) => {
+            return Some(
+                serde_json::json!({ "kind": "video_sought", "text": element, "reason": reason }),
+            )
+        }
         _ => return None,
     };
     Some(serde_json::json!({ "kind": kind, "text": text }))
@@ -456,6 +511,7 @@ fn event_of(note: &Value) -> Option<PageEvent> {
         "script_error" => PageEvent::ScriptError(text),
         "unsupported" => PageEvent::Unsupported(text),
         "file_missing" => PageEvent::FileMissing(text, note.get("page")?.as_str()?.to_string()),
+        "video_sought" => PageEvent::VideoSought(text, note.get("reason")?.as_str()?.to_string()),
         _ => return None,
     })
 }
@@ -502,6 +558,10 @@ pub struct HtmlPool<'a> {
     launches: u32,
     page_loads: u64,
     warnings: Vec<Diagnostic>,
+    /// Where `<video>` pictures come from, and the decoder of this run's
+    /// clips (shared by every tab).
+    video: VideoMode,
+    frames: Option<Arc<MediaFrames>>,
 }
 
 impl<'a> HtmlPool<'a> {
@@ -537,6 +597,8 @@ impl<'a> HtmlPool<'a> {
             launches: 0,
             page_loads: 0,
             warnings: Vec::new(),
+            video: VideoMode::Element,
+            frames: None,
         };
         pool.opts.pages = pool.opts.pages.clamp(1, MAX_PAGES);
         let infos = renderer.html_nodes();
@@ -545,6 +607,9 @@ impl<'a> HtmlPool<'a> {
         }
         let chrome =
             locate_chrome(pool.opts.chrome_path.as_deref()).map_err(|e| environment(None, &e))?;
+        let (video, frames, video_key) = video_source(loader);
+        pool.video = video;
+        pool.frames = frames;
         let mut map_url = Vec::new();
         for (url, file) in &pool.opts.map_url {
             let bytes = std::fs::read(file).map_err(|e| {
@@ -570,6 +635,7 @@ impl<'a> HtmlPool<'a> {
                 chrome: chrome.identity.clone(),
                 allow_network: pool.opts.allow_network,
                 map_url: map_url.clone(),
+                video: video_key.clone(),
             };
             let mut trouble = None;
             let cache = if pool.opts.cache {
@@ -623,6 +689,12 @@ impl<'a> HtmlPool<'a> {
     /// Pages (tabs) loaded so far.
     pub fn page_loads(&self) -> u64 {
         self.page_loads
+    }
+
+    /// Decoders started for the videos of html pages, and the most bytes
+    /// of decoded pictures one clip held.
+    pub fn video_stats(&self) -> crate::html_video::DecodeStats {
+        self.frames.as_ref().map(|f| f.stats()).unwrap_or_default()
     }
 
     /// Warnings collected from the pages so far (network refusals, script
@@ -987,10 +1059,12 @@ impl<'a> HtmlPool<'a> {
                             info, tab, frames, ..
                         } = job;
                         let mut out = Vec::with_capacity(frames.len());
-                        for (t, now) in frames {
+                        for (j, &(t, now)) in frames.iter().enumerate() {
                             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                                 return Err(Failure::Interrupted);
                             }
+                            tab.page
+                                .set_next(frames.get(j + 1).map(|(n, _)| n.seconds()));
                             let png = tab
                                 .page
                                 .capture(t.seconds())
@@ -1239,6 +1313,10 @@ impl<'a> HtmlPool<'a> {
             .as_ref()
             .ok_or_else(|| Failure::Internal("html pool without Chrome".into()))?;
         let (browser, server) = start(chrome, self.loader, &self.opts, self.timeouts)?;
+        server.set_video_frames(
+            self.frames.clone().map(|f| f as Arc<dyn VideoFrames>),
+            self.opts.map_url.clone(),
+        );
         self.launches += 1;
         let product = browser.product().to_string();
         self.browser = Some(browser);
@@ -1277,7 +1355,7 @@ impl<'a> HtmlPool<'a> {
         let node = self.nodes.get_mut(id).expect("known node");
         node.loaded = true;
         let info = node.info.clone();
-        let spec = page_spec(&info, &self.network);
+        let spec = page_spec(&info, &self.network, &self.video);
         let mut page = browser
             .open(&spec, &scope)
             .map_err(|e| failure(&info, &e, &self.timeouts))?;
@@ -1465,7 +1543,7 @@ fn probe_node(
     cancel: Option<&'static Arc<AtomicBool>>,
 ) -> Result<Vec<Diagnostic>, Option<String>> {
     let mut out = Vec::new();
-    let mut page = match browser.open(&page_spec(info, network), server) {
+    let mut page = match browser.open(&page_spec(info, network, &VideoMode::Element), server) {
         Ok(p) => p,
         Err(e) => {
             return match web_diag(info, &e, timeouts) {
