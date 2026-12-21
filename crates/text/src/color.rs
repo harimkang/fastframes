@@ -917,3 +917,54 @@ mod measure {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why a paint graph is too complex is kept: a chain of paints nested
+    /// deeper than allowed is `Depth`, a gradient of too many stops `Stops`.
+    #[test]
+    fn walks_name_why_a_glyph_is_too_complex() {
+        let walk = |data: &[u8]| {
+            let mut w = Walk {
+                data,
+                list: 0,
+                layers: 0,
+                memo: Default::default(),
+                steps: 0,
+                over: None,
+                limit: COLR_MAX_OPERATIONS,
+                composite: COLR_COMPOSITE_COST,
+                sweep: COLR_SWEEP_COST,
+            };
+            (w.cost(0, 0), w.over)
+        };
+        // PaintGlyph (format 10, child 6 bytes on, glyph 0) nested `n` deep
+        // around a solid fill.
+        let chain = |n: usize| {
+            let mut d = Vec::new();
+            for _ in 0..n {
+                d.extend_from_slice(&[10, 0, 0, 6, 0, 0]);
+            }
+            d.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+            d
+        };
+        assert_eq!(walk(&chain(COLR_MAX_DEPTH as usize)), (Some(65), None));
+        assert_eq!(walk(&chain(100)), (None, Some(Complexity::Depth)));
+        // A radial gradient (format 6) whose color line starts 16 bytes on.
+        let radial = |stops: u16| {
+            let mut d = vec![6, 0, 0, 16];
+            d.extend_from_slice(&[0; 12]);
+            d.push(0);
+            d.extend_from_slice(&stops.to_be_bytes());
+            d.extend(std::iter::repeat_n(0, 6 * stops as usize));
+            d
+        };
+        assert_eq!(walk(&radial(COLR_MAX_STOPS)), (Some(1), None));
+        assert_eq!(
+            walk(&radial(COLR_MAX_STOPS + 1)),
+            (None, Some(Complexity::Stops))
+        );
+    }
+}

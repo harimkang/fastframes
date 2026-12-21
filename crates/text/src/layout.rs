@@ -644,6 +644,15 @@ pub fn layout_runs_with(
                             if let Some(p) = why.or_else(|| problem_of(fonts, c, ppem)) {
                                 unusable.push((c, p));
                             }
+                        } else if let Some(ColorProblem::TooMuchWork { px }) = why {
+                            // The same character larger elsewhere: name the
+                            // largest size it is refused at.
+                            for u in unusable.iter_mut().filter(|u| u.0 == c) {
+                                if matches!(u.1, ColorProblem::TooMuchWork { px: was } if was < px)
+                                {
+                                    u.1 = ColorProblem::TooMuchWork { px };
+                                }
+                            }
                         }
                     }
                     continue;

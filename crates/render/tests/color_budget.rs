@@ -118,9 +118,19 @@ fn rebuilt_clip_masks_are_too_complex() {
         1080,
         &text(r#"["regular", "emoji", "colr"]"#, 100, "A😀", ""),
     );
-    let r = build(&json, font).unwrap_or_else(|r| panic!("{:#?}", r.diagnostics));
+    let r = build(&json, font.clone()).unwrap_or_else(|r| panic!("{:#?}", r.diagnostics));
     r.render_frame(0, &NoMedia, &mut FrameCache::new(false))
         .expect("the fallback draws");
+    // The same character at two sizes is named at the larger one.
+    let spans = r#"{"type": "text", "id": "x", "dur": 1, "box": {"x": 10, "y": 10, "w": 1000},
+        "font": ["regular", "emoji"], "size": 100,
+        "spans": [{"text": "A😀 "}, {"text": "B😀", "size": "2.5x"}]}"#;
+    let (d, _) = refused(&doc(1080, spans), font);
+    assert!(
+        d.message.contains("too complex to draw at 250 px"),
+        "{}",
+        d.message
+    );
 }
 
 /// An outline whose edges cross one another everywhere (three fills of a
@@ -133,6 +143,12 @@ fn tangled_outlines_are_too_complex_at_any_size() {
     let json = doc(270, &text(r#"["regular", "emoji"]"#, 10, "😀", ""));
     let (d, _) = refused(&json, font.clone());
     assert!(d.message.contains("at any size"), "{}", d.message);
+    // The cause is named: the work of its outlines, not their points.
+    assert!(
+        d.message.contains("its layers and masks alone"),
+        "{}",
+        d.message
+    );
     assert!(
         !d.next.iter().any(|n| n.contains("smaller size")),
         "{:?}",

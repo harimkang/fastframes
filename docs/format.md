@@ -582,7 +582,7 @@ A clip on a track may enter over the clip before it:
 | `align` | `left`, `center`, `right` | `left` | Horizontal alignment of each line in the box. |
 | `valign` | `top`, `middle`, `bottom` | `top` | Vertical placement in the box when `box.h` is given. |
 | `line_height` | multiplier | `1.2` | Line spacing as a multiple of `size`. |
-| `letter_spacing` | px | `0` | Extra space after each character. Turns off the `liga` and `clig` ligatures. |
+| `letter_spacing` | px | `0` | Extra space after each character, from minus half the `size` to 10 times it. Turns off the `liga` and `clig` ligatures. |
 | `ligatures` | bool | `true` | `false` turns off the font's `liga`, `clig`, `dlig` and `calt` features, so characters are never joined into one glyph. |
 | `break` | `word`, `char` | `word` | Where lines may break. |
 | `underline` | bool | `false` | Underline the text. |
@@ -681,15 +681,21 @@ shadow but are not stroked.
 `line`. Unit `k` runs the animations `k * each` seconds after the node
 starts, around its own center. Only `opacity` and `transform.*` may be
 animated here; an omitted `from` is the neutral value (opacity 1, scale 1,
-translate and rotate 0). Plates do not stagger.
+translate and rotate 0). Plates do not stagger. A stroked text whose units are
+fading (opacity between 0 and 1) is composited one unit at a time, so that a
+stroke does not show through its own fill: several hundred fading characters
+with a stroke cost seconds per frame.
 
 ## Rich text
 
 `spans` replaces `text` when parts of the text need their own look. The spans
-are laid out as one paragraph: lines wrap across span boundaries, and a
-character cluster never straddles two spans, so splitting an emoji sequence
-(a ZWJ family, a flag, a skin tone) or a letter and its combining mark between
-two spans breaks it into separate pieces.
+are laid out as one paragraph: lines wrap across span boundaries. A
+character cluster split between two spans (an emoji sequence such as a ZWJ
+family, a flag or a skin tone, or a letter and its combining mark) stays one
+piece when both spans use the same fonts and size: it is drawn in the look of
+the span of its first character, and the warning `span_splits_ligature` says
+so when the later span looks different. Across a change of font or size the
+parts are shaped apart and show as separate pieces.
 
 Shaping (kerning, ligatures, contextual forms) runs across span boundaries as
 long as the font, the size and which ligatures are allowed (`ligatures`, and
@@ -722,7 +728,7 @@ those only moving the boundary helps.
 | `size` | px or `"<k>x"` | the node's `size` | A size in pixels, or a multiple of the node size such as `"1.5x"` (`invalid_value` otherwise). |
 | `underline`, `strike` | bool | the node's | Decorations of the span. |
 | `highlight` | color | the node's | A rectangle behind the span. |
-| `letter_spacing` | px | the node's | Extra space after each character of the span. |
+| `letter_spacing` | px | the node's | Extra space after each character of the span, from minus half the span's size to 10 times it. |
 | `ligatures` | bool | the node's | Whether the span's characters may be joined into ligatures. |
 
 The node fields `underline`, `strike`, `highlight` and `letter_spacing` are
@@ -990,8 +996,15 @@ naming the time and the nodes that weigh most with their shares.
 
 These are estimates, made to stay on the safe side, and they have limits:
 
+- The per-glyph, per-node and per-frame budgets bound the drawing work of
+  the layouts checked. A frame at the frame budget takes roughly 6 to 8
+  seconds of processor time (about 1 ns per unit of cost).
 - The cost per unit was measured on one desktop computer; a slower machine
   takes proportionally longer for the same accepted document.
+- Text whose layout changes over time counts each color glyph on its own,
+  also where the layouts it takes would share rasters (for example a width
+  that wraps the line only at whole glyph advances), so such text may be
+  refused although it would draw in time.
 - Copies of a repeat and nodes on screen together are counted separately,
   even when drawing could reuse a raster from the frame cache.
 - A turned glyph is charged for its bounding box at the widest angle, and a

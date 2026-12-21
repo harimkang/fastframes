@@ -611,6 +611,39 @@ fn degenerate_geometry_is_accepted_or_reported_never_a_panic() {
     assert_eq!(report.diagnostics[0].code, "empty_scene");
 }
 
+/// `letter_spacing` runs from minus half the size to 10 times the size, on
+/// the node and on a span (against the span's own size).
+#[test]
+fn letter_spacing_is_bounded_by_the_size() {
+    let text = |spacing: f64, span: Value| {
+        doc(vec![
+            json!({"type": "text", "id": "t", "dur": 1, "font": "main", "size": 20,
+            "letter_spacing": spacing, "spans": [{"text": "x"}, span]}),
+        ])
+    };
+    ok(&text(-10.0, json!({"text": "y", "letter_spacing": 200})));
+    ok(&text(
+        200.0,
+        json!({"text": "y", "size": 40, "letter_spacing": -20}),
+    ));
+    let d = fails(&text(-500.0, json!({"text": "y"})), "invalid_value");
+    assert_eq!(d.path, "/tracks/0/clips/0/letter_spacing");
+    assert!(d.message.contains("from -10 to 200 px"), "{}", d.message);
+    let d = fails(
+        &text(0.0, json!({"text": "y", "letter_spacing": 201})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/spans/1/letter_spacing");
+    let d = fails(
+        &text(
+            0.0,
+            json!({"text": "y", "size": "0.5x", "letter_spacing": -6}),
+        ),
+        "invalid_value",
+    );
+    assert!(d.message.contains("from -5 to 100 px"), "{}", d.message);
+}
+
 #[test]
 fn nesting_is_bounded() {
     fn nested(depth: usize) -> Value {

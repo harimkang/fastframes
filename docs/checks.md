@@ -115,6 +115,8 @@ other node lies entirely outside the canvas.
   it names the span those wiggles run in rather than a time, and `at` is
   left out. A
   wiggle of the position counts as an animation, so no fix is offered.
+- For a wiggled text `size` the reach is taken on both axes, so text near a
+  corner can be reported although it stays inside.
 - How to fix by hand: move the node, narrow its box, or reduce the text size.
 
 ### `effects_cut_off` (layout)
