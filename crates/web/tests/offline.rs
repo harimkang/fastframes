@@ -593,6 +593,35 @@ fn server_scopes_record_their_own_requests() {
 }
 
 #[test]
+fn server_lists_missing_files_a_page_asked_for() {
+    let t = TempDir::new("srv-missing");
+    let root = t.path().join("doc");
+    write(&root.join("sub/page.html"), b"<p>");
+    let server = ProjectServer::start(&root).unwrap();
+    let a = server.scope();
+    let pa = token_prefix(&a);
+    let from_page = format!("Referer: {}sub/page.html?x=1\r\n", a.base_url());
+    // Asked for by the page, twice: listed once, with the asking page.
+    assert_eq!(http(&a, &format!("{pa}sub/gone.png"), &from_page).0, 404);
+    assert_eq!(
+        http(&a, &format!("{pa}sub/gone.png?v=2"), &from_page).0,
+        404
+    );
+    // Asked for by the browser itself (no referring page): not listed.
+    assert_eq!(http(&a, &format!("{pa}favicon.ico"), "").0, 404);
+    // A file that is there is not missing.
+    assert_eq!(http(&a, &format!("{pa}sub/page.html"), &from_page).0, 200);
+    assert_eq!(
+        a.missing(),
+        vec![("sub/gone.png".to_string(), "sub/page.html".to_string())]
+    );
+    // Every absent file is still in the served list, as absent.
+    let served = a.served();
+    assert!(served.contains_key("sub/gone.png"), "{served:?}");
+    assert!(served.contains_key("favicon.ico"), "{served:?}");
+}
+
+#[test]
 fn html_cache_key_covers_the_injected_scripts() {
     let t = TempDir::new("cache-scripts");
     let key = base_key(t.path());

@@ -151,6 +151,7 @@ fn diag(
 
 const NEXT_NETWORK: &str = "Pass --allow-network to let the page use the network, or --map-url <URL>=<FILE> to answer that URL from a local file.";
 const NEXT_OUTSIDE: &str = "Put every file the page loads below the document's directory and refer to it with a relative URL (no `..`, no file:// URLs).";
+const NEXT_MISSING: &str = "Add the file to the project, or fix the path the page uses for it.";
 const NEXT_SCRIPT: &str = "Fix the error in the page's script; it is captured as it is.";
 
 /// The diagnostic a page event stands for, if any.
@@ -172,6 +173,16 @@ fn event_diag(node: &HtmlNodeInfo, e: &PageEvent) -> Option<Diagnostic> {
                 node.id
             ),
             &[NEXT_OUTSIDE],
+        ),
+        PageEvent::FileMissing(path, page) => diag(
+            node,
+            "html_file_missing",
+            Severity::Warning,
+            format!(
+                "the page of html node \"{}\" ({page}) asked for {path}, which is not in the project",
+                node.id
+            ),
+            &[NEXT_MISSING],
         ),
         PageEvent::ScriptError(m) => diag(
             node,
@@ -402,6 +413,8 @@ struct Tab {
     scope: ProjectServer,
     /// Violations of `scope` already reported.
     violations_seen: usize,
+    /// Missing files of `scope` already reported.
+    missing_seen: usize,
     /// Load counter at last use, for closing the least recently used tab.
     used: u64,
 }
@@ -413,6 +426,9 @@ fn note_of(e: &PageEvent) -> Option<Value> {
         PageEvent::NetworkBlocked(u) => ("network_blocked", u),
         PageEvent::ScriptError(m) => ("script_error", m),
         PageEvent::Unsupported(a) => ("unsupported", a),
+        PageEvent::FileMissing(path, page) => {
+            return Some(serde_json::json!({ "kind": "file_missing", "text": path, "page": page }))
+        }
         _ => return None,
     };
     Some(serde_json::json!({ "kind": kind, "text": text }))
@@ -425,6 +441,7 @@ fn event_of(note: &Value) -> Option<PageEvent> {
         "network_blocked" => PageEvent::NetworkBlocked(text),
         "script_error" => PageEvent::ScriptError(text),
         "unsupported" => PageEvent::Unsupported(text),
+        "file_missing" => PageEvent::FileMissing(text, note.get("page")?.as_str()?.to_string()),
         _ => return None,
     })
 }
@@ -994,6 +1011,11 @@ impl<'a> HtmlPool<'a> {
                 events.push(PageEvent::OutsideProject(v.clone()));
             }
             tab.violations_seen = all.len();
+            let missing = tab.scope.missing();
+            for (path, page) in missing.iter().skip(tab.missing_seen) {
+                events.push(PageEvent::FileMissing(path.clone(), page.clone()));
+            }
+            tab.missing_seen = missing.len();
         }
         events
     }
@@ -1219,6 +1241,12 @@ impl<'a> HtmlPool<'a> {
         let mut events = page.take_events();
         let violations = scope.violations();
         events.extend(violations.iter().cloned().map(PageEvent::OutsideProject));
+        let missing = scope.missing();
+        events.extend(
+            missing
+                .iter()
+                .map(|(path, page)| PageEvent::FileMissing(path.clone(), page.clone())),
+        );
         self.handle_events(id, events)?;
         ready.map_err(|e| failure(&info, &e, &self.timeouts))?;
         Ok(Tab {
@@ -1226,6 +1254,7 @@ impl<'a> HtmlPool<'a> {
             page,
             scope,
             violations_seen: violations.len(),
+            missing_seen: missing.len(),
             used: self.clock,
         })
     }
@@ -1283,9 +1312,9 @@ pub fn skip_html(renderer: &Renderer, reason: &str) -> Report {
 /// The `html` stage of `check`: every html node's page is opened once,
 /// awaited, and captured at 60 % of the node's duration. Page problems are
 /// reported (`html_load_timeout`, `html_frame_timeout`, `html_seek_failed`,
-/// `html_path_outside_project`, `html_network_blocked`, `html_script_error`,
-/// `html_no_seek_target`, `html_unregistered_tweens`). Without a usable
-/// Chrome every node gets a `skipped` entry instead.
+/// `html_path_outside_project`, `html_network_blocked`, `html_file_missing`,
+/// `html_script_error`, `html_no_seek_target`, `html_unregistered_tweens`).
+/// Without a usable Chrome every node gets a `skipped` entry instead.
 pub fn check_html(
     renderer: &Renderer,
     loaded: &Loaded,
@@ -1403,6 +1432,9 @@ fn probe_node(
     let mut events = page.take_events();
     for v in server.violations() {
         events.push(PageEvent::OutsideProject(v));
+    }
+    for (path, page) in server.missing() {
+        events.push(PageEvent::FileMissing(path, page));
     }
     out.extend(events.iter().filter_map(|e| event_diag(info, e)));
     if let Err(e) = outcome {

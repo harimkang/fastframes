@@ -403,7 +403,7 @@ HTML features are:
 | `missing_glyph` (refused color glyphs), `color_glyphs_too_heavy` | [Emoji and color fonts](format.md#emoji-and-color-fonts) |
 | `stack_child_needs_size`, `stack_child_offset_ignored` (warning) | [Auto layout](format.md#auto-layout) |
 | `svg_invalid`, `svg_script_ignored`, `svg_animation_ignored`, `svg_external_reference_ignored`, `svg_image_ignored`, `svg_text_unsupported` (all but the first are warnings) | [SVG images](format.md#svg-images) |
-| `html_load_timeout`, `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`, `html_files_changed_during_render`; warnings `html_network_blocked`, `html_script_error`, `html_no_seek_target`, `html_unregistered_tweens`, `html_cache_disabled` | [HTML layers](format.md#html-layers) |
+| `html_load_timeout`, `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`, `html_files_changed_during_render`; warnings `html_network_blocked`, `html_file_missing`, `html_script_error`, `html_no_seek_target`, `html_unregistered_tweens`, `html_cache_disabled` | [HTML layers](format.md#html-layers) |
 | `import_no_composition`, `import_no_duration`; warning `html_nested_composition_unsupported` | [`import-html`](cli.md#import-html), [HyperFrames compositions](hyperframes.md) |
 
 ## What the lint does not do

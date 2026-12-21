@@ -137,6 +137,9 @@ pub enum PageEvent {
     ScriptError(String),
     /// A browser log entry.
     Console(String),
+    /// A file inside the project that the page asked for is not there:
+    /// `(path, path of the asking page)`, both project-relative.
+    FileMissing(String, String),
 }
 
 #[derive(Default)]
@@ -206,6 +209,7 @@ impl PageEvent {
             PageEvent::Unsupported(t) => PageEvent::Unsupported(f(&t)),
             PageEvent::ScriptError(t) => PageEvent::ScriptError(f(&t)),
             PageEvent::Console(t) => PageEvent::Console(f(&t)),
+            PageEvent::FileMissing(p, from) => PageEvent::FileMissing(p, from),
         }
     }
 }

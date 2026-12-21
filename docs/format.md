@@ -1642,8 +1642,12 @@ with or without `--allow-network`) is refused and is an error
 A file below the directory that does not exist is answered with "not
 found", as a web server would, and the page goes on without it: a missing
 picture does not show and a missing script does not run, and the render
-still succeeds. After adding a page, look at a frame (`frame` or `sheet`)
-to see that everything it needs is in place.
+still succeeds. Each such file is reported once per node as a warning,
+`html_file_missing`, naming the file and the page that asked for it.
+Requests the browser makes on its own (such as for a site icon) are not
+reported. The cache remembers that the file was absent, so adding it later
+captures the page again. After adding a page, look at a frame (`frame` or
+`sheet`) to see that everything it needs is in place.
 
 There is no network access by default. A request to any other host is
 refused and reported as a warning (`html_network_blocked`). Two command-line
@@ -1735,6 +1739,7 @@ depends on `t` only (see above).
 | `html_seek_failed` | error | `window.__ff.seek` threw or rejected (or `window.__ff.ready` rejected); the message has the error. |
 | `html_path_outside_project` | error | The page requested a file outside the document's directory, or a `file://` URL. |
 | `html_network_blocked` | warning | A network request was refused; the message names the URL. |
+| `html_file_missing` | warning | The page asked for a file below the document's directory that does not exist; the message names the file and the page, as project paths. |
 | `html_script_error` | warning | An uncaught exception in the page, or a refused shared or service worker. |
 | `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move (with `auto`, timed `data-start` clips and media count); the message counts its animation frame and timer calls. |
 | `html_unregistered_tweens` | warning | (`check`) GSAP tweens run outside `window.__timelines`. |
@@ -2095,8 +2100,8 @@ Codes by stage:
   `color_glyph_fallback` (warning, legibility), `color_glyphs_too_heavy`.
 - **HTML layers** (see [HTML layers](#html-layers)): `html_load_timeout`,
   `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
-  `html_network_blocked` (warning), `html_script_error` (warning),
-  `html_no_seek_target` (warning), `html_unregistered_tweens` (warning),
+  `html_network_blocked` (warning), `html_file_missing` (warning),
+  `html_script_error` (warning), `html_no_seek_target` (warning), `html_unregistered_tweens` (warning),
   `html_files_changed_during_render`, `html_cache_disabled` (warning); from
   `import-html`: `html_nested_composition_unsupported` (warning),
   `import_no_composition`, `import_no_duration`.

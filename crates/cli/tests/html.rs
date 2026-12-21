@@ -1880,3 +1880,95 @@ fn page_urls_in_reports_are_project_paths() {
     assert_eq!(cold, warm);
     assert_eq!(cold, fresh);
 }
+
+/// A page that asks for `img/missing.png` (relative to `pages/p.html`) three
+/// times and for a file that is there once.
+fn write_missing_page(p: &Project) {
+    std::fs::create_dir_all(p.path("pages/img")).unwrap();
+    p.write("pages/img/here.png", "not really a png");
+    p.write(
+        "pages/p.html",
+        "<!doctype html><html><body><script>\n\
+         window.__ff.ready = Promise.all([\n\
+           fetch('img/missing.png').catch(() => {}),\n\
+           fetch('img/missing.png?again').catch(() => {}),\n\
+           fetch('img/here.png').catch(() => {}),\n\
+           new Promise(r => { const i = new Image(); i.onload = i.onerror = r; i.src = 'img/missing.png'; }),\n\
+         ]);\n\
+         window.__ff.seek = () => {};\n\
+         </script></body></html>\n",
+    );
+    p.doc("doc.ff.json", &html_doc("pages/p.html", 0.2, json!({})));
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_project_file_is_a_warning_cold_and_warm() {
+    let Some(chrome) = chrome_or_skip("missing_project_file_is_a_warning_cold_and_warm") else {
+        return;
+    };
+    let p = Project::new();
+    let wrapper = logging_wrapper(&p.dir, &chrome.0);
+    let w = wrapper.to_str().unwrap();
+    write_missing_page(&p);
+    let run = |extra: &[&str]| {
+        let mut args = vec!["hash", "doc.ff.json", "--json", "--chrome-path", w];
+        args.extend(extra);
+        let o = p.run(&args);
+        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        json_of(&o)["warnings"].clone()
+    };
+    let cold = run(&[]);
+    assert_eq!(launches(&p.dir), 1);
+    let warm = run(&[]);
+    assert_eq!(launches(&p.dir), 1, "the second run uses the cache");
+    let fresh = run(&["--no-cache"]);
+    assert_eq!(cold, warm);
+    assert_eq!(cold, fresh);
+    let all = json!({ "diagnostics": cold });
+    let d = diags(&all, "html_file_missing");
+    assert_eq!(d.len(), 1, "one warning per path: {cold:#}");
+    assert_eq!(d[0]["severity"], "warning");
+    assert_eq!(d[0]["category"], "structure");
+    let message = d[0]["message"].as_str().unwrap();
+    assert!(message.contains("\"page\""), "{message}");
+    assert!(message.contains("pages/img/missing.png"), "{message}");
+    assert!(message.contains("pages/p.html"), "{message}");
+    assert!(!message.contains("127.0.0.1"), "{message}");
+    assert!(d[0]["next"].to_string().contains("fix the path"), "{d:?}");
+    // Nothing the browser asks for by itself (an icon) is reported.
+    assert!(!cold.to_string().contains("favicon"), "{cold:#}");
+
+    // Adding the file invalidates the cached frames, and the warning goes.
+    p.write("pages/img/missing.png", "here now");
+    let after = run(&[]);
+    assert_eq!(launches(&p.dir), 3, "the cache knew the file was absent");
+    assert!(
+        !after.to_string().contains("html_file_missing"),
+        "{after:#}"
+    );
+}
+
+#[test]
+fn check_warns_about_a_missing_project_file() {
+    let Some(chrome) = chrome_or_skip("check_warns_about_a_missing_project_file") else {
+        return;
+    };
+    let p = Project::new();
+    write_missing_page(&p);
+    let o = p.run(&[
+        "check",
+        "doc.ff.json",
+        "--json",
+        "--chrome-path",
+        chrome.arg(),
+    ]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let v = json_of(&o);
+    let d = diags(&v, "html_file_missing");
+    assert_eq!(d.len(), 1, "{v:#}");
+    assert!(d[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("pages/img/missing.png"));
+}

@@ -72,9 +72,22 @@ struct Record {
     /// A file that was served with different contents at different times
     /// (it changed while the pages were open), the first one found.
     changed: Mutex<Option<String>>,
+    /// Files inside the root that a page asked for and that are not there:
+    /// (path, the asking page's path), one entry per path.
+    missing: Mutex<Vec<(String, String)>>,
 }
 
+/// The most missing files one record keeps.
+const MAX_MISSING: usize = 10_000;
+
 impl Record {
+    fn note_missing(&self, rel: &str, page: &str) {
+        let mut m = lock(&self.missing);
+        if m.len() < MAX_MISSING && !m.iter().any(|(p, _)| p == rel) {
+            m.push((rel.to_string(), page.to_string()));
+        }
+    }
+
     fn mark_changed(&self, rel: &str) {
         lock(&self.changed).get_or_insert_with(|| rel.to_string());
     }
@@ -206,6 +219,14 @@ impl ProjectServer {
 
     /// Request targets refused because they lead outside the directory (for
     /// a scope, those of its pages).
+    /// Files inside the directory that a page asked for and that are not
+    /// there, as `(path, path of the asking page)`, each path once (for a
+    /// scope, those its pages asked for). Requests without a referring page
+    /// (made by the browser itself) are not listed.
+    pub fn missing(&self) -> Vec<(String, String)> {
+        lock(&self.record.missing).clone()
+    }
+
     /// This server's (or scope's) own token is left out (`/<token>/../x` is
     /// reported as `../x`), so reports do not change from run to run.
     pub fn violations(&self) -> Vec<String> {
@@ -424,8 +445,14 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
             return respond_status(&mut stream, "404 Not Found", "");
         }
         Err(Refusal::Missing(rel)) => {
+            // Asked for by a page (it names itself as the referrer); requests
+            // the browser makes on its own, such as for an icon, carry none.
+            let page = req.referer.as_deref().and_then(page_path);
             for r in records() {
                 r.serve(&rel, ABSENT);
+                if let Some(page) = &page {
+                    r.note_missing(&rel, page);
+                }
             }
             return respond_status(&mut stream, "404 Not Found", "");
         }
@@ -506,6 +533,26 @@ fn token_of<'p>(sh: &Shared, path: &'p str) -> Option<(Arc<Record>, &'p str)> {
 
 /// The scope a request belongs to: by the token of its path, else by the
 /// token of the page that made it (its `Referer`).
+/// The project path of the page a `Referer` names (`http://host/<token>/a/p.html?x`
+/// is `a/p.html`), or `None` when it is not a page of this kind of server.
+fn page_path(referer: &str) -> Option<String> {
+    let after_scheme = referer.find("://").map(|i| i + 3)?;
+    let slash = referer[after_scheme..].find('/')? + after_scheme;
+    let path = referer[slash + 1..].split(['?', '#']).next()?;
+    let (token, rest) = path.split_once('/')?;
+    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rest = percent_decode(rest)
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_else(|| rest.to_string());
+    Some(if rest.is_empty() {
+        "index.html".to_string()
+    } else {
+        rest
+    })
+}
+
 fn scope_of(sh: &Shared, path: &str, referer: Option<&str>) -> Option<Arc<Record>> {
     if let Some((r, _)) = token_of(sh, path) {
         return Some(r);
