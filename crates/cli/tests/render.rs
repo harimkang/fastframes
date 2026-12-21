@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::Value;
 
+mod support;
+
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// A temporary project directory with the example fonts copied in. Removed on
@@ -112,7 +114,11 @@ fn have_ffmpeg() -> bool {
     let ok = Command::new("ffmpeg").arg("-version").output().is_ok()
         && Command::new("ffprobe").arg("-version").output().is_ok();
     if !ok {
-        eprintln!("skipping: ffmpeg/ffprobe are not installed");
+        support::skip(
+            "a render test",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
     }
     ok
 }

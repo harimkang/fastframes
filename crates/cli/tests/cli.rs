@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::Value;
 
+mod support;
+
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// A temporary project directory with the example fonts copied in. Removed on
@@ -883,7 +885,11 @@ fn inspect_reports_spans_decorations_and_color_glyphs() {
         let human = stdout(&p.run(&["inspect", "rich.ff.json"]));
         assert!(human.contains("color_glyphs"), "{human}");
     } else {
-        eprintln!("skipping the color glyph part: the test emoji fonts are not generated");
+        support::skip(
+            "the color glyph part",
+            "the test emoji fonts are not generated",
+            "FASTFRAMES_REQUIRE_ALL",
+        );
     }
 }
 
@@ -1174,7 +1180,11 @@ fn have_ffmpeg() -> bool {
 #[test]
 fn video_frames_are_decoded_for_frame_sheet_and_hash() {
     if !have_ffmpeg() {
-        eprintln!("skipping: ffmpeg is not installed");
+        support::skip(
+            "video_frames_are_decoded_for_frame_sheet_and_hash",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
         return;
     }
     let p = Project::new();
@@ -1692,7 +1702,11 @@ fn svg_images_render_hash_and_inspect() {
         "{v}"
     );
     if !have_ffmpeg() {
-        eprintln!("skipping svg render: ffmpeg is not installed");
+        support::skip(
+            "the svg render",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
         return;
     }
     let o = p.run(&["render", "doc.ff.json", "-o", "out.mp4", "--range", "0..15"]);

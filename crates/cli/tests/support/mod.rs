@@ -76,3 +76,12 @@ pub fn ffmpeg_or_skip(test: &str) -> bool {
     }
     found
 }
+
+/// Skips `test` for a missing requirement (`why`) with a note, or panics
+/// when `var` (or `FASTFRAMES_REQUIRE_ALL`) is `1`.
+pub fn skip(test: &str, why: &str, var: &str) {
+    if required(var) {
+        panic!("{test}: {why}, but {var}=1 or FASTFRAMES_REQUIRE_ALL=1 requires it");
+    }
+    println!("skipping {test}: {why}");
+}
