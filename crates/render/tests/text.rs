@@ -717,6 +717,13 @@ fn a_font_that_crashes_shaping_is_an_invalid_font() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../text/tests/fonts/NotoSansArabic-subset.ttf");
     let Ok(mut damaged) = std::fs::read(&path) else {
+        if std::env::var_os("FASTFRAMES_REQUIRE_ALL").is_some_and(|v| v == "1") {
+            panic!(
+                "{} is missing, and FASTFRAMES_REQUIRE_ALL=1 requires it",
+                path.display()
+            );
+        }
+        println!("skipping: {} not available", path.display());
         return;
     };
     damaged[7015] = 80;

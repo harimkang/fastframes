@@ -322,17 +322,6 @@ fn transform_level(anims: &[SAnim], scale: [f32; 2], rotate: f32, turns: bool) -
     }
 }
 
-fn kind_name(node: &SNode) -> &'static str {
-    match node.kind {
-        SKind::Group { .. } => "group",
-        SKind::Repeat(_) => "repeat",
-        SKind::Stack(_) => "stack",
-        SKind::Captions(_) => "captions",
-        SKind::Text(_) => "text",
-        _ => "node",
-    }
-}
-
 /// The reach of every text and captions node of `scene` (sizes not yet
 /// grown: see [`Reach::grow`]).
 pub(crate) fn reaches(scene: &Scene) -> BTreeMap<String, Reach> {
@@ -351,14 +340,14 @@ fn walk(node: &SNode, outer: &Reach, out: &mut BTreeMap<String, Reach>) {
     let whose = if text {
         "its own ".to_string()
     } else {
-        format!("its {} \"{}\"'s ", kind_name(node), node.id)
+        format!("its {} \"{}\"'s ", node.kind.type_name(), node.id)
     };
     let hint = if text {
         "lower its `transform.scale`".to_string()
     } else {
         format!(
             "lower the `transform.scale` of {} \"{}\"",
-            kind_name(node),
+            node.kind.type_name(),
             node.id
         )
     };
