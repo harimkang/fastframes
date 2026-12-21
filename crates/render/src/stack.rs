@@ -237,8 +237,9 @@ pub(crate) fn arrange_with(
             let (base, reach) = wiggle_span(anims, Prop::Gap, local, st.gap);
             base + reach
         }
-    }
-    .clamp(0.0, EFFECT_LIMIT);
+    };
+    let (lo, hi) = Prop::Gap.value_range().unwrap_or((0.0, EFFECT_LIMIT));
+    let gap = gap.clamp(lo, hi);
     let fixed = fixed.map(|v| v.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }));
     Layout::new(st, gap, fixed, how).run(t, engine)
 }

@@ -1098,7 +1098,18 @@ fn absurd_numbers_are_errors_not_panics() {
         json!({"type": "rect", "id": "a", "dur": 1, "fill": "#fff",
         "animate": [{"prop": "opacity", "keyframes": [{"t": 1e300, "value": 1}]}]}),
     ]);
-    diag(&build(&kf).1, "invalid_keyframes");
+    let report = build(&kf).1;
+    let d = diag(&report, "invalid_keyframes");
+    // The time is written in exponent form, not as 300 digits.
+    assert!(d.message.contains("1e300 s"), "{}", d.message);
+    assert!(d.message.len() < 120, "{}", d.message);
+    let back = doc(vec![
+        json!({"type": "rect", "id": "a", "dur": 1, "fill": "#fff",
+        "animate": [{"prop": "opacity", "keyframes": [{"t": 0.5, "value": 1}, {"t": 1e-9, "value": 0}]}]}),
+    ]);
+    let report = build(&back).1;
+    let d = diag(&report, "invalid_keyframes");
+    assert!(d.message.contains("1e-9 s"), "{}", d.message);
     let clip = doc(vec![
         json!({"type": "video", "id": "v", "src": "a.mp4", "speed": 1e-300, "dur": 1e300}),
     ]);

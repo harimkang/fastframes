@@ -9,6 +9,8 @@
 //! never block on a full pipe; only the last few kilobytes are kept for error
 //! messages.
 
+#![forbid(unsafe_code)]
+
 mod audio;
 mod decode;
 mod encode;

@@ -845,9 +845,12 @@ fn text_in_a_rotated_group_uses_its_transformed_bounds() {
 #[test]
 fn text_with_effects_or_blend_is_skipped() {
     let bg = FULL_RECT("#ffffff");
-    for extra in [
-        r#""effects": [{"type": "invert", "amount": 1}]"#,
-        r#""blend": "difference""#,
+    for (extra, reason) in [
+        (
+            r#""effects": [{"type": "invert", "amount": 1}]"#,
+            "text has effects",
+        ),
+        (r#""blend": "difference""#, "text has a blend mode"),
     ] {
         let t = TITLE.replace(
             r#""font": "bold","#,
@@ -855,14 +858,34 @@ fn text_with_effects_or_blend_is_skipped() {
         );
         let report = lint_json(&doc(&[&bg, &t]));
         assert!(!has(&report, "low_contrast"), "{extra}");
-        assert_eq!(report.skipped[0].reason, "text has effects", "{extra}");
+        assert_eq!(report.skipped[0].reason, reason, "{extra}");
     }
-    // Inside a group that has effects.
+    // Inside a group that has effects: the reason names the group.
     let g = format!(
         r#"{{"type": "group", "id": "g", "dur": 3, "effects": [{{"type": "blur", "radius": 2}}], "children": [{TITLE}]}}"#
     );
     let report = lint_json(&doc(&[&bg, &g]));
-    assert_eq!(report.skipped[0].reason, "text has effects");
+    assert_eq!(
+        report.skipped[0].reason,
+        "group \"g\" around the text has effects"
+    );
+}
+
+#[test]
+fn text_in_a_stack_with_a_backdrop_says_the_stack_has_it() {
+    let bg = FULL_RECT("#ffffff");
+    let s = format!(
+        r##"{{"type": "stack", "id": "card", "dur": 3, "fill": "#ffffff20", "backdrop": {{"blur": 8}},
+            "box": {{"x": 90, "y": 800}}, "children": [{}]}}"##,
+        TITLE.replace(r#", "box": {"x": 90, "y": 800, "w": 900}"#, "")
+    );
+    let report = lint_json(&doc(&[&bg, &s]));
+    let skip = report
+        .skipped
+        .iter()
+        .find(|k| k.check == "low_contrast")
+        .expect("skipped");
+    assert_eq!(skip.reason, "group \"card\" around the text has a backdrop");
 }
 
 #[test]
@@ -1014,4 +1037,66 @@ fn a_node_that_ends_before_the_transition_is_fine() {
             {"id": "d", "type": "rect", "at": 2.5, "dur": 1, "fill": "#fff",
              "transition": {"type": "crossfade", "dur": 0.5}}]}]}"##;
     assert!(!has(&lint_json(two), "blend_in_transition"));
+}
+
+// --- repeat_too_heavy -----------------------------------------------------------
+
+/// A repeat of `count` copies of a `w` x `h` rect with a blur of `radius`.
+fn blurred_copies(count: u32, w: u32, h: u32, radius: u32) -> String {
+    format!(
+        r##"{{"type": "repeat", "id": "rp", "dur": 1, "count": {count}, "offset": {{"x": 1}},
+            "children": [{{"id": "k", "type": "rect", "dur": 1, "box": {{"w": {w}, "h": {h}}},
+                "fill": "#ff000010", "effects": [{{"type": "blur", "radius": {radius}}}]}}]}}"##
+    )
+}
+
+#[test]
+fn many_copies_with_effects_are_reported() {
+    // 1000 full-canvas blurred copies: billions of layer pixels a frame.
+    let r = lint_json(&doc(&[&blurred_copies(1000, 1080, 1920, 40)]));
+    let d = find(&r, "repeat_too_heavy").expect("reported");
+    assert_eq!(d.target.as_ref().unwrap().id, "rp");
+    assert!(d.message.contains("1000 copies"), "{}", d.message);
+    assert!(d.message.contains("\"k\""), "{}", d.message);
+    assert!(d.next[0].contains("fewer copies"), "{:?}", d.next);
+    // 30 such copies (about 85 million layer pixels) are past the line too.
+    assert!(has(
+        &lint_json(&doc(&[&blurred_copies(30, 1080, 1920, 40)])),
+        "repeat_too_heavy"
+    ));
+}
+
+#[test]
+fn a_few_copies_or_small_ones_are_fine() {
+    for clip in [
+        blurred_copies(10, 1080, 1920, 40),
+        blurred_copies(1000, 50, 50, 10),
+        // Copies without effects are not layers of their own.
+        blurred_copies(1000, 1080, 1920, 40)
+            .replace(r#", "effects": [{"type": "blur", "radius": 40}]"#, ""),
+    ] {
+        let r = lint_json(&doc(&[&clip]));
+        assert!(!has(&r, "repeat_too_heavy"), "{clip}: {:#?}", r.diagnostics);
+    }
+}
+
+#[test]
+fn a_heavy_repeat_inside_another_is_reported_once() {
+    let inner = blurred_copies(20, 1080, 1920, 40);
+    let outer = format!(
+        r#"{{"type": "repeat", "id": "outer", "dur": 1, "count": 3, "children": [{inner}]}}"#
+    );
+    let r = lint_json(&doc(&[&outer]));
+    let found: Vec<_> = r
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "repeat_too_heavy")
+        .collect();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].target.as_ref().unwrap().id, "outer");
+    assert!(
+        found[0].message.contains("60 copies"),
+        "{}",
+        found[0].message
+    );
 }

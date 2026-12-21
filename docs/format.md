@@ -1179,7 +1179,8 @@ A `group` holds `children`. Children are positioned in the group's box and
 timed from the group's start, and inherit its transform, opacity and clip. A
 group with an opacity below 1 is composited as one layer, so overlapping
 children do not show through each other. Groups nest up to 32 levels
-(`nesting_too_deep`).
+(`nesting_too_deep`); a file nested past the 128 levels of JSON the parser
+reads gets the same code.
 
 A **component** is a group stored in its own file and used through an alias:
 
@@ -1324,7 +1325,11 @@ the pixels inside the shape's bounding box on the canvas and repeats the edge
 pixels of that box past it, as browsers bound `backdrop-filter`: nothing
 outside the glass is blurred in, so an opaque backdrop stays opaque up to the
 glass's edges, while transparent parts inside the box stay transparent and
-blur with the rest.
+blur with the rest. The box is rounded out to whole pixels, so up to one
+pixel of what lies just past the glass's edge can be blurred in. A `mask`
+does not cut the node's `backdrop`; clip the node instead. Effects and
+backdrops are recomputed every frame even when nothing moves; each copy of a
+repeat with effects is a layer of its own.
 
 **Order.** A node is drawn as: its content (with its own `shadow`), then the
 `effects` in order, then its [`mask`](#masks), then its `clip`, then it is
@@ -1527,7 +1532,8 @@ together.
   scaled steps (a constant `x` with a `rotate` walks around a circle).
 - **Opacity.** Copy `i` is drawn with `offset.opacity` to the power `i`,
   composited as one layer like a translucent group, so the children of one
-  copy do not show through each other.
+  copy do not show through each other, and so a child's `blend` or
+  `backdrop` in a copy with opacity below 1 sees only that copy.
 - **Time.** Copy `i` sees the time `i * delay` earlier than the repeat:
   its children start `i * delay` later and their animations run that much
   behind. Copies are only drawn while the repeat itself is on screen, so
@@ -2111,7 +2117,8 @@ Codes by stage:
   `import-html`: `html_nested_composition_unsupported` (warning),
   `import_no_composition`, `import_no_duration`.
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
-  `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`,
+  `effects_cut_off`, `repeat_too_heavy`, `dash_too_dense`, `stack_overflow`,
+  `stack_wrap_needs_size`,
   `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
   `outside_safe_zone`, `wiggle_aliases`, `blend_in_transition`,
   `html_size_changes`.

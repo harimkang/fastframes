@@ -162,6 +162,26 @@ carry onto the canvas is left out and the blur may end in a hard edge.
 - How to fix: reduce the blur or the node's scale, or keep what it draws
   within 750 px of the canvas.
 
+### `repeat_too_heavy` (layout)
+
+A repeat's copies draw so many pixels of effect layers that one frame takes
+about a second or more to render. Every copy of a node with `effects` is a
+layer of its own, and effects and backdrops are recomputed at every frame
+even when nothing moves, so a few hundred blurred copies of a large node can
+make a render very slow.
+
+- Threshold: at the repeat's settled frame, the area of every visible copy
+  of a node with `effects` or a `backdrop` inside it, each grown by the
+  reach of its effects and cut at 750 px past the canvas, adds up to more
+  than 60 million pixels (blurring takes roughly 11 to 19 ns per pixel on
+  one core, whatever the radius, so this is about a second).
+- Checked for the outermost repeat only; copies of nested repeats count
+  toward it.
+- The message gives the number of copies, the node with the most layer
+  area, the total in millions of pixels and a rough time per frame.
+- How to fix: use fewer copies, make the children with effects smaller, or
+  put the effect on the repeat itself, so that all copies share one layer.
+
 ### `dash_too_dense` (layout)
 
 A `rect`, `ellipse`, `path` or `stack` has a stroke `dash` pattern so fine that it is
@@ -273,8 +293,9 @@ The text color is too close to what is behind it.
   - it is a solid shape that only partly covers the text, is clipped or rotated,
     or is translucent (opacity or color alpha below 0.95);
   - the text itself is translucent (effective opacity below 0.95);
-  - the text, or a group it is in, has `effects` or a `blend` mode
-    (`text has effects`);
+  - the text, or a group it is in, has `effects`, a `blend` mode or a
+    `backdrop` (`text has effects`, `text has a blend mode`, or `group "card"
+    around the text has a backdrop`, naming the innermost such group);
   - something painted earlier under the text has `effects`, a `blend` mode or
     a `backdrop` (`backdrop has effects`).
 - The plate of another text node counts as a backdrop only when it is opaque,

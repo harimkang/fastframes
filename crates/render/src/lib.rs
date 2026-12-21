@@ -4,6 +4,8 @@
 //! pixels. Rendering is a pure function of the scene, the frame index and the
 //! assets: no clocks, threads or files are used here.
 
+#![forbid(unsafe_code)]
+
 pub mod assets;
 mod blur;
 mod cache;

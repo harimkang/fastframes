@@ -75,21 +75,7 @@ pub struct TextBox {
 
 /// The document name of a node type.
 pub fn kind_name(kind: &SKind) -> &'static str {
-    match kind {
-        SKind::Rect { .. } => "rect",
-        SKind::Ellipse { .. } => "ellipse",
-        SKind::Path { .. } => "path",
-        SKind::Text(_) => "text",
-        SKind::Captions(_) => "captions",
-        SKind::Image { .. } => "image",
-        SKind::Video(_) => "video",
-        SKind::Audio(_) => "audio",
-        SKind::Html(_) => "html",
-        SKind::Group { .. } => "group",
-        SKind::Repeat(_) => "repeat",
-        SKind::Stack(_) => "stack",
-        SKind::External { .. } => "external",
-    }
+    kind.type_name()
 }
 
 /// Scene time sampled by `frame`: `frame * den / num` seconds in exact

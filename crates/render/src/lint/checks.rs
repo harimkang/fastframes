@@ -30,6 +30,9 @@ struct FramePlan {
     sampled: BTreeSet<usize>,
     /// Nodes with effects: `effects_cut_off`.
     effects: Vec<usize>,
+    /// Outermost repeats holding nodes with effects or a backdrop:
+    /// `repeat_too_heavy`.
+    repeats: Vec<usize>,
     /// Shapes with dashed strokes: `dash_too_dense`.
     dashes: Vec<usize>,
     /// Stacks that do not wrap: `stack_overflow` when something gives them
@@ -62,6 +65,15 @@ impl Cx<'_> {
             let node = self.infos[i].node;
             if !node.common.effects.is_empty() {
                 plan.entry(self.settled(node)).or_default().effects.push(i);
+            }
+            if matches!(node.kind, SKind::Repeat(_))
+                && !self.infos[i]
+                    .ancestors
+                    .iter()
+                    .any(|a| matches!(a.kind, SKind::Repeat(_)))
+                && !self.layered_inside(i).is_empty()
+            {
+                plan.entry(self.settled(node)).or_default().repeats.push(i);
             }
             if let SKind::Rect {
                 stroke: Some(st), ..
@@ -136,6 +148,9 @@ impl Cx<'_> {
             }
             for &i in &fp.effects {
                 self.check_effects_cut_off(i, frame, &view);
+            }
+            for &i in &fp.repeats {
+                self.check_repeat_cost(i, frame, &view);
             }
             for &i in &fp.dashes {
                 self.check_dash_density(i, frame, &view, &facts);
@@ -1005,6 +1020,81 @@ impl Cx<'_> {
         self.push(d);
     }
 
+    // --- repeat_too_heavy -----------------------------------------------------------------
+
+    /// The nodes inside repeat `i` that draw a layer of their own in every
+    /// copy (effects) or blur what is under them (a backdrop).
+    fn layered_inside(&self, i: usize) -> Vec<usize> {
+        let rp = self.infos[i].node;
+        (0..self.infos.len())
+            .filter(|&j| {
+                let n = self.infos[j].node;
+                (!n.common.effects.is_empty() || n.common.backdrop.is_some())
+                    && self.infos[j].ancestors.iter().any(|a| std::ptr::eq(*a, rp))
+            })
+            .collect()
+    }
+
+    /// `repeat_too_heavy`: the copies of a repeat draw so many pixels of
+    /// effect layers and backdrops that one frame takes about a second or
+    /// more. Each copy of a node with effects is a layer of its own, as
+    /// large as the node plus the reach of its effects (up to 750 px past
+    /// the canvas), and is recomputed every frame.
+    fn check_repeat_cost(&mut self, i: usize, frame: u64, view: &FrameView) {
+        let node = self.infos[i].node;
+        let inside = self.layered_inside(i);
+        let (w, h) = self.canvas();
+        let bound = crate::effects::MAX_EFFECT_SPREAD;
+        let (mut pixels, mut copies) = (0.0f64, 0usize);
+        let mut heaviest: Option<(f64, &str)> = None;
+        for &j in &inside {
+            let id = self.infos[j].node.id.as_str();
+            let mut own = 0.0f64;
+            for &idx in view.boxes_of(id) {
+                let b = &view.boxes[idx];
+                if !b.visible {
+                    continue;
+                }
+                let r = b.effects_reach;
+                let x0 = (b.bounds[0] - r).max(-bound);
+                let y0 = (b.bounds[1] - r).max(-bound);
+                let x1 = (b.bounds[2] + r).min(w + bound);
+                let y1 = (b.bounds[3] + r).min(h + bound);
+                own += f64::from((x1 - x0).max(0.0)) * f64::from((y1 - y0).max(0.0));
+                copies += 1;
+            }
+            pixels += own;
+            if heaviest.is_none_or(|(p, _)| own > p) {
+                heaviest = Some((own, id));
+            }
+        }
+        if pixels.is_nan() || pixels <= HEAVY_LAYER_PIXELS {
+            return;
+        }
+        let Some((_, worst)) = heaviest else {
+            return;
+        };
+        let msg = format!(
+            "Repeat \"{}\" draws {copies} copies of nodes with effects or a backdrop (\"{worst}\" the most): about {} million pixels of effect layers every frame, which takes about {} s per frame or more to render.",
+            node.id,
+            (pixels / 1e6).round(),
+            ((pixels / HEAVY_LAYER_PIXELS).max(1.0)).round(),
+        );
+        let next = vec![
+            "Use fewer copies, make the children with effects smaller, or put the effect on the repeat itself so that all copies share one layer.".to_string(),
+        ];
+        let d = self.diag(
+            "repeat_too_heavy",
+            Category::Layout,
+            node,
+            frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
     // --- blend_in_transition --------------------------------------------------------------
 
     /// `blend_in_transition`: while a transition runs, every clip of its
@@ -1537,3 +1627,8 @@ fn blend_name(blend: fastframes_doc::Blend) -> String {
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default()
 }
+
+/// Pixels of effect layers that take about a second to draw on one core:
+/// blurring a layer costs roughly 11 to 19 ns per pixel whatever the
+/// radius (measured on full-canvas copies at radius 5 to 200).
+const HEAVY_LAYER_PIXELS: f64 = 60_000_000.0;

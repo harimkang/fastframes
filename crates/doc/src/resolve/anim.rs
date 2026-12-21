@@ -7,7 +7,7 @@ use crate::model::{Anim, AnimAt, KeyframeAnim, Prop, Tween, WiggleAnim};
 use crate::model::{AnimRepeat, MAX_ANIM_REPEAT};
 use crate::scene::{
     AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, SStroke, STextProps, SWiggle,
-    EFFECT_LIMIT, REPEAT_FOREVER,
+    REPEAT_FOREVER,
 };
 use crate::syntax::{is_wiggle_freq, parse_color, parse_easing, MAX_WIGGLE_AMP, MAX_WIGGLE_FREQ};
 use crate::time::{parse_local_at, Fps, LocalAt, Ticks};
@@ -27,21 +27,7 @@ pub(crate) enum Target<'a> {
 }
 
 pub(crate) fn kind_name(kind: &SKind) -> &'static str {
-    match kind {
-        SKind::Rect { .. } => "rect",
-        SKind::Ellipse { .. } => "ellipse",
-        SKind::Path { .. } => "path",
-        SKind::Text(_) => "text",
-        SKind::Captions(_) => "captions",
-        SKind::Image { .. } => "image",
-        SKind::Video(_) => "video",
-        SKind::Audio(_) => "audio",
-        SKind::Html(_) => "html",
-        SKind::Group { .. } => "group",
-        SKind::Repeat(_) => "repeat",
-        SKind::Stack(_) => "stack",
-        SKind::External { .. } => "external",
-    }
+    kind.type_name()
 }
 
 fn is_transform_prop(prop: Prop) -> bool {
@@ -66,13 +52,7 @@ fn text_props(kind: &SKind) -> Option<&STextProps> {
 
 /// The node's stroke, on shapes, stacks and text.
 fn stroke_of(kind: &SKind) -> Option<&SStroke> {
-    match kind {
-        SKind::Rect { stroke, .. } | SKind::Ellipse { stroke, .. } | SKind::Path { stroke, .. } => {
-            stroke.as_ref()
-        }
-        SKind::Stack(st) => st.stroke.as_ref(),
-        _ => text_props(kind).and_then(|p| p.stroke.as_ref()),
-    }
+    kind.stroke()
 }
 
 /// Shapes and stacks: nodes whose stroke follows an outline, so it can be
@@ -230,25 +210,10 @@ pub(crate) fn prop_name(prop: Prop) -> String {
 /// The range an animated value of `prop` must stay within, when it has one.
 fn prop_range(target: &Target<'_>, prop: Prop) -> Option<(f32, f32)> {
     match (target, prop) {
-        (_, Prop::Opacity) => Some((0.0, 1.0)),
         (Target::Node { common, .. }, Prop::Effect(i, field)) => {
             common.effects.get(i as usize)?.range(field)
         }
-        (_, Prop::BackdropBlur) => Some((0.0, 250.0)),
-        (
-            _,
-            Prop::StrokeTrimStart
-            | Prop::StrokeTrimEnd
-            | Prop::StrokeTrimOffset
-            | Prop::MotionProgress,
-        ) => Some((0.0, 1.0)),
-        (_, Prop::BackdropBrightness | Prop::BackdropSaturate) => Some((0.0, 10.0)),
-        (_, Prop::OffsetOpacity) => Some((0.0, 1.0)),
-        (_, Prop::OffsetScale | Prop::Gap) => Some((0.0, EFFECT_LIMIT)),
-        (_, Prop::OffsetX | Prop::OffsetY | Prop::OffsetRotate) => {
-            Some((-EFFECT_LIMIT, EFFECT_LIMIT))
-        }
-        _ => None,
+        (_, p) => p.value_range(),
     }
 }
 
@@ -587,7 +552,10 @@ impl Lowering<'_> {
                 diags,
                 "invalid_keyframes",
                 format!("{at}/dur"),
-                format!("animation `dur` must be above zero, got {}", t.dur),
+                format!(
+                    "animation `dur` must be above zero, got {}",
+                    super::compact(t.dur)
+                ),
                 "Give the animation a positive `dur`.",
             );
             ok = false;
@@ -743,7 +711,7 @@ impl Lowering<'_> {
                         format!("{kat}/t"),
                         format!(
                             "keyframe time {} s is outside the node's 0..{:.3} s",
-                            k.t,
+                            super::compact(k.t),
                             self.duration.seconds()
                         ),
                         "Keep keyframe times within the node's duration.",
@@ -756,7 +724,10 @@ impl Lowering<'_> {
                             diags,
                             "invalid_keyframes",
                             format!("{kat}/t"),
-                            format!("keyframe times must not go backwards: {} s comes after a later key", k.t),
+                            format!(
+                                "keyframe times must not go backwards: {} s comes after a later key",
+                                super::compact(k.t)
+                            ),
                             "Sort the keyframes by `t`.",
                         );
                         ok = false;

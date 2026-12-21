@@ -131,6 +131,25 @@ fn check_a_valid_document_passes() {
 }
 
 #[test]
+fn groups_nested_past_what_json_can_read_are_nesting_too_deep() {
+    let p = Project::new();
+    let mut node = r#"{"id": "r", "type": "rect", "dur": 1}"#.to_string();
+    for i in 0..500 {
+        node = format!(r#"{{"id": "g{i}", "type": "group", "dur": 1, "children": [{node}]}}"#);
+    }
+    let doc = format!(
+        r#"{{"format": "fastframes", "version": 1, "canvas": {{"width": 100, "height": 100, "fps": 30}},
+            "tracks": [{{"id": "t", "clips": [{node}]}}]}}"#
+    );
+    p.write("deep.ff.json", &doc);
+    let o = p.run(&["check", "deep.ff.json", "--json"]);
+    let v = json(&o);
+    assert_eq!(codes(&v), ["nesting_too_deep"], "{v}");
+    let msg = v["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("32"), "{msg}");
+}
+
+#[test]
 fn check_human_output_ends_with_a_summary() {
     let (p, _) = project_with_doc();
     let o = p.run(&["check", "doc.ff.json"]);
