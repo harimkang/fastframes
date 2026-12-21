@@ -906,6 +906,9 @@ refused:
   flags of a full emoji font about 6,700;
 - a `COLR` glyph that fills or clips with an outline of more than 36,000
   points (the largest outline of a full emoji font has about 14,700);
+- a `COLR` gradient of more than 256 color stops (emoji fonts use fewer
+  than 20). The drawing cost below does not count stops: a gradient near
+  that limit fills about 5 times slower than one of two stops;
 - a color glyph that would take too long to draw, or too much memory, at the
   largest size it is drawn at (see below). The drawing cost is estimated from
   the paint graph: for every outline filled, and again for every clip mask

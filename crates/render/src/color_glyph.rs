@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use fastframes_text::{
-    ColorKind, ColrComposite, ColrPaint, ColrSink, Extend, FontDb, FontId, Stop, MAX_BITMAP_SIDE,
+    ColorKind, ColrComposite, ColrPaint, ColrSink, Complexity, Extend, FontDb, FontId, Stop,
+    MAX_BITMAP_SIDE,
 };
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient, Mask, Paint,
@@ -684,11 +685,19 @@ struct Measure<'a> {
     plan: Plan,
     /// Per [`Plan::clips`] entry, the fixed cost of its mask.
     mask_fixed: Vec<f64>,
-    /// The glyph cannot be drawn at any size.
+    /// The glyph cannot be drawn at any size, and the first reason found.
     refused: bool,
+    why: Complexity,
 }
 
 impl Measure<'_> {
+    fn refuse(&mut self, why: Complexity) {
+        if !self.refused {
+            self.refused = true;
+            self.why = why;
+        }
+    }
+
     fn current(&self) -> Transform {
         self.transforms.last().copied().unwrap_or_default()
     }
@@ -696,7 +705,7 @@ impl Measure<'_> {
     fn charge(&mut self, fixed: f64) {
         self.plan.fixed += fixed;
         if self.plan.fixed > GLYPH_BUDGET {
-            self.refused = true;
+            self.refuse(Complexity::FixedWork);
         }
     }
 
@@ -709,7 +718,7 @@ impl Measure<'_> {
         let ok = self.db.outline(self.font, glyph, &mut sink);
         fastframes_text::OutlineSink::close(&mut sink);
         let i = if sink.points > MAX_PATH_POINTS {
-            self.refused = true;
+            self.refuse(Complexity::Points);
             None
         } else {
             ok.then(|| sink.stats()).flatten().map(|(s, spans)| {
@@ -891,6 +900,8 @@ pub(crate) struct ColorInfo {
     /// outline of more than [`MAX_PATH_POINTS`] points, or the part of its
     /// cost that does not depend on size is over [`GLYPH_BUDGET`].
     pub refused: bool,
+    /// Why, when refused.
+    pub why: Complexity,
     plan: Plan,
 }
 
@@ -1134,6 +1145,7 @@ pub(crate) fn measure(db: &FontDb, font: FontId, glyph: u16, kind: ColorKind) ->
                 plan: Plan::default(),
                 mask_fixed: Vec::new(),
                 refused: false,
+                why: Complexity::default(),
             };
             if !db.paint_colr(font, glyph, [0, 0, 0, 255], &mut m) {
                 return ColorInfo::default();
@@ -1144,6 +1156,7 @@ pub(crate) fn measure(db: &FontDb, font: FontId, glyph: u16, kind: ColorKind) ->
                 outlines: m.layers,
                 layers: m.layer_bounds,
                 refused: m.refused,
+                why: m.why,
                 plan: m.plan,
             }
         }

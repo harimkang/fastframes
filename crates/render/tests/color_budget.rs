@@ -354,6 +354,24 @@ fn text_that_rewraps_is_priced_for_every_layout() {
     missing(&report);
 }
 
+/// A gradient of more color stops than drawing allows is refused at any
+/// size, and the message says so.
+#[test]
+fn a_gradient_with_too_many_stops_is_named() {
+    let Some(font) = emoji_font("COLRv1ManyStops") else {
+        return;
+    };
+    let json = doc(1080, &text(r#"["emoji"]"#, 40, "\u{1F600}", ""));
+    let report = build(&json, font).err().expect("refused");
+    let d = missing(&report);
+    assert!(
+        d.message
+            .contains("a gradient of more than 256 color stops"),
+        "{}",
+        d.message
+    );
+}
+
 /// A bitmap font whose 64 ppem strike is damaged, with text whose size
 /// moves through every strike: the font is refused for the whole animation
 /// (the next font draws the glyph at every frame, with a warning), or, with

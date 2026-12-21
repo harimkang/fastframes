@@ -33,6 +33,7 @@ fixed timestamps, so running it again gives byte-identical files.
 | `FFTestEmoji-COLRv1Tangled.ttf` | hostile: the smile is three fills of a 3,000-point star polygon whose edges cross almost everywhere: over the budget at any size |
 | `FFTestEmoji-COLRv1Gradients.ttf` | U+1F900 to U+1F90B map to twelve glyphs of 110 radial gradient fills of the body each: within the budget alone up to about 1,400 px, over the budget of one text node together at 900 px |
 | `FFTestEmoji-COLRv1Nested.ttf` | the smile is 16 multiply composites nested in one another: 16 layers open at once, over the memory limit of one glyph at 4,000 px |
+| `FFTestEmoji-COLRv1ManyStops.ttf` | the smile is 4 layers each filling the body with a radial gradient of 257 color stops, one more than allowed: too complex at any size |
 | `FFTestEmoji-Flags.ttf` | no color data: outline glyphs for regional indicators A to D and a `ccmp` ligature for B followed by C only |
 | `FFTestEmoji-CBDTHuge.ttf` | hostile: the CBDT font with every PNG header declaring 20000 x 20000 pixels |
 | `FFTestEmoji-CBDTCorrupt.ttf` | hostile: the CBDT font with valid PNG headers but garbled compressed pixels |

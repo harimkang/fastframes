@@ -395,6 +395,9 @@ pub const COLR_SWEEP_COST: u32 = 10;
 const COLR_MAX_STEPS: u32 = 100_000;
 /// Deepest nesting of COLR version 1 paints.
 const COLR_MAX_DEPTH: u32 = 64;
+/// Most color stops of one gradient: drawing a gradient takes time in
+/// proportion to its stops. Color emoji fonts use fewer than 20.
+pub const COLR_MAX_STOPS: u16 = 256;
 /// Largest bitmap glyph image, per side, in pixels.
 pub const MAX_BITMAP_SIDE: u32 = 2048;
 
@@ -416,8 +419,8 @@ struct Walk<'a> {
     memo: std::collections::BTreeMap<usize, Option<u32>>,
     steps: u32,
     /// Set when the walk gave up because the glyph is too complex (rather
-    /// than unreadable).
-    over: bool,
+    /// than unreadable), with why.
+    over: Option<Complexity>,
     /// Most operations allowed (exclusive).
     limit: u32,
     /// What a composite and a sweep gradient count.
@@ -426,14 +429,14 @@ struct Walk<'a> {
 }
 
 /// Adds `c` operations to `total`, flagging `over` at `limit` or more.
-fn add_cost(total: &mut u32, c: u32, limit: u32, over: &mut bool) -> Option<()> {
+fn add_cost(total: &mut u32, c: u32, limit: u32, over: &mut Option<Complexity>) -> Option<()> {
     match total.checked_add(c) {
         Some(t) if t < limit => {
             *total = t;
             Some(())
         }
         _ => {
-            *over = true;
+            *over = Some(Complexity::Operations);
             None
         }
     }
@@ -466,8 +469,12 @@ impl Walk<'_> {
 
     fn cost(&mut self, at: usize, depth: u32) -> Option<u32> {
         self.steps += 1;
-        if self.steps > COLR_MAX_STEPS || depth > COLR_MAX_DEPTH {
-            self.over = true;
+        if self.steps > COLR_MAX_STEPS {
+            self.over = Some(Complexity::Operations);
+            return None;
+        }
+        if depth > COLR_MAX_DEPTH {
+            self.over = Some(Complexity::Depth);
             return None;
         }
         match self.memo.get(&at) {
@@ -498,8 +505,18 @@ impl Walk<'_> {
                     add_cost(&mut total, c, self.limit, &mut self.over)?;
                 }
             }
-            2..=7 => {}
-            8 | 9 => add_cost(&mut total, self.sweep - 1, self.limit, &mut self.over)?,
+            2 | 3 => {}
+            4..=9 => {
+                // Drawing a gradient takes time in proportion to its stops.
+                let line = self.child(at, 1)?;
+                if read_u16(self.data, line.checked_add(1)?)? > COLR_MAX_STOPS {
+                    self.over = Some(Complexity::Stops);
+                    return None;
+                }
+                if format >= 8 {
+                    add_cost(&mut total, self.sweep - 1, self.limit, &mut self.over)?;
+                }
+            }
             10 | 12..=31 => {
                 let c = self.cost(self.child(at, 1)?, depth + 1)?;
                 add_cost(&mut total, c, self.limit, &mut self.over)?;
@@ -540,7 +557,7 @@ fn colr_check(face: &ttf_parser::Face<'_>, glyph: u16) -> Result<(), ColorProble
                 layers,
                 memo: Default::default(),
                 steps: 0,
-                over: false,
+                over: None,
                 limit: COLR_MAX_OPERATIONS,
                 composite: COLR_COMPOSITE_COST,
                 sweep: COLR_SWEEP_COST,
@@ -548,8 +565,7 @@ fn colr_check(face: &ttf_parser::Face<'_>, glyph: u16) -> Result<(), ColorProble
             let root = w.base_paint(glyph)?;
             return match w.cost(root, 0) {
                 Some(_) => Some(Ok(())),
-                None if w.over => Some(Err(ColorProblem::TooComplex)),
-                None => None,
+                None => w.over.map(|why| Err(ColorProblem::TooComplex(why))),
             };
         }
         // Version 0: one record per base glyph, with a layer count.
@@ -566,7 +582,7 @@ fn colr_check(face: &ttf_parser::Face<'_>, glyph: u16) -> Result<(), ColorProble
                     return Some(if 1 + layers < COLR_MAX_OPERATIONS {
                         Ok(())
                     } else {
-                        Err(ColorProblem::TooComplex)
+                        Err(ColorProblem::TooComplex(Complexity::Operations))
                     });
                 }
                 std::cmp::Ordering::Less => lo = mid + 1,
@@ -627,11 +643,29 @@ pub(crate) fn png_check(png: &[u8]) -> Result<(), ColorProblem> {
     Ok(())
 }
 
+/// What makes a COLR glyph too complex to draw at any size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Complexity {
+    /// [`COLR_MAX_OPERATIONS`] paint operations or more.
+    #[default]
+    Operations,
+    /// Paints nested more than 64 deep.
+    Depth,
+    /// A gradient of more than [`COLR_MAX_STOPS`] color stops.
+    Stops,
+    /// An outline used to fill or clip with too many points (judged by the
+    /// renderer).
+    Points,
+    /// More drawing work than a glyph may take at any size, from its layers
+    /// and masks alone (judged by the renderer).
+    FixedWork,
+}
+
 /// Why a glyph's color data cannot be drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ColorProblem {
-    /// A COLR paint graph of [`COLR_MAX_OPERATIONS`] operations or more.
-    TooComplex,
+    /// A COLR paint graph too complex to draw at any size.
+    TooComplex(Complexity),
     /// A bitmap larger than [`MAX_BITMAP_SIDE`] pixels on a side.
     TooLarge,
     /// Color data that cannot be read or decoded.
@@ -840,7 +874,7 @@ mod measure {
                 layers,
                 memo: Default::default(),
                 steps: 0,
-                over: false,
+                over: None,
                 limit: u32::MAX,
                 composite,
                 sweep,

@@ -14,8 +14,8 @@ use fastframes_doc::{
     TICKS_PER_SECOND,
 };
 use fastframes_text::{
-    layout_runs_with, Align, BreakMode, ColorKind, ColorProblem, Direction, FontDb, FontId,
-    OutlineSink, ParaStyle, Run, RunStyle, TextError, TextLayout, TextWarning,
+    layout_runs_with, Align, BreakMode, ColorKind, ColorProblem, Complexity, Direction, FontDb,
+    FontId, OutlineSink, ParaStyle, Run, RunStyle, TextError, TextLayout, TextWarning,
 };
 use serde_json::json;
 use tiny_skia::{Path, PathBuilder};
@@ -375,7 +375,7 @@ impl TextEngine {
         }
         let info = self.color_info(font, glyph, kind);
         if info.refused {
-            return Some(ColorProblem::TooComplex);
+            return Some(ColorProblem::TooComplex(info.why));
         }
         let k = size / self.units_per_em(font);
         let e = self.estimate(font, glyph, kind, &info, k, reach);
@@ -2296,12 +2296,8 @@ fn color_reasons(unusable: &[(char, ColorProblem)]) -> Vec<(String, String, &'st
                 .map(|(c, _)| *c)
                 .collect();
             let (why, hint) = match problem {
-                ColorProblem::TooComplex => (
-                    format!(
-                        "is too complex to draw at any size ({} paint operations or more, or an outline of more than {} points)",
-                        fastframes_text::COLR_MAX_OPERATIONS,
-                        crate::color_glyph::MAX_PATH_POINTS
-                    ),
+                ColorProblem::TooComplex(c) => (
+                    format!("is too complex to draw at any size ({})", complexity(c)),
                     "use another color font for it",
                 ),
                 ColorProblem::TooMuchWork { px } => (
@@ -2323,6 +2319,28 @@ fn color_reasons(unusable: &[(char, ColorProblem)]) -> Vec<(String, String, &'st
             (describe_chars(&these), why, hint)
         })
         .collect()
+}
+
+/// What makes a color glyph too complex to draw at any size, in words.
+fn complexity(c: Complexity) -> String {
+    match c {
+        Complexity::Operations => format!(
+            "{} paint operations or more",
+            fastframes_text::COLR_MAX_OPERATIONS
+        ),
+        Complexity::Depth => "its paints are nested more than 64 deep".to_string(),
+        Complexity::Stops => format!(
+            "a gradient of more than {} color stops",
+            fastframes_text::COLR_MAX_STOPS
+        ),
+        Complexity::Points => format!(
+            "an outline of more than {} points",
+            crate::color_glyph::MAX_PATH_POINTS
+        ),
+        Complexity::FixedWork => {
+            "its layers and masks alone take more drawing work than one glyph may".to_string()
+        }
+    }
 }
 
 /// Why a layout made while rendering failed, for a render error.

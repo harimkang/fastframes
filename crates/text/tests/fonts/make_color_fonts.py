@@ -612,7 +612,9 @@ class RawColr:
         pos = paints_off
         for i in order:
             at[i] = pos
-            pos += self.SIZES[self.paints[i][0]]
+            kind, args = self.paints[i]
+            # A "stops" radial gradient has `args[0]` stops of 6 bytes.
+            pos += 19 + 6 * args[0] if kind == "stops" else self.SIZES[kind]
         out = b""
         for i in order:
             kind, args = self.paints[i]
@@ -632,6 +634,13 @@ class RawColr:
                 out += struct.pack(">hhHhhH", 500, 300, 0, 500, 300, 420)
                 out += struct.pack(">BH", 0, 2)
                 out += struct.pack(">hHh", 0, 0, 1 << 14) + struct.pack(">hHh", 1 << 14, 1, 1 << 14)
+            elif kind == "stops":  # stop count: palette colors 0 and 1 by turns
+                n = args[0]
+                out += bytes([6]) + (16).to_bytes(3, "big")
+                out += struct.pack(">hhHhhH", 500, 300, 0, 500, 300, 420)
+                out += struct.pack(">BH", 0, n)
+                for k in range(n):
+                    out += struct.pack(">hHh", (k << 14) // max(n - 1, 1), k % 2, 1 << 14)
         base_list = struct.pack(">I", len(self.bases))
         for glyph, paint in sorted(self.bases):
             base_list += struct.pack(">HI", glyph, at[paint] - list_off)
@@ -699,6 +708,19 @@ def heavy_composite(order):
     item = c.paint("composite", body, body, 24)
     c.bases.append((order.index("smile"), c.colr_layers([item] * 70)))
     return c
+
+
+def many_stops(stops, fills):
+    """The smile: `fills` layers each filling the body with a radial gradient
+    of `stops` color stops."""
+
+    def make(order):
+        c = RawColr()
+        item = c.paint("glyph", c.paint("stops", stops), order.index("smile.body"))
+        c.bases.append((order.index("smile"), c.colr_layers([item] * fills)))
+        return c
+
+    return make
 
 
 def zigzag(n, x0, y0, x1, y1):
@@ -876,6 +898,9 @@ def main():
         {cp: "g%d" % i for i, cp in enumerate(GRADIENT_GLYPHS)},
     )
     build_raw_colr(colr1, os.path.join(here, "FFTestEmoji-COLRv1Nested.ttf"), nested_layers)
+    build_raw_colr(
+        colr1, os.path.join(here, "FFTestEmoji-COLRv1ManyStops.ttf"), many_stops(257, 4)
+    )
     cbdt = os.path.join(here, "FFTestEmoji-CBDT.ttf")
     build_cbdt_patched(cbdt, os.path.join(here, "FFTestEmoji-CBDTHuge.ttf"), huge)
     build_cbdt_patched(cbdt, os.path.join(here, "FFTestEmoji-CBDTCorrupt.ttf"), corrupt)
