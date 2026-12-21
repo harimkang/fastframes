@@ -2571,3 +2571,68 @@ fn slowly_rotating_text_hashes_the_same_in_every_run() {
         );
     }
 }
+
+/// Sixteen tabs in one Chrome draw every element of every frame: with
+/// Chrome's frame-rate limit removed, a frame could be drawn before its
+/// content was rastered, and an animated box was missing from some frames.
+#[test]
+fn sixteen_tabs_draw_every_element_of_every_frame() {
+    let Some(chrome) = chrome_or_skip("sixteen_tabs_draw_every_element_of_every_frame") else {
+        return;
+    };
+    let p = Project::new();
+    p.write(
+        "css.html",
+        "<!doctype html><html><style>@keyframes mv{from{left:0}to{left:120px}}\
+         @keyframes col{from{background:red}to{background:blue}}\
+         #b{position:absolute;top:20px;width:30px;height:30px;\
+         animation:mv 1.3s ease-in-out infinite alternate, col 2s linear}\
+         #c{position:absolute;top:70px;width:20px;height:20px;background:#0a0;\
+         animation:mv .7s steps(5) infinite}</style>\
+         <body style=\"background:#fff\"><div id=b></div><div id=c></div></html>\n",
+    );
+    p.doc(
+        "doc.ff.json",
+        &json!({
+            "format": "fastframes", "version": 1,
+            "canvas": {"width": 160, "height": 120, "fps": 10},
+            "tracks": [{"id": "web", "clips": [
+                {"type": "html", "id": "page", "src": "css.html", "dur": 2}
+            ]}]
+        }),
+    );
+    let run = |pages: &str, workers: &str| {
+        hashes(
+            &p,
+            &[
+                "hash",
+                "doc.ff.json",
+                "--no-cache",
+                "--workers",
+                workers,
+                "--html-pages",
+                pages,
+                "--chrome-path",
+                chrome.arg(),
+            ],
+        )
+    };
+    let first = run("1", "1");
+    assert_eq!(first.len(), 20);
+    for (what, other) in [
+        ("16 tabs, 1 worker", run("16", "1")),
+        ("16 tabs, 8 workers", run("16", "8")),
+    ] {
+        let differ: Vec<&String> = first
+            .iter()
+            .zip(&other)
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a)
+            .collect();
+        assert!(
+            differ.is_empty(),
+            "{what}: {} frames differ: {differ:?}",
+            differ.len()
+        );
+    }
+}
