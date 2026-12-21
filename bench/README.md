@@ -83,7 +83,7 @@ git). Memory is sampled from `ps` every 30 ms as the sum over each tool's
 whole process tree, because both Chrome-based paths draw in Chrome processes
 started as children.
 
-- Date: 2026-12-21; fastframes commit `ac27aa8`; HyperFrames 0.10.56 with
+- Date: 2026-12-21; fastframes commit `ca08e39`; HyperFrames 0.10.56 with
   its bundled chrome-headless-shell 158.0.8127.107; the html layer used
   Google Chrome 159.0.8154.108 (headless), the Chrome installed on the
   machine.
@@ -92,38 +92,38 @@ started as children.
   workers and, for the html layer, 4 Chrome tabs), H.264 at CRF 20, three
   runs each, interleaved.
 - The machine was shared with other builds: the one-minute load average
-  was 5.3 when the runs started and 12.9 when they ended (10 CPUs).
+  was 4.8 when the runs started and 5.7 when they ended (10 CPUs).
 
 | scene | tool | wall median (s) | wall min (s) | fps (median) | peak memory, process tree (MB) | peak memory without FFmpeg (MB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| shapes-9x16-5s | fastframes | 0.63 | 0.62 | 239 | 938 | 91 |
-| shapes-9x16-5s | HyperFrames | 3.67 | 3.42 | 41 | 2539 | 2526 |
-| shapes-9x16-5s | fastframes (html layer) | 5.97 | 5.94 | 25 | 2661 | 1952 |
-| kinetic-16x9-4s | fastframes | 0.51 | 0.50 | 236 | 1033 | 201 |
-| kinetic-16x9-4s | HyperFrames | 4.03 | 3.91 | 30 | 2510 | 2498 |
-| kinetic-16x9-4s | fastframes (html layer) | 5.35 | 5.25 | 22 | 2837 | 2086 |
-| video-korean-9x16-6s | fastframes | 1.64 | 1.63 | 110 | 1225 | 192 |
-| video-korean-9x16-6s | HyperFrames | 5.47 | 5.25 | 33 | 3723 | 3333 |
-| video-korean-9x16-6s | fastframes (html layer) | 11.71 | 11.62 | 15 | 3098 | 2347 |
+| shapes-9x16-5s | fastframes | 0.59 | 0.59 | 253 | 940 | 91 |
+| shapes-9x16-5s | HyperFrames | 3.56 | 3.52 | 42 | 2534 | 2519 |
+| shapes-9x16-5s | fastframes (html layer) | 7.38 | 7.33 | 20 | 2434 | 1684 |
+| kinetic-16x9-4s | fastframes | 0.46 | 0.45 | 261 | 1032 | 201 |
+| kinetic-16x9-4s | HyperFrames | 4.08 | 4.04 | 29 | 2490 | 2479 |
+| kinetic-16x9-4s | fastframes (html layer) | 6.44 | 6.40 | 19 | 2657 | 1910 |
+| video-korean-9x16-6s | fastframes | 1.54 | 1.51 | 117 | 1227 | 184 |
+| video-korean-9x16-6s | HyperFrames | 5.30 | 5.25 | 34 | 3729 | 3321 |
+| video-korean-9x16-6s | fastframes (html layer) | 13.05 | 12.70 | 14 | 2864 | 2122 |
 
-**Native.** On these scenes native fastframes finishes in 12 to 30 % of
-HyperFrames' time (3.3 to 7.9 times faster), and its whole process tree
+**Native.** On these scenes native fastframes finishes in 11 to 29 % of
+HyperFrames' time (3.4 to 8.9 times faster), and its whole process tree
 peaks at 33 to 41 % of the memory.
 
 **The html layer costs more than HyperFrames.** Rendering the same
-compositions through fastframes' html layer took 1.3 to 2.1 times as long
-as HyperFrames (5.97 s against 3.67 s, 5.35 s against 4.03 s, 11.71 s against
-5.47 s) and 7 to 11 times as long as the native scenes. Its process tree
-peaked a little above HyperFrames' on the two scenes without video and
+compositions through fastframes' html layer took 1.6 to 2.5 times as long
+as HyperFrames (7.38 s against 3.56 s, 6.44 s against 4.08 s, 13.05 s against
+5.30 s) and 8 to 14 times as long as the native scenes. Its process tree
+peaked close to HyperFrames' on the two scenes without video and well
 below it on the video scene. Every frame is a PNG screenshot taken over
 Chrome's DevTools protocol and decoded again, after the page has been
-seeked and has drawn two animation frames; a page with a `<video>` also
-waits for the video to seek. Use the html layer for what the format cannot
+seeked, together with every frame inside it, and has drawn two animation
+frames; a page with a `<video>` also waits for the video to seek. Use the html layer for what the format cannot
 draw, not for what it can.
 
 **Cached html frames.** Captured frames are kept in the html frame cache,
 so a second render of an unchanged page does not start Chrome. One cached
-run of each scene (load average about 11) took 1.63 s, 0.98 s and 1.45 s,
+run of each scene (at commit `ac27aa8`, load average about 11) took 1.63 s, 0.98 s and 1.45 s,
 0.9 to 2.6 times the native time: the frames are then decoded from the
 cache's PNG files instead of drawn (for the video scene, instead of decoding
 and scaling the video).
@@ -229,10 +229,10 @@ it varied by up to about 30 MB between runs.
   271 to 199 MB, 346 to 167 MB). The process-tree peak did not, because it
   is the FFmpeg encoder's; lowering it would mean changing the encoder's
   threading or lookahead, which changes speed and the encoded stream.
-- **Binary size.** 7,323,904 bytes (7.0 MiB; macOS arm64, stripped) at
-  commit `ac27aa8`, with the SVG rasterizer and the html layer client; it
+- **Binary size.** 7,489,248 bytes (7.1 MiB; macOS arm64, stripped) at
+  commit `ca08e39`, with the SVG rasterizer and the html layer client; it
   was 4.9 MB at commit `e33de08`, before them. The test suite at that
-  commit: 1,126 tests pass, 7 are ignored (macOS, with Chrome and GSAP).
+  commit: 1,193 tests pass, 7 are ignored (macOS, with Chrome and GSAP).
 - **Workers:** frames held in memory grow with the number of workers (two
   batches of `workers` frames rendered and two decoded, 8 MB each at
   1080x1920), while more than about five workers did not make these scenes
