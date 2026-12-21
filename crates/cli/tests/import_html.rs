@@ -1185,3 +1185,58 @@ fn output_that_scales_with_the_page_is_bounded() {
         nested[20]
     );
 }
+
+/// The imported kinetic-typography scene (GSAP, per-letter transforms) gives
+/// the same frames in every run and with any number of tabs, compared frame
+/// by frame over the part where the letters settle.
+#[test]
+fn imported_kinetic_text_hashes_the_same_in_every_run() {
+    let Some((chrome, gsap)) =
+        chrome_and_gsap("imported_kinetic_text_hashes_the_same_in_every_run")
+    else {
+        return;
+    };
+    let w = Work::new();
+    w.copy(
+        &repo().join("bench/hyperframes/kinetic-16x9-4s"),
+        "kinetic-16x9-4s",
+    );
+    let o = w.run(&["import-html", "kinetic-16x9-4s", "--skip-html"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let map = map_gsap(&gsap);
+    let chrome = chrome.to_str().unwrap();
+    let run = |pages: &str| -> Vec<String> {
+        let o = w.run(&[
+            "hash",
+            "kinetic-16x9-4s/composition.ff.json",
+            "--frames",
+            "0..45",
+            "--no-cache",
+            "--workers",
+            pages,
+            "--html-pages",
+            pages,
+            "--map-url",
+            &map,
+            "--chrome-path",
+            chrome,
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        stdout(&o).lines().map(str::to_string).collect()
+    };
+    let first = run("1");
+    assert_eq!(first.len(), 45);
+    for (what, other) in [("again", run("1")), ("4 tabs", run("4"))] {
+        let differ: Vec<&String> = first
+            .iter()
+            .zip(&other)
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a)
+            .collect();
+        assert!(
+            differ.is_empty(),
+            "{what}: {} frames differ: {differ:?}",
+            differ.len()
+        );
+    }
+}

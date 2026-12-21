@@ -156,6 +156,12 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
         "--font-render-hinting=none",
         "--use-angle=swiftshader",
         "--enable-unsafe-swiftshader",
+        // Raster and composite on the CPU: SwiftShader's GPU raster drew
+        // antialiased edges a level apart from run to run, and the one GPU
+        // process compositing several tabs at once did the same. WebGL keeps
+        // SwiftShader.
+        "--disable-gpu-rasterization",
+        "--disable-gpu-compositing",
         // Every frame in the page's own process, where the page's request
         // interception, shim and clock reach it (see `Page::open`).
         "--disable-site-isolation-trials",
@@ -645,6 +651,14 @@ mod tests {
             allow_network,
             proxy: Some("127.0.0.1:4000".into()),
             timeouts: Timeouts::scaled(1.0),
+        }
+    }
+
+    #[test]
+    fn pages_are_rastered_on_the_cpu() {
+        let args = chrome_args(&cfg(false), Path::new("/tmp/p"));
+        for flag in ["--disable-gpu-rasterization", "--disable-gpu-compositing"] {
+            assert!(args.iter().any(|a| a == flag), "{flag}: {args:?}");
         }
     }
 

@@ -2509,3 +2509,65 @@ fn a_page_that_navigates_away_is_an_error() {
         }
     }
 }
+
+/// Text whose rotation changes a little every frame (less than Chrome's
+/// threshold for redrawing a transformed element) gives the same frames in
+/// every run and with any number of tabs: every frame is compared, not only
+/// the last, since only some frames showed the difference.
+#[test]
+fn slowly_rotating_text_hashes_the_same_in_every_run() {
+    let Some(chrome) = chrome_or_skip("slowly_rotating_text_hashes_the_same_in_every_run") else {
+        return;
+    };
+    let p = Project::new();
+    p.write(
+        "rot.html",
+        "<!doctype html><html><head><style>html,body{margin:0;background:#0b0b0f}\
+         #r{position:absolute;left:20px;top:10px;font:700 150px sans-serif;color:#f8fafc;\
+         display:inline-block}</style></head><body><span id=r>R</span><script>\
+         const r = document.getElementById('r');\
+         window.__ff.seek = t => { r.style.transform = 'rotate(' + 5 * Math.exp(-4 * t) + 'deg)'; };\
+         </script></body></html>\n",
+    );
+    p.doc(
+        "doc.ff.json",
+        &json!({
+            "format": "fastframes", "version": 1,
+            "canvas": {"width": 180, "height": 200, "fps": 30, "background": "#000000"},
+            "tracks": [{"id": "web", "clips": [
+                {"type": "html", "id": "page", "src": "rot.html", "dur": 2}
+            ]}]
+        }),
+    );
+    let run = |pages: &str| {
+        hashes(
+            &p,
+            &[
+                "hash",
+                "doc.ff.json",
+                "--no-cache",
+                "--workers",
+                pages,
+                "--html-pages",
+                pages,
+                "--chrome-path",
+                chrome.arg(),
+            ],
+        )
+    };
+    let first = run("1");
+    assert_eq!(first.len(), 60);
+    for (what, other) in [("again", run("1")), ("4 tabs", run("4"))] {
+        let differ: Vec<&String> = first
+            .iter()
+            .zip(&other)
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a)
+            .collect();
+        assert!(
+            differ.is_empty(),
+            "{what}: {} frames differ: {differ:?}",
+            differ.len()
+        );
+    }
+}

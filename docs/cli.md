@@ -397,7 +397,12 @@ Prints one line per frame, `<frame> <sha256 of the frame's RGBA8 bytes>`.
 `--frames` is a half-open range (`0..30`, `10..`, `..5`); the default is every
 frame. `--no-cache` renders without the frame cache and the html frame cache;
 the output must not change. `--workers` (default 1) and `--html-pages` work
-as for `render` and do not change the output either. Video frames are decoded
+as for `render` and do not change the output either. For html layers this
+holds with one Chrome build on one machine and for pages whose picture
+depends on the frame time only; see
+[format.md](format.md#requirements-and-determinism) for what is and is not
+guaranteed. Compare every line of two runs (for example with `--no-cache`
+and different `--html-pages`), not only the last frame's. Video frames are decoded
 as needed (FFmpeg required).
 
 ```
