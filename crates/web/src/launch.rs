@@ -449,7 +449,42 @@ fn profile_pid(name: &str) -> Option<u32> {
 /// alone.
 #[cfg(unix)]
 fn sweep_profiles(own: &Path) {
+    sweep_profiles_with(own, &PS_PROGRAMS)
+}
+
+/// Where `ps` is looked for: fixed paths, never `PATH` (a `ps` there need
+/// not answer truthfully).
+#[cfg(unix)]
+const PS_PROGRAMS: [&str; 2] = ["/bin/ps", "/usr/bin/ps"];
+
+/// Whether process `pid` is alive: from `/proc` where there is one (Linux),
+/// else from the first of `ps_programs` that exists. `None` when it cannot
+/// be told.
+#[cfg(unix)]
+fn pid_alive(pid: u32, ps_programs: &[&str]) -> Option<bool> {
+    if Path::new("/proc/self").exists() {
+        return Some(Path::new(&format!("/proc/{pid}")).exists());
+    }
+    let ps = ps_programs.iter().find(|p| Path::new(p).is_file())?;
+    // `ps -p` succeeds for any live process, whoever owns it.
+    std::process::Command::new(ps)
+        .args(["-p", &pid.to_string(), "-o", "pid="])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()
+        .map(|s| s.success())
+}
+
+/// [`sweep_profiles`] with `ps` looked for in `ps_programs`. Nothing is
+/// removed unless the check finds this very process alive: a check that
+/// cannot tell would take every process for dead.
+#[cfg(unix)]
+fn sweep_profiles_with(own: &Path, ps_programs: &[&str]) {
     use std::os::unix::fs::MetadataExt;
+    if pid_alive(std::process::id(), ps_programs) != Some(true) {
+        return;
+    }
     let (Some(dir), Ok(mine)) = (own.parent(), std::fs::symlink_metadata(own)) else {
         return;
     };
@@ -467,15 +502,7 @@ fn sweep_profiles(own: &Path) {
         if !ours || pid == std::process::id() {
             continue;
         }
-        // `ps -p` succeeds for any live process, whoever owns it.
-        let alive = std::process::Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "pid="])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(true);
-        if !alive {
+        if pid_alive(pid, ps_programs) == Some(false) {
             let _ = std::fs::remove_dir_all(&path);
         }
     }
@@ -705,6 +732,36 @@ mod tests {
             );
         }
         assert!(args.contains(&"--no-sandbox".to_string()));
+    }
+
+    /// A `ps` that cannot check process ids (it fails for every one) must
+    /// not make every profile look abandoned.
+    #[cfg(unix)]
+    #[test]
+    fn a_ps_that_cannot_check_sweeps_nothing() {
+        if Path::new("/proc/self").exists() {
+            return; // `ps` is not used where there is `/proc`.
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ff-sweep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("ps");
+        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let own = dir.join(format!("fastframes-chrome-{}-0", std::process::id()));
+        let other = dir.join("fastframes-chrome-1-0"); // launchd: alive
+        let gone = dir.join("fastframes-chrome-999999-0");
+        for d in [&own, &other, &gone] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        sweep_profiles_with(&own, &[fake.to_str().unwrap()]);
+        let kept = (other.exists(), gone.exists());
+        // The real `ps` sweeps the dead one and keeps the live one.
+        sweep_profiles_with(&own, &PS_PROGRAMS);
+        let real = (other.exists(), gone.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, (true, true), "a failing ps swept profiles");
+        assert_eq!(real, (true, false), "the real ps");
     }
 
     #[test]
