@@ -2126,3 +2126,122 @@ window.__ff.seek = t => {
     let after = shot(&[0.2, 1.0]);
     assert_same(&after, &fresh, "the same frame after another");
 }
+
+/// Whether a page gets the second settling round (`__ffShim.observed()`),
+/// for each way it can come by an observer: none (no round), one made
+/// before the page is ready, one made by an iframe's own script, one made
+/// with an iframe's constructor, a frame of another origin (cannot be
+/// checked), one made with a just-added iframe's constructor, lazily loaded
+/// content.
+#[test]
+fn the_second_settling_round_is_kept_whenever_an_observer_may_exist() {
+    let Some(chrome) =
+        common::chrome_or_skip("the_second_settling_round_is_kept_whenever_an_observer_may_exist")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-observed");
+    let cases: [(&str, &str, bool); 7] = [
+        ("none", "<div id=x></div>", false),
+        (
+            "before-ready",
+            "<div id=x></div><script>new ResizeObserver(() => {}).observe(document.getElementById('x'));</script>",
+            true,
+        ),
+        (
+            "in-iframe",
+            "<iframe src=\"observer-child.html\"></iframe>",
+            true,
+        ),
+        (
+            "iframe-constructor",
+            "<iframe id=f src=\"plain-child.html\"></iframe><script>\
+             window.__ff.ready = new Promise(r => document.getElementById('f').onload = () => {\
+               new (document.getElementById('f').contentWindow.IntersectionObserver)(() => {})\
+                 .observe(document.body); r(); });</script>",
+            true,
+        ),
+        (
+            "other-origin",
+            "<iframe sandbox=\"allow-scripts\" srcdoc=\"<p>x</p>\"></iframe>",
+            true,
+        ),
+        (
+            "fresh-iframe",
+            "<script>const f = document.body.appendChild(document.createElement('iframe'));\
+             new f.contentWindow.ResizeObserver(() => {}).observe(document.body);</script>",
+            true,
+        ),
+        ("lazy", "<img loading=\"lazy\" src=\"none.png\" width=1 height=1>", true),
+    ];
+    common::write(
+        &t.path().join("observer-child.html"),
+        b"<!doctype html><p id=p>child</p><script>\
+          new MutationObserver(() => {}).observe(document.body, {childList: true});</script>",
+    );
+    common::write(
+        &t.path().join("plain-child.html"),
+        b"<!doctype html><p>plain</p>",
+    );
+    for (name, body, _) in &cases {
+        common::write(
+            &t.path().join(format!("{name}.html")),
+            &checks_page(&format!(
+                r#"<body>{body}<script>
+function checks() {{ return [window.__ffShim.observed()]; }}
+window.__ff.seek = () => drawChecks();
+</script></body>"#
+            )),
+        );
+    }
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    for (name, _, want) in cases {
+        let mut page = browser
+            .open(&spec(&format!("{name}.html"), [400, 10]), &server)
+            .unwrap();
+        page.wait_ready().unwrap();
+        let img = Image::decode(&page.capture(0.5).unwrap());
+        assert_eq!(checks_passed(&img) == 1, want, "{name}");
+    }
+}
+
+/// A page that keeps changing its document after the seek returns (here a
+/// chain of animation frames that marks progress, then sets the colour three
+/// frames later) gets the second settling round, so the capture shows the
+/// end of the chain.
+#[test]
+fn a_page_that_changes_itself_after_the_seek_is_settled_twice() {
+    let Some(chrome) =
+        common::chrome_or_skip("a_page_that_changes_itself_after_the_seek_is_settled_twice")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-selfchange");
+    common::write(
+        &t.path().join("index.html"),
+        br#"<!doctype html><html><head><style>html,body{margin:0}
+#b{width:100px;height:10px;background:blue}</style></head><body><div id=b></div><script>
+window.__ff.seek = () => {
+  const b = document.getElementById('b');
+  b.style.background = 'blue';
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    b.dataset.step = '1';
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => {
+      b.style.background = 'rgb(255, 0, 0)';
+    })));
+  }));
+};
+</script></body></html>"#,
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("index.html", [100, 10]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    for t in [0.5, 1.0] {
+        let img = Image::decode(&page.capture(t).unwrap());
+        assert!(red(img.at(50, 5)), "t {t}: {:?}", img.at(50, 5));
+    }
+}
