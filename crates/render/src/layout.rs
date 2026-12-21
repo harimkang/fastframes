@@ -794,10 +794,6 @@ fn walk(
         }
     }
     let (ox, oy) = (s.origin[0] * s.w, s.origin[1] * s.h);
-    let origin_canvas = [
-        matrix.sx * ox + matrix.kx * oy + matrix.tx,
-        matrix.ky * ox + matrix.sy * oy + matrix.ty,
-    ];
     let origin = [
         matrix.sx * ox + matrix.kx * oy + matrix.tx,
         matrix.ky * ox + matrix.sy * oy + matrix.ty,
@@ -897,11 +893,13 @@ fn walk(
             }
         }
         SKind::Repeat(r) => {
-            let origin = [s.origin[0] * s.w, s.origin[1] * s.h];
+            // The step turns about the origin in the repeat's own pixels;
+            // `origin` is the same point on the canvas.
+            let local_origin = [s.origin[0] * s.w, s.origin[1] * s.h];
             for i in 0..r.count {
-                let (ct, copy_opacity) = copy_transform(r, s.offset, origin, i);
+                let (ct, copy_opacity) = copy_transform(r, s.offset, local_origin, i);
                 let m = matrix.pre_concat(ct);
-                let (moved, pivot) = copy_reach(node, t, &s, &matrix, origin_canvas, i);
+                let (moved, pivot) = copy_reach(node, t, &s, &matrix, origin, i);
                 let moved = under_pivots(moved, &pivots);
                 let mut copy_pivots = pivots.clone();
                 copy_pivots.extend(pivot);

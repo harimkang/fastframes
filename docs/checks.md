@@ -106,6 +106,10 @@ A node in a stack is also checked at each frame where something in the
 outermost stack around it starts or ends: a child shown only between the
 sampled frames still moves its siblings.
 
+A wiggle with its own `at` or `dur` that is not running at the settled
+frame is also checked at the middle of the time it runs (for the node's own
+wiggles and those of the groups around it).
+
 Tweens and keyframes are taken at the sampled frame only: a wiggle under
 a tween that turns or scales a group over time is counted with the turn
 and scale the tween has at that frame, so where the tween later turns

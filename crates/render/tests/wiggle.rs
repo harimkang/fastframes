@@ -621,3 +621,29 @@ fn text_carried_out_only_by_its_wiggle_says_so() {
     assert!(d.message.contains("extends outside"), "{}", d.message);
     assert!(d.at.is_some());
 }
+
+#[test]
+fn a_wiggle_that_runs_only_away_from_the_settled_frame_is_sampled() {
+    // The 2 s text settles at 1.2 s; its shake runs from 0.1 s to 0.5 s.
+    let shapes = [
+        r##"{"type": "text", "id": "t", "dur": 2, "text": "Hi", "font": "bold", "size": 24,
+            "fill": "#ffffff", "box": {"x": 120, "y": 200},
+            "animate": [{"prop": "box.x", "wiggle": {"amp": 150, "freq": 2, "seed": 1}, "at": 0.1, "dur": 0.4}]}"##,
+        r##"{"type": "rect", "id": "t", "dur": 2, "fill": "#ffffff", "box": {"x": 230, "y": 200, "w": 30, "h": 30},
+            "animate": [{"prop": "box.x", "wiggle": {"amp": 150, "freq": 2, "seed": 1}, "at": 0.1, "dur": 0.4}]}"##,
+    ];
+    for clip in shapes {
+        let (r, _) = common::text_renderer(&common::text_doc(30, "#000000", &[clip]));
+        let report = lint(&r, &LintOptions::default());
+        let d = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "off_canvas")
+            .unwrap_or_else(|| panic!("{clip}: {:#?}", report.diagnostics));
+        assert!(
+            d.message.contains("between 0.10 s and 0.50 s"),
+            "{}",
+            d.message
+        );
+    }
+}

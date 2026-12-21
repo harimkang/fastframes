@@ -1011,6 +1011,9 @@ fn a_blend_on_the_outgoing_clip_is_reported_too() {
     let d = find(&r, "blend_in_transition").expect("reported");
     assert_eq!(d.target.as_ref().unwrap().id, "a");
     assert!(d.message.contains("multiply"), "{}", d.message);
+    let r = lint_json(&transition_track(r#", "blend": "overlay""#, ""));
+    let d = find(&r, "blend_in_transition").expect("reported");
+    assert!(d.message.contains("an `overlay` blend"), "{}", d.message);
 }
 
 #[test]

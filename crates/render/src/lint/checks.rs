@@ -112,10 +112,13 @@ impl Cx<'_> {
                             .map(|&f| self.sample(node, f))
                             .collect(),
                     };
-                    let moved = match &node.kind {
+                    let mut moved = match &node.kind {
                         SKind::Text(_) => self.stack_change_frames(i),
                         _ => BTreeSet::new(),
                     };
+                    if matches!(node.kind, SKind::Text(_)) {
+                        moved.extend(self.wiggle_window_frames(i));
+                    }
                     for (frame, cue) in probes {
                         plan.entry(frame).or_default().probes.push((i, cue));
                     }
@@ -131,6 +134,7 @@ impl Cx<'_> {
                 }
                 _ => {
                     let mut frames = self.stack_change_frames(i);
+                    frames.extend(self.wiggle_window_frames(i));
                     frames.insert(self.settled(node));
                     for frame in frames {
                         plan.entry(frame).or_default().shapes.push(i);
@@ -469,6 +473,33 @@ impl Cx<'_> {
                 if node.start.0 < t && t < node.end.0 {
                     frames.insert(self.frame_ceil(t).clamp(first, last));
                 }
+            }
+        }
+        frames
+    }
+
+    /// Frames in the middle of each wiggle of node `i` or a group around it
+    /// that runs only part of the time and not at the node's settled frame:
+    /// the reach of a wiggle counts only while it runs.
+    fn wiggle_window_frames(&self, i: usize) -> BTreeSet<u64> {
+        let node = self.infos[i].node;
+        let (first, last) = (self.first_frame(node), self.last_frame(node));
+        let settled = frame_time(self.fps, self.settled(node)).0;
+        let mut frames = BTreeSet::new();
+        for n in self.infos[i].ancestors.iter().copied().chain([node]) {
+            for w in n.common.anims.iter().filter_map(|a| a.wiggle.as_ref()) {
+                let from = n.start.0.saturating_add(w.start.0);
+                let to = from.saturating_add(w.dur.0);
+                if from <= settled && settled < to {
+                    continue;
+                }
+                let lo = from.max(node.start.0);
+                let hi = to.min(node.end.0);
+                if lo >= hi {
+                    continue;
+                }
+                let mid = lo + (hi - lo) / 2;
+                frames.insert(self.frame_floor(mid).clamp(first, last));
             }
         }
         frames
@@ -1186,10 +1217,14 @@ impl Cx<'_> {
         };
         let what = match (blend, backdrop) {
             (true, true) => format!(
-                "a `{}` blend and a `backdrop`",
+                "{} `{}` blend and a `backdrop`",
+                article(blend_name(node.common.blend).as_str()),
                 blend_name(node.common.blend)
             ),
-            (true, false) => format!("a `{}` blend", blend_name(node.common.blend)),
+            (true, false) => {
+                let name = blend_name(node.common.blend);
+                format!("{} `{name}` blend", article(&name))
+            }
             _ => "a `backdrop`".to_string(),
         };
         let start = from.max(node.start.0);
@@ -1667,6 +1702,15 @@ impl Cx<'_> {
             );
             self.push(d);
         }
+    }
+}
+
+/// "an" before a word that starts with a vowel sound, else "a".
+fn article(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
     }
 }
 
