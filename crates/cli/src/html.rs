@@ -1378,6 +1378,16 @@ pub fn check_html(
             return Ok(skip_html(renderer, &reason));
         }
     };
+    // Refused Chrome flags are a setup error (exit 3), as when rendering,
+    // not a reason to skip the stage.
+    fastframes_web::check_extra_args(&ChromeConfig {
+        path: chrome.path.clone(),
+        extra_args: chrome.identity.args.clone(),
+        allow_network: opts.allow_network,
+        proxy: None,
+        timeouts: Timeouts::from_env(),
+    })
+    .map_err(|e| environment(None, &e))?;
     // From here a signal is left to this stage, which closes Chrome (and
     // removes its profile) before the process exits with 130.
     if cancel.is_some() {

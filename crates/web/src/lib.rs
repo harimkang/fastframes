@@ -64,7 +64,7 @@ use std::time::Duration;
 
 pub use cache::{CacheKey, ChromeIdentity, Generation, HtmlCache, STALE_AFTER};
 pub use discover::find_chrome;
-pub use launch::{extra_args_from_env, Browser, ChromeConfig};
+pub use launch::{check_extra_args, extra_args_from_env, Browser, ChromeConfig};
 pub use page::{NetworkPolicy, Page, PageEvent, PageProbe, PageSpec, SeekMode};
 pub use server::{file_state, ProjectServer, ABSENT, UNREADABLE};
 

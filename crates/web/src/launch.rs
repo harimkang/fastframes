@@ -100,12 +100,13 @@ fn switch_name(arg: &str) -> Option<String> {
 /// Refuses user flags that would undo the boundaries html layers rely on
 /// (see [`REFUSED_ALWAYS`] and [`REFUSED_OFFLINE`]); `--enable-features`
 /// may not turn a feature of [`DISABLED_FEATURES`] back on.
-pub(crate) fn check_extra_args(cfg: &ChromeConfig) -> Result<(), WebError> {
+pub fn check_extra_args(cfg: &ChromeConfig) -> Result<(), WebError> {
     for arg in &cfg.extra_args {
         let Some(name) = switch_name(arg) else {
             continue;
         };
         let refused = REFUSED_ALWAYS.contains(&name.as_str())
+            || name.starts_with("remote-debugging-")
             || (!cfg.allow_network
                 && (REFUSED_OFFLINE.contains(&name.as_str()) || name.starts_with("winhttp-proxy")))
             || (name == "enable-features"
@@ -706,6 +707,7 @@ mod tests {
             false
         ));
         assert!(refused(&["-remote-debugging-port=1"], false));
+        assert!(refused(&["--remote-debugging-socket-name=x"], true));
         assert!(refused(&["--Remote-Debugging-Port=1"], false));
     }
 

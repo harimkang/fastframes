@@ -265,12 +265,24 @@ fn chrome_args_that_undo_the_limits_are_refused() {
             ],
             &[("FASTFRAMES_CHROME_ARGS", flags)],
         );
-        assert_ne!(code(&o), 0, "{flags}: {}", stdout(&o));
+        assert_eq!(code(&o), 3, "{flags}: {}", stdout(&o));
         let all = format!("{}{}", stdout(&o), stderr(&o));
         assert!(
             all.contains("FASTFRAMES_CHROME_ARGS may not contain"),
             "{flags}: {all}"
         );
+        // `check` too: a setup error, not a skipped stage.
+        let o = p.run_env(
+            &[
+                "check",
+                "doc.ff.json",
+                "--chrome-path",
+                "/usr/bin/true",
+                "--json",
+            ],
+            &[("FASTFRAMES_CHROME_ARGS", flags)],
+        );
+        assert_eq!(code(&o), 3, "check with {flags}: {}", stdout(&o));
     }
 }
 
