@@ -3084,6 +3084,48 @@ fn html_video_from_a_blob_is_sought_with_a_warning() {
     assert!(lit > 160 * 90 / 4, "only {lit} lit pixels");
 }
 
+/// `check` names the videos a render would leave to Chrome (here one from a
+/// `blob:` URL), and not those FFmpeg decodes.
+#[test]
+fn check_names_html_videos_chrome_would_seek() {
+    let test = "check_names_html_videos_chrome_would_seek";
+    let Some(chrome) = chrome_or_skip(test) else {
+        return;
+    };
+    if !have_ffmpeg(test) {
+        return;
+    }
+    let p = Project::new();
+    video_clip(&p);
+    p.write(
+        "video.html",
+        "<!doctype html><html><style>html,body{margin:0;background:#000}\
+         video{width:160px;height:90px}</style>\
+         <body><video id=plain src=\"clip.mp4\" muted></video><video id=blobby muted></video><script>\
+         window.__ff = { ready: fetch('clip.mp4').then(function (r) { return r.blob(); })\
+           .then(function (b) { var v = document.getElementById('blobby');\
+             v.src = URL.createObjectURL(b);\
+             return new Promise(function (r) { v.addEventListener('loadeddata', r, {once: true}); }); }) };\
+         </script></html>\n",
+    );
+    p.doc(
+        "doc.ff.json",
+        &one_node_doc(json!({"type": "html", "id": "page", "src": "video.html", "dur": 2})),
+    );
+    let o = p.run(&[
+        "check",
+        "doc.ff.json",
+        "--json",
+        "--chrome-path",
+        chrome.arg(),
+    ]);
+    let v = json_of(&o);
+    let sought = diags(&v, "html_video_sought");
+    assert_eq!(sought.len(), 1, "{v}");
+    let msg = sought[0]["message"].as_str().unwrap();
+    assert!(msg.contains("<video id=\"blobby\">"), "{msg}");
+}
+
 /// Without FFmpeg the page's videos are sought by Chrome and named in a
 /// warning; the cache keeps those frames apart from FFmpeg-decoded ones.
 #[cfg(unix)]

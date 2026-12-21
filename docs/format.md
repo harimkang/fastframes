@@ -1762,9 +1762,9 @@ else (a `blob:` or `data:` URL, a `MediaSource` or a media stream, a file
 on another host, with or without `--allow-network`), or that FFmpeg cannot
 read, and every video when FFmpeg is not installed, is sought in Chrome as
 in step 4 and reported once as a warning, `html_video_sought`, naming the
-element and why. The frame cache records which FFmpeg programs decoded the
-pictures (or that Chrome did), so frames from one are never reused for the
-other.
+element and why; `check` finds these too. The frame cache records which
+FFmpeg programs decoded the pictures (or that Chrome did), so frames from
+one are never reused for the other.
 
 ### Files and the network
 

@@ -133,8 +133,10 @@ The html stage opens the page of every `html` node once in Chrome, waits
 until it is ready, captures it at 60 % of the node's duration and reports
 what went wrong (`html_load_timeout`, `html_frame_timeout`,
 `html_seek_failed`, `html_page_navigated`, `html_path_outside_project`, `html_network_blocked`,
-`html_file_missing`, `html_script_error`, `html_no_seek_target`, `html_unregistered_tweens`; see
-[format.md](format.md#html-layers)). Without a usable Chrome, or with
+`html_file_missing`, `html_script_error`, `html_no_seek_target`, `html_unregistered_tweens`,
+`html_video_sought`; see [format.md](format.md#html-layers)). Videos in the
+page are shown as a render shows them (decoded by FFmpeg when it is
+installed), so a video a render would leave to Chrome is named. Without a usable Chrome, or with
 `--skip-html`, each html node is listed under `skipped` instead, as
 `{"check": "html", "target": {"kind": "node", "id": ...}, "reason": ...}`,
 and the exit code is not affected. When an earlier stage has errors and the
