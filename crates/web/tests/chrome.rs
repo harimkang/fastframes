@@ -2012,3 +2012,51 @@ window.__ff.ready = new Promise(r => setTimeout(r, 300));
         assert_eq!(checks_passed(&img), 4, "t={time}");
     }
 }
+
+/// CSS animations and media inside an iframe follow the frame time like
+/// those of the page itself: the page's seek, which runs after every frame
+/// has been set, reads them.
+#[test]
+fn animations_and_media_in_frames_follow_the_frame_time() {
+    let Some(chrome) =
+        common::chrome_or_skip("animations_and_media_in_frames_follow_the_frame_time")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-frame-anim");
+    common::write(&t.path().join("a.wav"), &wav());
+    common::write(
+        &t.path().join("leaf.html"),
+        b"<!doctype html><style>@keyframes m{from{margin-left:0}to{margin-left:120px}}\
+          #b{width:10px;height:10px;background:#00f;animation:m 4s linear}</style>\
+          <div id=b></div><audio id=a src=a.wav autoplay muted loop></audio>",
+    );
+    common::write(
+        &t.path().join("host.html"),
+        &checks_page(
+            r#"<iframe id="f" src="leaf.html" width="150" height="20"></iframe>
+<script>
+let t = 0;
+const near = (x, y) => Math.abs(x - y) < 0.01;
+function checks() {
+  const d = document.getElementById("f").contentDocument;
+  const anim = d.getAnimations()[0], a = d.getElementById("a");
+  return [anim.playState === "paused", near(anim.currentTime, t * 1000),
+          a.paused, near(a.currentTime, t % 2)];
+}
+window.__ff.seek = async s => { t = s; await drawChecks(); };
+window.__ff.ready = new Promise(r => setTimeout(r, 300));
+</script>"#,
+        ),
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("host.html", [400, 40]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    for time in [0.5, 2.5, 1.25] {
+        let img = Image::decode(&page.capture(time).unwrap());
+        assert_eq!(checks_passed(&img), 4, "t={time}");
+    }
+}

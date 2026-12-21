@@ -270,7 +270,7 @@
     return out;
   }
 
-  async function pauseAnimations(nudgeMs) {
+  async function pauseAnimations(nudgeMs, frames) {
     var anims = timeAnimations();
     var fresh = [];
     for (var j = 0; j < anims.length; j++) {
@@ -284,7 +284,7 @@
     for (var k = 0; k < fresh.length; k++) {
       try { fresh[k].currentTime = nudgeMs; } catch (e) {}
     }
-    await twoFrames();
+    await frames();
     return anims;
   }
 
@@ -438,15 +438,29 @@
     }
   }
 
-  // Sets this frame's time (the driver calls it in every frame but the top
-  // one before each seek), then lets this frame render two frames with it,
-  // at most 200 ms (a hidden or throttled frame may render none).
+  // Sets this frame's clock to `t` at once (the driver runs it in every new
+  // document, so a frame created during a seek starts at the frame time).
   function setTime(t) {
     clock.set(t);
-    return Promise.race([twoFrames(), sleep(200)]).then(function () { return true; });
+    return true;
   }
 
-  async function frame(t) {
+  // Two rendered frames, at most 200 ms: a hidden or throttled iframe may
+  // render none.
+  function twoFramesBounded() {
+    return Promise.race([twoFrames(), sleep(200)]);
+  }
+
+  // The seek of a frame other than the top one: the same steps, but its
+  // media may not have loaded yet (the page's `ready` covers only the top
+  // frame) and its rendering may be throttled.
+  async function subFrame(t) {
+    await prepareMedia(500);
+    return frame(t, true);
+  }
+
+  async function frame(t, sub) {
+    var frames = sub ? twoFramesBounded : twoFrames;
     clock.set(t);
     var ff = window.__ff || {};
     // 1. The page's own seek function.
@@ -470,7 +484,7 @@
     }
     // 3. CSS animations and transitions, Web Animations.
     if (uses("animations") && document.getAnimations) {
-      var anims = await pauseAnimations(t * 1000 + 1);
+      var anims = await pauseAnimations(t * 1000 + 1, frames);
       for (var m = 0; m < anims.length; m++) {
         try { anims[m].currentTime = t * 1000; } catch (e) {}
       }
@@ -486,18 +500,27 @@
     // frame uses for the first time (a font starts loading when layout
     // first needs it), and give observers (intersection, resize, mutation)
     // a task and a frame to apply what they saw.
-    await twoFrames();
+    await settle(frames);
+    return true;
+  }
+
+  // Lets style, layout and paint settle (see step 6 of `frame`).
+  async function settle(frames) {
+    frames = frames || twoFrames;
+    await frames();
     for (var f = 0; f < 10 && document.fonts && document.fonts.status === "loading"; f++) {
       await document.fonts.ready;
-      await twoFrames();
+      await frames();
     }
     await sleep(0);
-    await twoFrames();
+    await frames();
     return true;
   }
 
   Object.defineProperty(window, "__ffShim", {
-    value: Object.freeze({ ready: ready, frame: frame, probe: probe, setTime: setTime }),
+    value: Object.freeze({
+      ready: ready, frame: frame, subFrame: subFrame, settle: settle, probe: probe, setTime: setTime
+    }),
     enumerable: false,
     configurable: false,
     writable: false

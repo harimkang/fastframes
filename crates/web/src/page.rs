@@ -55,9 +55,9 @@ fn worker_clock(t_seconds: f64) -> String {
 
 /// Sets the time of a worker (`{t}` is replaced by the time in seconds).
 const WORKER_SET_TIME: &str = "self.__ffClockSet && self.__ffClockSet({t})";
-/// Sets the time of a frame other than the top one and waits until it has
-/// rendered with it.
-const FRAME_SET_TIME: &str = "self.__ffShim && self.__ffShim.setTime({t})";
+/// Seeks a frame other than the top one: its clock, animations, media and
+/// timelines, as the top frame's seek does, and waits until it has rendered.
+const FRAME_SET_TIME: &str = "self.__ffShim && self.__ffShim.subFrame({t})";
 
 /// What every page and frame sees of its environment, whatever the machine:
 /// the time zone, the language and the user's display preferences. The

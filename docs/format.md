@@ -1634,7 +1634,9 @@ Before any script of the page runs, fastframes installs a small shim:
   sandboxed or not, `srcdoc` and `data:` frames) and in its dedicated
   workers: before each seek fastframes sets their clock to the frame time,
   which also reseeds their `Math.random` (each frame draws its own numbers),
-  and lets each frame render twice. A worker or frame that is busy and does
+  and runs steps 1 to 6 below in every frame, so CSS animations, timelines
+  and media inside an iframe follow the frame time too (a frame's waits for
+  rendering last at most 200 ms each, since a hidden iframe may not render). A worker or frame that is busy and does
   not answer makes the frame time out (`html_frame_timeout`). Every frame of
   the page is kept in the page's own browser process (Chrome's site
   isolation is off for html layers), where the shim and the network rules
