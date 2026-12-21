@@ -17,7 +17,9 @@ looks written natively and as HTML.
 fastframes import-html my-video/            # reads my-video/index.html
 ```
 
-writes `my-video/composition.ff.json` and checks it. For a composition that
+writes `my-video/composition.ff.json` and checks it. The importer itself
+only reads the files; the check it runs afterwards opens the page in Chrome
+unless `--skip-html` is given. For a composition that
 loads GSAP from a CDN, the output ends with lines such as
 
 ```

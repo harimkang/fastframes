@@ -1651,7 +1651,15 @@ The page is served over a loopback address from the document's directory and
 may load any file below it. A request for anything outside it (`..`, an
 absolute path, a symbolic link that leads out, a `file:` URL from any API,
 with or without `--allow-network`) is refused and is an error
-(`html_path_outside_project`).
+(`html_path_outside_project`). Only symbolic links are followed out and
+refused: a hard link to a file elsewhere is a file below the directory and
+is served, and on a case-insensitive file system (the macOS default) a page
+may ask for `P.HTML` and get `p.html`. The server listens on a loopback
+address and serves only URLs with the run's random token. Other local
+processes cannot read project files without the token, but can delay a
+render by holding its connections (32 slots, 10 s each). Chrome runs with a
+temporary profile that is removed when it closes; a profile left by a run
+that was killed (SIGKILL) is removed by the next run that starts Chrome.
 
 A file below the directory that does not exist is answered with "not
 found", as a web server would, and the page goes on without it: a missing
@@ -1703,8 +1711,10 @@ Because of this, a run never uses a frame captured from other file contents
 than the ones it found when it started, even while other runs are capturing
 and files are being edited.
 
-A run also uses one version of every page file from start to end. The files
-are hashed whenever the server sends them and once more when the run ends;
+A run also uses one version of every page file (and every `--map-url`
+file) from start to end. The files
+are hashed whenever the server sends them (`--map-url` files when the run
+starts) and once more when the run ends;
 if any of them was edited in between (so some frames would show it before
 the edit and others after), the run stops with the error
 `html_files_changed_during_render` instead of writing a video that mixes

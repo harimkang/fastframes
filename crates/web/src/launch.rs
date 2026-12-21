@@ -307,7 +307,10 @@ fn create_profile_dir() -> Result<PathBuf, WebError> {
             PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         match std::fs::DirBuilder::new().mode(0o700).create(&profile) {
-            Ok(()) => return Ok(profile),
+            Ok(()) => {
+                sweep_profiles(&profile);
+                return Ok(profile);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
             Err(e) => {
                 return Err(WebError::Launch(format!(
@@ -321,6 +324,58 @@ fn create_profile_dir() -> Result<PathBuf, WebError> {
         "could not create a fresh profile directory: {}",
         last.map(|e| e.to_string()).unwrap_or_default()
     )))
+}
+
+/// The process id in a profile directory name `fastframes-chrome-<pid>-<n>`
+/// (exactly that: digits only), or `None`.
+#[cfg(unix)]
+fn profile_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("fastframes-chrome-")?;
+    let (pid, n) = rest.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(pid) || !digits(n) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// Removes the profiles that fastframes processes which no longer run left
+/// in the temporary directory (one killed with SIGKILL cannot remove its
+/// own): directories next to `own` named exactly like it, owned by the same
+/// user, whose process id is not alive. A process id in use again is left
+/// alone.
+#[cfg(unix)]
+fn sweep_profiles(own: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let (Some(dir), Ok(mine)) = (own.parent(), std::fs::symlink_metadata(own)) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = profile_pid(&name) else {
+            continue;
+        };
+        let path = e.path();
+        let ours = std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.uid() == mine.uid());
+        if !ours || pid == std::process::id() {
+            continue;
+        }
+        // `ps -p` succeeds for any live process, whoever owns it.
+        let alive = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "pid="])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(true);
+        if !alive {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -450,6 +505,21 @@ mod tests {
             allow_network,
             proxy: Some("127.0.0.1:4000".into()),
             timeouts: Timeouts::scaled(1.0),
+        }
+    }
+
+    #[test]
+    fn profile_names_are_matched_exactly() {
+        assert_eq!(profile_pid("fastframes-chrome-123-0"), Some(123));
+        for name in [
+            "fastframes-chrome-123",
+            "fastframes-chrome-123-",
+            "fastframes-chrome-12a-0",
+            "fastframes-chrome-123-0-1",
+            "fastframes-chrome--0",
+            "xfastframes-chrome-1-0",
+        ] {
+            assert_eq!(profile_pid(name), None, "{name}");
         }
     }
 

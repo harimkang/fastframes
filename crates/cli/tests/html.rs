@@ -2177,3 +2177,143 @@ fn a_linked_cache_directory_is_not_used() {
         "keep"
     );
 }
+
+/// A `--map-url` file edited after the run read it (here: after it decided
+/// to start Chrome, before the page loads it) is a change too.
+#[cfg(unix)]
+#[test]
+fn editing_a_mapped_file_during_a_render_is_an_error() {
+    let Some(chrome) = chrome_or_skip("editing_a_mapped_file_during_a_render_is_an_error") else {
+        return;
+    };
+    let p = Project::new();
+    let gated = gated_wrapper(&p.dir, &chrome.0);
+    let w = gated.to_str().unwrap();
+    p.write("lib.js", "window.color = 'rgb(255,0,0)';");
+    p.write(
+        "m.html",
+        "<!doctype html><html><head><script src=\"https://lib.test/lib.js\"></script></head><body>\
+         <script>document.body.style.background = window.color; window.__ff.seek = () => {};</script>\
+         </body></html>\n",
+    );
+    p.doc("doc.ff.json", &html_doc("m.html", 0.2, json!({})));
+    // `frame`, which must then leave no picture.
+    let mut cmd = p.command(&[
+        "frame",
+        "doc.ff.json",
+        "--frame",
+        "1",
+        "-o",
+        "f.png",
+        "--json",
+        "--no-cache",
+        "--html-pages",
+        "2",
+        "--map-url",
+        "https://lib.test/lib.js=lib.js",
+        "--chrome-path",
+        w,
+    ]);
+    cmd.envs(PATIENT)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    wait_until("the run to start Chrome", || launches(&p.dir) > 0);
+    p.write("lib.js", "window.color = 'rgb(0,0,255)';");
+    std::fs::write(p.dir.join("go"), "").unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(code(&o), 2, "{}{}", stdout(&o), stderr(&o));
+    let v = json_of(&o);
+    let d = diags(&v, "html_files_changed_during_render");
+    assert!(!d.is_empty(), "{v:#}");
+    assert!(
+        d[0]["message"].as_str().unwrap().contains("lib.js"),
+        "{v:#}"
+    );
+    assert!(
+        !p.path("f.png").exists(),
+        "a picture of the mixed run was written"
+    );
+}
+
+#[test]
+fn frame_and_sheet_can_skip_the_cache() {
+    let Some(chrome) = chrome_or_skip("frame_and_sheet_can_skip_the_cache") else {
+        return;
+    };
+    let p = Project::new();
+    let wrapper = logging_wrapper(&p.dir, &chrome.0);
+    let w = wrapper.to_str().unwrap();
+    p.doc("doc.ff.json", &html_doc("counter.html", 0.2, json!({})));
+    let run = |args: &[&str]| {
+        let o = p.run(args);
+        assert_eq!(code(&o), 0, "{args:?}: {}", stderr(&o));
+    };
+    run(&[
+        "frame",
+        "doc.ff.json",
+        "--frame",
+        "1",
+        "-o",
+        "a.png",
+        "--chrome-path",
+        w,
+    ]);
+    assert_eq!(launches(&p.dir), 1);
+    run(&[
+        "frame",
+        "doc.ff.json",
+        "--frame",
+        "1",
+        "-o",
+        "b.png",
+        "--chrome-path",
+        w,
+    ]);
+    assert_eq!(launches(&p.dir), 1, "the cached frame is used");
+    run(&[
+        "frame",
+        "doc.ff.json",
+        "--frame",
+        "1",
+        "-o",
+        "c.png",
+        "--no-cache",
+        "--chrome-path",
+        w,
+    ]);
+    assert_eq!(launches(&p.dir), 2);
+    run(&[
+        "sheet",
+        "doc.ff.json",
+        "--at",
+        "0.05",
+        "-o",
+        "s.png",
+        "--chrome-path",
+        w,
+    ]);
+    assert_eq!(launches(&p.dir), 2, "the cached frame is used");
+    run(&[
+        "sheet",
+        "doc.ff.json",
+        "--at",
+        "0.05",
+        "-o",
+        "s2.png",
+        "--no-cache",
+        "--html-pages",
+        "3",
+        "--chrome-path",
+        w,
+    ]);
+    assert_eq!(launches(&p.dir), 3);
+    assert_eq!(
+        std::fs::read(p.path("a.png")).unwrap(),
+        std::fs::read(p.path("c.png")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(p.path("s.png")).unwrap(),
+        std::fs::read(p.path("s2.png")).unwrap()
+    );
+}

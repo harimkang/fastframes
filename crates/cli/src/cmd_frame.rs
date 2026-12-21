@@ -29,17 +29,26 @@ pub fn run(args: &FrameArgs) -> Result<Outcome, Failure> {
     };
     check_frame(renderer, frame)?;
 
-    let html = HtmlOptions::from_args(&args.html, 1, true)?;
+    let pages = args.html_pages.unwrap_or(1) as usize;
+    let html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
     let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, false, html)?;
     let cancel = pipeline.html_cancel();
+    // Written only once the run is over: it may still fail at its end (an
+    // html page's file changed during the run), and then writes nothing.
+    let mut shot = None;
     let run = pipeline.run(
         &[frame],
         cancel,
-        |_, image| write_png(&args.output, image),
+        |_, image| {
+            shot = Some(image.clone());
+            Ok(())
+        },
         |_| {},
     );
     let warnings = pipeline.html_warnings(args.json);
     run?;
+    let image = shot.ok_or_else(|| Failure::Internal("the frame was not rendered".into()))?;
+    write_png(&args.output, &image)?;
 
     let time = round3(frame_time(renderer.scene().canvas.fps, frame).seconds());
     let visible = visible_ids(renderer, frame);

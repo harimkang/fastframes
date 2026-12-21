@@ -111,6 +111,32 @@ fn no_profile_dirs_are_left_behind() {
     );
 }
 
+/// Profiles of browsers whose fastframes process died without removing them
+/// (killed with SIGKILL) are removed by the next launch; others are kept.
+#[test]
+fn stale_profiles_of_dead_processes_are_swept() {
+    let t = TempDir::new("fake-sweep");
+    let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let tmp = std::env::temp_dir();
+    let stale = tmp.join(format!("fastframes-chrome-{dead}-0"));
+    let live = tmp.join(format!("fastframes-chrome-{}-987654", std::process::id()));
+    let other = tmp.join(format!("fastframes-chrome-{dead}-x"));
+    for d in [&stale, &live, &other] {
+        std::fs::create_dir_all(d.join("Default")).unwrap();
+        std::fs::write(d.join("Default/Preferences"), "{}").unwrap();
+    }
+    let _ = Browser::launch(&config(&t.path().join("does-not-exist"), vec![]));
+    let (stale_left, live_left, other_left) = (stale.exists(), live.exists(), other.exists());
+    let _ = std::fs::remove_dir_all(&live);
+    let _ = std::fs::remove_dir_all(&other);
+    let _ = std::fs::remove_dir_all(&stale);
+    assert!(!stale_left, "the profile of a dead process was kept");
+    assert!(live_left, "the profile of a live process was removed");
+    assert!(other_left, "a directory of another name was removed");
+}
+
 #[test]
 fn missing_program_is_a_launch_error() {
     let t = TempDir::new("fake-missing");

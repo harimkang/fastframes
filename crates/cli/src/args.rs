@@ -135,6 +135,12 @@ pub struct FrameArgs {
     /// Output PNG
     #[arg(short, long, value_name = "FILE")]
     pub output: PathBuf,
+    /// Capture html layers without the html frame cache
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Chrome tabs for html layers, 1 to 16 (default 1)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
+    pub html_pages: Option<u32>,
     #[command(flatten)]
     pub html: HtmlArgs,
     #[arg(long)]
@@ -163,6 +169,12 @@ pub struct SheetArgs {
     /// Cells per row
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub columns: u32,
+    /// Capture html layers without the html frame cache
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Chrome tabs for html layers, 1 to 16 (default 1)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
+    pub html_pages: Option<u32>,
     #[command(flatten)]
     pub html: HtmlArgs,
     #[arg(long)]

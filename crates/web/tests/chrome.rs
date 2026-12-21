@@ -196,30 +196,30 @@ fn never_ready_page_is_a_load_timeout() {
     })
     .unwrap();
     let server = ProjectServer::start(&fixtures()).unwrap();
-    // Under heavy load the navigation itself may already use up the load
-    // timeout; either way the result is a load timeout, within the load
-    // timeout (plus slack) of the navigation start.
-    let started = std::time::Instant::now();
-    let (err, waited, limit) = match browser.open(&spec("ready-never.html", [100, 100]), &server) {
-        // The navigation itself ran out of time: tab setup (start timeout,
-        // 20 s) plus the load timeout bound it.
-        Err(e) => (
-            e,
-            started.elapsed(),
-            std::time::Duration::from_millis(20_000 + 1500 + 3000),
-        ),
-        Ok(mut page) => {
-            let started = std::time::Instant::now();
-            (
-                page.wait_ready().unwrap_err(),
-                started.elapsed(),
-                std::time::Duration::from_millis(1500 + 3000),
-            )
-        }
+    // How long a page that is ready at once takes on this machine now: the
+    // part of the wait that is not the load limit.
+    let baseline = {
+        let started = std::time::Instant::now();
+        let mut page = browser
+            .open(&spec("anim.html", [100, 100]), &server)
+            .unwrap();
+        page.wait_ready().unwrap();
+        started.elapsed()
     };
+    let load = std::time::Duration::from_millis(1500);
+    // Under heavy load the navigation itself may already use up the load
+    // timeout; either way the result is a load timeout, not long after the
+    // limit (twice the baseline plus half the limit of slack).
+    let started = std::time::Instant::now();
+    let err = match browser.open(&spec("ready-never.html", [100, 100]), &server) {
+        Err(e) => e,
+        Ok(mut page) => page.wait_ready().unwrap_err(),
+    };
+    let waited = started.elapsed();
+    let limit = load + baseline * 2 + load / 2;
     assert!(
         waited < limit,
-        "load timeout took {waited:?} (limit {limit:?})"
+        "load timeout took {waited:?} (limit {limit:?}, baseline {baseline:?})"
     );
     assert!(matches!(err, WebError::LoadTimeout), "{err:?}");
 }

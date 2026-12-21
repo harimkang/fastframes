@@ -188,14 +188,19 @@ there are no errors
 ## frame
 
 ```
-fastframes frame <doc> (--at <seconds> | --frame <n>) -o out.png [html flags] [--json]
+fastframes frame <doc> (--at <seconds> | --frame <n>) -o out.png [--no-cache] [--html-pages N]
+    [html flags] [--json]
 ```
 
 Renders one frame to a PNG of the canvas size. `--at` selects the frame shown
 at that time. Prints the frame, its time and the ids of the nodes that put
 pixels on the canvas at that frame. A frame outside `0..frames` is a usage
 error. The document must have no errors. An existing file at `-o` is
-replaced (unlike `render`, which needs `--force`).
+replaced (unlike `render`, which needs `--force`); the file is written only
+once the frame is complete, so a run that fails (for example with
+`html_files_changed_during_render`) leaves no file. `--no-cache` captures
+html layers without the html frame cache, and `--html-pages` (1 to 16,
+default 1) is the number of Chrome tabs, as for `render`.
 
 ```
 $ fastframes frame doc.ff.json --at 1.5 -o f.png --json
@@ -205,7 +210,8 @@ $ fastframes frame doc.ff.json --at 1.5 -o f.png --json
 ## sheet
 
 ```
-fastframes sheet <doc> -o out.png [--count N=8] [--at t1,t2,...] [--columns C=4] [html flags] [--json]
+fastframes sheet <doc> -o out.png [--count N=8] [--at t1,t2,...] [--columns C=4] [--no-cache]
+    [--html-pages N] [html flags] [--json]
 ```
 
 Renders a contact sheet. Without `--at`, the times are the settled sample of
@@ -217,7 +223,8 @@ to `--count`. Cells are scaled to 360 px wide (box filter) and placed on a
 is `columns * 360 + (columns + 1) * 8` pixels wide. No labels are drawn; the
 printed list maps cells to times. A sheet larger than 32768 pixels on a side
 or 100 million pixels in all (a very tall canvas, or many cells in few
-columns) is a usage error. An existing file at `-o` is replaced.
+columns) is a usage error. An existing file at `-o` is replaced. `--no-cache`
+and `--html-pages` (default 1) work as for `render`.
 
 ```
 $ fastframes sheet doc.ff.json -o s.png --json
@@ -536,7 +543,8 @@ Writes a document that plays an HTML composition, such as a
 composition's directory (its `index.html` is read) or its HTML file. The page
 is read as text (UTF-8, or UTF-16 with a byte order mark; at most 32 MiB)
 and never run; nothing outside its directory is read except the media files
-it names.
+it names. The importer itself only reads the files; the check it runs
+afterwards opens the page in Chrome unless `--skip-html` is given.
 
 The composition's root is the first element with `data-composition-id`
 outside a `<template>` (the contents of `<template>` and `<noscript>` are

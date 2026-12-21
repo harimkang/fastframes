@@ -826,6 +826,30 @@ impl<'a> HtmlPool<'a> {
         if let Some((path, id)) = changed {
             return Err(self.files_changed(&path, &[id]));
         }
+        // The `--map-url` files: pages that were loaded in this run may have
+        // been answered from them at any time (cached frames are keyed by
+        // the contents read when the run started).
+        let loaded: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.loaded)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if let Some(first) = loaded.first() {
+            let at_start = self.nodes[first].key.map_url.clone();
+            let changed = self
+                .opts
+                .map_url
+                .iter()
+                .zip(&at_start)
+                .find(|((_, file), (_, hash))| {
+                    std::fs::read(file).map(|b| sha256_hex(&b)).ok().as_ref() != Some(hash)
+                })
+                .map(|((_, file), _)| file.display().to_string());
+            if let Some(file) = changed {
+                return Err(self.files_changed(&file, &loaded));
+            }
+        }
         for node in self.nodes.values() {
             if let (Some(cache), true, false) = (&node.cache, node.loaded, node.network) {
                 if node.writable && cache.network_used() {

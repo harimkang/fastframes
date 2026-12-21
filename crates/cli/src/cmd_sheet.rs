@@ -67,8 +67,9 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
         *px = image::Rgba([BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 255]);
     }
 
-    let html = HtmlOptions::from_args(&args.html, 1, true)?;
-    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, true, html)?;
+    let pages = args.html_pages.unwrap_or(1) as usize;
+    let html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, !args.no_cache, html)?;
     let mut cell = 0u32;
     let cancel = pipeline.html_cancel();
     let run = pipeline.run(
