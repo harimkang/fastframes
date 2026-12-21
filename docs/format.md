@@ -559,6 +559,11 @@ A clip on a track may enter over the clip before it:
   the left edge toward the right. Defaults: `slide` goes `left`, `wipe` goes
   `right`. A crossfade has no direction.
 
+While a transition runs, all clips of its track are drawn into one layer
+first. During that time a `backdrop` on that track sees nothing below the
+track and a `blend` mode has nothing to blend with; put glass and blended
+nodes on another track. The lint warns about it (`blend_in_transition`).
+
 ## Text
 
 ```json
@@ -582,7 +587,7 @@ A clip on a track may enter over the clip before it:
 | `align` | `left`, `center`, `right` | `left` | Horizontal alignment of each line in the box. |
 | `valign` | `top`, `middle`, `bottom` | `top` | Vertical placement in the box when `box.h` is given. |
 | `line_height` | multiplier | `1.2` | Line spacing as a multiple of `size`. |
-| `letter_spacing` | px | `0` | Extra space after each character. Turns off the `liga` and `clig` ligatures. |
+| `letter_spacing` | px | `0` | Extra space after each character, from minus half the `size` to 10 times it. Turns off the `liga` and `clig` ligatures. |
 | `ligatures` | bool | `true` | `false` turns off the font's `liga`, `clig`, `dlig` and `calt` features, so characters are never joined into one glyph. |
 | `break` | `word`, `char` | `word` | Where lines may break. |
 | `underline` | bool | `false` | Underline the text. |
@@ -635,6 +640,10 @@ Nothing else is used: there are no system fonts and no implicit fallback. Each
 character cluster uses the first font of `font` then `fallback` that has all
 of its glyphs; a character no declared font has is `missing_glyph`, naming the
 code points. Emoji therefore only work with a declared font that has them.
+A font file that does not parse is `invalid_font` on the font; one that
+parses but whose layout tables make shaping fail is `invalid_font` on the
+text that uses it (also when found only while rendering a frame), never a
+crash.
 
 **Control characters.** `\n` breaks a line, and so do `\r\n` and a lone `\r`;
 a tab is drawn as a space. Any other control character (U+0000 to U+001F,
@@ -677,15 +686,21 @@ shadow but are not stroked.
 `line`. Unit `k` runs the animations `k * each` seconds after the node
 starts, around its own center. Only `opacity` and `transform.*` may be
 animated here; an omitted `from` is the neutral value (opacity 1, scale 1,
-translate and rotate 0). Plates do not stagger.
+translate and rotate 0). Plates do not stagger. A stroked text whose units are
+fading (opacity between 0 and 1) is composited one unit at a time, so that a
+stroke does not show through its own fill: several hundred fading characters
+with a stroke cost seconds per frame.
 
 ## Rich text
 
 `spans` replaces `text` when parts of the text need their own look. The spans
-are laid out as one paragraph: lines wrap across span boundaries, and a
-character cluster never straddles two spans, so splitting an emoji sequence
-(a ZWJ family, a flag, a skin tone) or a letter and its combining mark between
-two spans breaks it into separate pieces.
+are laid out as one paragraph: lines wrap across span boundaries. A
+character cluster split between two spans (an emoji sequence such as a ZWJ
+family, a flag or a skin tone, or a letter and its combining mark) stays one
+piece when both spans use the same fonts and size: it is drawn in the look of
+the span of its first character, and the warning `span_splits_ligature` says
+so when the later span looks different. Across a change of font or size the
+parts are shaped apart and show as separate pieces.
 
 Shaping (kerning, ligatures, contextual forms) runs across span boundaries as
 long as the font, the size and which ligatures are allowed (`ligatures`, and
@@ -718,7 +733,7 @@ those only moving the boundary helps.
 | `size` | px or `"<k>x"` | the node's `size` | A size in pixels, or a multiple of the node size such as `"1.5x"` (`invalid_value` otherwise). |
 | `underline`, `strike` | bool | the node's | Decorations of the span. |
 | `highlight` | color | the node's | A rectangle behind the span. |
-| `letter_spacing` | px | the node's | Extra space after each character of the span. |
+| `letter_spacing` | px | the node's | Extra space after each character of the span, from minus half the span's size to 10 times it. |
 | `ligatures` | bool | the node's | Whether the span's characters may be joined into ligatures. |
 
 The node fields `underline`, `strike`, `highlight` and `letter_spacing` are
@@ -902,6 +917,9 @@ refused:
   flags of a full emoji font about 6,700;
 - a `COLR` glyph that fills or clips with an outline of more than 36,000
   points (the largest outline of a full emoji font has about 14,700);
+- a `COLR` gradient of more than 256 color stops (emoji fonts use fewer
+  than 20). The drawing cost below does not count stops: a gradient near
+  that limit fills about 5 times slower than one of two stops;
 - a color glyph that would take too long to draw, or too much memory, at the
   largest size it is drawn at (see below). The drawing cost is estimated from
   the paint graph: for every outline filled, and again for every clip mask
@@ -923,10 +941,16 @@ refused:
   effects (or a group with them) is drawn on a layer that may reach 750 px
   past each side of the canvas, and is checked on that larger surface;
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
-  pixels on a side. Small images (up to 512 px on a side) are decoded while
-  laying out, and text using a damaged one is laid out again with the next
-  font; larger ones are decoded only once the whole document is within the
-  budgets below, and a damaged one is then `missing_glyph`.
+  pixels on a side, in any strike the text's sizes draw from (a font may
+  hold its bitmaps at several sizes, and an animated `size` moves through
+  them). Small images (up to 512 px on a side) are decoded while laying out;
+  larger ones only once the whole document is within the budgets below, and
+  text using a damaged one is then laid out again. Either way the glyph goes
+  to the next font of the list for the whole animation, with the
+  `color_glyph_fallback` warning; with no later font it is `missing_glyph`.
+  (Text a stack gives its width is refused with `missing_glyph` for a large
+  damaged image.) A frame never leaves a glyph out: drawing fails with
+  `missing_glyph` should an image not decode all the same.
 
 The `missing_glyph` message says which of these applies to each character:
 too complex at any size, too complex at a given size, too large, or damaged.
@@ -957,8 +981,12 @@ at that largest size: every raster it draws in a frame adds to the node's
 cost, which may reach about three times that of one glyph (twice as much with
 a shadow, which draws the glyphs again). A glyph repeated at the same size
 and sub-pixel position is drawn once when nothing scales, turns or moves the
-glyphs apart and it is no larger than the canvas (copies the canvas cuts
-reuse the whole raster); otherwise each counts. Each distinct bitmap image is decoded
+glyphs apart, the layout does not change over time and the glyph is no
+larger than the canvas (copies the canvas cuts reuse the whole raster);
+otherwise each counts. A layout changes when the text's `size`, `box.w` or
+`box.h` is animated or wiggled, or a stack gives it its width: re-wrapping
+moves glyphs to other sub-pixel positions, so each color glyph of such text
+counts as drawn on its own, also where drawing could share one. Each distinct bitmap image is decoded
 once a frame, if the node's images fit in 64 MB decoded, else once per
 glyph. A node over its budget is `missing_glyph`.
 
@@ -973,8 +1001,15 @@ naming the time and the nodes that weigh most with their shares.
 
 These are estimates, made to stay on the safe side, and they have limits:
 
+- The per-glyph, per-node and per-frame budgets bound the drawing work of
+  the layouts checked. A frame at the frame budget takes roughly 6 to 8
+  seconds of processor time (about 1 ns per unit of cost).
 - The cost per unit was measured on one desktop computer; a slower machine
   takes proportionally longer for the same accepted document.
+- Text whose layout changes over time counts each color glyph on its own,
+  also where the layouts it takes would share rasters (for example a width
+  that wraps the line only at whole glyph advances), so such text may be
+  refused although it would draw in time.
 - Copies of a repeat and nodes on screen together are counted separately,
   even when drawing could reuse a raster from the frame cache.
 - A turned glyph is charged for its bounding box at the widest angle, and a
@@ -1174,7 +1209,8 @@ A `group` holds `children`. Children are positioned in the group's box and
 timed from the group's start, and inherit its transform, opacity and clip. A
 group with an opacity below 1 is composited as one layer, so overlapping
 children do not show through each other. Groups nest up to 32 levels
-(`nesting_too_deep`).
+(`nesting_too_deep`); a file nested past the 128 levels of JSON the parser
+reads gets the same code.
 
 A **component** is a group stored in its own file and used through an alias:
 
@@ -1319,7 +1355,11 @@ the pixels inside the shape's bounding box on the canvas and repeats the edge
 pixels of that box past it, as browsers bound `backdrop-filter`: nothing
 outside the glass is blurred in, so an opaque backdrop stays opaque up to the
 glass's edges, while transparent parts inside the box stay transparent and
-blur with the rest.
+blur with the rest. The box is rounded out to whole pixels, so up to one
+pixel of what lies just past the glass's edge can be blurred in. A `mask`
+does not cut the node's `backdrop`; clip the node instead. Effects and
+backdrops are recomputed every frame even when nothing moves; each copy of a
+repeat with effects is a layer of its own.
 
 **Order.** A node is drawn as: its content (with its own `shadow`), then the
 `effects` in order, then its [`mask`](#masks), then its `clip`, then it is
@@ -1522,7 +1562,8 @@ together.
   scaled steps (a constant `x` with a `rotate` walks around a circle).
 - **Opacity.** Copy `i` is drawn with `offset.opacity` to the power `i`,
   composited as one layer like a translucent group, so the children of one
-  copy do not show through each other.
+  copy do not show through each other, and so a child's `blend` or
+  `backdrop` in a copy with opacity below 1 sees only that copy.
 - **Time.** Copy `i` sees the time `i * delay` earlier than the repeat:
   its children start `i * delay` later and their animations run that much
   behind. Copies are only drawn while the repeat itself is on screen, so
@@ -2153,9 +2194,11 @@ Codes by stage:
   `import-html`: `html_nested_composition_unsupported` (warning),
   `import_no_composition`, `import_no_duration`.
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
-  `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`,
+  `effects_cut_off`, `repeat_too_heavy`, `dash_too_dense`, `stack_overflow`,
+  `stack_wrap_needs_size`,
   `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
-  `outside_safe_zone`, `wiggle_aliases`, `html_size_changes`.
+  `outside_safe_zone`, `wiggle_aliases`, `blend_in_transition`,
+  `html_size_changes`.
 
 ## Determinism
 

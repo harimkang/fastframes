@@ -128,7 +128,11 @@ fn have_ffmpeg(test: &str) -> bool {
     let ok = Command::new("ffmpeg").arg("-version").output().is_ok()
         && Command::new("ffprobe").arg("-version").output().is_ok();
     if !ok {
-        println!("skipping {test}: FFmpeg not available (install ffmpeg and ffprobe)");
+        support::skip(
+            test,
+            "FFmpeg not available (install ffmpeg and ffprobe)",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
     }
     ok
 }

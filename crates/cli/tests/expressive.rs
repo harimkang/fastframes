@@ -10,6 +10,8 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+mod support;
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -139,7 +141,11 @@ fn showcase_makes_a_sheet() {
 #[test]
 fn showcase_renders_1080x1920_at_30_fps() {
     if !have_ffmpeg() {
-        eprintln!("skipping: ffmpeg/ffprobe are not installed");
+        support::skip(
+            "showcase_renders_1080x1920_at_30_fps",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
         return;
     }
     let dir = project("render");

@@ -670,11 +670,18 @@ seeking is abandoned at once.
 | `FASTFRAMES_CHROME_ARGS` | Extra Chrome flags, separated by spaces (for example `--no-sandbox` in a container). They are part of the html cache key. |
 | `FASTFRAMES_HTML_TIMEOUT_SCALE` | Multiplies the page limits (page load 30 s, one frame 10 s); default 1. A scale above 1 also lengthens the browser's limits (start 20 s, shutdown 2 s), but a scale below 1 leaves them as they are, so shortening the page limits never makes a slow Chrome start fail. |
 
-Three more variables are read only by the test suite:
+More variables are read only by the test suite:
 `FASTFRAMES_REQUIRE_CHROME=1` makes the tests that need Chrome fail instead
-of skipping when none is found; `FASTFRAMES_TEST_GSAP` names a local
+of skipping when none is found; `FASTFRAMES_REQUIRE_FFMPEG=1` does the same
+for the tests that need FFmpeg and ffprobe (such as the ones that render a
+document and measure where its sound lands); `FASTFRAMES_REQUIRE_ALL=1`
+makes every test that would skip for a missing requirement (Chrome, FFmpeg,
+the test fonts, a local GSAP) fail instead (the Chrome driver crate's own
+tests read only `FASTFRAMES_REQUIRE_CHROME`), except the full test of the Lottie example, which needs
+third-party files that are never fetched for it and stays skipped with a
+note; `FASTFRAMES_TEST_GSAP` names a local
 `gsap.min.js` (3.15.0) that the HyperFrames import tests map to the
 compositions' CDN URL, so they run without the network; and
 `FASTFRAMES_TEST_LOTTIE_DIR` names a directory holding the vendor files of
 [`examples/lottie`](../examples/lottie), for that example's full test. CI
-sets the first two.
+sets all of them except the last.

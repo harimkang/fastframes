@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use fastframes_text::{
     layout_runs, needs_bidi, Align, BreakMode, Direction, FontDb, FontId, ParaStyle, Run, RunStyle,
-    TextLayout, TextWarning,
+    TextError, TextLayout, TextWarning,
 };
 
 struct Fonts {
@@ -1040,4 +1040,36 @@ fn invisible_characters_at_line_ends_take_no_spacing() {
         width("Hello \u{2067}مرحبا\u{2069} world", Some(320.0))[0],
         width("Hello \u{2067}مرحبا", None)[0]
     );
+}
+
+/// A font whose layout tables make the shaper fail (one byte of the Arabic
+/// subset changed, found by mutating it) is an invalid font, not a crash; a
+/// sound font shapes the same text afterwards.
+#[test]
+fn a_font_that_crashes_shaping_is_invalid() {
+    let Some(sound) = common::script_font("Arabic") else {
+        return;
+    };
+    let mut damaged = (*sound).clone();
+    assert_eq!(damaged[7015], 1, "the subset changed: find another byte");
+    damaged[7015] = 80;
+    let mut db = FontDb::new();
+    let bad = db.add("damaged", Arc::new(damaged)).unwrap();
+    let good = db.add("arabic", sound).unwrap();
+    let text = "مرحبا بالعالم لا 2026";
+    let run = |font: FontId| Run {
+        text,
+        style: style(&[font], 40.0, true),
+    };
+    for _ in 0..2 {
+        match layout_runs(&db, &[run(bad)], &para(Direction::Auto), None) {
+            Err(TextError::InvalidFont(m)) => assert!(m.contains("\"damaged\""), "{m}"),
+            other => panic!(
+                "expected an invalid font, got {:?}",
+                other.map(|l| l.glyphs.len())
+            ),
+        }
+        assert!(!fastframes_text::shaping_panic_is_handled());
+        assert!(layout_runs(&db, &[run(good)], &para(Direction::Auto), None).is_ok());
+    }
 }

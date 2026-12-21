@@ -336,6 +336,20 @@ fn parse_json(bytes: &[u8], name: &str) -> Result<Value, Failure> {
         } else {
             name.to_string()
         };
+        // JSON nested past what the parser reads (128 levels) can only be
+        // nodes nested far deeper than groups may be.
+        if e.to_string().starts_with("recursion limit exceeded") {
+            return Failure::document_error(
+                "nesting_too_deep",
+                "",
+                format!(
+                    "{which} nests more than 128 levels of JSON at line {}; groups may be nested at most {} levels",
+                    e.line(),
+                    fastframes_doc::MAX_GROUP_DEPTH
+                ),
+                &["Flatten the group structure."],
+            );
+        }
         Failure::document_error(
             "invalid_json",
             "",

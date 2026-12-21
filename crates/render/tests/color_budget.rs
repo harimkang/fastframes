@@ -20,6 +20,12 @@ fn emoji_font(name: &str) -> Option<Arc<Vec<u8>>> {
     match std::fs::read(&path) {
         Ok(b) => Some(Arc::new(b)),
         Err(_) => {
+            if std::env::var_os("FASTFRAMES_REQUIRE_ALL").is_some_and(|v| v == "1") {
+                panic!(
+                    "{} is missing, and FASTFRAMES_REQUIRE_ALL=1 requires it",
+                    path.display()
+                );
+            }
             println!(
                 "skipping: {} not available (run crates/text/tests/fonts/make_color_fonts.py)",
                 path.display()
@@ -50,14 +56,19 @@ fn text(fonts: &str, size: u32, text: &str, extra: &str) -> String {
     )
 }
 
-fn build(json: &str, emoji: Arc<Vec<u8>>) -> Result<Renderer, Report> {
+/// The fonts [`doc`] declares, `emoji` being the font under test.
+fn fonts_with(emoji: Arc<Vec<u8>>) -> Vec<(String, Arc<Vec<u8>>)> {
     let mut fonts = test_fonts();
     fonts.push(("emoji".to_string(), emoji));
     fonts.push((
         "colr".to_string(),
         emoji_font("COLRv1").expect("COLRv1 fixture"),
     ));
-    Renderer::new(scene(json), fonts).map(|(r, _)| r)
+    fonts
+}
+
+fn build(json: &str, emoji: Arc<Vec<u8>>) -> Result<Renderer, Report> {
+    Renderer::new(scene(json), fonts_with(emoji)).map(|(r, _)| r)
 }
 
 fn missing(report: &Report) -> &Diagnostic {
@@ -113,9 +124,19 @@ fn rebuilt_clip_masks_are_too_complex() {
         1080,
         &text(r#"["regular", "emoji", "colr"]"#, 100, "A😀", ""),
     );
-    let r = build(&json, font).unwrap_or_else(|r| panic!("{:#?}", r.diagnostics));
+    let r = build(&json, font.clone()).unwrap_or_else(|r| panic!("{:#?}", r.diagnostics));
     r.render_frame(0, &NoMedia, &mut FrameCache::new(false))
         .expect("the fallback draws");
+    // The same character at two sizes is named at the larger one.
+    let spans = r#"{"type": "text", "id": "x", "dur": 1, "box": {"x": 10, "y": 10, "w": 1000},
+        "font": ["regular", "emoji"], "size": 100,
+        "spans": [{"text": "A😀 "}, {"text": "B😀", "size": "2.5x"}]}"#;
+    let (d, _) = refused(&doc(1080, spans), font);
+    assert!(
+        d.message.contains("too complex to draw at 250 px"),
+        "{}",
+        d.message
+    );
 }
 
 /// An outline whose edges cross one another everywhere (three fills of a
@@ -128,6 +149,12 @@ fn tangled_outlines_are_too_complex_at_any_size() {
     let json = doc(270, &text(r#"["regular", "emoji"]"#, 10, "😀", ""));
     let (d, _) = refused(&json, font.clone());
     assert!(d.message.contains("at any size"), "{}", d.message);
+    // The cause is named: the work of its outlines, not their points.
+    assert!(
+        d.message.contains("its layers and masks alone"),
+        "{}",
+        d.message
+    );
     assert!(
         !d.next.iter().any(|n| n.contains("smaller size")),
         "{:?}",
@@ -309,6 +336,105 @@ fn delayed_repeat_copies_count_while_they_show() {
         .err()
         .expect("refused");
     heavy(&report);
+}
+
+/// Text whose layout changes over time is priced for every layout it can
+/// take: re-wrapping moves glyphs to other sub-pixel positions, so each
+/// color glyph counts as a raster of its own. Three 1,300 px glyphs that
+/// wrap one per line at the start share one raster there, but not once the
+/// box is wide enough for one line; `check` refuses what a frame would.
+#[test]
+fn text_that_rewraps_is_priced_for_every_layout() {
+    let Some(font) = emoji_font("COLRv1Gradients") else {
+        return;
+    };
+    let three = "\u{1F900}\u{1F900}\u{1F900}";
+    let wrapping = |extra: &str| {
+        let clip = format!(
+            r##"{{"type": "text", "id": "x", "dur": 1, "font": "emoji", "size": 1300,
+                "box": {{"x": 0, "y": 0, "w": 1400}}, "text": "{three}", "overflow": "visible",
+                "line_height": 1.0, "letter_spacing": 0.5,
+                "shadow": {{"dx": 3, "dy": 3, "blur": 0, "color": "#000000"}}{extra}}}"##
+        );
+        doc(3840, &clip)
+    };
+    // Static: one line per glyph, one raster.
+    assert!(build(&wrapping(""), font.clone()).is_ok());
+    let animated = r#", "animate": [{"prop": "box.w", "from": 1400, "to": 3840, "dur": 1}]"#;
+    let (d, _) = refused(&wrapping(animated), font.clone());
+    assert!(d.message.contains("drawn together"), "{}", d.message);
+    // A column stack stretching the text to its animated width.
+    let stack = format!(
+        r##"{{"type": "stack", "id": "s", "dur": 1, "direction": "column", "align": "stretch",
+            "box": {{"x": 0, "y": 0, "w": 4000}},
+            "animate": [{{"prop": "box.w", "from": 4000, "to": 1400, "dur": 1}}],
+            "children": [{{"type": "text", "id": "x", "dur": 1, "font": "emoji", "size": 1300,
+                "text": "{three}", "overflow": "visible", "line_height": 1.0003,
+                "shadow": {{"dx": 3, "dy": 3, "blur": 0, "color": "#000000"}}}}]}}"##
+    );
+    let report = build(&doc(3840, &stack), font).err().expect("refused");
+    missing(&report);
+}
+
+/// A gradient of more color stops than drawing allows is refused at any
+/// size, and the message says so.
+#[test]
+fn a_gradient_with_too_many_stops_is_named() {
+    let Some(font) = emoji_font("COLRv1ManyStops") else {
+        return;
+    };
+    let json = doc(1080, &text(r#"["emoji"]"#, 40, "\u{1F600}", ""));
+    let report = build(&json, font).err().expect("refused");
+    let d = missing(&report);
+    assert!(
+        d.message
+            .contains("a gradient of more than 256 color stops"),
+        "{}",
+        d.message
+    );
+}
+
+/// A bitmap font whose 64 ppem strike is damaged, with text whose size
+/// moves through every strike: the font is refused for the whole animation
+/// (the next font draws the glyph at every frame, with a warning), or, with
+/// no later font, the text is refused. No frame is drawn blank. Small images
+/// are found damaged while laying out, large ones once the document is
+/// within its budgets: the rule is the same.
+#[test]
+fn a_damaged_strike_is_refused_for_the_whole_animation() {
+    for fixture in ["sbixStrikes", "sbixStrikesLarge"] {
+        let Some(font) = emoji_font(fixture) else {
+            return;
+        };
+        let grow = r#", "animate": [{"prop": "size", "from": 20, "to": 300, "dur": 1}]"#;
+        // With the plain COLR font after it.
+        let json = doc(1080, &text(r#"["emoji", "colr"]"#, 20, "\u{1F600}", grow));
+        let (r, report) = Renderer::new(scene(&json), fonts_with(font.clone()))
+            .unwrap_or_else(|r| panic!("{fixture}: {:#?}", r.diagnostics));
+        let w = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "color_glyph_fallback")
+            .unwrap_or_else(|| panic!("{fixture}: {:#?}", report.diagnostics));
+        assert!(w.message.contains("damaged"), "{}", w.message);
+        for frame in 0..30 {
+            let img = r
+                .render_frame(frame, &NoMedia, &mut FrameCache::new(false))
+                .unwrap_or_else(|e| panic!("{fixture}: frame {frame}: {e}"));
+            assert!(
+                img.rgba.chunks(4).any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0),
+                "{fixture}: frame {frame} is blank"
+            );
+        }
+        // Without one.
+        let json = doc(1080, &text(r#"["emoji"]"#, 20, "\u{1F600}", grow));
+        let report = build(&json, font.clone()).err().expect("refused");
+        let d = missing(&report);
+        assert!(d.message.contains("damaged"), "{fixture}: {}", d.message);
+        // A size that only ever uses a good strike is fine.
+        let json = doc(1080, &text(r#"["emoji"]"#, 20, "\u{1F600}", ""));
+        assert!(build(&json, font).is_ok(), "{fixture}");
+    }
 }
 
 /// Bitmap images are decoded (to find damaged ones) only once the frame

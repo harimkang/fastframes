@@ -33,10 +33,13 @@ fixed timestamps, so running it again gives byte-identical files.
 | `FFTestEmoji-COLRv1Tangled.ttf` | hostile: the smile is three fills of a 3,000-point star polygon whose edges cross almost everywhere: over the budget at any size |
 | `FFTestEmoji-COLRv1Gradients.ttf` | U+1F900 to U+1F90B map to twelve glyphs of 110 radial gradient fills of the body each: within the budget alone up to about 1,400 px, over the budget of one text node together at 900 px |
 | `FFTestEmoji-COLRv1Nested.ttf` | the smile is 16 multiply composites nested in one another: 16 layers open at once, over the memory limit of one glyph at 4,000 px |
+| `FFTestEmoji-COLRv1ManyStops.ttf` | the smile is 4 layers each filling the body with a radial gradient of 257 color stops, one more than allowed: too complex at any size |
 | `FFTestEmoji-Flags.ttf` | no color data: outline glyphs for regional indicators A to D and a `ccmp` ligature for B followed by C only |
 | `FFTestEmoji-CBDTHuge.ttf` | hostile: the CBDT font with every PNG header declaring 20000 x 20000 pixels |
 | `FFTestEmoji-CBDTCorrupt.ttf` | hostile: the CBDT font with valid PNG headers but garbled compressed pixels |
 | `FFTestEmoji-sbixLarge.ttf` | hostile: U+1FA00 to U+1FA77 map to 120 sbix glyphs at 64 ppem whose PNG headers declare 2048 x 2048 pixels, each image different, with almost no pixel data (decoding fails): a hundred of them are over one text node's budget for decoding, refused from their headers |
+| `FFTestEmoji-sbixStrikes.ttf` | hostile: the sbix glyphs of `FFTestEmoji-sbix.ttf` in strikes at 32, 64 and 128 ppem, every 64 ppem image damaged (a valid 64 x 64 header with almost no pixel data): text whose size passes through 33 to 64 px draws from the damaged strike on some frames only |
+| `FFTestEmoji-sbixStrikesLarge.ttf` | the same with damaged images declaring 1024 x 1024 pixels, which are decoded only once a document is within its budgets |
 
 `make_color_fonts.py` builds the hostile fonts with the attack shape at the
 smallest counts that still cross the limits, to keep them small.
@@ -88,3 +91,8 @@ pyftsubset NotoSans<Script>-Regular.ttf --text-file=strings.txt --layout-feature
 
 A test that needs a font lacking a script's `GSUB` record renames the `GSUB` table of
 the Arabic subset in memory instead of using another file.
+
+A test that needs a font whose layout tables make the shaper fail changes one byte
+of the Arabic subset in memory (offset 7015, from 1 to 80; found by mutating the
+subset) instead of using another file: if the subset is ever rebuilt, find another
+such byte.

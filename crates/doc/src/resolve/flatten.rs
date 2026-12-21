@@ -17,7 +17,7 @@ use super::Loader;
 
 /// The deepest allowed group nesting (a component instance or a repeat
 /// counts as a group).
-pub(crate) const MAX_GROUP_DEPTH: usize = 32;
+pub const MAX_GROUP_DEPTH: usize = 32;
 
 /// The most nodes a document may expand to, counting component contents
 /// and every copy a repeat draws.

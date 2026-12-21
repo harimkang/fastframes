@@ -76,7 +76,7 @@ pub(crate) fn shape_run(
     rtl: bool,
     script: Script,
     features: &[rustybuzz::Feature],
-) -> Vec<Shaped> {
+) -> Option<Vec<Shaped>> {
     let mut buf = rustybuzz::UnicodeBuffer::new();
     // The shaper lets isolate controls stop Arabic joining; inside one segment they
     // change no levels, so they are shaped as word joiners (as long in UTF-8, so
@@ -116,20 +116,45 @@ pub(crate) fn shape_run(
         buf.set_script(s);
     }
     buf.guess_segment_properties();
-    let glyphs = rustybuzz::shape(face, features, buf);
-    glyphs
-        .glyph_infos()
-        .iter()
-        .zip(glyphs.glyph_positions())
-        .map(|(info, pos)| Shaped {
-            font: FontId(0),
-            id: info.glyph_id as u16,
-            grapheme: range.start + info.cluster as usize,
-            advance: pos.x_advance,
-            x_offset: pos.x_offset,
-            y_offset: pos.y_offset,
-        })
-        .collect()
+    let glyphs = guarded(|| rustybuzz::shape(face, features, buf))?;
+    Some(
+        glyphs
+            .glyph_infos()
+            .iter()
+            .zip(glyphs.glyph_positions())
+            .map(|(info, pos)| Shaped {
+                font: FontId(0),
+                id: info.glyph_id as u16,
+                grapheme: range.start + info.cluster as usize,
+                advance: pos.x_advance,
+                x_offset: pos.x_offset,
+                y_offset: pos.y_offset,
+            })
+            .collect(),
+    )
+}
+
+std::thread_local! {
+    /// Set while this thread shapes under [`guarded`].
+    static SHAPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is shaping text with a guard against a font whose
+/// layout tables make the shaper panic: such a panic is reported as an
+/// invalid font, not as a crash, so a panic hook can stay quiet about it.
+pub fn shaping_panic_is_handled() -> bool {
+    SHAPING.with(|s| s.get())
+}
+
+/// Runs the shaper, or `None` if it panics. The shaper keeps no state
+/// between calls (its plan and buffers are built and dropped inside `f`), so
+/// nothing is left half updated. Where panics abort (WebAssembly) this is a
+/// plain call.
+fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
+    let was = SHAPING.with(|s| s.replace(true));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+    SHAPING.with(|s| s.set(was));
+    out
 }
 
 /// Shapes a paragraph. `picks` holds one entry per grapheme cluster, in logical order.
@@ -143,12 +168,14 @@ pub(crate) fn shape_run(
 /// The result is in logical order: glyphs of cluster `i` come before those of cluster
 /// `i + 1`. Inside a right-to-left cluster the glyphs are in reverse visual order, so
 /// they are placed by walking them backwards.
+///
+/// `Err` holds a font whose tables made the shaper fail.
 pub(crate) fn shape(
     faces: &[Option<rustybuzz::Face>],
     text: &str,
     picks: &[Pick],
     style: impl Fn(usize) -> (u32, Joining),
-) -> Vec<Shaped> {
+) -> Result<Vec<Shaped>, FontId> {
     let off = |tags: &[&str]| -> Vec<rustybuzz::Feature> {
         tags.iter()
             .map(|t| {
@@ -206,7 +233,8 @@ pub(crate) fn shape(
         let rtl = p.level % 2 == 1;
         if let Some(face) = faces[p.font.0 as usize].as_ref() {
             let start = picks[i].start;
-            let mut glyphs = shape_run(face, text, start..end, rtl, p.script, features);
+            let mut glyphs =
+                shape_run(face, text, start..end, rtl, p.script, features).ok_or(p.font)?;
             if rtl {
                 glyphs.reverse();
             }
@@ -223,5 +251,5 @@ pub(crate) fn shape(
         }
         i = j;
     }
-    out
+    Ok(out)
 }

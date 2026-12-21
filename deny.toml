@@ -1,0 +1,21 @@
+# Licence policy for `cargo deny check licenses` (run in CI). Only the
+# permissive licences the dependency graph actually uses are allowed; a new
+# dependency under any other licence fails the check.
+
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+# The workspace's own crates are not published.
+[licenses.private]
+ignore = true

@@ -1002,6 +1002,13 @@ fn repeat_counts_carry_their_bounds_in_the_schema() {
         (&json!(1), &json!(1000)),
         "{count:#}"
     );
+    // A wiggle seed is read as a 32-bit unsigned number.
+    let seed = &defs["Wiggle"]["properties"]["seed"];
+    assert_eq!(
+        (&seed["minimum"], &seed["maximum"]),
+        (&json!(0), &json!(u32::MAX)),
+        "{seed:#}"
+    );
     let times = integer(&defs["AnimRepeat"]);
     assert_eq!(
         (&times["minimum"], &times["maximum"]),

@@ -1,5 +1,6 @@
 //! Integration tests against the real FFmpeg programs. Each test that needs
-//! them returns early with a note when they are not installed.
+//! them returns early with a note when they are not installed, or fails when
+//! `FASTFRAMES_REQUIRE_FFMPEG=1` (or `FASTFRAMES_REQUIRE_ALL=1`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,6 +41,12 @@ fn tools() -> Option<Tools> {
     match Tools::locate(None, None) {
         Ok(t) => Some(t),
         Err(e) => {
+            let required = ["FASTFRAMES_REQUIRE_FFMPEG", "FASTFRAMES_REQUIRE_ALL"]
+                .iter()
+                .any(|v| std::env::var_os(v).is_some_and(|v| v == "1"));
+            if required {
+                panic!("FFmpeg is required (FASTFRAMES_REQUIRE_FFMPEG=1 or FASTFRAMES_REQUIRE_ALL=1) but was not found: {e}");
+            }
             eprintln!("skipping: ffmpeg/ffprobe not available ({e})");
             None
         }

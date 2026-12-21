@@ -24,6 +24,12 @@ fn script_font(script: &str) -> Option<Arc<Vec<u8>>> {
     match std::fs::read(&path) {
         Ok(b) => Some(Arc::new(b)),
         Err(_) => {
+            if std::env::var_os("FASTFRAMES_REQUIRE_ALL").is_some_and(|v| v == "1") {
+                panic!(
+                    "{} is missing, and FASTFRAMES_REQUIRE_ALL=1 requires it",
+                    path.display()
+                );
+            }
             println!(
                 "skipping {}: {} not available (see crates/text/tests/fonts/README.md)",
                 std::thread::current().name().unwrap_or("test"),

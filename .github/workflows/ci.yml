@@ -1,11 +1,19 @@
 name: CI
 
+# Pushes to main and pull requests: a pull request's commits run once, as
+# the pull request, not again as pushes to its branch.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
+
+# A newer push to the same pull request or branch cancels the older run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,27 +26,33 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     env:
-      # The html layer tests fail instead of skipping when Chrome is missing.
+      # Tests fail instead of skipping when a requirement is missing: Chrome,
+      # FFmpeg, the test fonts, GSAP (downloaded below). Only the full Lottie
+      # example test still skips, by design: nothing third-party is fetched
+      # for it, and its log line says so.
+      FASTFRAMES_REQUIRE_ALL: "1"
       FASTFRAMES_REQUIRE_CHROME: "1"
+      FASTFRAMES_REQUIRE_FFMPEG: "1"
       # Shared runners are slower than a desktop; double the page load and
       # frame time limits of html layers.
       FASTFRAMES_HTML_TIMEOUT_SCALE: "2"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Read the pinned toolchain
         id: toolchain
         shell: bash
         run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install FFmpeg (Linux)
         if: runner.os == 'Linux'
@@ -98,28 +112,28 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       # Already part of the workspace tests; a step of its own makes a cross-platform layout difference visible at a glance.
       - name: Layout goldens (exact, cross-platform)
-        run: cargo test -p fastframes-render --test layout_golden
+        run: cargo test --locked -p fastframes-render --test layout_golden
 
       # fastframes-render always includes the SVG rasterizer (resvg), so its
       # build covers SVG images on WebAssembly too.
       - name: WebAssembly build of the core crates
         run: |
-          cargo build --target wasm32-unknown-unknown -p fastframes-doc
-          cargo build --target wasm32-unknown-unknown -p fastframes-text
-          cargo build --target wasm32-unknown-unknown -p fastframes-render
+          cargo build --locked --target wasm32-unknown-unknown -p fastframes-doc
+          cargo build --locked --target wasm32-unknown-unknown -p fastframes-text
+          cargo build --locked --target wasm32-unknown-unknown -p fastframes-render
 
       - name: Build the Chrome driver crate
-        run: cargo build -p fastframes-web
+        run: cargo build --locked -p fastframes-web
 
       - name: Release build
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Binary size (at most 10 MB)
         shell: bash
@@ -131,3 +145,15 @@ jobs:
             echo "::error::the release binary is $size bytes, above the $limit byte limit"
             exit 1
           fi
+
+  licenses:
+    name: licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Every dependency must be under a licence deny.toml allows.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check licenses

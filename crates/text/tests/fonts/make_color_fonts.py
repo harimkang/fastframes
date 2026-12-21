@@ -383,6 +383,43 @@ def build_sbix(path):
     fb.save(path)
 
 
+def build_sbix_strikes(path, damaged_side):
+    """Strikes at 32, 64 and 128 ppem; every image of the 64 ppem strike is
+    damaged: a valid header declaring `damaged_side` pixels square, but
+    almost no pixel data. Text whose size moves through 33 to 64 px draws
+    from that strike on some frames only."""
+    fb = base_font("FFTestEmoji sbixStrikes", False)
+    font = fb.font
+    sbix = newTable("sbix")
+    sbix.version = 1
+    sbix.flags = 1
+
+    def chunk(kind, data):
+        c = struct.pack(">I", len(data)) + kind + data
+        return c + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    damaged = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", damaged_side, damaged_side, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(bytes(8)))
+        + chunk(b"IEND", b"")
+    )
+    for ppem in (32, 64, 128):
+        strike = SbixStrike(ppem=ppem, resolution=72)
+        for n in VISIBLE:
+            data = damaged if ppem == 64 else bitmap(n, ppem, (255, 140, 0), (60, 30, 0))
+            strike.glyphs[n] = SbixGlyph(
+                glyphName=n,
+                graphicType="png ",
+                originOffsetX=0,
+                originOffsetY=-round(200 * ppem / UPEM),
+                imageData=data,
+            )
+        sbix.strikes[ppem] = strike
+    font["sbix"] = sbix
+    fb.save(path)
+
+
 # Code points of the glyphs of the `sbixLarge` fixture.
 LARGE_GLYPHS = [0x1FA00 + i for i in range(120)]
 
@@ -575,7 +612,9 @@ class RawColr:
         pos = paints_off
         for i in order:
             at[i] = pos
-            pos += self.SIZES[self.paints[i][0]]
+            kind, args = self.paints[i]
+            # A "stops" radial gradient has `args[0]` stops of 6 bytes.
+            pos += 19 + 6 * args[0] if kind == "stops" else self.SIZES[kind]
         out = b""
         for i in order:
             kind, args = self.paints[i]
@@ -595,6 +634,13 @@ class RawColr:
                 out += struct.pack(">hhHhhH", 500, 300, 0, 500, 300, 420)
                 out += struct.pack(">BH", 0, 2)
                 out += struct.pack(">hHh", 0, 0, 1 << 14) + struct.pack(">hHh", 1 << 14, 1, 1 << 14)
+            elif kind == "stops":  # stop count: palette colors 0 and 1 by turns
+                n = args[0]
+                out += bytes([6]) + (16).to_bytes(3, "big")
+                out += struct.pack(">hhHhhH", 500, 300, 0, 500, 300, 420)
+                out += struct.pack(">BH", 0, n)
+                for k in range(n):
+                    out += struct.pack(">hHh", (k << 14) // max(n - 1, 1), k % 2, 1 << 14)
         base_list = struct.pack(">I", len(self.bases))
         for glyph, paint in sorted(self.bases):
             base_list += struct.pack(">HI", glyph, at[paint] - list_off)
@@ -662,6 +708,19 @@ def heavy_composite(order):
     item = c.paint("composite", body, body, 24)
     c.bases.append((order.index("smile"), c.colr_layers([item] * 70)))
     return c
+
+
+def many_stops(stops, fills):
+    """The smile: `fills` layers each filling the body with a radial gradient
+    of `stops` color stops."""
+
+    def make(order):
+        c = RawColr()
+        item = c.paint("glyph", c.paint("stops", stops), order.index("smile.body"))
+        c.bases.append((order.index("smile"), c.colr_layers([item] * fills)))
+        return c
+
+    return make
 
 
 def zigzag(n, x0, y0, x1, y1):
@@ -801,6 +860,8 @@ def main():
     build_colr1(os.path.join(here, "FFTestEmoji-COLRv1.ttf"))
     build_sbix(os.path.join(here, "FFTestEmoji-sbix.ttf"))
     build_sbix_large(os.path.join(here, "FFTestEmoji-sbixLarge.ttf"))
+    build_sbix_strikes(os.path.join(here, "FFTestEmoji-sbixStrikes.ttf"), 64)
+    build_sbix_strikes(os.path.join(here, "FFTestEmoji-sbixStrikesLarge.ttf"), 1024)
     build_cbdt(os.path.join(here, "FFTestEmoji-CBDT.ttf"))
     build_empty(os.path.join(here, "FFTestEmoji-Empty.ttf"))
     build_colr1_sweep(os.path.join(here, "FFTestEmoji-COLRv1Sweep.ttf"))
@@ -837,6 +898,9 @@ def main():
         {cp: "g%d" % i for i, cp in enumerate(GRADIENT_GLYPHS)},
     )
     build_raw_colr(colr1, os.path.join(here, "FFTestEmoji-COLRv1Nested.ttf"), nested_layers)
+    build_raw_colr(
+        colr1, os.path.join(here, "FFTestEmoji-COLRv1ManyStops.ttf"), many_stops(257, 4)
+    )
     cbdt = os.path.join(here, "FFTestEmoji-CBDT.ttf")
     build_cbdt_patched(cbdt, os.path.join(here, "FFTestEmoji-CBDTHuge.ttf"), huge)
     build_cbdt_patched(cbdt, os.path.join(here, "FFTestEmoji-CBDTCorrupt.ttf"), corrupt)

@@ -87,7 +87,9 @@ impl Lower<'_> {
             line_height: p
                 .line_height
                 .map_or(1.2, |v| self.positive(e, "/line_height", v, "line_height")),
-            letter_spacing: p.letter_spacing.unwrap_or(0.0) as f32,
+            letter_spacing: p.letter_spacing.map_or(0.0, |v| {
+                self.spacing(e, "/letter_spacing", v, size, "letter_spacing")
+            }),
             ligatures: p.ligatures.unwrap_or(true),
             break_mode: p.break_.unwrap_or(BreakMode::Word),
             overflow: p.overflow.unwrap_or(Overflow::Error),
@@ -252,11 +254,44 @@ impl Lower<'_> {
                 Some(c) => Some(self.color(e, &format!("{at}/highlight"), c)),
                 None => props.highlight,
             },
-            letter_spacing: span
-                .letter_spacing
-                .map_or(props.letter_spacing, |v| v as f32),
+            letter_spacing: span.letter_spacing.map_or(props.letter_spacing, |v| {
+                self.spacing(
+                    e,
+                    &format!("{at}/letter_spacing"),
+                    v,
+                    size,
+                    "span letter_spacing",
+                )
+            }),
             ligatures: span.ligatures.unwrap_or(props.ligatures),
         }
+    }
+
+    /// A `letter_spacing` of text at `size` px: from minus half the size
+    /// (characters overlap by half an em at most) to 10 times the size.
+    fn spacing(&mut self, e: &Entry, field: &str, v: f64, size: f32, what: &str) -> f32 {
+        let (lo, hi) = (-0.5 * f64::from(size), 10.0 * f64::from(size));
+        if !(v.is_finite() && (lo..=hi).contains(&v)) {
+            self.err(
+                e,
+                "invalid_value",
+                field,
+                format!(
+                    "{what} of \"{}\" must be from {} to {} px (minus half to 10 times the size of {} px), got {}",
+                    e.id,
+                    super::compact(lo),
+                    super::compact(hi),
+                    super::compact(f64::from(size)),
+                    super::compact(v)
+                ),
+                &format!(
+                    "Use a value from {} to {}.",
+                    super::compact(lo),
+                    super::compact(hi)
+                ),
+            );
+        }
+        v as f32
     }
 
     fn background(&mut self, e: &Entry, b: &Background) -> SBackground {

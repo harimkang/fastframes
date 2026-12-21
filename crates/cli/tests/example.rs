@@ -106,7 +106,11 @@ fn json(o: &Output) -> Value {
 #[test]
 fn example_short_checks_clean_for_shorts() {
     let Some(dir) = example_project() else {
-        eprintln!("skipping: ffmpeg/ffprobe are not installed");
+        support::skip(
+            "an example test",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
         return;
     };
     let out = run(
@@ -123,7 +127,11 @@ fn example_short_checks_clean_for_shorts() {
 #[test]
 fn example_short_renders_to_the_expected_stream() {
     let Some(dir) = example_project() else {
-        eprintln!("skipping: ffmpeg/ffprobe are not installed");
+        support::skip(
+            "an example test",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
         return;
     };
     let inspect = json(&run(dir, &["inspect", "short.job.json", "--json"]));
@@ -186,7 +194,11 @@ fn example_short_renders_to_the_expected_stream() {
 #[test]
 fn example_short_makes_a_sheet() {
     let Some(dir) = example_project() else {
-        eprintln!("skipping: ffmpeg/ffprobe are not installed");
+        support::skip(
+            "an example test",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
         return;
     };
     let out = run(
@@ -514,7 +526,9 @@ fn lottie_example_needs_its_vendor_files() {
     let Some(vendor) = std::env::var_os("FASTFRAMES_TEST_LOTTIE_DIR").map(PathBuf::from) else {
         println!(
             "skipping the rest of lottie_example_needs_its_vendor_files: set \
-             FASTFRAMES_TEST_LOTTIE_DIR to a directory with lottie.min.js and animation.json"
+             FASTFRAMES_TEST_LOTTIE_DIR to a directory with lottie.min.js and animation.json \
+             (skipped by design in CI, even with FASTFRAMES_REQUIRE_ALL=1: nothing \
+             third-party is fetched for this example)"
         );
         return;
     };

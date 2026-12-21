@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use fastframes_text::{
     layout_runs, layout_runs_with, Align, BreakMode, ColorKind, ColorProblem, ColrComposite,
-    ColrPaint, ColrSink, Direction, FontDb, FontId, ParaStyle, Run, RunStyle, TextError,
-    TextLayout,
+    ColrPaint, ColrSink, Complexity, Direction, FontDb, FontId, ParaStyle, Run, RunStyle,
+    TextError, TextLayout,
 };
 
 fn para() -> ParaStyle {
@@ -248,7 +248,10 @@ fn colr_paint_graph_over_budget_is_not_drawable() {
         err,
         TextError::MissingGlyph {
             chars: vec!['\u{1F600}'],
-            unusable: vec![('\u{1F600}', ColorProblem::TooComplex)],
+            unusable: vec![(
+                '\u{1F600}',
+                ColorProblem::TooComplex(Complexity::Operations)
+            )],
         }
     );
     let l = lay(&db, vec![bomb, good], "\u{1F600}", 40.0).unwrap();
@@ -495,4 +498,29 @@ fn refused_color_glyphs_fall_back_to_the_next_font() {
             unusable: vec![('\u{1F600}', ColorProblem::TooMuchWork { px: 200 })],
         }
     );
+}
+
+/// A gradient of more color stops than drawing allows (one more than
+/// `COLR_MAX_STOPS`) makes the glyph too complex at any size: the next font
+/// draws it.
+#[test]
+fn a_gradient_with_too_many_stops_is_refused() {
+    let (Some(many), Some(good)) = (
+        common::emoji_font("COLRv1ManyStops"),
+        common::emoji_font("COLRv1"),
+    ) else {
+        return;
+    };
+    let mut db = FontDb::new();
+    let many = db.add("many", many).unwrap();
+    let good = db.add("good", good).unwrap();
+    assert_eq!(
+        lay(&db, vec![many], "\u{1F600}", 40.0).unwrap_err(),
+        TextError::MissingGlyph {
+            chars: vec!['\u{1F600}'],
+            unusable: vec![('\u{1F600}', ColorProblem::TooComplex(Complexity::Stops))],
+        }
+    );
+    let l = lay(&db, vec![many, good], "\u{1F600}", 40.0).unwrap();
+    assert_eq!(l.glyphs[0].font, good);
 }
