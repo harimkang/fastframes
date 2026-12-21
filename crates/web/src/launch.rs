@@ -162,6 +162,12 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
         // SwiftShader.
         "--disable-gpu-rasterization",
         "--disable-gpu-compositing",
+        // Draw a frame as soon as one is asked for instead of at the next
+        // 60 Hz tick: the seek's animation-frame waits and the screenshot
+        // each waited for one. Frames are a function of the frame time,
+        // not of when they were drawn.
+        "--disable-frame-rate-limit",
+        "--disable-gpu-vsync",
         // Every frame in the page's own process, where the page's request
         // interception, shim and clock reach it (see `Page::open`).
         "--disable-site-isolation-trials",
@@ -651,6 +657,14 @@ mod tests {
             allow_network,
             proxy: Some("127.0.0.1:4000".into()),
             timeouts: Timeouts::scaled(1.0),
+        }
+    }
+
+    #[test]
+    fn frames_are_not_held_to_the_display_rate() {
+        let args = chrome_args(&cfg(false), Path::new("/tmp/p"));
+        for flag in ["--disable-frame-rate-limit", "--disable-gpu-vsync"] {
+            assert!(args.iter().any(|a| a == flag), "{flag}: {args:?}");
         }
     }
 
