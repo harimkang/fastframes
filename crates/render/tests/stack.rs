@@ -1715,6 +1715,37 @@ fn bf_case(kind: &str, seed: u64, text_w: f64) -> (String, BfCheck, String) {
                     "size": 24, "fill": "#ffffff", "box": {"x": 10, "y": 100}}]});
             (bf_doc(rp), BfCheck::TextOut, "txt".into())
         }
+        "prod_turn" | "prod_scale" => {
+            // A wiggling turn or scale of a small group above a child whose
+            // own position wiggles: the two multiply.
+            let group = if kind == "prod_turn" {
+                bf_wiggle("transform.rotate", r.pick(&[20.0, 40.0]), seed)
+            } else {
+                bf_wiggle("transform.scale", r.pick(&[0.5, 1.0]), seed)
+            };
+            let child = bf_wiggle(
+                r.pick(&["transform.translate.x", "box.x"]),
+                r.pick(&[100.0, 200.0]),
+                seed + 7,
+            );
+            let (x, y) = (r.num(500.0, 700.0).round(), r.num(400.0, 560.0).round());
+            let g = json!({"id": "g", "type": "group", "dur": BF_DUR, "box": {"x": x, "y": y, "w": 10, "h": 10},
+                "animate": [group],
+                "children": [{"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello", "font": "bold",
+                    "size": 24, "fill": "#ffffff", "box": {"x": -25, "y": -8}, "animate": [child]}]});
+            (bf_doc(g), BfCheck::TextOut, "txt".into())
+        }
+        "prod_origin" => {
+            // A group whose `box.w` wiggle moves its centred origin, and
+            // which turns about it, with a child near its far end.
+            let g = json!({"id": "g", "type": "group", "dur": BF_DUR,
+                "box": {"x": r.num(300.0, 500.0).round(), "y": r.num(450.0, 560.0).round(), "w": 200, "h": 20},
+                "animate": [bf_wiggle("transform.rotate", r.pick(&[20.0, 40.0]), seed),
+                            bf_wiggle("box.w", r.pick(&[200.0, 400.0]), seed + 7)],
+                "children": [{"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello", "font": "bold",
+                    "size": 24, "fill": "#ffffff", "box": {"x": 70, "y": 0}}]});
+            (bf_doc(g), BfCheck::TextOut, "txt".into())
+        }
         "wrap" => {
             // A wrapping row near the bottom right: three rects, one with a
             // size wiggle, then the text, which a break can move.
@@ -1864,6 +1895,9 @@ fn wiggle_checks_cover_every_frame() {
         "repeat",
         "appear",
         "wrap",
+        "prod_turn",
+        "prod_scale",
+        "prod_origin",
     ];
     let (_, fneg, _) = bf_run(&kinds, 10, 1);
     assert_eq!(fneg, 0);
@@ -1872,7 +1906,8 @@ fn wiggle_checks_cover_every_frame() {
 /// The shapes the brute-force check once missed, a few of each, at every
 /// frame: position plus size wiggles, size wiggles of turned text, a
 /// turning or scaling group around a far child, `motion.progress`,
-/// repeat offsets, and a stack child shown only between sampled frames.
+/// repeat offsets, a stack child shown only between sampled frames, and a
+/// wiggled turn or scale above a wiggled position or size.
 #[test]
 fn wiggle_reach_covers_turns_paths_copies_and_brief_children() {
     let kinds = [
@@ -1882,6 +1917,9 @@ fn wiggle_reach_covers_turns_paths_copies_and_brief_children() {
         "motion",
         "repeat",
         "appear",
+        "prod_turn",
+        "prod_scale",
+        "prod_origin",
     ];
     let (real, fneg, _) = bf_run(&kinds, 3, 1);
     assert!(

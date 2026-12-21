@@ -68,7 +68,13 @@ along x and y:
   their amplitude makes over the point's distance from the transform
   origin. A wiggling group turns or scales everything it holds, so the
   distance is taken from the group's origin to each descendant, however far
-  outside the group's own box that descendant is.
+  outside the group's own box that descendant is. A node with such a
+  wiggle counts as turned even at a frame where the wiggle passes through
+  no turn, and the moves and growth of what it holds are taken in any
+  direction it can turn them (and as much longer as it can scale them),
+  so a wiggled turn or scale above a wiggled position or size is
+  covered. A size wiggle that moves a turning node's transform origin
+  turns with it too.
 - `motion.progress` moves the node by the amplitude times the length of
   the path, and, on a path with `rotate: true`, may also turn it.
 - On a repeat, `offset.x` and `offset.y` add up over the copies: the n-th
@@ -99,6 +105,11 @@ but never further out than that box.
 A node in a stack is also checked at each frame where something in the
 outermost stack around it starts or ends: a child shown only between the
 sampled frames still moves its siblings.
+
+Tweens and keyframes are taken at the sampled frame only: a wiggle under
+a tween that turns or scales a group over time is counted with the turn
+and scale the tween has at that frame, so where the tween later turns
+further, the wiggle can carry the node further than reported.
 
 This is a conservative estimate, not the exact peak, so a node that shakes
 close to an edge can be reported although it never quite crosses it. A
