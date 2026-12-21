@@ -44,11 +44,80 @@ pub fn extra_args_from_env() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Chrome features turned off (one flag: a later `--disable-features`
-/// replaces an earlier one). Site isolation of sandboxed frames and of other
-/// sites: every frame stays in the page's process (see `Page::open`).
-const DISABLED_FEATURES: &str =
-    "--disable-features=IsolateSandboxedIframes,site-per-process,IsolateOrigins";
+/// Chrome features turned off. Site isolation of sandboxed frames and of
+/// other sites: every frame stays in the page's process (see `Page::open`).
+/// One flag holds them all, with the user's own `--disable-features` merged
+/// in (a later `--disable-features` would replace an earlier one).
+const DISABLED_FEATURES: [&str; 3] = [
+    "IsolateSandboxedIframes",
+    "site-per-process",
+    "IsolateOrigins",
+];
+
+/// Flags that `FASTFRAMES_CHROME_ARGS` may never hold: they would open the
+/// browser to other local processes (a DevTools port), move its profile out
+/// of fastframes' hands, turn site isolation back on (frames the shim and
+/// the request rules do not reach) or turn off the same-origin rules.
+const REFUSED_ALWAYS: [&str; 10] = [
+    "remote-debugging-port",
+    "remote-debugging-address",
+    "remote-debugging-pipe",
+    "user-data-dir",
+    "site-per-process",
+    "isolate-origins",
+    "force-enable-site-isolation",
+    "disable-web-security",
+    "load-extension",
+    "remote-allow-origins",
+];
+
+/// Flags refused without `--allow-network`: they change how hosts are
+/// resolved or which proxy is used, and so could route around the project
+/// server. With the network allowed they are the user's choice (a company
+/// proxy, say).
+const REFUSED_OFFLINE: [&str; 7] = [
+    "proxy-server",
+    "no-proxy-server",
+    "proxy-bypass-list",
+    "proxy-pac-url",
+    "proxy-auto-detect",
+    "host-resolver-rules",
+    "host-rules",
+];
+
+/// The switch name of a command-line flag (`--Name=v` gives `name`), or
+/// `None` for an argument that is not a switch.
+fn switch_name(arg: &str) -> Option<String> {
+    let rest = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    let name = rest.split('=').next().unwrap_or(rest);
+    Some(name.to_ascii_lowercase())
+}
+
+/// Refuses user flags that would undo the boundaries html layers rely on
+/// (see [`REFUSED_ALWAYS`] and [`REFUSED_OFFLINE`]); `--enable-features`
+/// may not turn a feature of [`DISABLED_FEATURES`] back on.
+pub(crate) fn check_extra_args(cfg: &ChromeConfig) -> Result<(), WebError> {
+    for arg in &cfg.extra_args {
+        let Some(name) = switch_name(arg) else {
+            continue;
+        };
+        let refused = REFUSED_ALWAYS.contains(&name.as_str())
+            || (!cfg.allow_network
+                && (REFUSED_OFFLINE.contains(&name.as_str()) || name.starts_with("winhttp-proxy")))
+            || (name == "enable-features"
+                && arg.split(['=', ',']).skip(1).any(|f| {
+                    let f = f.split(['<', ':']).next().unwrap_or(f);
+                    DISABLED_FEATURES.iter().any(|d| d.eq_ignore_ascii_case(f))
+                }));
+        if refused {
+            return Err(WebError::Launch(format!(
+                "FASTFRAMES_CHROME_ARGS may not contain {arg}: it would undo the limits \
+                 html layers run under (network, site isolation or the DevTools pipe)"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// The command-line flags for `cfg` with profile directory `profile`.
 pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
@@ -85,10 +154,22 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
         // Every frame in the page's own process, where the page's request
         // interception, shim and clock reach it (see `Page::open`).
         "--disable-site-isolation-trials",
-        DISABLED_FEATURES,
     ] {
         args.push(flag.to_string());
     }
+    let mut disabled: Vec<String> = DISABLED_FEATURES.iter().map(|f| f.to_string()).collect();
+    for arg in &cfg.extra_args {
+        if switch_name(arg).as_deref() == Some("disable-features") {
+            if let Some((_, list)) = arg.split_once('=') {
+                disabled.extend(
+                    list.split(',')
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_string),
+                );
+            }
+        }
+    }
+    args.push(format!("--disable-features={}", disabled.join(",")));
     if !cfg.allow_network {
         args.push("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".to_string());
         if let Some(addr) = &cfg.proxy {
@@ -98,7 +179,12 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
             args.push(format!("--proxy-bypass-list=<-loopback>;{addr}"));
         }
     }
-    args.extend(cfg.extra_args.iter().cloned());
+    args.extend(
+        cfg.extra_args
+            .iter()
+            .filter(|a| switch_name(a).as_deref() != Some("disable-features"))
+            .cloned(),
+    );
     args
 }
 
@@ -391,6 +477,7 @@ fn launch_impl(cfg: &ChromeConfig) -> Result<Browser, WebError> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    check_extra_args(cfg)?;
     let profile = create_profile_dir()?;
 
     // The shell moves our stdin/stdout pipes to fd 3/4, where Chrome expects
@@ -506,6 +593,90 @@ mod tests {
             proxy: Some("127.0.0.1:4000".into()),
             timeouts: Timeouts::scaled(1.0),
         }
+    }
+
+    #[test]
+    fn extra_flags_cannot_undo_the_boundaries() {
+        let refused = |flags: &[&str], allow_network: bool| {
+            let mut c = cfg(allow_network);
+            c.extra_args = flags.iter().map(|f| f.to_string()).collect();
+            check_extra_args(&c).is_err()
+        };
+        // Always: the DevTools endpoint, the profile and the isolation.
+        for f in [
+            "--remote-debugging-port=9222",
+            "--remote-debugging-address=0.0.0.0",
+            "--remote-debugging-pipe",
+            "--user-data-dir=/tmp/x",
+            "--site-per-process",
+            "--isolate-origins=https://a.test",
+            "--enable-features=Foo,site-per-process",
+            "--enable-features=IsolateSandboxedIframes",
+            "--force-enable-site-isolation",
+            "--disable-web-security",
+            "--load-extension=/tmp/ext",
+            "--proxy-server=http://1.2.3.4:80",
+        ] {
+            assert!(refused(&[f], false), "{f} with the network off");
+        }
+        for f in [
+            "--remote-debugging-port=9222",
+            "--user-data-dir=/tmp/x",
+            "--site-per-process",
+            "--enable-features=IsolateOrigins",
+            "--disable-web-security",
+        ] {
+            assert!(refused(&[f], true), "{f} with the network on");
+        }
+        // Without the network: anything that routes or resolves hosts.
+        for f in [
+            "--proxy-server=socks5://h:1",
+            "--no-proxy-server",
+            "--proxy-bypass-list=*",
+            "--proxy-pac-url=http://h/p.pac",
+            "--proxy-auto-detect",
+            "--host-resolver-rules=MAP * 1.2.3.4",
+            "--host-rules=MAP * 1.2.3.4",
+            "--winhttp-proxy-resolver",
+        ] {
+            assert!(refused(&[f], false), "{f}");
+            assert!(
+                !refused(&[f], true),
+                "{f} is the user's choice with --allow-network"
+            );
+        }
+        // Harmless flags pass; spelling with one dash or a value counts.
+        assert!(!refused(
+            &["--no-sandbox", "--enable-features=Foo", "--disable-gpu"],
+            false
+        ));
+        assert!(refused(&["-remote-debugging-port=1"], false));
+        assert!(refused(&["--Remote-Debugging-Port=1"], false));
+    }
+
+    #[test]
+    fn disabled_features_of_the_user_are_merged_into_ours() {
+        let mut c = cfg(false);
+        c.extra_args = vec!["--disable-features=Foo,Bar".into(), "--no-sandbox".into()];
+        let args = chrome_args(&c, Path::new("/p"));
+        let disabled: Vec<&String> = args
+            .iter()
+            .filter(|a| a.starts_with("--disable-features="))
+            .collect();
+        assert_eq!(disabled.len(), 1, "{args:?}");
+        for f in [
+            "IsolateSandboxedIframes",
+            "site-per-process",
+            "IsolateOrigins",
+            "Foo",
+            "Bar",
+        ] {
+            assert!(
+                disabled[0].split(['=', ',']).any(|x| x == f),
+                "{f}: {args:?}"
+            );
+        }
+        assert!(args.contains(&"--no-sandbox".to_string()));
     }
 
     #[test]

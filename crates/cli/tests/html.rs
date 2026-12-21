@@ -173,7 +173,8 @@ impl Drop for ChromeSlot {
 }
 
 /// The Chrome to test with, or `None` after printing a skip note. Panics when
-/// `FASTFRAMES_REQUIRE_CHROME=1` and no Chrome is found.
+/// `FASTFRAMES_REQUIRE_CHROME=1` (or `FASTFRAMES_REQUIRE_ALL=1`) and no Chrome
+/// is found.
 fn chrome_or_skip(test: &str) -> Option<ChromeSlot> {
     if cfg!(windows) {
         println!("skipping {test}: Chrome not available (html layers are unsupported on Windows)");
@@ -185,8 +186,8 @@ fn chrome_or_skip(test: &str) -> Option<ChromeSlot> {
     match fastframes_web::find_chrome(None, env.as_deref(), home.as_deref(), path_var.as_deref()) {
         Ok(p) => Some(ChromeSlot::take(p)),
         Err(e) => {
-            if std::env::var_os("FASTFRAMES_REQUIRE_CHROME").is_some_and(|v| v == "1") {
-                panic!("{test}: FASTFRAMES_REQUIRE_CHROME=1 but no Chrome was found: {e}");
+            if support::required("FASTFRAMES_REQUIRE_CHROME") {
+                panic!("{test}: Chrome is required (FASTFRAMES_REQUIRE_CHROME=1 or FASTFRAMES_REQUIRE_ALL=1) but none was found: {e}");
             }
             println!(
                 "skipping {test}: Chrome not available (install one or set FASTFRAMES_CHROME; \
@@ -240,6 +241,38 @@ fn png_px(path: &Path, x: u32, y: u32) -> [u8; 4] {
 }
 
 // --- without Chrome -------------------------------------------------------------------
+
+/// Extra Chrome flags that would undo the network or isolation limits are
+/// refused before any browser starts (so no Chrome is needed here).
+#[cfg(unix)]
+#[test]
+fn chrome_args_that_undo_the_limits_are_refused() {
+    let p = Project::new();
+    p.doc("doc.ff.json", &html_doc("counter.html", 1.0, json!({})));
+    for flags in [
+        "--no-sandbox --remote-debugging-port=9222",
+        "--proxy-server=http://10.0.0.1:3128",
+        "--enable-features=site-per-process",
+    ] {
+        let o = p.run_env(
+            &[
+                "hash",
+                "doc.ff.json",
+                "--no-cache",
+                "--chrome-path",
+                "/usr/bin/true",
+                "--json",
+            ],
+            &[("FASTFRAMES_CHROME_ARGS", flags)],
+        );
+        assert_ne!(code(&o), 0, "{flags}: {}", stdout(&o));
+        let all = format!("{}{}", stdout(&o), stderr(&o));
+        assert!(
+            all.contains("FASTFRAMES_CHROME_ARGS may not contain"),
+            "{flags}: {all}"
+        );
+    }
+}
 
 #[test]
 fn check_without_chrome_skips_the_html_stage() {

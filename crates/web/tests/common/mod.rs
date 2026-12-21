@@ -94,7 +94,8 @@ impl std::ops::Deref for ChromeSlot {
 }
 
 /// The Chrome to test with, or `None` after printing a skip note. Panics when
-/// `FASTFRAMES_REQUIRE_CHROME=1` and no Chrome is found. Waits while
+/// `FASTFRAMES_REQUIRE_CHROME=1` (or `FASTFRAMES_REQUIRE_ALL=1`) and no Chrome
+/// is found. Waits while
 /// [`MAX_BROWSERS`] other tests hold one.
 pub fn chrome_or_skip(test: &str) -> Option<ChromeSlot> {
     if cfg!(windows) {
@@ -107,8 +108,9 @@ pub fn chrome_or_skip(test: &str) -> Option<ChromeSlot> {
     match fastframes_web::find_chrome(None, env.as_deref(), home.as_deref(), path_var.as_deref()) {
         Ok(p) => Some(ChromeSlot::take(p)),
         Err(e) => {
-            if std::env::var_os("FASTFRAMES_REQUIRE_CHROME").is_some_and(|v| v == "1") {
-                panic!("{test}: FASTFRAMES_REQUIRE_CHROME=1 but no Chrome was found: {e}");
+            let set = |v: &str| std::env::var_os(v).is_some_and(|v| v == "1");
+            if set("FASTFRAMES_REQUIRE_CHROME") || set("FASTFRAMES_REQUIRE_ALL") {
+                panic!("{test}: Chrome is required (FASTFRAMES_REQUIRE_CHROME=1 or FASTFRAMES_REQUIRE_ALL=1) but none was found: {e}");
             }
             println!(
                 "skipping {test}: Chrome not available (install one or set FASTFRAMES_CHROME; \
