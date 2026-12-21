@@ -446,8 +446,9 @@ The same happens when the glyph's image is damaged in a bitmap strike that
 one of the sizes the text takes draws from. The character still shows, but
 not in the font that was asked for first.
 
-- Reported once per character and font when the text is laid out, also by
-  `render`. The message names the character, the size, what makes the text
+- Reported once per character and font when the text is laid out (also
+  when several spans or cues use the character; the message names the
+  largest size it is refused at), also by `render`. The message names the character, the size, what makes the text
   that large and the font that draws it. The path is the `font` field: the
   span's when the span sets its own fonts, else the node's.
 - How to fix: use a smaller size or scale (or, for a damaged image, repair

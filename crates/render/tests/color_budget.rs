@@ -483,6 +483,31 @@ fn shrinking_text_is_checked_at_every_size_it_may_take() {
     assert!(missing(&report).message.contains("damaged"));
 }
 
+/// A fallback is reported once per character and font, also when several
+/// spans or cues use the character.
+#[test]
+fn a_color_glyph_fallback_is_reported_once() {
+    let Some(font) = emoji_font("sbixStrikes") else {
+        return;
+    };
+    let spans = r##"{"id": "x", "type": "text", "dur": 1, "box": {"x": 10, "y": 10, "w": 1000},
+        "font": ["regular", "emoji", "colr"], "size": 48,
+        "spans": [{"text": "A😀 "}, {"text": "😀", "size": "1.2x", "fill": "#ff0000"}]}"##;
+    let cues = r#"{"id": "x", "type": "captions", "dur": 2, "box": {"x": 10, "y": 10, "w": 1000},
+        "font": "regular", "fallback": ["emoji", "colr"], "size": 48,
+        "cues": [{"text": "😀 one", "start": 0, "end": 1}, {"text": "two 😀", "start": 1, "end": 2}]}"#;
+    for clip in [spans, cues] {
+        let (_, report) = Renderer::new(scene(&doc(1080, clip)), fonts_with(font.clone()))
+            .unwrap_or_else(|r| panic!("{:#?}", r.diagnostics));
+        let n = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "color_glyph_fallback")
+            .count();
+        assert_eq!(n, 1, "{clip}: {:#?}", report.diagnostics);
+    }
+}
+
 /// Bitmap images are decoded (to find damaged ones) only once the frame
 /// budget is met: fifteen nodes of twenty different 2,048 x 2,048 images
 /// each are refused together from the images' headers, quickly.

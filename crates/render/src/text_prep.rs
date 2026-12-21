@@ -1198,10 +1198,29 @@ fn prepare_node(
                         TextWarning::SpacingInCursiveScript { script: s, .. },
                         TextWarning::SpacingInCursiveScript { script: t, .. },
                     ) => s == t,
+                    // Once per character and font (spans and cues may
+                    // repeat it): at the largest size it is refused at.
+                    (
+                        TextWarning::ColorFallback {
+                            ch: a, refused: f, ..
+                        },
+                        TextWarning::ColorFallback {
+                            ch: b, refused: g, ..
+                        },
+                    ) => a == b && f == g,
                     _ => false,
                 };
-                if !seen.iter().any(same) {
-                    seen.push(w);
+                let px = |w: &TextWarning| match w {
+                    TextWarning::ColorFallback {
+                        problem: ColorProblem::TooMuchWork { px },
+                        ..
+                    } => *px,
+                    _ => 0,
+                };
+                match seen.iter().position(same) {
+                    None => seen.push(w),
+                    Some(i) if px(w) > px(seen[i]) => seen[i] = w,
+                    Some(_) => {}
                 }
             }
         }
