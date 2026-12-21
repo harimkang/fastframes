@@ -941,3 +941,77 @@ fn a_dash_pattern_drawn_solid_is_reported() {
     );
     assert!(!has(&lint_json(&doc(&[&trimmed])), "dash_too_dense"));
 }
+
+// --- blend_in_transition --------------------------------------------------------
+
+/// A track of two clips, `a` then `b` entering over it with a slide from
+/// 0.5 s to 1 s; `extra` goes into `b` (and `a_extra` into `a`).
+fn transition_track(a_extra: &str, b_extra: &str) -> String {
+    let a = format!(
+        r##"{{"id": "a", "type": "rect", "dur": 1, "box": {{"x": 10, "y": 10, "w": 100, "h": 60}},
+            "fill": "#ffffff20"{a_extra}}}"##
+    );
+    let b = format!(
+        r##"{{"id": "b", "type": "group", "at": 0.5, "dur": 2, "box": {{"w": 300, "h": 100}},
+            "transition": {{"type": "slide", "dur": 0.5}},
+            "children": [{{"id": "glass", "type": "rect", "dur": 2,
+                "box": {{"x": 150, "y": 10, "w": 100, "h": 60}}, "fill": "#ffffff20"{b_extra}}}]}}"##
+    );
+    let bg = r##"{"id": "bg", "type": "rect", "dur": 3, "fill": "#c00000"}"##;
+    format!(
+        r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": 300, "height": 100, "fps": 30, "background": "#000000"}},
+            "tracks": [{{"id": "under", "clips": [{bg}]}}, {{"id": "t", "clips": [{a}, {b}]}}]}}"##
+    )
+}
+
+#[test]
+fn a_backdrop_on_a_track_with_a_transition_is_reported() {
+    let r = lint_json(&transition_track("", r#", "backdrop": {"blur": 8}"#));
+    let d = find(&r, "blend_in_transition").expect("reported");
+    assert_eq!(d.target.as_ref().unwrap().id, "glass");
+    assert!(d.message.contains("backdrop"), "{}", d.message);
+    // The transition is named by its incoming clip, with its time window.
+    assert!(d.message.contains("\"b\""), "{}", d.message);
+    assert!(
+        d.message.contains("0.50 s") && d.message.contains("1.00 s"),
+        "{}",
+        d.message
+    );
+    assert_eq!(d.at, Some(0.5));
+    assert!(d.next[0].contains("another track"), "{:?}", d.next);
+}
+
+#[test]
+fn a_blend_on_the_outgoing_clip_is_reported_too() {
+    let r = lint_json(&transition_track(r#", "blend": "multiply""#, ""));
+    let d = find(&r, "blend_in_transition").expect("reported");
+    assert_eq!(d.target.as_ref().unwrap().id, "a");
+    assert!(d.message.contains("multiply"), "{}", d.message);
+}
+
+#[test]
+fn blend_and_backdrop_without_a_transition_are_fine() {
+    let clip = r##"{"id": "g", "type": "rect", "dur": 1, "box": {"w": 10, "h": 10},
+        "fill": "#ffffff20", "blend": "screen", "backdrop": {"blur": 4}}"##;
+    assert!(!has(&lint_json(&doc(&[clip])), "blend_in_transition"));
+    // A normal blend and no backdrop on the transition track: nothing to say.
+    assert!(!has(
+        &lint_json(&transition_track("", "")),
+        "blend_in_transition"
+    ));
+}
+
+#[test]
+fn a_node_that_ends_before_the_transition_is_fine() {
+    // `early` ends at 1 s; the transition into `d` runs from 2.5 s to 3 s.
+    let two = r##"{"format": "fastframes", "version": 1,
+        "canvas": {"width": 300, "height": 100, "fps": 30, "background": "#000000"},
+        "tracks": [{"id": "t", "clips": [
+            {"id": "early", "type": "rect", "dur": 1, "box": {"w": 10, "h": 10}, "fill": "#ffffff20",
+             "backdrop": {"blur": 8}},
+            {"id": "c", "type": "rect", "at": 1, "dur": 2, "fill": "#000"},
+            {"id": "d", "type": "rect", "at": 2.5, "dur": 1, "fill": "#fff",
+             "transition": {"type": "crossfade", "dur": 0.5}}]}]}"##;
+    assert!(!has(&lint_json(two), "blend_in_transition"));
+}

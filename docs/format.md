@@ -559,6 +559,11 @@ A clip on a track may enter over the clip before it:
   the left edge toward the right. Defaults: `slide` goes `left`, `wipe` goes
   `right`. A crossfade has no direction.
 
+While a transition runs, all clips of its track are drawn into one layer
+first. During that time a `backdrop` on that track sees nothing below the
+track and a `blend` mode has nothing to blend with; put glass and blended
+nodes on another track. The lint warns about it (`blend_in_transition`).
+
 ## Text
 
 ```json
@@ -2108,7 +2113,8 @@ Codes by stage:
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,
   `effects_cut_off`, `dash_too_dense`, `stack_overflow`, `stack_wrap_needs_size`,
   `text_overlap`, `low_contrast`, `small_text`, `reading_speed`,
-  `outside_safe_zone`, `wiggle_aliases`, `html_size_changes`.
+  `outside_safe_zone`, `wiggle_aliases`, `blend_in_transition`,
+  `html_size_changes`.
 
 ## Determinism
 

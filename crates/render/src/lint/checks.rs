@@ -155,6 +155,7 @@ impl Cx<'_> {
         self.retry_hidden(hidden);
         for i in 0..self.infos.len() {
             self.check_wiggle_aliases(i);
+            self.check_blend_in_transition(i);
         }
         for i in 0..self.infos.len() {
             if is_text(self.infos[i].node) {
@@ -1004,6 +1005,80 @@ impl Cx<'_> {
         self.push(d);
     }
 
+    // --- blend_in_transition --------------------------------------------------------------
+
+    /// `blend_in_transition`: while a transition runs, every clip of its
+    /// track is drawn into one layer first, so a `backdrop` or a `blend`
+    /// mode on that track sees nothing below the track. Reported once per
+    /// node, for the first transition it is on screen during.
+    fn check_blend_in_transition(&mut self, i: usize) {
+        let node = self.infos[i].node;
+        let blend = node.common.blend != fastframes_doc::Blend::Normal;
+        let backdrop = node.common.backdrop.is_some();
+        if !blend && !backdrop {
+            return;
+        }
+        let Some(&(from, to)) = self.infos[i]
+            .windows
+            .iter()
+            .filter(|&&(a, b)| a < node.end.0 && b > node.start.0)
+            .min()
+        else {
+            return;
+        };
+        // The clip whose incoming transition this window is.
+        let clip = self.infos[i].ancestors.first().copied().unwrap_or(node);
+        let incoming = self
+            .scene
+            .tracks
+            .iter()
+            .find(|tr| tr.nodes.iter().any(|n| std::ptr::eq(n, clip)))
+            .and_then(|tr| {
+                tr.nodes.iter().find(|n| {
+                    n.start.0 == from
+                        && n.transition
+                            .as_ref()
+                            .is_some_and(|t| n.start.0.saturating_add(t.dur.0) == to)
+                })
+            });
+        let Some(incoming) = incoming else {
+            return;
+        };
+        let what = match (blend, backdrop) {
+            (true, true) => format!(
+                "a `{}` blend and a `backdrop`",
+                blend_name(node.common.blend)
+            ),
+            (true, false) => format!("a `{}` blend", blend_name(node.common.blend)),
+            _ => "a `backdrop`".to_string(),
+        };
+        let start = from.max(node.start.0);
+        let frame = self.frame_ceil(start);
+        let secs = |t: i64| t as f64 / fastframes_doc::TICKS_PER_SECOND as f64;
+        let msg = format!(
+            "{} \"{}\" has {what} on a track with a transition: while the transition into \"{}\" runs from {:.2} s to {:.2} s, every clip of the track is drawn into one layer first, so it sees nothing below the track.",
+            kind_label(node),
+            node.id,
+            incoming.id,
+            secs(from),
+            secs(to),
+        );
+        let next = vec![
+            "Move the node to another track, above or below the one with the transition."
+                .to_string(),
+        ];
+        let d = self.diag(
+            "blend_in_transition",
+            Category::Animation,
+            node,
+            frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
     // --- wiggle_aliases -------------------------------------------------------------------
 
     /// A wiggle faster than half the frame rate: its noise passes through the
@@ -1453,4 +1528,12 @@ impl Cx<'_> {
             self.push(d);
         }
     }
+}
+
+/// The name of `blend` as written in a document.
+fn blend_name(blend: fastframes_doc::Blend) -> String {
+    serde_json::to_value(blend)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
 }

@@ -321,6 +321,25 @@ A wiggle shakes faster than the frames can show.
   wiggle starts.
 - How to fix: lower `freq` to at most half the frame rate.
 
+### `blend_in_transition` (animation)
+
+A node with a `backdrop` or a `blend` other than `normal` is on screen while
+a transition on its track runs. During a transition all clips of the track
+are drawn into one layer first and that layer is then put on the canvas, so
+the backdrop blurs an empty layer and the blend mode has nothing to mix
+with: the glass turns clear and the blend looks like `normal` until the
+transition ends.
+
+- Threshold: the node (or a group around it) is a clip on a track with a
+  transition, and the node is on screen during the transition. Both sides
+  count: the clip coming in and the clip going out, and any other clip of
+  the track on screen then.
+- Reported once per node, for the first such transition, at the frame the
+  node is first on screen during it. The message names the clip the
+  transition belongs to and its time window.
+- How to fix: move the node to a track of its own, above or below the one
+  with the transition.
+
 ### `outside_safe_zone` (safe_zone)
 
 Text runs into the part of the screen that a platform's interface covers.
