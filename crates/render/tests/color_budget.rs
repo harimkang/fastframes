@@ -437,6 +437,52 @@ fn a_damaged_strike_is_refused_for_the_whole_animation() {
     }
 }
 
+/// Text that shrinks into a width that changes (animated, or given by a
+/// stack) may be drawn at any size down to `min_size`: a damaged strike in
+/// that range is found by `check`. The next font draws the glyph at every
+/// frame with a warning, inside a stack too; a large damaged image in text a
+/// stack stretches is refused.
+#[test]
+fn shrinking_text_is_checked_at_every_size_it_may_take() {
+    let (Some(small), Some(large)) = (emoji_font("sbixStrikes"), emoji_font("sbixStrikesLarge"))
+    else {
+        return;
+    };
+    let smiles = "\u{1F600}".repeat(10);
+    let animated = format!(
+        r#"{{"id": "x", "type": "text", "dur": 1, "box": {{"x": 40, "y": 100, "w": 1000, "h": 130}},
+            "font": ["emoji", "colr"], "size": 100, "min_size": 20, "overflow": "shrink",
+            "text": "{}", "animate": [{{"prop": "box.w", "from": 1000, "to": 300, "dur": 0.5}}]}}"#,
+        "\u{1F600}".repeat(6)
+    );
+    let stacked = |fonts: &str| {
+        format!(
+            r#"{{"id": "s", "type": "stack", "dur": 1, "direction": "column", "align": "stretch",
+                "box": {{"x": 40, "y": 100, "w": 520}},
+                "children": [{{"id": "x", "type": "text", "dur": 1, "box": {{"h": 130}},
+                "font": {fonts}, "size": 100, "min_size": 20, "overflow": "shrink", "text": "{smiles}"}}]}}"#
+        )
+    };
+    for clip in [animated, stacked(r#"["emoji", "colr"]"#)] {
+        let (r, report) = Renderer::new(scene(&doc(1080, &clip)), fonts_with(small.clone()))
+            .unwrap_or_else(|r| panic!("{:#?}", r.diagnostics));
+        let w = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "color_glyph_fallback")
+            .unwrap_or_else(|| panic!("{clip}: {:#?}", report.diagnostics));
+        assert!(w.message.contains("damaged"), "{}", w.message);
+        for frame in 0..30 {
+            r.render_frame(frame, &NoMedia, &mut FrameCache::new(false))
+                .unwrap_or_else(|e| panic!("{clip}: frame {frame}: {e}"));
+        }
+    }
+    let report = build(&doc(1080, &stacked(r#"["emoji", "colr"]"#)), large)
+        .err()
+        .expect("refused");
+    assert!(missing(&report).message.contains("damaged"));
+}
+
 /// Bitmap images are decoded (to find damaged ones) only once the frame
 /// budget is met: fifteen nodes of twenty different 2,048 x 2,048 images
 /// each are refused together from the images' headers, quickly.

@@ -1246,9 +1246,70 @@ mod tests {
             )
         }
 
+        /// Text that shrinks into its box, in and out of a stretching
+        /// column, with a box or column width that may animate and a size
+        /// that may too: it can be drawn at any size down to `min_size`. Its
+        /// fonts include bitmap fonts with a damaged strike in that range.
+        fn shrinking(&mut self) -> String {
+            let id = self.id("k");
+            let size = self.rng.range(40.0, 400.0).round();
+            let min = (size * self.rng.range(0.1, 0.9)).round().max(1.0);
+            let fonts = self.rng.pick(&[
+                r#"["emoji"]"#,
+                r#"["strikes", "colr"]"#,
+                r#"["strikesL", "colr"]"#,
+                r#"["strikes"]"#,
+                r#"["strikesL"]"#,
+                r#"["colr", "strikes"]"#,
+            ]);
+            let n = 1 + self.rng.next() % 12;
+            let text = "\u{1F600}".repeat(n as usize);
+            let (w, h) = (
+                self.rng.range(0.5, 6.0) * size,
+                self.rng.range(1.0, 2.5) * size,
+            );
+            let to = self.rng.range(0.3, 1.5) * w;
+            let mut anims = Vec::new();
+            if self.rng.chance(0.3) {
+                anims.push(self.tween("size", size * 0.3, size * 1.2));
+            }
+            let (x, y) = (self.rng.range(0.0, 400.0), self.rng.range(0.0, 400.0));
+            if self.rng.chance(0.5) {
+                let sid = self.id("s");
+                let width = if self.rng.chance(0.5) {
+                    format!(
+                        r#", "animate": [{{"prop": "box.w", "from": {w:.2}, "to": {to:.2}, "dur": 0.5}}]"#
+                    )
+                } else {
+                    String::new()
+                };
+                return format!(
+                    r#"{{"type": "stack", "id": "{sid}", "dur": 0.6, "direction": "column", "align": "stretch",
+                        "box": {{"x": {x:.2}, "y": {y:.2}, "w": {w:.2}}}{width},
+                        "children": [{{"type": "text", "id": "{id}", "dur": 0.6, "font": {fonts}, "size": {size},
+                            "box": {{"h": {h:.2}}}, "text": "{text}", "overflow": "shrink", "min_size": {min}{}}}]}}"#,
+                    Self::animate(&anims)
+                );
+            }
+            if self.rng.chance(0.5) {
+                anims.push(format!(
+                    r#"{{"prop": "box.w", "from": {w:.2}, "to": {to:.2}, "dur": 0.5}}"#
+                ));
+            }
+            format!(
+                r#"{{"type": "text", "id": "{id}", "dur": 0.6, "font": {fonts}, "size": {size},
+                    "box": {{"x": {x:.2}, "y": {y:.2}, "w": {w:.2}, "h": {h:.2}}}, "text": "{text}",
+                    "overflow": "shrink", "min_size": {min}{}}}"#,
+                Self::animate(&anims)
+            )
+        }
+
         fn node(&mut self, depth: u32) -> String {
             if depth == 0 && self.rng.chance(0.25) {
                 return self.rewrapping();
+            }
+            if depth == 0 && self.rng.chance(0.2) {
+                return self.shrinking();
             }
             let roll = self.rng.range(0.0, 1.0);
             if depth >= 3 || roll < 0.4 {
@@ -1334,7 +1395,13 @@ mod tests {
             };
             let canvas = canvases[(g.rng.next() % 4) as usize];
             let clip = g.node(0);
-            let built = match try_build_on(canvas, &clip, &[("emoji", "COLRv1Gradients")]) {
+            let fonts = [
+                ("emoji", "COLRv1Gradients"),
+                ("colr", "COLRv1"),
+                ("strikes", "sbixStrikes"),
+                ("strikesL", "sbixStrikesLarge"),
+            ];
+            let built = match try_build_on(canvas, &clip, &fonts) {
                 Some(Ok(b)) => b,
                 Some(Err(d)) => {
                     invalid += 1;

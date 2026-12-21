@@ -943,7 +943,9 @@ refused:
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
   pixels on a side, in any strike the text's sizes draw from (a font may
   hold its bitmaps at several sizes, and an animated `size` moves through
-  them). Small images (up to 512 px on a side) are decoded while laying out;
+  them, as does `overflow: "shrink"` into a box whose width or height
+  changes or that a stack gives it: such text is checked at every size from
+  `min_size` up). Small images (up to 512 px on a side) are decoded while laying out;
   larger ones only once the whole document is within the budgets below, and
   text using a damaged one is then laid out again. Either way the glyph goes
   to the next font of the list for the whole animation, with the

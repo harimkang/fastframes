@@ -1085,6 +1085,18 @@ fn prepare_node(
         r.low = if low.is_finite() { low } else { 0.0 };
         engine.reaches.insert(node.id.clone(), Arc::new(r));
     }
+    // Text that shrinks into a width or height that changes over time (or
+    // that a stack gives it) may be drawn at any size down to `min_size`:
+    // its glyphs are chosen for every size from there up.
+    if props.overflow == Overflow::Shrink && rewraps && props.size > 0.0 {
+        let floor = props.min_size.unwrap_or(props.size / 2.0).min(props.size) / props.size;
+        let r = engine.reach(&node.id);
+        if floor.is_finite() && floor < r.low {
+            let mut r = (*r).clone();
+            r.low = floor.max(0.0);
+            engine.reaches.insert(node.id.clone(), Arc::new(r));
+        }
+    }
     let reach = engine.reach(&node.id);
     let d = Diags {
         node,
@@ -1457,15 +1469,17 @@ fn check_colors(
             b
         };
         let text: String = runs.iter().map(|r| r.text).collect();
-        for l in [&b.layout, &block.layout] {
+        for (l, laid) in [(&b.layout, b.size), (&block.layout, block.size)] {
+            // From the size laid out (shrunk, perhaps) back to the node's.
+            let to_node = if laid > 0.0 { props.size / laid } else { 1.0 };
             for g in &l.glyphs {
                 if let ColorKind::Bitmap { strike_ppem } = g.color {
                     // Every strike the sizes the node takes draw from.
                     let mut strikes = engine.db.bitmap_strikes(
                         g.font,
                         g.id,
-                        g.size * reach.low.min(1.0),
-                        g.size * reach.grow.max(1.0),
+                        g.size * to_node * reach.low.min(1.0),
+                        g.size * to_node * reach.grow.max(1.0),
                     );
                     strikes.push(strike_ppem);
                     for strike in strikes {
