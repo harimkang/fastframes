@@ -1640,7 +1640,10 @@ Before any script of the page runs, fastframes installs a small shim:
   A frame or worker that starts during a seek (an iframe the page's seek
   adds, say) starts at that seek's time, is seeked once the page's seek is
   done, and the page then settles again before the capture. A worker or frame that is busy and does
-  not answer makes the frame time out (`html_frame_timeout`). Every frame of
+  not answer makes the frame time out (`html_frame_timeout`). Workers that
+  start workers are not supported with more than one page (`--html-pages`
+  above 1): now and then an inner worker never starts and the frame times
+  out; with one page they work. Every frame of
   the page is kept in the page's own browser process (Chrome's site
   isolation is off for html layers), where the shim and the network rules
   reach it. With `--allow-network`, frames from other sites share the
