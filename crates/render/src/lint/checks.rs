@@ -30,6 +30,9 @@ struct FramePlan {
     sampled: BTreeSet<usize>,
     /// Nodes with effects: `effects_cut_off`.
     effects: Vec<usize>,
+    /// Outermost repeats holding nodes with effects or a backdrop:
+    /// `repeat_too_heavy`.
+    repeats: Vec<usize>,
     /// Shapes with dashed strokes: `dash_too_dense`.
     dashes: Vec<usize>,
     /// Stacks that do not wrap: `stack_overflow` when something gives them
@@ -62,6 +65,15 @@ impl Cx<'_> {
             let node = self.infos[i].node;
             if !node.common.effects.is_empty() {
                 plan.entry(self.settled(node)).or_default().effects.push(i);
+            }
+            if matches!(node.kind, SKind::Repeat(_))
+                && !self.infos[i]
+                    .ancestors
+                    .iter()
+                    .any(|a| matches!(a.kind, SKind::Repeat(_)))
+                && !self.layered_inside(i).is_empty()
+            {
+                plan.entry(self.settled(node)).or_default().repeats.push(i);
             }
             if let SKind::Rect {
                 stroke: Some(st), ..
@@ -100,14 +112,30 @@ impl Cx<'_> {
                             .map(|&f| self.sample(node, f))
                             .collect(),
                     };
+                    let moved = match &node.kind {
+                        SKind::Text(_) => self.stack_change_frames(i),
+                        _ => BTreeSet::new(),
+                    };
                     for (frame, cue) in probes {
                         plan.entry(frame).or_default().probes.push((i, cue));
+                    }
+                    for frame in moved {
+                        let probes = &mut plan.entry(frame).or_default().probes;
+                        if !probes.contains(&(i, None)) {
+                            probes.push((i, None));
+                        }
                     }
                     for frame in samples {
                         plan.entry(frame).or_default().sampled.insert(i);
                     }
                 }
-                _ => plan.entry(self.settled(node)).or_default().shapes.push(i),
+                _ => {
+                    let mut frames = self.stack_change_frames(i);
+                    frames.insert(self.settled(node));
+                    for frame in frames {
+                        plan.entry(frame).or_default().shapes.push(i);
+                    }
+                }
             }
         }
         // One layout at a time, in time order.
@@ -120,6 +148,9 @@ impl Cx<'_> {
             }
             for &i in &fp.effects {
                 self.check_effects_cut_off(i, frame, &view);
+            }
+            for &i in &fp.repeats {
+                self.check_repeat_cost(i, frame, &view);
             }
             for &i in &fp.dashes {
                 self.check_dash_density(i, frame, &view, &facts);
@@ -139,6 +170,7 @@ impl Cx<'_> {
         self.retry_hidden(hidden);
         for i in 0..self.infos.len() {
             self.check_wiggle_aliases(i);
+            self.check_blend_in_transition(i);
         }
         for i in 0..self.infos.len() {
             if is_text(self.infos[i].node) {
@@ -153,6 +185,14 @@ impl Cx<'_> {
 
     fn check_shape_off_canvas(&mut self, i: usize, frame: u64, view: &FrameView) {
         let node = self.infos[i].node;
+        // Checked at several frames inside a stack: reported once.
+        let reported = self
+            .out
+            .iter()
+            .any(|d| d.code == "off_canvas" && d.target.as_ref().is_some_and(|t| t.id == node.id));
+        if reported {
+            return;
+        }
         let (w, h) = self.canvas();
         // The first box (of the first copy, inside a repeat) that is outside.
         // A wiggle may carry the box that far at its peaks.
@@ -376,6 +416,41 @@ impl Cx<'_> {
                         let t = n.start.0.saturating_add(t);
                         frames.insert(self.frame_ceil(t).clamp(first, last));
                     }
+                }
+            }
+        }
+        frames
+    }
+
+    /// Frames, while node `i` is on screen, at which something in the
+    /// outermost stack around it starts or ends, so the stack may place it
+    /// elsewhere: a child that appears only between the frames checked
+    /// otherwise still moves its siblings. Empty outside stacks.
+    fn stack_change_frames(&self, i: usize) -> BTreeSet<u64> {
+        let node = self.infos[i].node;
+        let mut frames = BTreeSet::new();
+        let Some(root) = self.infos[i]
+            .ancestors
+            .iter()
+            .find(|a| matches!(a.kind, SKind::Stack(_)))
+        else {
+            return frames;
+        };
+        let (first, last) = (self.first_frame(node), self.last_frame(node));
+        fn tree(n: &fastframes_doc::SNode, out: &mut Vec<(i64, i64)>) {
+            out.push((n.start.0, n.end.0));
+            if let SKind::Stack(st) = &n.kind {
+                for c in &st.children {
+                    tree(c, out);
+                }
+            }
+        }
+        let mut spans = Vec::new();
+        tree(root, &mut spans);
+        for (a, z) in spans {
+            for t in [a, z] {
+                if node.start.0 < t && t < node.end.0 {
+                    frames.insert(self.frame_ceil(t).clamp(first, last));
                 }
             }
         }
@@ -945,6 +1020,155 @@ impl Cx<'_> {
         self.push(d);
     }
 
+    // --- repeat_too_heavy -----------------------------------------------------------------
+
+    /// The nodes inside repeat `i` that draw a layer of their own in every
+    /// copy (effects) or blur what is under them (a backdrop).
+    fn layered_inside(&self, i: usize) -> Vec<usize> {
+        let rp = self.infos[i].node;
+        (0..self.infos.len())
+            .filter(|&j| {
+                let n = self.infos[j].node;
+                (!n.common.effects.is_empty() || n.common.backdrop.is_some())
+                    && self.infos[j].ancestors.iter().any(|a| std::ptr::eq(*a, rp))
+            })
+            .collect()
+    }
+
+    /// `repeat_too_heavy`: the copies of a repeat draw so many pixels of
+    /// effect layers and backdrops that one frame takes about a second or
+    /// more. Each copy of a node with effects is a layer of its own, as
+    /// large as the node plus the reach of its effects (up to 750 px past
+    /// the canvas), and is recomputed every frame.
+    fn check_repeat_cost(&mut self, i: usize, frame: u64, view: &FrameView) {
+        let node = self.infos[i].node;
+        let inside = self.layered_inside(i);
+        let (w, h) = self.canvas();
+        let bound = crate::effects::MAX_EFFECT_SPREAD;
+        let (mut pixels, mut copies) = (0.0f64, 0usize);
+        let mut heaviest: Option<(f64, &str)> = None;
+        for &j in &inside {
+            let id = self.infos[j].node.id.as_str();
+            let mut own = 0.0f64;
+            for &idx in view.boxes_of(id) {
+                let b = &view.boxes[idx];
+                if !b.visible {
+                    continue;
+                }
+                let r = b.effects_reach;
+                let x0 = (b.bounds[0] - r).max(-bound);
+                let y0 = (b.bounds[1] - r).max(-bound);
+                let x1 = (b.bounds[2] + r).min(w + bound);
+                let y1 = (b.bounds[3] + r).min(h + bound);
+                own += f64::from((x1 - x0).max(0.0)) * f64::from((y1 - y0).max(0.0));
+                copies += 1;
+            }
+            pixels += own;
+            if heaviest.is_none_or(|(p, _)| own > p) {
+                heaviest = Some((own, id));
+            }
+        }
+        if pixels.is_nan() || pixels <= HEAVY_LAYER_PIXELS {
+            return;
+        }
+        let Some((_, worst)) = heaviest else {
+            return;
+        };
+        let msg = format!(
+            "Repeat \"{}\" draws {copies} copies of nodes with effects or a backdrop (\"{worst}\" the most): about {} million pixels of effect layers every frame, which takes about {} s per frame or more to render.",
+            node.id,
+            (pixels / 1e6).round(),
+            ((pixels / HEAVY_LAYER_PIXELS).max(1.0)).round(),
+        );
+        let next = vec![
+            "Use fewer copies, make the children with effects smaller, or put the effect on the repeat itself so that all copies share one layer.".to_string(),
+        ];
+        let d = self.diag(
+            "repeat_too_heavy",
+            Category::Layout,
+            node,
+            frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
+    // --- blend_in_transition --------------------------------------------------------------
+
+    /// `blend_in_transition`: while a transition runs, every clip of its
+    /// track is drawn into one layer first, so a `backdrop` or a `blend`
+    /// mode on that track sees nothing below the track. Reported once per
+    /// node, for the first transition it is on screen during.
+    fn check_blend_in_transition(&mut self, i: usize) {
+        let node = self.infos[i].node;
+        let blend = node.common.blend != fastframes_doc::Blend::Normal;
+        let backdrop = node.common.backdrop.is_some();
+        if !blend && !backdrop {
+            return;
+        }
+        let Some(&(from, to)) = self.infos[i]
+            .windows
+            .iter()
+            .filter(|&&(a, b)| a < node.end.0 && b > node.start.0)
+            .min()
+        else {
+            return;
+        };
+        // The clip whose incoming transition this window is.
+        let clip = self.infos[i].ancestors.first().copied().unwrap_or(node);
+        let incoming = self
+            .scene
+            .tracks
+            .iter()
+            .find(|tr| tr.nodes.iter().any(|n| std::ptr::eq(n, clip)))
+            .and_then(|tr| {
+                tr.nodes.iter().find(|n| {
+                    n.start.0 == from
+                        && n.transition
+                            .as_ref()
+                            .is_some_and(|t| n.start.0.saturating_add(t.dur.0) == to)
+                })
+            });
+        let Some(incoming) = incoming else {
+            return;
+        };
+        let what = match (blend, backdrop) {
+            (true, true) => format!(
+                "a `{}` blend and a `backdrop`",
+                blend_name(node.common.blend)
+            ),
+            (true, false) => format!("a `{}` blend", blend_name(node.common.blend)),
+            _ => "a `backdrop`".to_string(),
+        };
+        let start = from.max(node.start.0);
+        let frame = self.frame_ceil(start);
+        let secs = |t: i64| t as f64 / fastframes_doc::TICKS_PER_SECOND as f64;
+        let msg = format!(
+            "{} \"{}\" has {what} on a track with a transition: while the transition into \"{}\" runs from {:.2} s to {:.2} s, every clip of the track is drawn into one layer first, so it sees nothing below the track.",
+            kind_label(node),
+            node.id,
+            incoming.id,
+            secs(from),
+            secs(to),
+        );
+        let next = vec![
+            "Move the node to another track, above or below the one with the transition."
+                .to_string(),
+        ];
+        let d = self.diag(
+            "blend_in_transition",
+            Category::Animation,
+            node,
+            frame,
+            msg,
+            next,
+            None,
+        );
+        self.push(d);
+    }
+
     // --- wiggle_aliases -------------------------------------------------------------------
 
     /// A wiggle faster than half the frame rate: its noise passes through the
@@ -1395,3 +1619,16 @@ impl Cx<'_> {
         }
     }
 }
+
+/// The name of `blend` as written in a document.
+fn blend_name(blend: fastframes_doc::Blend) -> String {
+    serde_json::to_value(blend)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Pixels of effect layers that take about a second to draw on one core:
+/// blurring a layer costs roughly 11 to 19 ns per pixel whatever the
+/// radius (measured on full-canvas copies at radius 5 to 200).
+const HEAVY_LAYER_PIXELS: f64 = 60_000_000.0;

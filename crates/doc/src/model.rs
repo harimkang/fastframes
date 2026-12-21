@@ -574,8 +574,9 @@ pub struct Wiggle {
     /// Wiggles per second, above 0 and at most 60.
     pub freq: f64,
     /// Picks the random shape; the same seed always shakes the same way.
-    /// Default 0.
+    /// A whole number from 0 to 4294967295; default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = u32::MAX))]
     pub seed: Option<u32>,
 }
 

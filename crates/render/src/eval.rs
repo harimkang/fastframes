@@ -2,7 +2,7 @@
 
 use fastframes_doc::{
     AnimValue, EffectField, Prop, Rgba, SAnim, SBackdrop, SClip, SCommon, SEffect, SFill, SKind,
-    SNode, SShadow, SStroke, SWiggle, Ticks, EFFECT_LIMIT, REPEAT_FOREVER, TICKS_PER_SECOND,
+    SNode, SShadow, SStroke, SWiggle, Ticks, REPEAT_FOREVER, TICKS_PER_SECOND,
 };
 
 use crate::ease::{ease, wiggle_noise};
@@ -402,7 +402,10 @@ pub(crate) fn node_state(
     let mut rotate = num(Prop::TransformRotate, c.transform.rotate);
     let origin = c.transform.origin;
     if let Some(m) = &c.motion {
-        let progress = num(Prop::MotionProgress, m.progress).clamp(0.0, 1.0);
+        let progress = ranged(
+            num(Prop::MotionProgress, m.progress),
+            Prop::MotionProgress.value_range(),
+        );
         if let Some((p, angle)) = crate::motion::motion_point(m, progress) {
             // The origin point lands on the path: box.x/y give way to it.
             x = p[0] - origin[0] * w;
@@ -426,14 +429,14 @@ pub(crate) fn node_state(
         scale,
         rotate,
         origin,
-        opacity: num(Prop::Opacity, c.opacity).clamp(0.0, 1.0),
+        opacity: ranged(num(Prop::Opacity, c.opacity), Prop::Opacity.value_range()),
         clip,
         fill,
         radius: radius.max(0.0),
         shadow,
         effects: effects_at(anims, local, &c.effects),
         backdrop: c.backdrop.map(|b| backdrop_at(anims, local, b)),
-        stroke: stroke_of(&node.kind).map(|st| stroke_at(anims, local, st)),
+        stroke: node.kind.stroke().map(|st| stroke_at(anims, local, st)),
         offset: match &node.kind {
             SKind::Repeat(r) => offset_at(anims, local, r.offset),
             _ => [0.0, 0.0, 0.0, 1.0, 1.0],
@@ -451,34 +454,15 @@ fn offset_at(anims: &[SAnim], local: Ticks, offset: [f32; 5]) -> [f32; 5] {
         Prop::OffsetScale,
         Prop::OffsetOpacity,
     ];
-    let ranges = [
-        (-EFFECT_LIMIT, EFFECT_LIMIT),
-        (-EFFECT_LIMIT, EFFECT_LIMIT),
-        (-EFFECT_LIMIT, EFFECT_LIMIT),
-        (0.0, EFFECT_LIMIT),
-        (0.0, 1.0),
-    ];
     let mut out = offset;
     for k in 0..5 {
         let v = number(
             value_at(anims, props[k], local, AnimValue::Number(offset[k])),
             offset[k],
         );
-        out[k] = ranged(v, Some(ranges[k]));
+        out[k] = ranged(v, props[k].value_range());
     }
     out
-}
-
-fn stroke_of(kind: &SKind) -> Option<&SStroke> {
-    match kind {
-        SKind::Rect { stroke, .. } | SKind::Ellipse { stroke, .. } | SKind::Path { stroke, .. } => {
-            stroke.as_ref()
-        }
-        SKind::Stack(st) => st.stroke.as_ref(),
-        SKind::Text(t) => t.props.stroke.as_ref(),
-        SKind::Captions(c) => c.props.stroke.as_ref(),
-        _ => None,
-    }
 }
 
 /// The stroke at `local`; trims are clamped to `0..=1` and the width to
@@ -503,7 +487,7 @@ fn stroke_at(anims: &[SAnim], local: Ticks, st: &SStroke) -> SStroke {
     .into_iter()
     .enumerate()
     {
-        out.trim[k] = num(prop, st.trim[k]).clamp(0.0, 1.0);
+        out.trim[k] = ranged(num(prop, st.trim[k]), prop.value_range());
     }
     out
 }
@@ -561,13 +545,16 @@ fn effects_at(anims: &[SAnim], local: Ticks, effects: &[SEffect]) -> Vec<SEffect
 }
 
 fn backdrop_at(anims: &[SAnim], local: Ticks, b: SBackdrop) -> SBackdrop {
-    let num = |prop: Prop, v: f32, hi: f32| {
-        number(value_at(anims, prop, local, AnimValue::Number(v)), v).clamp(0.0, hi)
+    let num = |prop: Prop, v: f32| {
+        ranged(
+            number(value_at(anims, prop, local, AnimValue::Number(v)), v),
+            prop.value_range(),
+        )
     };
     SBackdrop {
-        blur: num(Prop::BackdropBlur, b.blur, 250.0),
-        brightness: num(Prop::BackdropBrightness, b.brightness, 10.0),
-        saturate: num(Prop::BackdropSaturate, b.saturate, 10.0),
+        blur: num(Prop::BackdropBlur, b.blur),
+        brightness: num(Prop::BackdropBrightness, b.brightness),
+        saturate: num(Prop::BackdropSaturate, b.saturate),
     }
 }
 

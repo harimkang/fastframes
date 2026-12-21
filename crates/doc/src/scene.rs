@@ -109,6 +109,40 @@ pub struct SMotion {
     pub measured: Derived,
 }
 
+impl SKind {
+    /// The node type as written in documents (`rect`, `group`, ...).
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            SKind::Rect { .. } => "rect",
+            SKind::Ellipse { .. } => "ellipse",
+            SKind::Path { .. } => "path",
+            SKind::Text(_) => "text",
+            SKind::Captions(_) => "captions",
+            SKind::Image { .. } => "image",
+            SKind::Video(_) => "video",
+            SKind::Audio(_) => "audio",
+            SKind::Html(_) => "html",
+            SKind::Group { .. } => "group",
+            SKind::Repeat(_) => "repeat",
+            SKind::Stack(_) => "stack",
+            SKind::External { .. } => "external",
+        }
+    }
+
+    /// The node's stroke: on shapes, stacks, text and captions.
+    pub fn stroke(&self) -> Option<&SStroke> {
+        match self {
+            SKind::Rect { stroke, .. }
+            | SKind::Ellipse { stroke, .. }
+            | SKind::Path { stroke, .. } => stroke.as_ref(),
+            SKind::Stack(st) => st.stroke.as_ref(),
+            SKind::Text(t) => t.props.stroke.as_ref(),
+            SKind::Captions(c) => c.props.stroke.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 impl SNode {
     /// The nodes this node holds: a group's children, then its mask's nodes.
     pub fn sub_nodes(&self) -> impl Iterator<Item = &SNode> {

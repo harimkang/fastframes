@@ -845,9 +845,12 @@ fn text_in_a_rotated_group_uses_its_transformed_bounds() {
 #[test]
 fn text_with_effects_or_blend_is_skipped() {
     let bg = FULL_RECT("#ffffff");
-    for extra in [
-        r#""effects": [{"type": "invert", "amount": 1}]"#,
-        r#""blend": "difference""#,
+    for (extra, reason) in [
+        (
+            r#""effects": [{"type": "invert", "amount": 1}]"#,
+            "text has effects",
+        ),
+        (r#""blend": "difference""#, "text has a blend mode"),
     ] {
         let t = TITLE.replace(
             r#""font": "bold","#,
@@ -855,14 +858,34 @@ fn text_with_effects_or_blend_is_skipped() {
         );
         let report = lint_json(&doc(&[&bg, &t]));
         assert!(!has(&report, "low_contrast"), "{extra}");
-        assert_eq!(report.skipped[0].reason, "text has effects", "{extra}");
+        assert_eq!(report.skipped[0].reason, reason, "{extra}");
     }
-    // Inside a group that has effects.
+    // Inside a group that has effects: the reason names the group.
     let g = format!(
         r#"{{"type": "group", "id": "g", "dur": 3, "effects": [{{"type": "blur", "radius": 2}}], "children": [{TITLE}]}}"#
     );
     let report = lint_json(&doc(&[&bg, &g]));
-    assert_eq!(report.skipped[0].reason, "text has effects");
+    assert_eq!(
+        report.skipped[0].reason,
+        "group \"g\" around the text has effects"
+    );
+}
+
+#[test]
+fn text_in_a_stack_with_a_backdrop_says_the_stack_has_it() {
+    let bg = FULL_RECT("#ffffff");
+    let s = format!(
+        r##"{{"type": "stack", "id": "card", "dur": 3, "fill": "#ffffff20", "backdrop": {{"blur": 8}},
+            "box": {{"x": 90, "y": 800}}, "children": [{}]}}"##,
+        TITLE.replace(r#", "box": {"x": 90, "y": 800, "w": 900}"#, "")
+    );
+    let report = lint_json(&doc(&[&bg, &s]));
+    let skip = report
+        .skipped
+        .iter()
+        .find(|k| k.check == "low_contrast")
+        .expect("skipped");
+    assert_eq!(skip.reason, "group \"card\" around the text has a backdrop");
 }
 
 #[test]
@@ -940,4 +963,140 @@ fn a_dash_pattern_drawn_solid_is_reported() {
         r#""dash": [0.01], "trim": {"end": 0.01}"#,
     );
     assert!(!has(&lint_json(&doc(&[&trimmed])), "dash_too_dense"));
+}
+
+// --- blend_in_transition --------------------------------------------------------
+
+/// A track of two clips, `a` then `b` entering over it with a slide from
+/// 0.5 s to 1 s; `extra` goes into `b` (and `a_extra` into `a`).
+fn transition_track(a_extra: &str, b_extra: &str) -> String {
+    let a = format!(
+        r##"{{"id": "a", "type": "rect", "dur": 1, "box": {{"x": 10, "y": 10, "w": 100, "h": 60}},
+            "fill": "#ffffff20"{a_extra}}}"##
+    );
+    let b = format!(
+        r##"{{"id": "b", "type": "group", "at": 0.5, "dur": 2, "box": {{"w": 300, "h": 100}},
+            "transition": {{"type": "slide", "dur": 0.5}},
+            "children": [{{"id": "glass", "type": "rect", "dur": 2,
+                "box": {{"x": 150, "y": 10, "w": 100, "h": 60}}, "fill": "#ffffff20"{b_extra}}}]}}"##
+    );
+    let bg = r##"{"id": "bg", "type": "rect", "dur": 3, "fill": "#c00000"}"##;
+    format!(
+        r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": 300, "height": 100, "fps": 30, "background": "#000000"}},
+            "tracks": [{{"id": "under", "clips": [{bg}]}}, {{"id": "t", "clips": [{a}, {b}]}}]}}"##
+    )
+}
+
+#[test]
+fn a_backdrop_on_a_track_with_a_transition_is_reported() {
+    let r = lint_json(&transition_track("", r#", "backdrop": {"blur": 8}"#));
+    let d = find(&r, "blend_in_transition").expect("reported");
+    assert_eq!(d.target.as_ref().unwrap().id, "glass");
+    assert!(d.message.contains("backdrop"), "{}", d.message);
+    // The transition is named by its incoming clip, with its time window.
+    assert!(d.message.contains("\"b\""), "{}", d.message);
+    assert!(
+        d.message.contains("0.50 s") && d.message.contains("1.00 s"),
+        "{}",
+        d.message
+    );
+    assert_eq!(d.at, Some(0.5));
+    assert!(d.next[0].contains("another track"), "{:?}", d.next);
+}
+
+#[test]
+fn a_blend_on_the_outgoing_clip_is_reported_too() {
+    let r = lint_json(&transition_track(r#", "blend": "multiply""#, ""));
+    let d = find(&r, "blend_in_transition").expect("reported");
+    assert_eq!(d.target.as_ref().unwrap().id, "a");
+    assert!(d.message.contains("multiply"), "{}", d.message);
+}
+
+#[test]
+fn blend_and_backdrop_without_a_transition_are_fine() {
+    let clip = r##"{"id": "g", "type": "rect", "dur": 1, "box": {"w": 10, "h": 10},
+        "fill": "#ffffff20", "blend": "screen", "backdrop": {"blur": 4}}"##;
+    assert!(!has(&lint_json(&doc(&[clip])), "blend_in_transition"));
+    // A normal blend and no backdrop on the transition track: nothing to say.
+    assert!(!has(
+        &lint_json(&transition_track("", "")),
+        "blend_in_transition"
+    ));
+}
+
+#[test]
+fn a_node_that_ends_before_the_transition_is_fine() {
+    // `early` ends at 1 s; the transition into `d` runs from 2.5 s to 3 s.
+    let two = r##"{"format": "fastframes", "version": 1,
+        "canvas": {"width": 300, "height": 100, "fps": 30, "background": "#000000"},
+        "tracks": [{"id": "t", "clips": [
+            {"id": "early", "type": "rect", "dur": 1, "box": {"w": 10, "h": 10}, "fill": "#ffffff20",
+             "backdrop": {"blur": 8}},
+            {"id": "c", "type": "rect", "at": 1, "dur": 2, "fill": "#000"},
+            {"id": "d", "type": "rect", "at": 2.5, "dur": 1, "fill": "#fff",
+             "transition": {"type": "crossfade", "dur": 0.5}}]}]}"##;
+    assert!(!has(&lint_json(two), "blend_in_transition"));
+}
+
+// --- repeat_too_heavy -----------------------------------------------------------
+
+/// A repeat of `count` copies of a `w` x `h` rect with a blur of `radius`.
+fn blurred_copies(count: u32, w: u32, h: u32, radius: u32) -> String {
+    format!(
+        r##"{{"type": "repeat", "id": "rp", "dur": 1, "count": {count}, "offset": {{"x": 1}},
+            "children": [{{"id": "k", "type": "rect", "dur": 1, "box": {{"w": {w}, "h": {h}}},
+                "fill": "#ff000010", "effects": [{{"type": "blur", "radius": {radius}}}]}}]}}"##
+    )
+}
+
+#[test]
+fn many_copies_with_effects_are_reported() {
+    // 1000 full-canvas blurred copies: billions of layer pixels a frame.
+    let r = lint_json(&doc(&[&blurred_copies(1000, 1080, 1920, 40)]));
+    let d = find(&r, "repeat_too_heavy").expect("reported");
+    assert_eq!(d.target.as_ref().unwrap().id, "rp");
+    assert!(d.message.contains("1000 copies"), "{}", d.message);
+    assert!(d.message.contains("\"k\""), "{}", d.message);
+    assert!(d.next[0].contains("fewer copies"), "{:?}", d.next);
+    // 30 such copies (about 85 million layer pixels) are past the line too.
+    assert!(has(
+        &lint_json(&doc(&[&blurred_copies(30, 1080, 1920, 40)])),
+        "repeat_too_heavy"
+    ));
+}
+
+#[test]
+fn a_few_copies_or_small_ones_are_fine() {
+    for clip in [
+        blurred_copies(10, 1080, 1920, 40),
+        blurred_copies(1000, 50, 50, 10),
+        // Copies without effects are not layers of their own.
+        blurred_copies(1000, 1080, 1920, 40)
+            .replace(r#", "effects": [{"type": "blur", "radius": 40}]"#, ""),
+    ] {
+        let r = lint_json(&doc(&[&clip]));
+        assert!(!has(&r, "repeat_too_heavy"), "{clip}: {:#?}", r.diagnostics);
+    }
+}
+
+#[test]
+fn a_heavy_repeat_inside_another_is_reported_once() {
+    let inner = blurred_copies(20, 1080, 1920, 40);
+    let outer = format!(
+        r#"{{"type": "repeat", "id": "outer", "dur": 1, "count": 3, "children": [{inner}]}}"#
+    );
+    let r = lint_json(&doc(&[&outer]));
+    let found: Vec<_> = r
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "repeat_too_heavy")
+        .collect();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].target.as_ref().unwrap().id, "outer");
+    assert!(
+        found[0].message.contains("60 copies"),
+        "{}",
+        found[0].message
+    );
 }

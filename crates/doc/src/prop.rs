@@ -201,6 +201,27 @@ impl Prop {
         }
     }
 
+    /// The range an animated value of the property must stay within:
+    /// checked on the values a document gives, and clamped to when easing
+    /// overshoots. `None` for properties without one, and for `effects.*`,
+    /// whose ranges depend on the effect (see `SEffect::range`).
+    pub fn value_range(self) -> Option<(f32, f32)> {
+        let limit = crate::scene::EFFECT_LIMIT;
+        match self {
+            Prop::Opacity
+            | Prop::OffsetOpacity
+            | Prop::StrokeTrimStart
+            | Prop::StrokeTrimEnd
+            | Prop::StrokeTrimOffset
+            | Prop::MotionProgress => Some((0.0, 1.0)),
+            Prop::BackdropBlur => Some((0.0, 250.0)),
+            Prop::BackdropBrightness | Prop::BackdropSaturate => Some((0.0, 10.0)),
+            Prop::OffsetScale | Prop::Gap => Some((0.0, limit)),
+            Prop::OffsetX | Prop::OffsetY | Prop::OffsetRotate => Some((-limit, limit)),
+            _ => None,
+        }
+    }
+
     /// Whether the property's values are colors rather than numbers.
     pub fn is_color(self) -> bool {
         matches!(

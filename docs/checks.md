@@ -55,31 +55,60 @@ Because the settled frame is the one that counts, an element that slides in
 from outside the canvas is fine as long as it has arrived by then.
 
 A wiggle can peak between the sampled frames, so for `off_canvas` and
-`outside_safe_zone` the bounds are grown by how far the wiggles of
-`box.*`, `transform.*` and `size` running at the sampled frame can move the
-node (and its groups) at their full amplitude, separately along x and y: a
-position or size wiggle by its amplitude in canvas pixels along its own axis
-(`box.x`, `box.w` and `transform.translate.x` along x; the others along y);
-rotation and scale by the change their amplitude makes over the distance
-from the transform origin to the farthest corner of the node's bounds, and
-a text or captions `size` by the change it makes over the node's diagonal
-(text grows from where it is aligned, not from the origin), along both. A
-child of a `stack` is also moved along the stack's main axis by how much
+`outside_safe_zone` the bounds are grown by how far the wiggles running at
+the sampled frame can move the node at their full amplitude, separately
+along x and y:
+
+- `box.x`, `box.y`, `transform.translate.*` and `box.w`/`box.h` move it
+  by their amplitude along their own axis. Position and size add up: a
+  right-aligned node whose `box.x` and `box.w` both wiggle can move by both
+  amplitudes. Size grows along the node's own axes, so on a node turned a
+  quarter `box.w` reaches along y.
+- `transform.rotate` and `transform.scale*` move each point by the change
+  their amplitude makes over the point's distance from the transform
+  origin. A wiggling group turns or scales everything it holds, so the
+  distance is taken from the group's origin to each descendant, however far
+  outside the group's own box that descendant is.
+- `motion.progress` moves the node by the amplitude times the length of
+  the path, and, on a path with `rotate: true`, may also turn it.
+- On a repeat, `offset.x` and `offset.y` add up over the copies: the n-th
+  copy can move by n times the amplitude. `offset.rotate` and
+  `offset.scale` turn and scale the copies about the repeat's origin, n
+  times over.
+- A text or captions `size` wiggle grows the node over its whole diagonal
+  (text grows from where it is aligned, not from the origin), along both
+  axes.
+
+A child of a `stack` is also moved along the stack's main axis by how much
 longer the wiggles of other children can make them (their own size
-wiggles, a text `size` wiggle, and wiggles inside a nested stack) and how
-much wider the `gap` wiggle can make the gaps: with `justify: "start"`, of
-the children placed before it; with any other `justify`, of every other
-child and of the stack's own main size. Across the main axis, unless
-`align` is `"start"`, it is moved by the stack's own cross size wiggle and,
-in a stack sized by its content, by how much larger another child can grow
-across it. This is a conservative estimate,
-not the exact peak, so a node that shakes close to an edge can be reported
-although it never quite crosses it; a text `size` wiggle in particular is
-counted along both axes, so wide text that only grows sideways can be
-reported at the top or bottom edge. One case is missed instead: when a stack
-holds a row stack whose children's heights wiggle, the row growing taller
-is not counted as growth across the outer stack, so a sibling that the outer
-stack centres or end-aligns across that axis is not moved by it.
+wiggles, a text `size` wiggle, and wiggles inside a nested stack, along
+both axes) and how much wider the `gap` wiggle can make the gaps: with
+`justify: "start"`, of the children placed before it; with any other
+`justify`, of every other child and of the stack's own main size. Across
+the main axis, unless `align` is `"start"`, it is moved by the stack's own
+cross size wiggle and, in a stack sized by its content, by how much larger
+another child can grow across it. In a stack that wraps, a size or gap
+wiggle can move a child to another line, so it is moved along the main
+axis back to the start of the line or on to its end, and across by the
+other children's sizes together.
+
+A node in a stack is also checked at each frame where something in the
+outermost stack around it starts or ends: a child shown only between the
+sampled frames still moves its siblings.
+
+This is a conservative estimate, not the exact peak, so a node that shakes
+close to an edge can be reported although it never quite crosses it. A
+text `size` wiggle in particular is counted along both axes, so wide text
+that only grows sideways can be reported at the top or bottom edge, and a
+turning group counts the full turn for its farthest child.
+
+Wiggles that change how a node looks rather than where its box is are not
+counted: `opacity`, `radius`, `clip.*`, `backdrop.*`, `stroke.dash_offset`
+and `stroke.trim.*` draw inside the box. `stroke.width`, `shadow.*`,
+`offset.opacity` and the numbers of `effects` change what is drawn past
+the box (a wider stroke, a shadow, a blur, how faint a copy is); the
+off-canvas checks use the node's box and text ink and do not count them,
+wiggling or not.
 
 Inside a repeat, the frames are taken from the child's own start and end, and
 every copy is checked at those frames. A copy with a `delay` runs behind
@@ -132,6 +161,26 @@ carry onto the canvas is left out and the blur may end in a hard edge.
   named with its copy suffix (`dot#3`) in the message.
 - How to fix: reduce the blur or the node's scale, or keep what it draws
   within 750 px of the canvas.
+
+### `repeat_too_heavy` (layout)
+
+A repeat's copies draw so many pixels of effect layers that one frame takes
+about a second or more to render. Every copy of a node with `effects` is a
+layer of its own, and effects and backdrops are recomputed at every frame
+even when nothing moves, so a few hundred blurred copies of a large node can
+make a render very slow.
+
+- Threshold: at the repeat's settled frame, the area of every visible copy
+  of a node with `effects` or a `backdrop` inside it, each grown by the
+  reach of its effects and cut at 750 px past the canvas, adds up to more
+  than 60 million pixels (blurring takes roughly 11 to 19 ns per pixel on
+  one core, whatever the radius, so this is about a second).
+- Checked for the outermost repeat only; copies of nested repeats count
+  toward it.
+- The message gives the number of copies, the node with the most layer
+  area, the total in millions of pixels and a rough time per frame.
+- How to fix: use fewer copies, make the children with effects smaller, or
+  put the effect on the repeat itself, so that all copies share one layer.
 
 ### `dash_too_dense` (layout)
 
@@ -244,8 +293,9 @@ The text color is too close to what is behind it.
   - it is a solid shape that only partly covers the text, is clipped or rotated,
     or is translucent (opacity or color alpha below 0.95);
   - the text itself is translucent (effective opacity below 0.95);
-  - the text, or a group it is in, has `effects` or a `blend` mode
-    (`text has effects`);
+  - the text, or a group it is in, has `effects`, a `blend` mode or a
+    `backdrop` (`text has effects`, `text has a blend mode`, or `group "card"
+    around the text has a backdrop`, naming the innermost such group);
   - something painted earlier under the text has `effects`, a `blend` mode or
     a `backdrop` (`backdrop has effects`).
 - The plate of another text node counts as a backdrop only when it is opaque,
@@ -291,6 +341,25 @@ A wiggle shakes faster than the frames can show.
 - Reported once per node, for its fastest such wiggle, at the frame the
   wiggle starts.
 - How to fix: lower `freq` to at most half the frame rate.
+
+### `blend_in_transition` (animation)
+
+A node with a `backdrop` or a `blend` other than `normal` is on screen while
+a transition on its track runs. During a transition all clips of the track
+are drawn into one layer first and that layer is then put on the canvas, so
+the backdrop blurs an empty layer and the blend mode has nothing to mix
+with: the glass turns clear and the blend looks like `normal` until the
+transition ends.
+
+- Threshold: the node (or a group around it) is a clip on a track with a
+  transition, and the node is on screen during the transition. Both sides
+  count: the clip coming in and the clip going out, and any other clip of
+  the track on screen then.
+- Reported once per node, for the first such transition, at the frame the
+  node is first on screen during it. The message names the clip the
+  transition belongs to and its time window.
+- How to fix: move the node to a track of its own, above or below the one
+  with the transition.
 
 ### `outside_safe_zone` (safe_zone)
 

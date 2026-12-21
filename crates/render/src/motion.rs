@@ -27,6 +27,14 @@ pub(crate) fn motion_point(motion: &SMotion, progress: f32) -> Option<([f32; 2],
     Some(m.point_at(p * m.length()))
 }
 
+/// The length of `motion`'s path in parent pixels; 0 when it has none.
+pub(crate) fn motion_length(motion: &SMotion) -> f32 {
+    let held = motion
+        .measured
+        .get_or_init(&motion.path, || measure(&motion.path));
+    held.as_ref().as_ref().map_or(0.0, |m| m.length())
+}
+
 fn measure(d: &str) -> Option<Measured> {
     #[cfg(test)]
     tests::MEASURED.with(|n| n.set(n.get() + 1));

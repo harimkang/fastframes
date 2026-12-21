@@ -62,15 +62,31 @@ pub(super) fn axis_aligned(info: &Info) -> bool {
         })
 }
 
-/// Whether the node or an enclosing group changes its pixels after drawing
-/// (effects, blend) or draws a backdrop, so its color is not its fill.
-fn has_effects(info: &Info) -> bool {
-    let fx = |n: &SNode| {
-        !n.common.effects.is_empty()
-            || n.common.blend != Blend::Normal
-            || n.common.backdrop.is_some()
+/// Why the text's color is not its fill, if it is not: the node or an
+/// enclosing group changes its pixels after drawing (effects, blend) or
+/// draws a backdrop. The reason says which, and where.
+fn effects_reason(info: &Info) -> Option<String> {
+    let what = |n: &SNode| {
+        if !n.common.effects.is_empty() {
+            Some("effects")
+        } else if n.common.blend != Blend::Normal {
+            Some("a blend mode")
+        } else if n.common.backdrop.is_some() {
+            Some("a backdrop")
+        } else {
+            None
+        }
     };
-    fx(info.node) || info.ancestors.iter().any(|n| fx(n))
+    if let Some(w) = what(info.node) {
+        return Some(format!("text has {w}"));
+    }
+    info.ancestors.iter().rev().find_map(|n| {
+        Some(format!(
+            "group \"{}\" around the text has {}",
+            n.id,
+            what(n)?
+        ))
+    })
 }
 
 impl Cx<'_> {
@@ -88,8 +104,8 @@ impl Cx<'_> {
         let Some(tb) = &nb.text else {
             return Outcome::Skip("text is not shown".to_string());
         };
-        if has_effects(&self.infos[i]) {
-            return Outcome::Skip("text has effects".to_string());
+        if let Some(reason) = effects_reason(&self.infos[i]) {
+            return Outcome::Skip(reason);
         }
         // Text colors (the fill at this frame, each span's own fill, the
         // active-word color), each with the highlight behind it.
@@ -179,7 +195,7 @@ impl Cx<'_> {
                 continue;
             };
             let info = &self.infos[j];
-            if has_effects(info) {
+            if effects_reason(info).is_some() {
                 return Err("backdrop has effects".to_string());
             }
             match &info.node.kind {
