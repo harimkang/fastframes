@@ -347,7 +347,7 @@ fn parse_json(bytes: &[u8], name: &str) -> Result<Value, Failure> {
                     e.line(),
                     fastframes_doc::MAX_GROUP_DEPTH
                 ),
-                &["Flatten the group structure."],
+                &["Reduce how deeply the document's objects and arrays nest."],
             );
         }
         Failure::document_error(

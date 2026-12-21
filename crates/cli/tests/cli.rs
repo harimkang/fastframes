@@ -152,6 +152,24 @@ fn groups_nested_past_what_json_can_read_are_nesting_too_deep() {
 }
 
 #[test]
+fn deeply_nested_arrays_get_a_neutral_next_step() {
+    let p = Project::new();
+    let doc = format!(
+        r#"{{"format": "fastframes", "version": 1, "x": {}{}}}"#,
+        "[".repeat(300),
+        "]".repeat(300)
+    );
+    p.write("deep.ff.json", &doc);
+    let v = json(&p.run(&["check", "deep.ff.json", "--json"]));
+    assert_eq!(codes(&v), ["nesting_too_deep"], "{v}");
+    assert_eq!(
+        v["diagnostics"][0]["next"],
+        serde_json::json!(["Reduce how deeply the document's objects and arrays nest."]),
+        "{v}"
+    );
+}
+
+#[test]
 fn check_human_output_ends_with_a_summary() {
     let (p, _) = project_with_doc();
     let o = p.run(&["check", "doc.ff.json"]);
