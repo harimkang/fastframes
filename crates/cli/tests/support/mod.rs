@@ -16,8 +16,8 @@ pub fn chrome_or_skip(test: &str) -> Option<PathBuf> {
     match fastframes_web::find_chrome(None, env.as_deref(), home.as_deref(), path_var.as_deref()) {
         Ok(p) => Some(p),
         Err(e) => {
-            if std::env::var_os("FASTFRAMES_REQUIRE_CHROME").is_some_and(|v| v == "1") {
-                panic!("{test}: FASTFRAMES_REQUIRE_CHROME=1 but no Chrome was found: {e}");
+            if required("FASTFRAMES_REQUIRE_CHROME") {
+                panic!("{test}: Chrome is required (FASTFRAMES_REQUIRE_CHROME=1 or FASTFRAMES_REQUIRE_ALL=1) but none was found: {e}");
             }
             println!(
                 "skipping {test}: Chrome not available (install one or set FASTFRAMES_CHROME; \
@@ -41,4 +41,38 @@ pub fn patient(c: &mut std::process::Command) -> &mut std::process::Command {
         c.env("FASTFRAMES_HTML_TIMEOUT_SCALE", PATIENT_SCALE);
     }
     c
+}
+
+/// Whether `FASTFRAMES_REQUIRE_ALL=1`: every test requirement (Chrome,
+/// FFmpeg, test fonts, a local GSAP) must be present, and a test that would
+/// skip fails instead.
+pub fn require_all() -> bool {
+    std::env::var_os("FASTFRAMES_REQUIRE_ALL").is_some_and(|v| v == "1")
+}
+
+/// Whether the requirement named by `var` (e.g. `FASTFRAMES_REQUIRE_FFMPEG`)
+/// must be present, directly or through `FASTFRAMES_REQUIRE_ALL=1`.
+pub fn required(var: &str) -> bool {
+    require_all() || std::env::var_os(var).is_some_and(|v| v == "1")
+}
+
+/// Whether FFmpeg and ffprobe are on the PATH. When they are not, prints a
+/// skip note, or panics when `FASTFRAMES_REQUIRE_FFMPEG=1` (or
+/// `FASTFRAMES_REQUIRE_ALL=1`).
+pub fn ffmpeg_or_skip(test: &str) -> bool {
+    let found = ["ffmpeg", "ffprobe"].iter().all(|tool| {
+        std::process::Command::new(tool)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if !found {
+        if required("FASTFRAMES_REQUIRE_FFMPEG") {
+            panic!("{test}: FFmpeg is required (FASTFRAMES_REQUIRE_FFMPEG=1 or FASTFRAMES_REQUIRE_ALL=1) but ffmpeg/ffprobe were not found");
+        }
+        println!("skipping {test}: ffmpeg/ffprobe are not installed");
+    }
+    found
 }
