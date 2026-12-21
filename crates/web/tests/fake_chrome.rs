@@ -220,6 +220,7 @@ fn stalled_browser_cannot_block_open_or_drop() {
         vars: serde_json::json!({"big": "x".repeat(1 << 20)}),
         seek: SeekMode::Auto,
         network: NetworkPolicy::default(),
+        video: fastframes_web::VideoMode::Element,
     };
     let started = Instant::now();
     let err = browser.open(&spec, &server).err().expect("open must fail");

@@ -2636,3 +2636,579 @@ fn sixteen_tabs_draw_every_element_of_every_frame() {
         );
     }
 }
+
+// --- videos decoded by FFmpeg ----------------------------------------------------------
+
+/// Runs ffmpeg with `args` in the project directory.
+fn make_with_ffmpeg(p: &Project, args: &[&str]) {
+    let o = Command::new("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
+        .args(args)
+        .current_dir(&p.dir)
+        .output()
+        .expect("ffmpeg runs");
+    assert!(o.status.success(), "ffmpeg failed: {}", stderr(&o));
+}
+
+/// `clip.mp4`: 160x90 at 24 fps, 2 s, a new picture every frame and one
+/// keyframe only, so pictures in the middle need the frames before them.
+fn video_clip(p: &Project) {
+    make_with_ffmpeg(
+        p,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=24:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "48",
+            "clip.mp4",
+        ],
+    );
+}
+
+/// A 160x90, 30 fps document with one 2 s node.
+fn one_node_doc(node: Value) -> Value {
+    json!({
+        "format": "fastframes", "version": 1,
+        "canvas": {"width": 160, "height": 90, "fps": 30, "background": "#000000"},
+        "tracks": [{"id": "t", "clips": [node]}]
+    })
+}
+
+/// The `warnings` of a `hash --json` output with this code.
+fn warnings_of<'a>(v: &'a Value, code: &str) -> Vec<&'a Value> {
+    v["warnings"]
+        .as_array()
+        .map(|a| a.iter().filter(|d| d["code"] == code).collect())
+        .unwrap_or_default()
+}
+
+fn differing(a: &[String], b: &[String]) -> Vec<String> {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .filter(|(x, y)| x != y)
+        .map(|(x, _)| x.clone())
+        .collect()
+}
+
+/// A page's `<video>` shows, in every frame and with any number of tabs,
+/// exactly the picture a video layer of the same clip shows at that time:
+/// the same decoder and the same rule (the picture that starts at or before
+/// the time).
+#[test]
+fn html_video_shows_the_video_layer_picture_in_every_frame() {
+    let test = "html_video_shows_the_video_layer_picture_in_every_frame";
+    let Some(chrome) = chrome_or_skip(test) else {
+        return;
+    };
+    if !have_ffmpeg(test) {
+        return;
+    }
+    let p = Project::new();
+    video_clip(&p);
+    p.write(
+        "video.html",
+        "<!doctype html><html><style>html,body{margin:0;background:#000}\
+         video{position:absolute;left:0;top:0;width:160px;height:90px;object-fit:fill}\
+         </style><body><video src=\"clip.mp4\" muted></video></html>\n",
+    );
+    // The same video, autoplaying, looping, and played and sought by the
+    // page's script.
+    p.write(
+        "busy.html",
+        "<!doctype html><html><style>html,body{margin:0;background:#000}\
+         video{position:absolute;left:0;top:0;width:160px;height:90px;object-fit:fill}\
+         </style><body><video id=v src=\"clip.mp4\" muted autoplay loop></video><script>\
+         var v = document.getElementById('v');\
+         v.addEventListener('loadeddata', function () { v.currentTime = 1.3; v.play(); });\
+         window.__ff = { seek: function () { v.play(); v.currentTime = 0.7; } };\
+         </script></html>\n",
+    );
+    p.doc(
+        "page.ff.json",
+        &one_node_doc(json!({"type": "html", "id": "page", "src": "video.html", "dur": 2})),
+    );
+    p.doc(
+        "busy.ff.json",
+        &one_node_doc(json!({"type": "html", "id": "page", "src": "busy.html", "dur": 2})),
+    );
+    p.doc(
+        "layer.ff.json",
+        &one_node_doc(json!({"type": "video", "id": "v", "src": "clip.mp4", "dur": 2})),
+    );
+    let layer = hashes(&p, &["hash", "layer.ff.json"]);
+    assert_eq!(layer.len(), 60);
+    for (doc, pages) in [
+        ("page.ff.json", "1"),
+        ("page.ff.json", "4"),
+        ("page.ff.json", "16"),
+        ("busy.ff.json", "1"),
+        ("busy.ff.json", "5"),
+    ] {
+        let page = hashes(
+            &p,
+            &[
+                "hash",
+                doc,
+                "--no-cache",
+                "--html-pages",
+                pages,
+                "--workers",
+                pages,
+                "--chrome-path",
+                chrome.arg(),
+            ],
+        );
+        let differ = differing(&layer, &page);
+        assert!(
+            differ.is_empty(),
+            "{doc}, {pages} tabs: {} of 60 frames differ from the video layer: {differ:?}",
+            differ.len()
+        );
+    }
+}
+
+/// `data-start` and `data-media-start` move the clip on the page's timeline
+/// as before, and a looping element wraps around; every frame is the same
+/// with one tab and with several.
+#[test]
+fn html_video_follows_start_offset_and_loop_in_every_frame() {
+    let test = "html_video_follows_start_offset_and_loop_in_every_frame";
+    let Some(chrome) = chrome_or_skip(test) else {
+        return;
+    };
+    if !have_ffmpeg(test) {
+        return;
+    }
+    let p = Project::new();
+    video_clip(&p);
+    p.write(
+        "video.html",
+        "<!doctype html><html><style>html,body{margin:0;background:#000}\
+         video{position:absolute;top:0;width:80px;height:45px;object-fit:fill}\
+         </style><body>\
+         <video id=late src=\"clip.mp4\" muted data-start=\"0.5\" data-media-start=\"0.25\" style=\"left:0\"></video>\
+         <video id=loop src=\"clip.mp4\" muted loop data-media-start=\"1.5\" style=\"left:80px\"></video>\
+         </html>\n",
+    );
+    p.doc(
+        "page.ff.json",
+        &one_node_doc(json!({"type": "html", "id": "page", "src": "video.html", "dur": 2})),
+    );
+    let run = |pages: &str| {
+        hashes(
+            &p,
+            &[
+                "hash",
+                "page.ff.json",
+                "--no-cache",
+                "--html-pages",
+                pages,
+                "--workers",
+                pages,
+                "--chrome-path",
+                chrome.arg(),
+            ],
+        )
+    };
+    let one = run("1");
+    let differ = differing(&one, &run("6"));
+    assert!(differ.is_empty(), "6 tabs: {differ:?}");
+    // The looping clip starts at 1.5 s of its 2 s, so frame 15 (0.5 s) shows
+    // its picture at 0.0 s, the same as frame 0 of a clip from the start:
+    // look at the right half of frames 15 and of a page with the loop at 0.
+    p.write(
+        "ref.html",
+        "<!doctype html><html><style>html,body{margin:0;background:#000}\
+         video{position:absolute;top:0;width:80px;height:45px;object-fit:fill}\
+         </style><body><video src=\"clip.mp4\" muted style=\"left:80px\"></video></html>\n",
+    );
+    p.doc(
+        "ref.ff.json",
+        &one_node_doc(json!({"type": "html", "id": "page", "src": "ref.html", "dur": 2})),
+    );
+    let png = |doc: &str, frame: &str, out: &str| {
+        let o = p.run(&[
+            "frame",
+            doc,
+            "--frame",
+            frame,
+            "-o",
+            out,
+            "--no-cache",
+            "--chrome-path",
+            chrome.arg(),
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        image::open(p.path(out)).unwrap().to_rgba8()
+    };
+    let looped = png("page.ff.json", "15", "looped.png");
+    let reference = png("ref.ff.json", "0", "ref.png");
+    for y in 0..45 {
+        for x in 80..160 {
+            assert_eq!(
+                looped.get_pixel(x, y),
+                reference.get_pixel(x, y),
+                "({x}, {y})"
+            );
+        }
+    }
+}
+
+/// The element keeps its CSS: the picture is fitted, placed, rounded,
+/// filtered, faded and clipped as the element's own would be, so the page
+/// looks like the same page with an `<img>` of that picture; turned, it
+/// differs only along the element's outline (a video element is drawn in a
+/// layer of its own, whose turned edges are smoothed differently).
+#[test]
+fn html_video_keeps_the_element_css() {
+    let test = "html_video_keeps_the_element_css";
+    let Some(chrome) = chrome_or_skip(test) else {
+        return;
+    };
+    if !have_ffmpeg(test) {
+        return;
+    }
+    let p = Project::new();
+    video_clip(&p);
+    // Picture 12 (0.5 s) as a PNG, by the same conversion.
+    make_with_ffmpeg(
+        &p,
+        &[
+            "-i",
+            "clip.mp4",
+            "-vf",
+            "fps=24/1,select=eq(n\\,12)",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "rgba",
+            "still.png",
+        ],
+    );
+    let page = |tag: &str, transform: &str| {
+        format!(
+            "<!doctype html><html><style>html,body{{margin:0;background:#fff}}\
+             #clip{{position:absolute;left:10px;top:10px;width:120px;height:60px;overflow:hidden;\
+             border-radius:8px}}\
+             .m{{display:block;width:100px;height:70px;object-fit:cover;object-position:20% 80%;\
+             border-radius:16px;padding:4px;background:#0a0;\
+             transform:{transform};filter:saturate(0.5);opacity:0.8}}\
+             </style><body><div id=clip>{tag}</div>\
+             <div style=\"position:absolute;left:100px;top:40px;width:30px;height:30px;background:#f0f\"></div>\
+             </html>\n"
+        )
+    };
+    let shot = |src: &str, out: &str| {
+        p.doc(
+            "doc.ff.json",
+            &one_node_doc(json!({"type": "html", "id": "page", "src": src, "dur": 2})),
+        );
+        let o = p.run(&[
+            "frame",
+            "doc.ff.json",
+            "--frame",
+            "15",
+            "-o",
+            out,
+            "--no-cache",
+            "--chrome-path",
+            chrome.arg(),
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        image::open(p.path(out)).unwrap().to_rgba8()
+    };
+    for (transform, allowed) in [("none", 0), ("rotate(7deg) translateX(6px)", 300)] {
+        p.write(
+            "video.html",
+            &page("<video class=m src=\"clip.mp4\" muted></video>", transform),
+        );
+        p.write(
+            "img.html",
+            &page("<img class=m src=\"still.png\">", transform),
+        );
+        let video = shot("video.html", "video.png");
+        let img = shot("img.html", "img.png");
+        let mut worst = 0;
+        let mut off = 0;
+        for (a, b) in video.pixels().zip(img.pixels()) {
+            let d = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+            worst = worst.max(d);
+            if d > 2 {
+                off += 1;
+            }
+        }
+        assert!(
+            off <= allowed,
+            "transform {transform}: {off} pixels differ by more than 2 from the <img> page \
+             (worst {worst})"
+        );
+    }
+}
+
+/// Page scripts see the frame's time in `currentTime`, a paused element
+/// with its picture and size, and a `seeked` event for every frame.
+#[test]
+fn html_video_tells_scripts_the_frame_time() {
+    let test = "html_video_tells_scripts_the_frame_time";
+    let Some(chrome) = chrome_or_skip(test) else {
+        return;
+    };
+    if !have_ffmpeg(test) {
+        return;
+    }
+    let p = Project::new();
+    video_clip(&p);
+    p.write(
+        "video.html",
+        "<!doctype html><html><style>html,body{margin:0;background:#000}\
+         #ok{position:absolute;left:0;top:0;width:160px;height:90px;background:#f00}</style>\
+         <body><video id=v src=\"clip.mp4\" muted data-start=\"0.5\" style=\"width:16px\"></video>\
+         <div id=ok></div><script>\
+         var v = document.getElementById('v'), seeks = 0;\
+         v.addEventListener('seeked', function () { seeks++; });\
+         v.addEventListener('seeked', function () {\
+           var ok = v.paused && v.readyState >= 2 && v.videoWidth === 160 &&\
+             v.videoHeight === 90 && Math.abs(v.duration - 2) < 0.05 &&\
+             seeks > 0 && !v.seeking;\
+           document.getElementById('ok').style.background = ok ? '#0f0' : '#f00';\
+           document.getElementById('ok').style.width = Math.round(v.currentTime * 100) + 'px';\
+         });\
+         </script></html>\n",
+    );
+    p.doc(
+        "doc.ff.json",
+        &one_node_doc(json!({"type": "html", "id": "page", "src": "video.html", "dur": 2})),
+    );
+    for (frame, expect_width) in [("30", 50u32), ("45", 100)] {
+        let out = format!("f{frame}.png");
+        let o = p.run(&[
+            "frame",
+            "doc.ff.json",
+            "--frame",
+            frame,
+            "-o",
+            &out,
+            "--no-cache",
+            "--chrome-path",
+            chrome.arg(),
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        // Element time: frame time minus data-start 0.5 s.
+        let img = image::open(p.path(&out)).unwrap().to_rgba8();
+        let green = |x: u32| {
+            let px = img.get_pixel(x, 45);
+            px[1] > 200 && px[0] < 50
+        };
+        assert!(
+            green(expect_width - 2),
+            "frame {frame}: {:?}",
+            img.get_pixel(expect_width - 2, 45)
+        );
+        assert!(
+            !green(expect_width + 2),
+            "frame {frame}: the bar is too long"
+        );
+    }
+}
+
+/// A video whose source FFmpeg cannot be given (here a `blob:` URL) is
+/// sought by Chrome as before and named in a warning.
+#[test]
+fn html_video_from_a_blob_is_sought_with_a_warning() {
+    let test = "html_video_from_a_blob_is_sought_with_a_warning";
+    let Some(chrome) = chrome_or_skip(test) else {
+        return;
+    };
+    if !have_ffmpeg(test) {
+        return;
+    }
+    let p = Project::new();
+    video_clip(&p);
+    p.write(
+        "video.html",
+        "<!doctype html><html><style>html,body{margin:0;background:#000}\
+         video{position:absolute;left:0;top:0;width:160px;height:90px;object-fit:fill}</style>\
+         <body><video id=blobby muted></video><script>\
+         window.__ff = { ready: fetch('clip.mp4').then(function (r) { return r.blob(); })\
+           .then(function (b) { var v = document.getElementById('blobby');\
+             v.src = URL.createObjectURL(b);\
+             return new Promise(function (r) { v.addEventListener('loadeddata', r, {once: true}); }); }) };\
+         </script></html>\n",
+    );
+    p.doc(
+        "doc.ff.json",
+        &one_node_doc(json!({"type": "html", "id": "page", "src": "video.html", "dur": 2})),
+    );
+    let o = p.run(&[
+        "hash",
+        "doc.ff.json",
+        "--frames",
+        "0..3",
+        "--no-cache",
+        "--json",
+        "--chrome-path",
+        chrome.arg(),
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json_of(&o);
+    let warnings = warnings_of(&v, "html_video_sought");
+    assert_eq!(warnings.len(), 1, "{v}");
+    let msg = warnings[0]["message"].as_str().unwrap();
+    assert!(msg.contains("<video id=\"blobby\">"), "{msg}");
+    assert!(msg.contains("blob:"), "{msg}");
+    // The picture is still there.
+    let o = p.run(&[
+        "frame",
+        "doc.ff.json",
+        "--frame",
+        "12",
+        "-o",
+        "f.png",
+        "--no-cache",
+        "--chrome-path",
+        chrome.arg(),
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let img = image::open(p.path("f.png")).unwrap().to_rgba8();
+    let lit = img
+        .pixels()
+        .filter(|px| px[0] as u32 + px[1] as u32 + px[2] as u32 > 150)
+        .count();
+    assert!(lit > 160 * 90 / 4, "only {lit} lit pixels");
+}
+
+/// Without FFmpeg the page's videos are sought by Chrome and named in a
+/// warning; the cache keeps those frames apart from FFmpeg-decoded ones.
+#[cfg(unix)]
+#[test]
+fn html_video_without_ffmpeg_is_sought_and_cached_apart() {
+    let test = "html_video_without_ffmpeg_is_sought_and_cached_apart";
+    let Some(chrome) = chrome_or_skip(test) else {
+        return;
+    };
+    if !have_ffmpeg(test) {
+        return;
+    }
+    let p = Project::new();
+    video_clip(&p);
+    p.write(
+        "video.html",
+        "<!doctype html><html><style>html,body{margin:0;background:#000}\
+         video{position:absolute;left:0;top:0;width:160px;height:90px;object-fit:fill}</style>\
+         <body><video id=bg src=\"clip.mp4\" muted></video></html>\n",
+    );
+    p.doc(
+        "doc.ff.json",
+        &one_node_doc(json!({"type": "html", "id": "page", "src": "video.html", "dur": 2})),
+    );
+    let wrapper = logging_wrapper(&p.dir, Path::new(chrome.arg()));
+    let wrapper = wrapper.to_str().unwrap();
+    let args = [
+        "hash",
+        "doc.ff.json",
+        "--frames",
+        "0..4",
+        "--json",
+        "--chrome-path",
+        wrapper,
+    ];
+    let no_ffmpeg = p.dir.join("empty-path");
+    std::fs::create_dir_all(&no_ffmpeg).unwrap();
+    let without = |p: &Project| p.run_env(&args, &[("PATH", no_ffmpeg.to_str().unwrap())]);
+
+    let o = p.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(warnings_of(&json_of(&o), "html_video_sought").is_empty());
+    assert_eq!(launches(&p.dir), 1);
+
+    // No FFmpeg: not the cached frames (Chrome starts again), and a warning.
+    let o = without(&p);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json_of(&o);
+    let w = warnings_of(&v, "html_video_sought");
+    assert_eq!(w.len(), 1, "{v}");
+    let msg = w[0]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("<video id=\"bg\">") && msg.contains("FFmpeg"),
+        "{msg}"
+    );
+    assert_eq!(launches(&p.dir), 2);
+
+    // Each kind is cached on its own, the warning included.
+    let o = without(&p);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(warnings_of(&json_of(&o), "html_video_sought").len(), 1);
+    let o = p.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(warnings_of(&json_of(&o), "html_video_sought").is_empty());
+    assert_eq!(launches(&p.dir), 2);
+}
+
+/// A page cannot use the picture service to read files it could not load:
+/// the service refuses a clip outside the project, as the page's own
+/// request for it would be.
+#[test]
+fn html_video_outside_the_project_is_not_decoded() {
+    let test = "html_video_outside_the_project_is_not_decoded";
+    let Some(chrome) = chrome_or_skip(test) else {
+        return;
+    };
+    if !have_ffmpeg(test) {
+        return;
+    }
+    let p = Project::new();
+    video_clip(&p);
+    let site = p.dir.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::copy(p.path("clip.mp4"), site.join("inside.mp4")).unwrap();
+    // Green when the service describes the clip inside and refuses the one
+    // outside, red otherwise.
+    std::fs::write(
+        site.join("video.html"),
+        "<!doctype html><html><style>html,body{margin:0;background:#000}\
+         #ok{position:absolute;left:0;top:0;width:160px;height:90px;background:#f00}</style>\
+         <body><div id=ok></div><script>\
+         function info(rel) {\
+           return fetch('__fastframes__/video/info?src=' +\
+             encodeURIComponent(new URL(rel, location.href).href)).then(function (r) {\
+               return r.json(); }); }\
+         window.__ff = { ready: Promise.all([info('inside.mp4'), info('../clip.mp4'),\
+             info('%2e%2e/clip.mp4')]).then(function (r) {\
+           var ok = r[0].ok === true && r[1].ok === false && r[2].ok === false;\
+           document.getElementById('ok').style.background = ok ? '#0f0' : '#f00'; }) };\
+         </script></html>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        site.join("doc.ff.json"),
+        serde_json::to_string(&one_node_doc(
+            json!({"type": "html", "id": "page", "src": "video.html", "dur": 2}),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let o = p.run(&[
+        "frame",
+        "site/doc.ff.json",
+        "--frame",
+        "0",
+        "-o",
+        "f.png",
+        "--no-cache",
+        "--chrome-path",
+        chrome.arg(),
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let px = png_px(&p.path("f.png"), 80, 45);
+    assert!(
+        px[1] > 200 && px[0] < 50,
+        "the service answered wrongly: {px:?}"
+    );
+}

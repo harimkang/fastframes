@@ -1667,14 +1667,17 @@ start), fastframes then:
    and sets it to `t` (`auto` or `animations`); scroll- and view-driven
    animations (`animation-timeline: scroll()` or `view()`) follow the
    page's scrolling, which its own seek sets, and are left alone;
-4. pauses every `<video>` and `<audio>` and sets it to `t - data-start`
-   (plus `data-media-start`, if present; then 0.1 ms more, so a picture
-   whose stored timestamp rounds to just after its time is still the one
-   shown), or to `t` when it has no
-   `data-start` (an `autoplay` element is not captured wherever playback
-   happened to be); a `loop` element wraps around its duration. It seeks
-   even an element already at that time (so a video hands its picture to
-   Chrome again) and waits until each has seeked;
+4. places every `<video>` and `<audio>` at `t - data-start` (plus
+   `data-media-start`, if present), or at `t` when it has no `data-start`;
+   a `loop` element wraps around its duration, and an `autoplay` element is
+   not captured wherever playback happened to be. A `<video>` shows the
+   picture FFmpeg decodes for that time (see
+   [Video in pages](#video-in-pages)), loaded before the frame goes on.
+   Other media elements, and videos FFmpeg cannot be given, are paused and
+   sought to that time (then 0.1 ms more, so a picture whose stored
+   timestamp rounds to just after its time is still the one shown), even
+   when already there (so a video hands its picture to Chrome again), and
+   the frame waits until each has seeked;
 5. inside every element with `data-composition-id` (an HTML composition
    root, as HyperFrames writes them), hides each element with a numeric
    `data-start` while `t` is outside `[data-start, data-start +
@@ -1708,6 +1711,56 @@ follow the frame time; `check` warns about it (`html_no_seek_target`).
 `fastframes import-html` writes a document for an existing HTML
 composition; see [hyperframes.md](hyperframes.md).
 Shared workers and service workers are refused.
+
+### Video in pages
+
+The pictures of a page's `<video>` elements are decoded by FFmpeg, outside
+the browser, with the same decoder and the same rule as a `video` layer of
+the same file: at the element's time `s` (step 4 above), the picture shown
+is the last one that starts at or before `s`, picture `i` starting at
+`i / fps` of the video stream's average frame rate; past the end the last
+picture stays. A page's video and a `video` layer of that file therefore
+show identical pixels at the same time, and the pixels follow FFmpeg's
+conversion to RGB (as for `video` layers: HDR is not tone-mapped), not
+Chrome's own video decoding, which can differ slightly in colour. Each file
+is decoded once per run, in order, by one FFmpeg process that every tab
+shares; the pictures decoded on the way to one a tab asked for are kept
+until another tab asks for them, within a fixed memory budget (128 MiB per
+file, at least four pictures, and 256 MiB over all files, the file used
+longest ago giving up its pictures first), and a picture outside it starts
+the decoder again there. `--stats-json` reports the decoders started and the most
+memory one file used (`html_video_decoder_opens`, `html_video_peak_bytes`).
+
+The picture is shown as the element's poster, which the element draws
+itself: its `object-fit`, `object-position`, padding, border radius,
+transforms, filters, opacity, stacking and clipping by its ancestors all
+apply as they would to its own picture, and its layout does not change.
+What a page can tell:
+
+- the element's `poster` attribute holds the picture's address (a page's
+  own poster is replaced);
+- the element stays paused: `play()` and `fastSeek()` do nothing, and an
+  element that already played (`autoplay`) or was sought before the first
+  frame is loaded again once;
+- `currentTime` reads the element's time at the frame (setting it does not
+  seek), and every frame fires `seeking`, `seeked` and `timeupdate`;
+  `duration`, `videoWidth`, `videoHeight` and `readyState` are the
+  element's own, since Chrome still loads the file;
+- a video whose pixels are not square, or that is rotated by its
+  metadata, is drawn at the size FFmpeg decodes it to.
+
+Only a file the page itself may load is decoded: a file below the
+document's directory (with the same refusals as any request) or the file a
+`--map-url` gives for exactly the element's URL. The pictures are served
+under `__fastframes__/video/` of the page's address, so a project file at
+that path cannot be loaded. A video that is anything
+else (a `blob:` or `data:` URL, a `MediaSource` or a media stream, a file
+on another host, with or without `--allow-network`), or that FFmpeg cannot
+read, and every video when FFmpeg is not installed, is sought in Chrome as
+in step 4 and reported once as a warning, `html_video_sought`, naming the
+element and why. The frame cache records which FFmpeg programs decoded the
+pictures (or that Chrome did), so frames from one are never reused for the
+other.
 
 ### Files and the network
 
@@ -1765,7 +1818,8 @@ options open it up (see [cli.md](cli.md)):
 Captured frames are kept in `.fastframes/cache/html/` next to the document,
 one directory per page and set of inputs: the entry page, `vars`, viewport,
 `transparent`, `seek`, the Chrome program and its extra flags, the network
-options, the mapped files, and the version of the scripts fastframes puts
+options, the mapped files, the FFmpeg programs that decoded the page's
+videos (or that there were none), and the version of the scripts fastframes puts
 into pages (so frames made by an older fastframes are not reused). Frames are
 stored by local time, so changing the frame rate or rendering another range
 reuses what matches. A render whose frames are all cached does not start
@@ -1881,9 +1935,10 @@ What is not guaranteed:
   not play (the hiding above cancels it), and a root element with an inline
   `opacity: ... !important` is not hidden, so its frames are not drawn anew.
 - Workers that start workers, with more than one tab (see above).
-- Video frames are decoded by Chrome; a decoder that answers a seek with a
-  different frame on different runs would show here. In our tests the
-  imported video scene gave the same frames in every run.
+- Videos sought in Chrome (see [Video in pages](#video-in-pages)): a
+  decoder that answers a seek with a different frame on different runs
+  would show here. Videos decoded by FFmpeg show the same picture in every
+  run.
 
 `fastframes hash` with `--no-cache` and different `--html-pages` values is
 the way to check a page: every frame's hash, not only the last one, should
@@ -1901,6 +1956,7 @@ agree between runs.
 | `html_network_blocked` | warning | A network request was refused; the message names the URL. |
 | `html_file_missing` | warning | The page asked for a file below the document's directory that does not exist; the message names the file and the page, as project paths. |
 | `html_script_error` | warning | An uncaught exception in the page, or a refused shared or service worker. |
+| `html_video_sought` | warning | A `<video>` is sought in Chrome instead of decoded by FFmpeg (see [Video in pages](#video-in-pages)); the message names the element, its source and why. |
 | `html_no_seek_target` | warning | (`check`) The page offers nothing the chosen `seek` mode can move (with `auto`, timed `data-start` clips and media count); the message counts its animation frame and timer calls. |
 | `html_unregistered_tweens` | warning | (`check`) GSAP tweens run outside `window.__timelines`. |
 | `html_files_changed_during_render` | error | A file the page loaded (or tried to load) had different contents in different parts of the run: edited while the run captured frames or between the cache being read and the run's end. The run stops, writes no output, and what it stored in the cache for the node is deleted. |
@@ -2262,7 +2318,7 @@ Codes by stage:
   `html_frame_timeout`, `html_seek_failed`, `html_page_navigated`, `html_path_outside_project`,
   `html_network_blocked` (warning), `html_file_missing` (warning),
   `html_script_error` (warning), `html_no_seek_target` (warning), `html_unregistered_tweens` (warning),
-  `html_files_changed_during_render`, `html_cache_disabled` (warning); from
+  `html_video_sought` (warning), `html_files_changed_during_render`, `html_cache_disabled` (warning); from
   `import-html`: `html_nested_composition_unsupported` (warning),
   `import_no_composition`, `import_no_duration`.
 - **Design lint** (all warnings; see [checks.md](checks.md)): `off_canvas`,

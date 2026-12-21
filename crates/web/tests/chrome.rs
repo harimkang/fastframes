@@ -33,6 +33,7 @@ fn spec(entry: &str, viewport: [u32; 2]) -> PageSpec {
             allow: false,
             map: BTreeMap::new(),
         },
+        video: fastframes_web::VideoMode::Element,
     }
 }
 

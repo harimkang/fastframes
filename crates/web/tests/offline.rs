@@ -508,6 +508,7 @@ fn base_key(t: &Path) -> CacheKey {
         chrome: ChromeIdentity::of(&chrome).unwrap(),
         allow_network: false,
         map_url: vec![("https://cdn.example/x.js".into(), "a".repeat(64))],
+        video: "ffmpeg:/usr/bin/ffmpeg:1:2".into(),
     }
 }
 
@@ -552,6 +553,12 @@ fn cache_key_covers_every_input() {
         v.seek = mode;
         variants.push(("seek", v));
     }
+    let mut v = k.clone();
+    v.video = "chrome".into();
+    variants.push(("video source", v));
+    let mut v = k.clone();
+    v.video = "ffmpeg:/usr/bin/ffmpeg:1:3".into();
+    variants.push(("ffmpeg program", v));
     let mut v = k.clone();
     v.chrome.path = PathBuf::from("/other/chrome");
     variants.push(("chrome path", v));
@@ -714,7 +721,7 @@ fn html_cache_key_covers_the_injected_scripts() {
     let t = TempDir::new("cache-scripts");
     let key = base_key(t.path());
     let v: serde_json::Value = serde_json::from_str(&key.canonical_json()).unwrap();
-    assert_eq!(v["v"], 7);
+    assert_eq!(v["v"], 8);
     assert_eq!(v["scripts"].as_str().unwrap().len(), 64);
 }
 
@@ -754,7 +761,7 @@ fn html_cache_round_trips_and_resets_on_changed_files() {
     let meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(cache.dir().join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["format"], "fastframes-html-cache");
-    assert_eq!(meta["version"], 7);
+    assert_eq!(meta["version"], 8);
     assert_eq!(meta["chrome_product"], "HeadlessChrome/1");
     drop((gen, cache));
 
@@ -1245,4 +1252,199 @@ fn html_cache_never_follows_a_link_out() {
     let cache = HtmlCache::open(&doc, &key, Some("HeadlessChrome/1")).unwrap();
     assert!(cache.generation(&files).is_ok());
     assert_eq!(tree(&victim), before, "a generation link's target changed");
+}
+
+// ------------------------------------------------------- decoded videos
+
+/// A provider that describes every file as a 2x1 clip at 10 fps, gives
+/// picture `i` as pixels of value `i`, and lists the files it was asked for.
+#[derive(Default)]
+struct FakeFrames {
+    asked: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+impl fastframes_web::VideoFrames for FakeFrames {
+    fn info(&self, file: &Path) -> Result<fastframes_web::ClipInfo, String> {
+        self.asked.lock().unwrap().push(file.to_path_buf());
+        if file.extension().is_some_and(|e| e == "txt") {
+            return Err("not a video".into());
+        }
+        Ok(fastframes_web::ClipInfo {
+            width: 2,
+            height: 1,
+            fps_num: 10,
+            fps_den: 1,
+            duration: 1.5,
+        })
+    }
+    fn frame(&self, file: &Path, index: u64) -> Result<std::sync::Arc<Vec<u8>>, String> {
+        self.asked.lock().unwrap().push(file.to_path_buf());
+        Ok(std::sync::Arc::new(vec![index as u8; 8]))
+    }
+}
+
+fn video_server(t: &TempDir) -> (ProjectServer, std::sync::Arc<FakeFrames>, PathBuf) {
+    let root = t.path().join("doc");
+    write(&root.join("clip.mp4"), b"not really");
+    write(&root.join("notes.txt"), b"text");
+    write(&t.path().join("secret.mp4"), b"outside");
+    write(&t.path().join("mapped.mp4"), b"mapped");
+    let server = ProjectServer::start(&root).unwrap();
+    let frames = std::sync::Arc::new(FakeFrames::default());
+    let mut map = BTreeMap::new();
+    map.insert(
+        "https://cdn.example/v.mp4".to_string(),
+        t.path().join("mapped.mp4"),
+    );
+    server.set_video_frames(Some(frames.clone()), map);
+    (server, frames, std::fs::canonicalize(&root).unwrap())
+}
+
+fn video_info(server: &ProjectServer, src: &str) -> serde_json::Value {
+    let prefix = token_prefix(server);
+    let target = format!(
+        "{prefix}__fastframes__/video/info?src={}",
+        percent_encode(src)
+    );
+    let (st, head, body) = http(server, &target, "");
+    assert_eq!(st, 200, "{head}");
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn video_pictures_come_from_project_files_the_page_could_load() {
+    let t = TempDir::new("video-srv");
+    let (server, frames, root) = video_server(&t);
+    let clip = format!("{}clip.mp4", server.base_url());
+    let info = video_info(&server, &clip);
+    assert_eq!(info["ok"], true, "{info}");
+    assert_eq!(info["width"], 2);
+    assert_eq!(info["fps_num"], 10);
+    assert_eq!(info["duration"], 1.5);
+    assert_eq!(
+        frames.asked.lock().unwrap().last().unwrap(),
+        &root.join("clip.mp4")
+    );
+    // The clip counts as served: frames made from it follow its changes.
+    assert!(
+        server.served().contains_key("clip.mp4"),
+        "{:?}",
+        server.served()
+    );
+
+    let prefix = token_prefix(&server);
+    let target = format!(
+        "{prefix}__fastframes__/video/frame?src={}&i=7",
+        percent_encode(&clip)
+    );
+    let (st, head, body) = http(&server, &target, "");
+    assert_eq!(st, 200, "{head}");
+    assert!(head.contains("Content-Type: image/bmp"), "{head}");
+    assert_eq!(&body[..2], b"BM");
+    assert_eq!(body.len(), 122 + 8);
+    assert_eq!(&body[122..], &[7u8; 8]);
+
+    // A query string or fragment on the clip URL names the same file.
+    assert_eq!(video_info(&server, &format!("{clip}?v=2#t=1"))["ok"], true);
+}
+
+#[test]
+fn video_pictures_are_refused_for_files_the_page_could_not_load() {
+    let t = TempDir::new("video-refuse");
+    let (server, frames, root) = video_server(&t);
+    let base = server.base_url().to_string();
+    let host = base
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .unwrap()
+        .0
+        .to_string();
+    let mut refused = vec![
+        format!("{base}../secret.mp4"),
+        format!("{base}%2e%2e/secret.mp4"),
+        format!("{base}missing.mp4"),
+        format!("{host}/secret.mp4"),
+        "https://elsewhere.example/v.mp4".to_string(),
+        "file:///etc/passwd".to_string(),
+        format!("file://{}", t.path().join("secret.mp4").display()),
+        "blob:http://127.0.0.1/abc".to_string(),
+        "data:video/mp4;base64,AAAA".to_string(),
+        format!(
+            "http://127.0.0.2:{}/x/clip.mp4",
+            host.rsplit(':').next().unwrap()
+        ),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(t.path().join("secret.mp4"), root.join("link.mp4")).unwrap();
+        refused.push(format!("{base}link.mp4"));
+    }
+    for src in &refused {
+        let info = video_info(&server, src);
+        assert_eq!(info["ok"], false, "{src}: {info}");
+        assert!(
+            info["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "{info}"
+        );
+    }
+    let asked = frames.asked.lock().unwrap().clone();
+    assert!(
+        asked.iter().all(|p| p.starts_with(&root)),
+        "the provider saw a file outside the project: {asked:?}"
+    );
+    // A file the provider cannot read is refused with its reason.
+    let info = video_info(&server, &format!("{base}notes.txt"));
+    assert_eq!(info["ok"], false);
+    assert_eq!(info["reason"], "not a video");
+    // Frames of refused files are not served either.
+    let prefix = token_prefix(&server);
+    let target = format!(
+        "{prefix}__fastframes__/video/frame?src={}&i=0",
+        percent_encode(&format!("{base}../secret.mp4"))
+    );
+    assert_eq!(http(&server, &target, "").0, 404);
+}
+
+#[test]
+fn video_pictures_of_mapped_urls_come_from_the_mapped_file() {
+    let t = TempDir::new("video-map");
+    let (server, frames, _) = video_server(&t);
+    let info = video_info(&server, "https://cdn.example/v.mp4");
+    assert_eq!(info["ok"], true, "{info}");
+    assert_eq!(
+        frames.asked.lock().unwrap().last().unwrap(),
+        &t.path().join("mapped.mp4")
+    );
+    // Only the exact URL.
+    let info = video_info(&server, "https://cdn.example/v.mp4?x=1");
+    assert_eq!(info["ok"], false, "{info}");
+}
+
+#[test]
+fn video_pictures_are_not_served_without_a_provider() {
+    let t = TempDir::new("video-none");
+    let root = t.path().join("doc");
+    write(&root.join("clip.mp4"), b"x");
+    let server = ProjectServer::start(&root).unwrap();
+    let prefix = token_prefix(&server);
+    let target = format!(
+        "{prefix}__fastframes__/video/info?src={}",
+        percent_encode(&format!("{}clip.mp4", server.base_url()))
+    );
+    assert_eq!(http(&server, &target, "").0, 404);
+    // And a scope's own file named like the endpoint is not shadowed by
+    // anything but the endpoint.
+    assert_eq!(http(&server, &format!("{prefix}clip.mp4"), "").0, 200);
 }

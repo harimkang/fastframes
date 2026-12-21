@@ -44,8 +44,9 @@ const FORMAT: &str = "fastframes-html-cache";
 /// pages see a fixed time zone, locale and display preferences. 5: the
 /// form controls follow a fixed language. 6: pages are rastered and composited
 /// on the CPU and drawn anew for every frame. 7: videos show the picture for
-/// the frame's time, the first frame included.
-const VERSION: u64 = 7;
+/// the frame's time, the first frame included. 8: video pictures are decoded
+/// by FFmpeg, and the key records which program showed them.
+const VERSION: u64 = 8;
 /// The marker of a key whose page used the network.
 const NETWORK_USED: &str = "network-used";
 /// Prefix of generation directories.
@@ -108,6 +109,10 @@ pub struct CacheKey {
     pub allow_network: bool,
     /// `--map-url` entries as (URL, SHA-256 hex of the mapped file).
     pub map_url: Vec<(String, String)>,
+    /// Where `<video>` pictures came from: the FFmpeg programs that decoded
+    /// them (`ffmpeg:<path>:<size>:<mtime> ffprobe:...`), or `chrome` when
+    /// Chrome's own seeks showed them.
+    pub video: String,
 }
 
 /// A copy of `v` whose objects have their keys in sorted order.
@@ -150,6 +155,7 @@ impl CacheKey {
             },
             "allow_network": self.allow_network,
             "map_url": map_url.iter().map(|(u, h)| json!([u, h])).collect::<Vec<_>>(),
+            "video": self.video,
         });
         sorted(&v).to_string()
     }

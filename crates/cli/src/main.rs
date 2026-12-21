@@ -19,6 +19,7 @@ mod cmd_render;
 mod cmd_schema;
 mod cmd_sheet;
 mod html;
+mod html_video;
 mod interrupt;
 mod load;
 mod output;
