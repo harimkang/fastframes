@@ -13,7 +13,7 @@ use super::{
 };
 use crate::effects::MAX_EFFECT_SPREAD;
 use crate::eval::node_state;
-use crate::layout::{frame_time, BoxFacts};
+use crate::layout::{frame_time, BoxFacts, NodeBox};
 use crate::raster::{ellipse_path, rect_path, svg_path};
 use crate::stack::ChildBox;
 use crate::stroke::{dash_too_dense, MAX_DASH_PIECES};
@@ -199,8 +199,8 @@ impl Cx<'_> {
         let outside = view.boxes_of(&node.id).iter().find(|&&idx| {
             let b = &view.boxes[idx];
             let [x0, y0, x1, y1] = b.bounds;
-            let [rx, ry] = b.wiggle_reach;
-            b.visible && (x1 - rx <= 0.0 || x0 + rx >= w || y1 - ry <= 0.0 || y0 + ry >= h)
+            let [l, u, r, d] = wiggle_sides(b);
+            b.visible && (x1 - l <= 0.0 || x0 + r >= w || y1 - u <= 0.0 || y0 + d >= h)
         });
         let Some(&idx) = outside else {
             return;
@@ -223,7 +223,7 @@ impl Cx<'_> {
                 .filter_map(|a| a.wiggle.as_ref())
                 .any(|wg| wg.start.0 <= local && local < wg.start.0 + wg.dur.0)
         };
-        let reach = b.wiggle_reach[0].max(b.wiggle_reach[1]);
+        let reach = wiggle_sides(b).into_iter().fold(0.0f32, f32::max);
         let in_stack = self.infos[i]
             .ancestors
             .iter()
@@ -793,12 +793,12 @@ impl Cx<'_> {
         let agg = &mut self.aggs[i];
 
         // A wiggle may carry the text that much further at its peaks.
-        let [rx, ry] = nb.wiggle_reach;
+        let [sl, su, sr, sd] = wiggle_sides(nb);
         let over = [
-            rx - nb.bounds[0],
-            ry - nb.bounds[1],
-            nb.bounds[2] + rx - cw,
-            nb.bounds[3] + ry - ch,
+            sl - nb.bounds[0],
+            su - nb.bounds[1],
+            nb.bounds[2] + sr - cw,
+            nb.bounds[3] + sd - ch,
         ];
         let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
         if worst_over > EDGE_PX {
@@ -825,10 +825,10 @@ impl Cx<'_> {
         if let Some(m) = zone {
             let c = tb.content;
             let over = [
-                m.top * ch - c[1] + ry,
-                c[3] + ry - (ch - m.bottom * ch),
-                m.left * cw - c[0] + rx,
-                c[2] + rx - (cw - m.right * cw),
+                m.top * ch - c[1] + su,
+                c[3] + sd - (ch - m.bottom * ch),
+                m.left * cw - c[0] + sl,
+                c[2] + sr - (cw - m.right * cw),
             ];
             let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
             if worst_over > 0.01 {
@@ -1632,3 +1632,11 @@ fn blend_name(blend: fastframes_doc::Blend) -> String {
 /// blurring a layer costs roughly 11 to 19 ns per pixel whatever the
 /// radius (measured on full-canvas copies at radius 5 to 200).
 const HEAVY_LAYER_PIXELS: f64 = 60_000_000.0;
+
+/// How far a wiggle can carry `b` to the left, up, to the right and down:
+/// its reach on each axis plus the one-sided shift from wrapping stacks.
+fn wiggle_sides(b: &NodeBox) -> [f32; 4] {
+    let [rx, ry] = b.wiggle_reach;
+    let [l, u, r, d] = b.wiggle_shift;
+    [rx + l, ry + u, rx + r, ry + d]
+}

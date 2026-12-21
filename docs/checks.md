@@ -87,10 +87,14 @@ both axes) and how much wider the `gap` wiggle can make the gaps: with
 `justify`, of every other child and of the stack's own main size. Across
 the main axis, unless `align` is `"start"`, it is moved by the stack's own
 cross size wiggle and, in a stack sized by its content, by how much larger
-another child can grow across it. In a stack that wraps, a size or gap
-wiggle can move a child to another line, so it is moved along the main
-axis back to the start of the line or on to its end, and across by the
-other children's sizes together.
+another child can grow across it. In a stack that wraps, each line is
+taken like a stack of its own, and a line further down is also moved
+across by how much taller the lines before it can get. Only when a
+wiggle can change where a line breaks (a line can grow longer than the
+stack's inner width, or shrink enough for the next line's first child to
+fit) can a child move to another line; it is then taken anywhere inside
+the stack's inner box, with the lines as tall as all children together,
+but never further out than that box.
 
 A node in a stack is also checked at each frame where something in the
 outermost stack around it starts or ends: a child shown only between the

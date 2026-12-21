@@ -50,6 +50,12 @@ pub struct NodeBox {
     /// An estimate from the wiggles' full amplitudes; `[0, 0]` without such
     /// wiggles.
     pub wiggle_reach: [f32; 2],
+    /// How far, in canvas pixels to the left, up, right and down, a wiggle
+    /// in a wrapping stack around the node can carry it by moving it to
+    /// another line, on top of `wiggle_reach`. Unlike the reach this is one
+    /// sided: such a node stays within its stack's box. `[0; 4]` unless a
+    /// wiggle can change where a wrapping stack breaks its lines.
+    pub wiggle_shift: [f32; 4],
 }
 
 /// Laid-out text facts of a text or captions node at one frame.
@@ -191,6 +197,7 @@ pub(crate) fn layout_with(
             suffix: String::new(),
             reach: [0.0; 2],
             pivots: Vec::new(),
+            shift: [0.0; 4],
         };
         for node in &tr.nodes {
             walk(node, text, t, &ctx, None, &mut out, facts);
@@ -214,6 +221,9 @@ struct Ctx {
     /// Wiggling turns and scales of the enclosing nodes: each moves a point
     /// of the node by its `k` times the point's distance from its origin.
     pivots: Vec<Pivot>,
+    /// One-sided moves from wrapping stacks around the node, in canvas
+    /// pixels: left, up, right, down (see [`NodeBox::wiggle_shift`]).
+    shift: [f32; 4],
 }
 
 /// A wiggle that turns or scales what it holds about a point.
@@ -448,9 +458,8 @@ fn copy_reach(
 /// gap, and of the stack's own main size, otherwise. Across it, unless
 /// `align` is `"start"`: the stack's own cross size wiggle, and, for a stack
 /// sized by its content, the most any other sibling can grow across it.
-/// In a stack that wraps (`size` is its own), a wiggle can move a child to
-/// another line: it may then be anywhere along the main axis, and as far
-/// across as all the other children and gaps together.
+/// A stack that wraps (`size` is its own) is handled by [`wrap_reach`].
+/// Each child also gets a one-sided shift box (all zero here).
 fn sibling_reach(
     stack: &SNode,
     st: &SStack,
@@ -458,7 +467,7 @@ fn sibling_reach(
     t: Ticks,
     engine: &TextEngine,
     size: [f32; 2],
-) -> Vec<[f32; 2]> {
+) -> Vec<([f32; 2], [f32; 4])> {
     let amp =
         |n: &SNode, prop: Prop| wiggle_span(&n.common.anims, prop, Ticks(t.0 - n.start.0), 0.0).1;
     let (m, main, cross) = match st.direction {
@@ -483,29 +492,8 @@ fn sibling_reach(
     let active = boxes.iter().filter(|b| b.is_some()).count();
     let all =
         growth.iter().map(|g| g[m]).sum::<f32>() + gap * active.saturating_sub(1) as f32 + own_main;
-    if st.wrap && (all > 0.0 || growth.iter().any(|g| g[c] > 0.0)) {
-        let full_gap = st.gap + gap;
-        let lines: f32 = boxes
-            .iter()
-            .zip(&growth)
-            .filter_map(|(b, g)| b.as_ref().map(|b| [b.w, b.h][c] + g[c]))
-            .sum::<f32>()
-            + full_gap * active.saturating_sub(1) as f32;
-        // A child can go back to the start of a line or on to its end, and
-        // to a line before it or below all the others.
-        return boxes
-            .iter()
-            .zip(&growth)
-            .map(|(b, g)| {
-                let mut r = [0.0; 2];
-                if let Some(b) = b {
-                    let (pos, len) = ([b.x, b.y], [b.w, b.h]);
-                    r[m] = pos[m].max(size[m] - pos[m] - len[m] + all);
-                    r[c] = pos[c].max(lines - len[c] - g[c]);
-                }
-                r.map(|v| if v.is_finite() { v.max(0.0) } else { f32::MAX })
-            })
-            .collect();
+    if st.wrap {
+        return wrap_reach(st, boxes, &growth, size, [gap, own_main], amp(stack, cross));
     }
     let content_cross = match st.direction {
         StackDirection::Row => stack.common.boxx.h.is_none(),
@@ -545,9 +533,157 @@ fn sibling_reach(
             let mut r = [0.0; 2];
             r[m] = along;
             r[c] = across;
-            r.map(|v| if v.is_finite() { v.max(0.0) } else { f32::MAX })
+            (r.map(finite_reach), [0.0; 4])
         })
         .collect()
+}
+
+fn finite_reach(v: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        f32::MAX
+    }
+}
+
+/// [`sibling_reach`] for a stack that wraps. `growth` is each child's
+/// wiggle growth, `amps` the stack's `gap` and own main size wiggle
+/// amplitudes and `cross_amp` its own cross size one.
+///
+/// While no wiggle can change where a line breaks, each line moves like a
+/// stack that does not wrap, and a line further down also moves across by
+/// how much taller the lines before it can get. When a wiggle can change a
+/// break (a line can grow past the inner main size, or shrink enough for
+/// the next line's first child to fit), a child may end up anywhere in the
+/// stack's inner box: that is returned as a one-sided shift box in the
+/// stack's pixels, `[left, up, right, down]` offsets with the first two at
+/// most 0, so the child is never taken further out than the box.
+fn wrap_reach(
+    st: &SStack,
+    boxes: &[Option<ChildBox>],
+    growth: &[[f32; 2]],
+    size: [f32; 2],
+    amps: [f32; 2],
+    cross_amp: f32,
+) -> Vec<([f32; 2], [f32; 4])> {
+    let [gap_amp, own_main] = amps;
+    let (m, c) = match st.direction {
+        StackDirection::Row => (0, 1),
+        StackDirection::Column => (1, 0),
+    };
+    let [top, right, bottom, left] = st.padding;
+    let pad_start = [left, top];
+    let pad_sum = [left + right, top + bottom];
+    let inner = (size[m] - pad_sum[m]).max(0.0);
+    // Lines, in order: a child starts a new line where the main position
+    // goes back.
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    let mut last = f32::NEG_INFINITY;
+    for (i, b) in boxes.iter().enumerate() {
+        let Some(b) = b else { continue };
+        let pos = [b.x, b.y][m];
+        if lines.is_empty() || pos <= last {
+            lines.push(Vec::new());
+        }
+        last = pos;
+        lines.last_mut().unwrap().push(i);
+    }
+    let len = |i: usize| boxes[i].as_ref().map_or(0.0, |b| [b.w, b.h][m]);
+    let line_len = |l: &[usize]| {
+        l.iter().map(|&i| len(i)).sum::<f32>() + st.gap * l.len().saturating_sub(1) as f32
+    };
+    let line_growth = |l: &[usize]| {
+        l.iter().map(|&i| growth[i][m]).sum::<f32>() + gap_amp * l.len().saturating_sub(1) as f32
+    };
+    const EPS: f32 = 0.01;
+    let breaks_can_change = lines.iter().enumerate().any(|(k, l)| {
+        let (base, g) = (line_len(l), line_growth(l));
+        let grows_past = l.len() > 1 && base + g > inner - own_main + EPS;
+        let takes_next = lines.get(k + 1).is_some_and(|next| {
+            let first = next[0];
+            base - g + (st.gap - gap_amp).max(0.0) + len(first) - growth[first][m]
+                <= inner + own_main + EPS
+        });
+        grows_past || takes_next
+    });
+    let mut out = vec![([0.0; 2], [0.0; 4]); boxes.len()];
+    if breaks_can_change {
+        // Anywhere in the inner box, the lines as tall as all children.
+        let total_cross: f32 = boxes
+            .iter()
+            .zip(growth)
+            .filter_map(|(b, g)| b.as_ref().map(|b| [b.w, b.h][c] + g[c]))
+            .sum::<f32>()
+            + (st.gap + gap_amp) * boxes.iter().flatten().count().saturating_sub(1) as f32;
+        let far = [pad_start[0], pad_start[1]];
+        let mut end = [0.0; 2];
+        end[m] = pad_start[m] + inner + own_main;
+        end[c] = pad_start[c] + total_cross;
+        for (i, b) in boxes.iter().enumerate() {
+            let Some(b) = b else { continue };
+            let (pos, ln) = ([b.x, b.y], [b.w, b.h]);
+            let lo = [0, 1].map(|a| (far[a] - pos[a]).min(0.0));
+            let hi = [0, 1].map(|a| (end[a] - pos[a] - ln[a]).max(0.0));
+            out[i].1 = [lo[0], lo[1], hi[0], hi[1]].map(|v| {
+                if v.is_finite() {
+                    v
+                } else {
+                    f32::MAX.copysign(v)
+                }
+            });
+        }
+        return out;
+    }
+    // Each line as a stack that does not wrap; lines further down move by
+    // how much taller the lines before them can get.
+    let mut above = 0.0f32;
+    for l in &lines {
+        let all = line_growth(l) + own_main;
+        let mut before = 0.0f32;
+        for (seen, &i) in l.iter().enumerate() {
+            let along = match st.justify {
+                StackJustify::Start => before + gap_amp * seen as f32,
+                _ => all - growth[i][m],
+            };
+            before += growth[i][m];
+            let within = if st.align == StackAlign::Start {
+                0.0
+            } else {
+                l.iter()
+                    .filter(|&&j| j != i)
+                    .map(|&j| growth[j][c])
+                    .fold(0.0f32, f32::max)
+                    + cross_amp
+            };
+            let mut r = [0.0; 2];
+            r[m] = along;
+            r[c] = above + within;
+            out[i].0 = r.map(finite_reach);
+        }
+        above += l.iter().map(|&i| growth[i][c]).fold(0.0f32, f32::max) + gap_amp;
+    }
+    out
+}
+
+/// The one-sided shift box `local` (`[min x, min y, max x, max y]` offsets
+/// in a stack's pixels) under the linear part of `m`, as canvas distances
+/// `[left, up, right, down]`.
+fn map_shift(m: &Transform, local: [f32; 4]) -> [f32; 4] {
+    if local == [0.0; 4] {
+        return [0.0; 4];
+    }
+    let mut lo = [0.0f32; 2];
+    let mut hi = [0.0f32; 2];
+    for x in [local[0], local[2]] {
+        for y in [local[1], local[3]] {
+            let v = [m.sx * x + m.kx * y, m.ky * x + m.sy * y];
+            for a in 0..2 {
+                lo[a] = lo[a].min(v[a]);
+                hi[a] = hi[a].max(v[a]);
+            }
+        }
+    }
+    [-lo[0], -lo[1], hi[0], hi[1]].map(finite_reach)
 }
 
 fn walk(
@@ -618,6 +754,9 @@ fn walk(
         text: frame.map(|f| f.text_box(&matrix)),
         effects_reach: effects_spread(&s.effects, &matrix),
         wiggle_reach: reach,
+        wiggle_shift: ctx
+            .shift
+            .map(|v| if v.is_finite() { v.max(0.0) } else { f32::MAX }),
     });
     if let Some(f) = facts {
         f.push(BoxFacts {
@@ -629,7 +768,7 @@ fn walk(
         SKind::Stack(st) => {
             let boxes = arranged.as_ref().map_or(&[][..], |a| &a.children);
             let moves = sibling_reach(node, st, boxes, t, text, [s.w, s.h]);
-            for ((child, b), extra) in st.children.iter().zip(boxes).zip(moves) {
+            for ((child, b), (extra, local_shift)) in st.children.iter().zip(boxes).zip(moves) {
                 if let Some(b) = b {
                     let inner = Ctx {
                         track: ctx.track,
@@ -643,6 +782,10 @@ fn walk(
                             [carried[0] + e[0], carried[1] + e[1]]
                         },
                         pivots: pivots.clone(),
+                        shift: {
+                            let e = map_shift(&matrix, local_shift);
+                            [0, 1, 2, 3].map(|k| ctx.shift[k] + e[k])
+                        },
                     };
                     walk(child, text, t, &inner, Some(b), out, facts);
                 }
@@ -658,6 +801,7 @@ fn walk(
                 suffix: ctx.suffix.clone(),
                 reach: carried,
                 pivots: pivots.clone(),
+                shift: ctx.shift,
             };
             for child in children {
                 walk(child, text, t, &inner, None, out, facts);
@@ -680,6 +824,7 @@ fn walk(
                     suffix: format!("{}#{i}", ctx.suffix),
                     reach: [carried[0] + moved[0], carried[1] + moved[1]],
                     pivots: copy_pivots,
+                    shift: ctx.shift,
                 };
                 let ct = copy_time(t, r.delay, i);
                 for child in &r.children {
