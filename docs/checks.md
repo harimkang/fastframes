@@ -68,7 +68,13 @@ along x and y:
   their amplitude makes over the point's distance from the transform
   origin. A wiggling group turns or scales everything it holds, so the
   distance is taken from the group's origin to each descendant, however far
-  outside the group's own box that descendant is.
+  outside the group's own box that descendant is. A node with such a
+  wiggle counts as turned even at a frame where the wiggle passes through
+  no turn, and the moves and growth of what it holds are taken in any
+  direction it can turn them (and as much longer as it can scale them),
+  so a wiggled turn or scale above a wiggled position or size is
+  covered. A size wiggle that moves a turning node's transform origin
+  turns with it too.
 - `motion.progress` moves the node by the amplitude times the length of
   the path, and, on a path with `rotate: true`, may also turn it.
 - On a repeat, `offset.x` and `offset.y` add up over the copies: the n-th
@@ -87,14 +93,27 @@ both axes) and how much wider the `gap` wiggle can make the gaps: with
 `justify`, of every other child and of the stack's own main size. Across
 the main axis, unless `align` is `"start"`, it is moved by the stack's own
 cross size wiggle and, in a stack sized by its content, by how much larger
-another child can grow across it. In a stack that wraps, a size or gap
-wiggle can move a child to another line, so it is moved along the main
-axis back to the start of the line or on to its end, and across by the
-other children's sizes together.
+another child can grow across it. In a stack that wraps, each line is
+taken like a stack of its own, and a line further down is also moved
+across by how much taller the lines before it can get. Only when a
+wiggle can change where a line breaks (a line can grow longer than the
+stack's inner width, or shrink enough for the next line's first child to
+fit) can a child move to another line; it is then taken anywhere inside
+the stack's inner box, with the lines as tall as all children together,
+but never further out than that box.
 
 A node in a stack is also checked at each frame where something in the
 outermost stack around it starts or ends: a child shown only between the
 sampled frames still moves its siblings.
+
+A wiggle with its own `at` or `dur` that is not running at the settled
+frame is also checked at the middle of the time it runs (for the node's own
+wiggles and those of the groups around it).
+
+Tweens and keyframes are taken at the sampled frame only: a wiggle under
+a tween that turns or scales a group over time is counted with the turn
+and scale the tween has at that frame, so where the tween later turns
+further, the wiggle can carry the node further than reported.
 
 This is a conservative estimate, not the exact peak, so a node that shakes
 close to an edge can be reported although it never quite crosses it. A
@@ -142,7 +161,8 @@ other node lies entirely outside the canvas.
   ("its wiggle" for the node's own, "a wiggle in its stack" or "a wiggle of a
   group around it" for other nodes'), and when only the peaks carry it out,
   it names the span those wiggles run in rather than a time, and `at` is
-  left out. A
+  left out. For text the message then says it "can be carried outside" the
+  canvas, with the bounds where it is drawn at the sampled frame. A
   wiggle of the position counts as an animation, so no fix is offered.
 - For a wiggled text `size` the reach is taken on both axes, so text near a
   corner can be reported although it stays inside.

@@ -8,12 +8,12 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::contrast::Outcome;
 use super::{
-    base_id, copy_path, is_text, kind_label, text_props, Cx, FrameView, Worst, EDGE_PX,
+    base_id, copy_path, is_text, kind_label, text_props, Cx, FrameView, OffText, Worst, EDGE_PX,
     MAX_GRAPHEMES_PER_SECOND, MIN_CONTRAST, MIN_SIZE_PER_SIDE, OVERLAP_PX,
 };
 use crate::effects::MAX_EFFECT_SPREAD;
 use crate::eval::node_state;
-use crate::layout::{frame_time, BoxFacts};
+use crate::layout::{frame_time, BoxFacts, NodeBox};
 use crate::raster::{ellipse_path, rect_path, svg_path};
 use crate::stack::ChildBox;
 use crate::stroke::{dash_too_dense, MAX_DASH_PIECES};
@@ -112,10 +112,13 @@ impl Cx<'_> {
                             .map(|&f| self.sample(node, f))
                             .collect(),
                     };
-                    let moved = match &node.kind {
+                    let mut moved = match &node.kind {
                         SKind::Text(_) => self.stack_change_frames(i),
                         _ => BTreeSet::new(),
                     };
+                    if matches!(node.kind, SKind::Text(_)) {
+                        moved.extend(self.wiggle_window_frames(i));
+                    }
                     for (frame, cue) in probes {
                         plan.entry(frame).or_default().probes.push((i, cue));
                     }
@@ -131,6 +134,7 @@ impl Cx<'_> {
                 }
                 _ => {
                     let mut frames = self.stack_change_frames(i);
+                    frames.extend(self.wiggle_window_frames(i));
                     frames.insert(self.settled(node));
                     for frame in frames {
                         plan.entry(frame).or_default().shapes.push(i);
@@ -199,8 +203,8 @@ impl Cx<'_> {
         let outside = view.boxes_of(&node.id).iter().find(|&&idx| {
             let b = &view.boxes[idx];
             let [x0, y0, x1, y1] = b.bounds;
-            let [rx, ry] = b.wiggle_reach;
-            b.visible && (x1 - rx <= 0.0 || x0 + rx >= w || y1 - ry <= 0.0 || y0 + ry >= h)
+            let [l, u, r, d] = wiggle_sides(b);
+            b.visible && (x1 - l <= 0.0 || x0 + r >= w || y1 - u <= 0.0 || y0 + d >= h)
         });
         let Some(&idx) = outside else {
             return;
@@ -213,47 +217,11 @@ impl Cx<'_> {
             node.id
         )];
         next.extend(fix_note(&fix));
-        // Whose wiggles move it: its own, or other nodes' (a stack it is
-        // in, a group around it).
-        let local = frame_time(self.fps, frame).0 - node.start.0;
-        let running = |n: &fastframes_doc::SNode, local: i64| {
-            n.common
-                .anims
-                .iter()
-                .filter_map(|a| a.wiggle.as_ref())
-                .any(|wg| wg.start.0 <= local && local < wg.start.0 + wg.dur.0)
-        };
-        let reach = b.wiggle_reach[0].max(b.wiggle_reach[1]);
-        let in_stack = self.infos[i]
-            .ancestors
-            .iter()
-            .any(|a| matches!(a.kind, SKind::Stack(_)));
-        let peaks = if reach <= 0.0 {
-            String::new()
-        } else if running(node, local) {
-            format!(" at the peaks of its wiggle (which moves it up to {reach:.0} px)")
-        } else if in_stack {
-            format!(" where a wiggle in its stack can move it up to {reach:.0} px")
-        } else {
-            format!(" where a wiggle of a group around it can move it up to {reach:.0} px")
-        };
+        let reach = wiggle_sides(b).into_iter().fold(0.0f32, f32::max);
         // Outside only at the wiggle's peaks: no one frame shows it, so
         // name the span the wiggles that move it run in.
         let only_peaks = !(x1 <= 0.0 || x0 >= w || y1 <= 0.0 || y0 >= h);
-        let t = frame_time(self.fps, frame);
-        let own = running(node, local);
-        let window = if own {
-            moving_wiggles(node, &[], t)
-        } else {
-            moving_wiggles(node, &self.infos[i].ancestors, t)
-        };
-        let when = match window {
-            Some((a, z)) if only_peaks && own => {
-                format!("while it wiggles between {a:.2} s and {z:.2} s")
-            }
-            Some((a, z)) if only_peaks => format!("while it runs between {a:.2} s and {z:.2} s"),
-            _ => format!("at {:.2}s", self.seconds(frame)),
-        };
+        let (peaks, when, window) = self.wiggle_words(i, frame, reach, only_peaks);
         let peaks_only = only_peaks && window.is_some();
         let msg = format!(
             "{} \"{}\" lies entirely outside the {}x{} canvas{peaks} {when} (x {:.0}..{:.0}, y {:.0}..{:.0}).",
@@ -279,6 +247,59 @@ impl Cx<'_> {
             d.at = None;
         }
         self.push(d);
+    }
+
+    /// How the `off_canvas` message of node `i` at `frame` names the
+    /// wiggles that can carry it `reach` px: whose wiggle it is (" at the
+    /// peaks of its wiggle (which moves it up to N px)", or one of its stack
+    /// or a group around it), and when (the span those wiggles run in when
+    /// `only_peaks`, else the frame). Also returns that span.
+    fn wiggle_words(
+        &self,
+        i: usize,
+        frame: u64,
+        reach: f32,
+        only_peaks: bool,
+    ) -> (String, String, Option<(f64, f64)>) {
+        let node = self.infos[i].node;
+        // Whose wiggles move it: its own, or other nodes' (a stack it is
+        // in, a group around it).
+        let local = frame_time(self.fps, frame).0 - node.start.0;
+        let running = |n: &fastframes_doc::SNode, local: i64| {
+            n.common
+                .anims
+                .iter()
+                .filter_map(|a| a.wiggle.as_ref())
+                .any(|wg| wg.start.0 <= local && local < wg.start.0 + wg.dur.0)
+        };
+        let in_stack = self.infos[i]
+            .ancestors
+            .iter()
+            .any(|a| matches!(a.kind, SKind::Stack(_)));
+        let own = running(node, local);
+        let peaks = if reach <= 0.0 {
+            String::new()
+        } else if own {
+            format!(" at the peaks of its wiggle (which moves it up to {reach:.0} px)")
+        } else if in_stack {
+            format!(" where a wiggle in its stack can move it up to {reach:.0} px")
+        } else {
+            format!(" where a wiggle of a group around it can move it up to {reach:.0} px")
+        };
+        let t = frame_time(self.fps, frame);
+        let window = if own {
+            moving_wiggles(node, &[], t)
+        } else {
+            moving_wiggles(node, &self.infos[i].ancestors, t)
+        };
+        let when = match window {
+            Some((a, z)) if only_peaks && own => {
+                format!("while it wiggles between {a:.2} s and {z:.2} s")
+            }
+            Some((a, z)) if only_peaks => format!("while it runs between {a:.2} s and {z:.2} s"),
+            _ => format!("at {:.2}s", self.seconds(frame)),
+        };
+        (peaks, when, window)
     }
 
     /// A blur or drop shadow that would carry content from further outside
@@ -452,6 +473,33 @@ impl Cx<'_> {
                 if node.start.0 < t && t < node.end.0 {
                     frames.insert(self.frame_ceil(t).clamp(first, last));
                 }
+            }
+        }
+        frames
+    }
+
+    /// Frames in the middle of each wiggle of node `i` or a group around it
+    /// that runs only part of the time and not at the node's settled frame:
+    /// the reach of a wiggle counts only while it runs.
+    fn wiggle_window_frames(&self, i: usize) -> BTreeSet<u64> {
+        let node = self.infos[i].node;
+        let (first, last) = (self.first_frame(node), self.last_frame(node));
+        let settled = frame_time(self.fps, self.settled(node)).0;
+        let mut frames = BTreeSet::new();
+        for n in self.infos[i].ancestors.iter().copied().chain([node]) {
+            for w in n.common.anims.iter().filter_map(|a| a.wiggle.as_ref()) {
+                let from = n.start.0.saturating_add(w.start.0);
+                let to = from.saturating_add(w.dur.0);
+                if from <= settled && settled < to {
+                    continue;
+                }
+                let lo = from.max(node.start.0);
+                let hi = to.min(node.end.0);
+                if lo >= hi {
+                    continue;
+                }
+                let mid = lo + (hi - lo) / 2;
+                frames.insert(self.frame_floor(mid).clamp(first, last));
             }
         }
         frames
@@ -793,16 +841,24 @@ impl Cx<'_> {
         let agg = &mut self.aggs[i];
 
         // A wiggle may carry the text that much further at its peaks.
-        let [rx, ry] = nb.wiggle_reach;
+        let [sl, su, sr, sd] = wiggle_sides(nb);
         let over = [
-            rx - nb.bounds[0],
-            ry - nb.bounds[1],
-            nb.bounds[2] + rx - cw,
-            nb.bounds[3] + ry - ch,
+            sl - nb.bounds[0],
+            su - nb.bounds[1],
+            nb.bounds[2] + sr - cw,
+            nb.bounds[3] + sd - ch,
         ];
         let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
         if worst_over > EDGE_PX {
-            Worst::offer(&mut agg.off, worst_over as f64, frame, cue, nb.bounds);
+            let b = nb.bounds;
+            let bare = (-b[0]).max(-b[1]).max(b[2] - cw).max(b[3] - ch);
+            let reach = [sl, su, sr, sd].into_iter().fold(0.0f32, f32::max);
+            let off = OffText {
+                bounds: b,
+                reach,
+                only_peaks: bare <= EDGE_PX,
+            };
+            Worst::offer(&mut agg.off, worst_over as f64, frame, cue, off);
         }
         if tb.rendered_size < min_size {
             Worst::offer(
@@ -825,10 +881,10 @@ impl Cx<'_> {
         if let Some(m) = zone {
             let c = tb.content;
             let over = [
-                m.top * ch - c[1] + ry,
-                c[3] + ry - (ch - m.bottom * ch),
-                m.left * cw - c[0] + rx,
-                c[2] + rx - (cw - m.right * cw),
+                m.top * ch - c[1] + su,
+                c[3] + sd - (ch - m.bottom * ch),
+                m.left * cw - c[0] + sl,
+                c[2] + sr - (cw - m.right * cw),
             ];
             let worst_over = over.iter().cloned().fold(f32::MIN, f32::max);
             if worst_over > 0.01 {
@@ -849,25 +905,47 @@ impl Cx<'_> {
         let cue_note = |cue: Option<usize>| cue.map_or(String::new(), |k| format!(" (cue {k})"));
 
         if let Some(w) = agg.off {
-            let [x0, y0, x1, y1] = w.value;
-            let fix = self.fix_inside(i, w.value);
+            let [x0, y0, x1, y1] = w.value.bounds;
+            let fix = self.fix_inside(i, w.value.bounds);
             let mut next = vec![
                 "Move the node inside the canvas or give it a narrower box.".to_string(),
                 "If it is meant to slide in or out, animate transform.translate.* so that it rests inside the canvas.".to_string(),
             ];
             next.extend(fix_note(&fix));
-            let msg = format!(
-                "{label} \"{id}\"{} extends outside the {}x{} canvas at {:.2}s (x {:.0}..{:.0}, y {:.0}..{:.0}).",
-                cue_note(w.cue),
-                cw,
-                ch,
-                self.seconds(w.frame),
-                x0,
-                x1,
-                y0,
-                y1
-            );
-            let d = self.diag(
+            // Only a wiggle carries it out: no one frame shows it, so say
+            // how far and when, as for shapes, without a time.
+            let (peaks, when, window) = if w.value.only_peaks {
+                self.wiggle_words(i, w.frame, w.value.reach, true)
+            } else {
+                (String::new(), String::new(), None)
+            };
+            let peaks_only = w.value.only_peaks && window.is_some();
+            let msg = if peaks_only {
+                format!(
+                    "{label} \"{id}\"{} can be carried outside the {}x{} canvas{peaks} {when} (x {:.0}..{:.0}, y {:.0}..{:.0} where it is drawn at {:.2}s).",
+                    cue_note(w.cue),
+                    cw,
+                    ch,
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                    self.seconds(w.frame),
+                )
+            } else {
+                format!(
+                    "{label} \"{id}\"{} extends outside the {}x{} canvas at {:.2}s (x {:.0}..{:.0}, y {:.0}..{:.0}).",
+                    cue_note(w.cue),
+                    cw,
+                    ch,
+                    self.seconds(w.frame),
+                    x0,
+                    x1,
+                    y0,
+                    y1
+                )
+            };
+            let mut d = self.diag(
                 "off_canvas",
                 Category::Layout,
                 node,
@@ -876,6 +954,9 @@ impl Cx<'_> {
                 next,
                 fix.commands,
             );
+            if peaks_only {
+                d.at = None;
+            }
             self.push(d);
         }
         if let Some(w) = agg.small {
@@ -1136,10 +1217,14 @@ impl Cx<'_> {
         };
         let what = match (blend, backdrop) {
             (true, true) => format!(
-                "a `{}` blend and a `backdrop`",
+                "{} `{}` blend and a `backdrop`",
+                article(blend_name(node.common.blend).as_str()),
                 blend_name(node.common.blend)
             ),
-            (true, false) => format!("a `{}` blend", blend_name(node.common.blend)),
+            (true, false) => {
+                let name = blend_name(node.common.blend);
+                format!("{} `{name}` blend", article(&name))
+            }
             _ => "a `backdrop`".to_string(),
         };
         let start = from.max(node.start.0);
@@ -1620,6 +1705,15 @@ impl Cx<'_> {
     }
 }
 
+/// "an" before a word that starts with a vowel sound, else "a".
+fn article(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
 /// The name of `blend` as written in a document.
 fn blend_name(blend: fastframes_doc::Blend) -> String {
     serde_json::to_value(blend)
@@ -1632,3 +1726,11 @@ fn blend_name(blend: fastframes_doc::Blend) -> String {
 /// blurring a layer costs roughly 11 to 19 ns per pixel whatever the
 /// radius (measured on full-canvas copies at radius 5 to 200).
 const HEAVY_LAYER_PIXELS: f64 = 60_000_000.0;
+
+/// How far a wiggle can carry `b` to the left, up, to the right and down:
+/// its reach on each axis plus the one-sided shift from wrapping stacks.
+fn wiggle_sides(b: &NodeBox) -> [f32; 4] {
+    let [rx, ry] = b.wiggle_reach;
+    let [l, u, r, d] = b.wiggle_shift;
+    [rx + l, ry + u, rx + r, ry + d]
+}

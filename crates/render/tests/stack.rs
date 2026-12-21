@@ -1715,6 +1715,66 @@ fn bf_case(kind: &str, seed: u64, text_w: f64) -> (String, BfCheck, String) {
                     "size": 24, "fill": "#ffffff", "box": {"x": 10, "y": 100}}]});
             (bf_doc(rp), BfCheck::TextOut, "txt".into())
         }
+        "prod_turn" | "prod_scale" => {
+            // A wiggling turn or scale of a small group above a child whose
+            // own position wiggles: the two multiply.
+            let group = if kind == "prod_turn" {
+                bf_wiggle("transform.rotate", r.pick(&[20.0, 40.0]), seed)
+            } else {
+                bf_wiggle("transform.scale", r.pick(&[0.5, 1.0]), seed)
+            };
+            let child = bf_wiggle(
+                r.pick(&["transform.translate.x", "box.x"]),
+                r.pick(&[100.0, 200.0]),
+                seed + 7,
+            );
+            let (x, y) = (r.num(500.0, 700.0).round(), r.num(400.0, 560.0).round());
+            let g = json!({"id": "g", "type": "group", "dur": BF_DUR, "box": {"x": x, "y": y, "w": 10, "h": 10},
+                "animate": [group],
+                "children": [{"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello", "font": "bold",
+                    "size": 24, "fill": "#ffffff", "box": {"x": -25, "y": -8}, "animate": [child]}]});
+            (bf_doc(g), BfCheck::TextOut, "txt".into())
+        }
+        "prod_origin" => {
+            // A group whose `box.w` wiggle moves its centred origin, and
+            // which turns about it, with a child near its far end.
+            let g = json!({"id": "g", "type": "group", "dur": BF_DUR,
+                "box": {"x": r.num(300.0, 500.0).round(), "y": r.num(450.0, 560.0).round(), "w": 200, "h": 20},
+                "animate": [bf_wiggle("transform.rotate", r.pick(&[20.0, 40.0]), seed),
+                            bf_wiggle("box.w", r.pick(&[200.0, 400.0]), seed + 7)],
+                "children": [{"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello", "font": "bold",
+                    "size": 24, "fill": "#ffffff", "box": {"x": 70, "y": 0}}]});
+            (bf_doc(g), BfCheck::TextOut, "txt".into())
+        }
+        "wrap" => {
+            // A wrapping row near the bottom right: three rects, one with a
+            // size wiggle, then the text, which a break can move.
+            let w = r.num(160.0, 260.0).round();
+            let prop = r.pick(&["box.w", "box.h"]);
+            let amp = r.pick(&[10.0, 30.0, 60.0]);
+            let k = (r.num(0.0, 2.99)).floor() as usize;
+            let kids: Vec<Value> = (0..3)
+                .map(|i| {
+                    let anim = if i == k {
+                        json!([bf_wiggle(prop, amp, seed)])
+                    } else {
+                        json!([])
+                    };
+                    json!({"id": format!("k{i}"), "type": "rect", "dur": BF_DUR, "fill": "#f00",
+                           "box": {"w": r.num(30.0, 90.0).round(), "h": r.num(20.0, 50.0).round()},
+                           "animate": anim})
+                })
+                .chain([
+                    json!({"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello",
+                               "font": "bold", "size": 24, "fill": "#ffffff"}),
+                ])
+                .collect();
+            let s = json!({"id": "s", "type": "stack", "dur": BF_DUR, "direction": "row", "wrap": true,
+                "gap": 4, "box": {"x": (800.0 - w - r.num(0.0, 30.0)).round(),
+                                  "y": (600.0 - r.num(60.0, 140.0)).round(), "w": w},
+                "children": kids});
+            (bf_doc(s), BfCheck::TextOut, "txt".into())
+        }
         "appear" => {
             // A row child shown for a moment pushes the text after it out.
             let at = (r.num(1.0, 8.5) * 30.0).round() / 30.0 + 1.0 / 60.0;
@@ -1834,6 +1894,10 @@ fn wiggle_checks_cover_every_frame() {
         "motion",
         "repeat",
         "appear",
+        "wrap",
+        "prod_turn",
+        "prod_scale",
+        "prod_origin",
     ];
     let (_, fneg, _) = bf_run(&kinds, 10, 1);
     assert_eq!(fneg, 0);
@@ -1842,7 +1906,8 @@ fn wiggle_checks_cover_every_frame() {
 /// The shapes the brute-force check once missed, a few of each, at every
 /// frame: position plus size wiggles, size wiggles of turned text, a
 /// turning or scaling group around a far child, `motion.progress`,
-/// repeat offsets, and a stack child shown only between sampled frames.
+/// repeat offsets, a stack child shown only between sampled frames, and a
+/// wiggled turn or scale above a wiggled position or size.
 #[test]
 fn wiggle_reach_covers_turns_paths_copies_and_brief_children() {
     let kinds = [
@@ -1852,6 +1917,9 @@ fn wiggle_reach_covers_turns_paths_copies_and_brief_children() {
         "motion",
         "repeat",
         "appear",
+        "prod_turn",
+        "prod_scale",
+        "prod_origin",
     ];
     let (real, fneg, _) = bf_run(&kinds, 3, 1);
     assert!(
@@ -1859,4 +1927,114 @@ fn wiggle_reach_covers_turns_paths_copies_and_brief_children() {
         "the shapes should really leave the canvas: {real}"
     );
     assert_eq!(fneg, 0);
+}
+
+// --- Wrapping stacks and wiggles ------------------------------------------------
+
+/// A `w` x `h` document with the test fonts and `clip` on one track.
+fn wrap_doc(w: u32, h: u32, clip: Value) -> String {
+    json!({"format": "fastframes", "version": 1,
+           "canvas": {"width": w, "height": h, "fps": 30, "background": "#000000"},
+           "assets": {"fonts": {"bold": {"src": "fonts/Pretendard-Bold.otf"}}},
+           "tracks": [{"id": "t", "clips": [clip]}]})
+    .to_string()
+}
+
+fn off_canvas_ids(json: &str) -> Vec<String> {
+    let (r, _) = text_renderer(json);
+    lint(&r, &LintOptions::default())
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "off_canvas")
+        .map(|d| d.target.as_ref().unwrap().id.clone())
+        .collect()
+}
+
+/// A 900 px wrapping row of eight chips, the one at `wiggly` with `anim`.
+fn chips(texts: bool, wiggly: usize, anim: Value) -> Value {
+    let words = [
+        "design", "motion", "type", "colour", "layout", "sound", "story", "edit",
+    ];
+    let children: Vec<Value> = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let animate = if i == wiggly {
+                json!([anim])
+            } else {
+                json!([])
+            };
+            if texts {
+                json!({"id": format!("c{i}"), "type": "text", "dur": 5, "text": w, "font": "bold",
+                       "size": 44, "fill": "#ffffff", "animate": animate})
+            } else {
+                json!({"id": format!("r{i}"), "type": "rect", "dur": 5, "fill": "#335577",
+                       "box": {"w": 200, "h": 80}, "animate": animate})
+            }
+        })
+        .collect();
+    json!({"id": "chips", "type": "stack", "dur": 5, "direction": "row", "wrap": true, "gap": 16,
+           "box": {"x": 90, "y": 600, "w": 900}, "children": children})
+}
+
+#[test]
+fn small_wiggles_in_a_wrapping_row_that_cannot_break_elsewhere_are_fine() {
+    let pulse = json!({"prop": "size", "wiggle": {"amp": 2, "freq": 2, "seed": 1}});
+    let ids = off_canvas_ids(&wrap_doc(1080, 1920, chips(true, 3, pulse)));
+    assert!(ids.is_empty(), "{ids:?}");
+    let width = json!({"prop": "box.w", "wiggle": {"amp": 6, "freq": 2, "seed": 1}});
+    let ids = off_canvas_ids(&wrap_doc(1080, 1920, chips(false, 1, width)));
+    assert!(ids.is_empty(), "{ids:?}");
+    // Size pulses and a gap wiggle in a wrapping row, in a gently rocking
+    // full-canvas group.
+    let words = [
+        "alpha alpha",
+        "beta beta",
+        "gamma gamma",
+        "delta delta",
+        "epsilon epsilon",
+        "zeta zeta",
+        "eta eta",
+        "theta theta",
+    ];
+    let kids: Vec<Value> = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let animate = if i % 3 == 0 {
+                json!([{"prop": "size", "wiggle": {"amp": 2, "freq": 2, "seed": i}}])
+            } else {
+                json!([])
+            };
+            json!({"id": format!("t{i}"), "type": "text", "dur": 2, "text": w, "font": "bold",
+                   "size": 48, "fill": "#ffffff", "animate": animate})
+        })
+        .collect();
+    let scene = json!({"id": "s0", "type": "group", "dur": 2, "box": {"x": 0, "y": 0, "w": 1080, "h": 1920},
+        "animate": [{"prop": "transform.rotate", "wiggle": {"amp": 1, "freq": 2, "seed": 0}}],
+        "children": [{"id": "st", "type": "stack", "dur": 2, "direction": "row", "gap": 16, "wrap": true,
+            "box": {"x": 90, "y": 300, "w": 900}, "children": kids,
+            "animate": [{"prop": "gap", "wiggle": {"amp": 3, "freq": 2, "seed": 0}}]}]});
+    let ids = off_canvas_ids(&wrap_doc(1080, 1920, scene));
+    assert!(ids.is_empty(), "{ids:?}");
+}
+
+#[test]
+fn a_wiggle_that_moves_a_child_to_another_line_is_still_caught() {
+    // A taller first line pushes the second line down past the bottom.
+    let d = json!({"id": "s", "type": "stack", "dur": 10, "direction": "row", "wrap": true,
+        "box": {"x": 20, "y": 180, "w": 200}, "gap": 4, "children": [
+            {"id": "a", "type": "rect", "dur": 10, "box": {"w": 150, "h": 40}, "fill": "#f00",
+             "animate": [{"prop": "box.h", "wiggle": {"amp": 80, "freq": 3, "seed": 1}}]},
+            {"id": "txt", "type": "text", "dur": 10, "text": "Hello", "font": "bold", "size": 24,
+             "fill": "#ffffff"}]});
+    assert!(off_canvas_ids(&wrap_doc(400, 300, d)).contains(&"txt".to_string()));
+    // A wider first child pushes the text onto a second line, below.
+    let e = json!({"id": "s", "type": "stack", "dur": 10, "direction": "row", "wrap": true,
+        "box": {"x": 20, "y": 255, "w": 200}, "gap": 4, "children": [
+            {"id": "a", "type": "rect", "dur": 10, "box": {"w": 120, "h": 40}, "fill": "#f00",
+             "animate": [{"prop": "box.w", "wiggle": {"amp": 40, "freq": 3, "seed": 1}}]},
+            {"id": "txt", "type": "text", "dur": 10, "text": "Hello", "font": "bold", "size": 24,
+             "fill": "#ffffff"}]});
+    assert!(off_canvas_ids(&wrap_doc(400, 300, e)).contains(&"txt".to_string()));
 }

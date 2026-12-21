@@ -2256,8 +2256,11 @@ Version 1 deliberately leaves these out:
   1080x1920 canvas costs about 8 ms more per frame than the same picture at
   opacity 1.
 - **Lint estimates for wiggles** are conservative and not exact: a text
-  `size` wiggle is counted along both axes, and one case of a wiggle inside
-  nested stacks is not counted; see [checks.md](checks.md#sampled-frames).
+  `size` wiggle is counted along both axes, and some wiggles are not counted
+  at all: those of `stroke.width`, `shadow.*`, `offset.opacity` and the
+  numbers of `effects`, and a wiggle under a tween that turns or scales a
+  group over time beyond the turn and scale at the sampled frame; see
+  [checks.md](checks.md#sampled-frames).
 - **SVG images** are drawn without `<text>`, embedded or linked pictures,
   external files, scripts and animation (each is warned about); see
   [SVG images](#svg-images).
