@@ -667,9 +667,9 @@ More variables are read only by the test suite:
 of skipping when none is found; `FASTFRAMES_REQUIRE_FFMPEG=1` does the same
 for the tests that need FFmpeg and ffprobe (such as the ones that render a
 document and measure where its sound lands); `FASTFRAMES_REQUIRE_ALL=1`
-makes the command-line and media tests that would skip for a missing
-requirement (Chrome, FFmpeg, the generated test fonts, a local GSAP) fail
-instead, except the full test of the Lottie example, which needs
+makes every test that would skip for a missing requirement (Chrome, FFmpeg,
+the test fonts, a local GSAP) fail instead (the Chrome driver crate's own
+tests read only `FASTFRAMES_REQUIRE_CHROME`), except the full test of the Lottie example, which needs
 third-party files that are never fetched for it and stays skipped with a
 note; `FASTFRAMES_TEST_GSAP` names a local
 `gsap.min.js` (3.15.0) that the HyperFrames import tests map to the

@@ -121,6 +121,9 @@ fn right_to_left_and_complex_scripts_are_shaped() {
         ("NotoSansThai-subset.ttf", "สวัสดี"),
     ] {
         let Ok(data) = std::fs::read(format!("{fonts_dir}/{file}")) else {
+            if std::env::var_os("FASTFRAMES_REQUIRE_ALL").is_some_and(|v| v == "1") {
+                panic!("{fonts_dir}/{file} is missing, and FASTFRAMES_REQUIRE_ALL=1 requires it");
+            }
             println!("skipping right_to_left_and_complex_scripts_are_shaped: {file} not available (see crates/text/tests/fonts/README.md)");
             continue;
         };
