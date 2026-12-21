@@ -2,7 +2,7 @@
 //!
 //! Exit codes: 0 success, 1 internal error (including panics), 2 document or
 //! usage error, 3 environment error (FFmpeg missing, file not found or
-//! unwritable), 130 interrupted by Ctrl-C, SIGTERM or SIGHUP (`render`).
+//! unwritable), 130 interrupted by Ctrl-C, SIGTERM or SIGHUP (any command).
 
 #![forbid(unsafe_code)]
 
@@ -33,6 +33,9 @@ use output::{emit, Failure, Outcome};
 static JSON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> std::process::ExitCode {
+    // First, so a signal at any moment ends the process with 130 (until a
+    // command takes signals over to clean up first; see `interrupt`).
+    interrupt::install();
     install_panic_hook();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,

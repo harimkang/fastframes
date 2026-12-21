@@ -107,9 +107,9 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     cfg.audio = audio;
     let audio_clips = cfg.audio.len();
 
-    // Until here Ctrl-C simply ends the process; from now on the encoder
-    // is stopped, Chrome closed and the partial file removed first.
-    crate::interrupt::install();
+    // Until here a signal simply ends the process (exit 130); from now on
+    // the encoder is stopped, Chrome closed and the partial file removed
+    // first.
     crate::interrupt::graceful(true);
     let started = Instant::now();
     let mut encoder = Encoder::start(&tools, &cfg).map_err(|e| encode_failure(&e))?;
