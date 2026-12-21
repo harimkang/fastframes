@@ -85,7 +85,8 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     let pages = args
         .html_pages
         .map_or(default_render_pages(workers), |n| n as usize);
-    let html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    let mut html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    html.browsers = args.html_browsers.unwrap_or(1) as usize;
     let mut pipeline = Pipeline::new(&renderer, &loaded.loader, workers, !args.no_cache, html)?;
 
     let partial = partial_path(&args.output);

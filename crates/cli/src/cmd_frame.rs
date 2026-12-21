@@ -30,7 +30,8 @@ pub fn run(args: &FrameArgs) -> Result<Outcome, Failure> {
     check_frame(renderer, frame)?;
 
     let pages = args.html_pages.unwrap_or(1) as usize;
-    let html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    let mut html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    html.browsers = args.html_browsers.unwrap_or(1) as usize;
     let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, false, html)?;
     let cancel = pipeline.html_cancel();
     // Written only once the run is over: it may still fail at its end (an

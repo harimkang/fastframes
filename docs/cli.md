@@ -197,7 +197,7 @@ there are no errors
 
 ```
 fastframes frame <doc> (--at <seconds> | --frame <n>) -o out.png [--no-cache] [--html-pages N]
-    [html flags] [--json]
+    [--html-browsers N] [html flags] [--json]
 ```
 
 Renders one frame to a PNG of the canvas size. `--at` selects the frame shown
@@ -208,7 +208,8 @@ replaced (unlike `render`, which needs `--force`); the file is written only
 once the frame is complete, so a run that fails (for example with
 `html_files_changed_during_render`) leaves no file. `--no-cache` captures
 html layers without the html frame cache, and `--html-pages` (1 to 16,
-default 1) is the number of Chrome tabs, as for `render`.
+default 1) is the number of Chrome tabs and `--html-browsers` (default 1)
+the number of Chrome processes, as for `render`.
 
 ```
 $ fastframes frame doc.ff.json --at 1.5 -o f.png --json
@@ -219,7 +220,7 @@ $ fastframes frame doc.ff.json --at 1.5 -o f.png --json
 
 ```
 fastframes sheet <doc> -o out.png [--count N=8] [--at t1,t2,...] [--columns C=4] [--no-cache]
-    [--html-pages N] [html flags] [--json]
+    [--html-pages N] [--html-browsers N] [html flags] [--json]
 ```
 
 Renders a contact sheet. Without `--at`, the times are the settled sample of
@@ -232,7 +233,7 @@ is `columns * 360 + (columns + 1) * 8` pixels wide. No labels are drawn; the
 printed list maps cells to times. A sheet larger than 32768 pixels on a side
 or 100 million pixels in all (a very tall canvas, or many cells in few
 columns) is a usage error. An existing file at `-o` is replaced. `--no-cache`
-and `--html-pages` (default 1) work as for `render`.
+`--html-pages` (default 1) and `--html-browsers` work as for `render`.
 
 ```
 $ fastframes sheet doc.ff.json -o s.png --json
@@ -392,14 +393,14 @@ values, what a style supplies and a job's overrides.
 
 ```
 fastframes hash <doc> [--frames a..b] [--no-cache] [--workers N]
-    [--html-pages N] [html flags] [--json]
+    [--html-pages N] [--html-browsers N] [html flags] [--json]
 ```
 
 Prints one line per frame, `<frame> <sha256 of the frame's RGBA8 bytes>`.
 `--frames` is a half-open range (`0..30`, `10..`, `..5`); the default is every
 frame. `--no-cache` renders without the frame cache and the html frame cache;
-the output must not change. `--workers` (default 1) and `--html-pages` work
-as for `render` and do not change the output either. For html layers this
+the output must not change. `--workers` (default 1), `--html-pages` and
+`--html-browsers` work as for `render` and do not change the output either. For html layers this
 holds with one Chrome build on one machine and for pages whose picture
 depends on the frame time only; see
 [format.md](format.md#requirements-and-determinism) for what is and is not
@@ -421,7 +422,7 @@ html nodes); `frame --json` and `sheet --json` have the same field.
 
 ```
 fastframes render <doc> -o <out.mp4> [--workers N] [--range a..b] [--crf N]
-    [--preset NAME] [--no-cache] [--html-pages N] [--stats-json <file>]
+    [--preset NAME] [--no-cache] [--html-pages N] [--html-browsers N] [--stats-json <file>]
     [--ffmpeg-path <path>] [--ffprobe-path <path>] [--force] [html flags] [--json]
 ```
 
@@ -437,6 +438,7 @@ and, when the scene has sound, an AAC stereo track at 48 kHz.
 | `--preset <name>` | x264 preset, `ultrafast` ... `placebo`. Default `fast`. |
 | `--no-cache` | Render without the frame cache and the html frame cache (slower; the pixels are the same). Nothing is written to `.fastframes/`. |
 | `--html-pages <n>` | Chrome tabs open at once for html layers, 1 to 16, shared by all html nodes. Default: two per worker, at most 8 (with the default workers about one per CPU; more tabs than workers capture frames ahead). The output does not depend on it. |
+| `--html-browsers <n>` | Chrome processes the html tabs are split over, 1 to 4 (never more than the tabs). Default 1. Chrome turns every capture into a PNG on one thread per process, shared by its tabs; with large captures (a page that shows video or photos over the whole frame) that thread is busy. With two processes the bench video scene renders with 8 tabs in 6.5 s instead of 7.0 s with chrome-headless-shell, but only about 3 % faster with desktop Chrome; pages of flat graphics gain nothing. Each further process costs about 1 GB more memory at 8 tabs (1.5 GB with desktop Chrome). The output does not depend on it. |
 | `--stats-json <file>` | Also write the summary and timings to this file. |
 | `--ffmpeg-path`, `--ffprobe-path` | Use these programs instead of the ones on `PATH`. |
 | `--force` | Replace an existing output file. It is replaced only when the render succeeded. |
@@ -669,7 +671,9 @@ on the first missing capture, the document's directory is served on a
 loopback address, and up to `--html-pages` tabs capture the missing frames in
 parallel. The nodes with missing frames in a batch share the tabs, each
 getting `--html-pages` divided by their number (at least one); nodes that do
-not fit wait for a tab. Tabs stay open between batches, and when one must be
+not fit wait for a tab. With `--html-browsers`, that many Chrome processes are
+started at once, each with the same flags, limits and network blocking and a
+profile of its own, and each new tab opens in the one with the fewest tabs. Tabs stay open between batches, and when one must be
 closed it is first one of a node that needs nothing more in this batch, least
 recently used first. While a node's page is open, its frames for the next 64
 frames are captured as well (kept in the cache, and in memory up to 256 MiB),
