@@ -92,6 +92,11 @@ fn run(command: Command) -> Result<Outcome, Failure> {
 /// A panic is a bug: say so on one line; `main` then exits 1.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
+        // A font whose tables make the shaper panic is reported as an
+        // invalid font by the text crate, which catches the panic.
+        if fastframes_text::shaping_panic_is_handled() {
+            return;
+        }
         let payload = info.payload();
         let message = payload
             .downcast_ref::<&str>()

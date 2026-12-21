@@ -766,7 +766,13 @@ pub fn layout_runs_with(
                     shape::Joining::All
                 };
                 (s.size.to_bits(), joining)
-            });
+            })
+            .map_err(|f| {
+                TextError::InvalidFont(format!(
+                    "font \"{}\" cannot shape this text: its layout tables are damaged",
+                    db.name(f)
+                ))
+            })?;
             // How each glyph is drawn. A glyph with color data that cannot be
             // drawn sends its cluster to the next font of its run.
             let mut kinds = Vec::with_capacity(glyphs.len());

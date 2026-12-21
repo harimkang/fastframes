@@ -90,3 +90,8 @@ pyftsubset NotoSans<Script>-Regular.ttf --text-file=strings.txt --layout-feature
 
 A test that needs a font lacking a script's `GSUB` record renames the `GSUB` table of
 the Arabic subset in memory instead of using another file.
+
+A test that needs a font whose layout tables make the shaper fail changes one byte
+of the Arabic subset in memory (offset 7015, from 1 to 80; found by mutating the
+subset) instead of using another file: if the subset is ever rebuilt, find another
+such byte.

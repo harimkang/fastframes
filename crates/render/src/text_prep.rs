@@ -2241,7 +2241,22 @@ impl Diags<'_> {
                 ),
                 vec!["Remove the characters; use \"\\n\" for a line break.".into()],
             ),
-            TextError::InvalidStyle(m) | TextError::InvalidFont(m) => self.make(
+            TextError::InvalidFont(m) => {
+                let mut d = self.make(
+                    "invalid_font",
+                    Severity::Error,
+                    "",
+                    format!(
+                        "{} \"{}\" cannot be laid out: {m}",
+                        kind_word(self.node),
+                        self.node.id
+                    ),
+                    vec!["Use another font, or a repaired copy of this one.".into()],
+                );
+                d.category = Category::Structure;
+                d
+            }
+            TextError::InvalidStyle(m) => self.make(
                 "invalid_value",
                 Severity::Error,
                 "",

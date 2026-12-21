@@ -635,6 +635,10 @@ Nothing else is used: there are no system fonts and no implicit fallback. Each
 character cluster uses the first font of `font` then `fallback` that has all
 of its glyphs; a character no declared font has is `missing_glyph`, naming the
 code points. Emoji therefore only work with a declared font that has them.
+A font file that does not parse is `invalid_font` on the font; one that
+parses but whose layout tables make shaping fail is `invalid_font` on the
+text that uses it (also when found only while rendering a frame), never a
+crash.
 
 **Control characters.** `\n` breaks a line, and so do `\r\n` and a lone `\r`;
 a tab is drawn as a space. Any other control character (U+0000 to U+001F,

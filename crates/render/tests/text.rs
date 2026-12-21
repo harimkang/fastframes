@@ -708,3 +708,33 @@ fn a_long_animation_is_sampled_and_the_report_says_so() {
     let (_, report) = text_renderer(&json);
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
 }
+
+/// A font whose layout tables make the shaper fail is `invalid_font` on the
+/// text that uses it, not a crash (the mutated Arabic subset of the text
+/// crate's tests: see its `a_font_that_crashes_shaping_is_invalid`).
+#[test]
+fn a_font_that_crashes_shaping_is_an_invalid_font() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../text/tests/fonts/NotoSansArabic-subset.ttf");
+    let Ok(mut damaged) = std::fs::read(&path) else {
+        return;
+    };
+    damaged[7015] = 80;
+    let json = text_doc(
+        30,
+        "#000000",
+        &[
+            r##"{"type": "text", "id": "t", "dur": 1, "text": "مرحبا بالعالم لا 2026", "font": "regular",
+             "size": 30, "box": {"x": 0, "y": 0, "w": 260}}"##,
+        ],
+    );
+    let mut fonts = test_fonts();
+    fonts[1].1 = std::sync::Arc::new(damaged);
+    let report = match Renderer::new(scene(&json), fonts) {
+        Ok(_) => panic!("expected invalid_font"),
+        Err(r) => r,
+    };
+    let d = find(&report, "invalid_font");
+    assert!(d.message.contains("\"regular\""), "{}", d.message);
+    assert_eq!(d.target.as_ref().map(|t| t.id.as_str()), Some("t"));
+}

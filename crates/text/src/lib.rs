@@ -22,3 +22,4 @@ pub use layout::{
     layout, layout_runs, layout_runs_with, Align, BreakMode, Direction, Glyph, Line, ParaStyle,
     Refuse, Run, RunStyle, TextError, TextLayout, TextStyle, TextWarning,
 };
+pub use shape::shaping_panic_is_handled;
