@@ -4,6 +4,8 @@
 //! usage error, 3 environment error (FFmpeg missing, file not found or
 //! unwritable), 130 interrupted by Ctrl-C, SIGTERM or SIGHUP (`render`).
 
+#![forbid(unsafe_code)]
+
 mod args;
 mod assets;
 mod cmd_check;

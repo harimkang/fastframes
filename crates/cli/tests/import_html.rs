@@ -128,7 +128,11 @@ fn have_ffmpeg(test: &str) -> bool {
     let ok = Command::new("ffmpeg").arg("-version").output().is_ok()
         && Command::new("ffprobe").arg("-version").output().is_ok();
     if !ok {
-        println!("skipping {test}: FFmpeg not available (install ffmpeg and ffprobe)");
+        support::skip(
+            test,
+            "FFmpeg not available (install ffmpeg and ffprobe)",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
     }
     ok
 }
@@ -149,9 +153,11 @@ fn chrome_and_gsap(test: &str) -> Option<(PathBuf, PathBuf)> {
     match std::env::var_os("FASTFRAMES_TEST_GSAP").map(PathBuf::from) {
         Some(p) if p.is_file() => Some((chrome, p)),
         _ => {
-            println!(
-                "skipping {test}: set FASTFRAMES_TEST_GSAP to the path of gsap.min.js 3.15.0 \
-                 (npm pack gsap@3.15.0; package/dist/gsap.min.js)"
+            support::skip(
+                test,
+                "set FASTFRAMES_TEST_GSAP to the path of gsap.min.js 3.15.0 \
+                 (npm pack gsap@3.15.0; package/dist/gsap.min.js)",
+                "FASTFRAMES_REQUIRE_ALL",
             );
             None
         }

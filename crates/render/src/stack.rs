@@ -94,6 +94,10 @@ pub(crate) enum Sizes {
     /// children longer along their stack's main axis and narrower across
     /// it, gaps wider, and a stack's own box smaller. Only for checks.
     Worst,
+    /// Every wiggle at its full amplitude in the direction that makes
+    /// things larger, on both axes: the most a node can grow. Only for
+    /// checks.
+    Grow,
 }
 
 impl Naturals {
@@ -229,12 +233,13 @@ pub(crate) fn arrange_with(
             st.gap,
         ),
         Sizes::Base => wiggle_span(anims, Prop::Gap, local, st.gap).0,
-        Sizes::Worst => {
+        Sizes::Worst | Sizes::Grow => {
             let (base, reach) = wiggle_span(anims, Prop::Gap, local, st.gap);
             base + reach
         }
-    }
-    .clamp(0.0, EFFECT_LIMIT);
+    };
+    let (lo, hi) = Prop::Gap.value_range().unwrap_or((0.0, EFFECT_LIMIT));
+    let gap = gap.clamp(lo, hi);
     let fixed = fixed.map(|v| v.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }));
     Layout::new(st, gap, fixed, how).run(t, engine)
 }
@@ -253,30 +258,26 @@ pub(crate) fn has_size_wiggle(node: &SNode) -> bool {
 
 /// How much larger, on each axis, the wiggles of `node` (a child of a
 /// stack whose main axis is `main`) and of what it lays out can make its
-/// natural size at `t` than it is without them: its worst-case size minus
-/// its base size, `[0, 0]` without size wiggles.
+/// natural size at `t` than it is without them: its size with every
+/// wiggle at its growing peak minus its base size, `[0, 0]` without size
+/// wiggles.
 pub(crate) fn wiggle_growth(node: &SNode, t: Ticks, engine: &TextEngine, main: usize) -> [f32; 2] {
     if !has_size_wiggle(node) {
         return [0.0; 2];
     }
-    let c = 1 - main;
     let Some(base) = measure(node, t, engine, Sizes::Base, main) else {
         return [0.0; 2];
     };
-    let along = measure(node, t, engine, Sizes::Worst, main);
-    let across = measure(node, t, engine, Sizes::Worst, c);
-    let grow = |m: Option<Measured>, a: usize| {
-        let g = m.map_or(0.0, |m| m.size[a] - base.size[a]).max(0.0);
+    let grown = measure(node, t, engine, Sizes::Grow, main);
+    let grow = |a: usize| {
+        let g = grown.map_or(0.0, |m| m.size[a] - base.size[a]).max(0.0);
         if g.is_finite() {
             g
         } else {
             f32::MAX
         }
     };
-    let mut out = [0.0; 2];
-    out[main] = grow(along, main);
-    out[c] = grow(across, c);
-    out
+    [grow(0), grow(1)]
 }
 
 /// The font size text is laid out at to take its size as `how` says: at
@@ -297,7 +298,7 @@ fn text_size(node: &SNode, t: Ticks, how: Sizes) -> Option<f32> {
     if reach <= 0.0 {
         return None;
     }
-    let n = if how == Sizes::Worst {
+    let n = if matches!(how, Sizes::Worst | Sizes::Grow) {
         base + reach
     } else {
         base
@@ -327,6 +328,7 @@ pub(crate) fn box_size(node: &SNode, t: Ticks, sizes: Sizes, grow: [bool; 2]) ->
         let (prop, v) = own[a];
         let (base, reach) = wiggle_span(anims, prop, local, v.unwrap_or(0.0));
         let n = match sizes {
+            Sizes::Grow => base + reach,
             Sizes::Worst if grow[a] => base + reach,
             Sizes::Worst => base - reach,
             _ => base,

@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::Value;
 
+mod support;
+
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// A temporary project directory with the example fonts copied in. Removed on
@@ -128,6 +130,25 @@ fn check_a_valid_document_passes() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["errors"], 0);
     assert!(v["diagnostics"].as_array().unwrap().is_empty(), "{v}");
+}
+
+#[test]
+fn groups_nested_past_what_json_can_read_are_nesting_too_deep() {
+    let p = Project::new();
+    let mut node = r#"{"id": "r", "type": "rect", "dur": 1}"#.to_string();
+    for i in 0..500 {
+        node = format!(r#"{{"id": "g{i}", "type": "group", "dur": 1, "children": [{node}]}}"#);
+    }
+    let doc = format!(
+        r#"{{"format": "fastframes", "version": 1, "canvas": {{"width": 100, "height": 100, "fps": 30}},
+            "tracks": [{{"id": "t", "clips": [{node}]}}]}}"#
+    );
+    p.write("deep.ff.json", &doc);
+    let o = p.run(&["check", "deep.ff.json", "--json"]);
+    let v = json(&o);
+    assert_eq!(codes(&v), ["nesting_too_deep"], "{v}");
+    let msg = v["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("32"), "{msg}");
 }
 
 #[test]
@@ -883,7 +904,11 @@ fn inspect_reports_spans_decorations_and_color_glyphs() {
         let human = stdout(&p.run(&["inspect", "rich.ff.json"]));
         assert!(human.contains("color_glyphs"), "{human}");
     } else {
-        eprintln!("skipping the color glyph part: the test emoji fonts are not generated");
+        support::skip(
+            "the color glyph part",
+            "the test emoji fonts are not generated",
+            "FASTFRAMES_REQUIRE_ALL",
+        );
     }
 }
 
@@ -1174,7 +1199,11 @@ fn have_ffmpeg() -> bool {
 #[test]
 fn video_frames_are_decoded_for_frame_sheet_and_hash() {
     if !have_ffmpeg() {
-        eprintln!("skipping: ffmpeg is not installed");
+        support::skip(
+            "video_frames_are_decoded_for_frame_sheet_and_hash",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
         return;
     }
     let p = Project::new();
@@ -1692,7 +1721,11 @@ fn svg_images_render_hash_and_inspect() {
         "{v}"
     );
     if !have_ffmpeg() {
-        eprintln!("skipping svg render: ffmpeg is not installed");
+        support::skip(
+            "the svg render",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
         return;
     }
     let o = p.run(&["render", "doc.ff.json", "-o", "out.mp4", "--range", "0..15"]);

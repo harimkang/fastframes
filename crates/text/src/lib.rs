@@ -4,6 +4,8 @@
 //! `wasm32-unknown-unknown`. Fonts are supplied as byte buffers; there is no system font
 //! lookup and no implicit fallback.
 
+#![forbid(unsafe_code)]
+
 mod bidi;
 mod color;
 mod font;
