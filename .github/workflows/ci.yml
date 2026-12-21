@@ -18,6 +18,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # The html layer tests fail instead of skipping when Chrome is missing.
+      FASTFRAMES_REQUIRE_CHROME: "1"
+      # Shared runners are slower than a desktop; double the page load and
+      # frame time limits of html layers.
+      FASTFRAMES_HTML_TIMEOUT_SCALE: "2"
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +53,47 @@ jobs:
       - name: FFmpeg version
         run: ffmpeg -version | head -n 1
 
+      # Both runner images ship Google Chrome; the html layer tests use it.
+      - name: Locate Chrome (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          chrome=$(command -v google-chrome || command -v google-chrome-stable)
+          echo "FASTFRAMES_CHROME=$chrome" >> "$GITHUB_ENV"
+
+      - name: Locate Chrome (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "FASTFRAMES_CHROME=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV"
+
+      - name: Chrome version
+        shell: bash
+        run: '"$FASTFRAMES_CHROME" --version'
+
+      # Fails early, with Chrome's own message, when headless Chrome cannot
+      # start. If Linux reports that no usable sandbox is available, add
+      # `FASTFRAMES_CHROME_ARGS: --no-sandbox` to the job's env (and pass
+      # --no-sandbox here too).
+      - name: Chrome smoke test
+        shell: bash
+        run: '"$FASTFRAMES_CHROME" --headless=new --dump-dom about:blank'
+
+      # The HyperFrames import tests map the compositions' CDN copy of GSAP to
+      # this file with --map-url, so the tests themselves stay offline. GSAP is
+      # a test input only and is never committed.
+      - name: Download GSAP 3.15.0 for the import tests
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gsap.min.js" \
+            https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js
+          want=92bb9a96476f983d212a2bc4f54c889039c1696dd4461d40a736860938570fbb
+          got=$( (sha256sum 2>/dev/null || shasum -a 256) < "$RUNNER_TEMP/gsap.min.js" | cut -d' ' -f1)
+          if [ "$got" != "$want" ]; then
+            echo "::error::gsap.min.js has SHA-256 $got, expected $want"
+            exit 1
+          fi
+          echo "FASTFRAMES_TEST_GSAP=$RUNNER_TEMP/gsap.min.js" >> "$GITHUB_ENV"
+
       - name: Format
         run: cargo fmt --all --check
 
@@ -60,11 +107,16 @@ jobs:
       - name: Layout goldens (exact, cross-platform)
         run: cargo test -p fastframes-render --test layout_golden
 
+      # fastframes-render always includes the SVG rasterizer (resvg), so its
+      # build covers SVG images on WebAssembly too.
       - name: WebAssembly build of the core crates
         run: |
           cargo build --target wasm32-unknown-unknown -p fastframes-doc
           cargo build --target wasm32-unknown-unknown -p fastframes-text
           cargo build --target wasm32-unknown-unknown -p fastframes-render
+
+      - name: Build the Chrome driver crate
+        run: cargo build -p fastframes-web
 
       - name: Release build
         run: cargo build --release

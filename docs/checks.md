@@ -74,7 +74,12 @@ child and of the stack's own main size. Across the main axis, unless
 in a stack sized by its content, by how much larger another child can grow
 across it. This is a conservative estimate,
 not the exact peak, so a node that shakes close to an edge can be reported
-although it never quite crosses it.
+although it never quite crosses it; a text `size` wiggle in particular is
+counted along both axes, so wide text that only grows sideways can be
+reported at the top or bottom edge. One case is missed instead: when a stack
+holds a row stack whose children's heights wiggle, the row growing taller
+is not counted as growth across the outer stack, so a sibling that the outer
+stack centres or end-aligns across that axis is not moved by it.
 
 Inside a repeat, the frames are taken from the child's own start and end, and
 every copy is checked at those frames. A copy with a `delay` runs behind
@@ -380,6 +385,26 @@ Positions and sizes come from the transformed layout, so text inside a scaled or
 rotated group is judged where it ends up. For rotation by other than multiples
 of 90 degrees the checks use the axis-aligned box around the rotated text, which
 can be larger than the text itself.
+
+## Codes outside the lint
+
+The structural checks report errors (and a few warnings) that stop or
+change rendering rather than judge the design. Each is described where its
+feature is, in [format.md](format.md); the codes added with the drawing and
+HTML features are:
+
+| Codes | Described in |
+| --- | --- |
+| `backdrop_needs_shape` | [Effects, blend and backdrop](format.md#effects-blend-and-backdrop) |
+| `invalid_mask_node`, `mask_depth` | [Masks](format.md#masks) |
+| `invalid_dash`, `unsupported_text_stroke` | [Stroke styling](format.md#stroke-styling) |
+| `invalid_anim_prop` for wiggles (no base value, colors), `invalid_repeat` | [Wiggle](format.md#wiggle), [Looping animations](format.md#looping-animations) |
+| `text_and_spans`, `font_fallback_conflict` | [Text](format.md#text), [Rich text](format.md#rich-text) |
+| `missing_glyph` (refused color glyphs), `color_glyphs_too_heavy` | [Emoji and color fonts](format.md#emoji-and-color-fonts) |
+| `stack_child_needs_size`, `stack_child_offset_ignored` (warning) | [Auto layout](format.md#auto-layout) |
+| `svg_invalid`, `svg_script_ignored`, `svg_animation_ignored`, `svg_external_reference_ignored`, `svg_image_ignored`, `svg_text_unsupported` (all but the first are warnings) | [SVG images](format.md#svg-images) |
+| `html_load_timeout`, `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`, `html_files_changed_during_render`; warnings `html_network_blocked`, `html_script_error`, `html_no_seek_target`, `html_unregistered_tweens`, `html_cache_disabled` | [HTML layers](format.md#html-layers) |
+| `import_no_composition`, `import_no_duration`; warning `html_nested_composition_unsupported` | [`import-html`](cli.md#import-html), [HyperFrames compositions](hyperframes.md) |
 
 ## What the lint does not do
 

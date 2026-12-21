@@ -102,7 +102,7 @@ print their text as usual.
 | --- | --- |
 | 0 | Success. |
 | 1 | Internal error, including a panic (one line `internal error: ...` on stderr). |
-| 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). An asset the document names that is missing or cannot be decoded (an image, video or audio file) is a document error: `asset_not_found`, `invalid_media`, `no_video_stream` or `unsupported_media_format`. |
+| 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). An asset the document names that is missing or cannot be decoded (an image, video or audio file) is a document error: `asset_not_found`, `invalid_media`, `no_video_stream` or `unsupported_media_format`. So is a page of an html layer that does not load or seek in time, fails, reads outside the project or changes during the run (`html_load_timeout`, `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`, `html_files_changed_during_render`). |
 | 3 | Environment error: FFmpeg missing when the scene needs video frames (always for `render`), Chrome missing, failing to start, crashing or not answering when the scene has html nodes (not for `check`, which skips them), the document or job file not found, an output that cannot be written or already exists (`render` without `--force`), FFmpeg failing while decoding or encoding, an html frame cache directory that cannot be created (a cache that exists but cannot be written is a warning, see [format.md](format.md#frame-cache)). |
 | 130 | `render` was interrupted with Ctrl-C, SIGTERM or SIGHUP. |
 
@@ -272,14 +272,34 @@ Describes the resolved document.
 
 `canvas.fps` is a number, or `{"num", "den"}` for fractional rates. Nodes of
 groups, repeats, stacks and components are listed too, with a `parent`. `features` holds the
-node types in use plus `animation`, `transition`, `clip`, `stagger`,
-`component`, `gradient` and `shadow` when used, `svg` when an `image`
-shows an SVG file, `anim_repeat` when an animation has a `repeat`, `wiggle`
-when one has a wiggle animation (a `repeat` node shows up as the node type
-`repeat`, and a `stack` as `stack`), `spans` when a `text` node has more than one span,
-`text_decoration` when text is underlined, struck through or highlighted, and
-`color_glyphs` when some laid-out glyph is drawn from COLR or bitmap color
-data. To decide `color_glyphs`, `inspect` reads the declared fonts and lays
+node types in use (a `repeat` node shows up as `repeat`, a `stack` as
+`stack`) plus these names, each when the document uses it:
+
+| Feature | When |
+| --- | --- |
+| `animation` | a node has an animation |
+| `anim_repeat` | an animation has a `repeat` |
+| `wiggle` | a node has a wiggle animation |
+| `transition` | a clip has a transition |
+| `clip` | a node has a `clip` |
+| `effects` | a node has `effects` |
+| `blend` | a node's `blend` is not `normal` |
+| `backdrop` | a node has a `backdrop` |
+| `mask` | a node has a `mask` |
+| `motion` | a node has a `motion` path |
+| `stroke_dash` | a stroke has a `dash` |
+| `stroke_trim` | a stroke has a `trim` |
+| `gradient` | a fill is a gradient |
+| `shadow` | a node has a `shadow` |
+| `stagger` | text has a `stagger` |
+| `spans` | a `text` node has more than one span |
+| `text_decoration` | text is underlined, struck through or highlighted |
+| `bidi` | text or captions have `direction: "rtl"` or hold right-to-left characters |
+| `svg` | an `image` shows an SVG file |
+| `component` | a component instance is used |
+| `color_glyphs` | some laid-out glyph is drawn from COLR or bitmap color data |
+
+To decide `color_glyphs`, `inspect` reads the declared fonts and lays
 out the text whenever the document has `text` or `captions` nodes; if the
 fonts cannot be read or the text cannot be laid out, the feature is left out
 and nothing is reported.
@@ -627,7 +647,8 @@ recently used first. While a node's page is open, its frames for the next 64
 frames are captured as well (kept in the cache, and in memory up to 256 MiB),
 so with more html nodes than tabs each page is still loaded only about once
 per 64 frames. A page error (`html_load_timeout`,
-`html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`) stops
+`html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
+`html_files_changed_during_render`) stops
 `render`, `hash`, `frame` and `sheet` with exit 2; page warnings are printed on
 stderr, and with `--json` listed under `warnings` (`render`, `hash`, `frame`
 and `sheet`). On every exit, including Ctrl-C, SIGTERM and SIGHUP (exit 130,
@@ -640,3 +661,12 @@ seeking is abandoned at once.
 | `FASTFRAMES_CHROME` | The Chrome program, when `--chrome-path` is not given. |
 | `FASTFRAMES_CHROME_ARGS` | Extra Chrome flags, separated by spaces (for example `--no-sandbox` in a container). They are part of the html cache key. |
 | `FASTFRAMES_HTML_TIMEOUT_SCALE` | Multiplies the page limits (page load 30 s, one frame 10 s); default 1. A scale above 1 also lengthens the browser's limits (start 20 s, shutdown 2 s), but a scale below 1 leaves them as they are, so shortening the page limits never makes a slow Chrome start fail. |
+
+Three more variables are read only by the test suite:
+`FASTFRAMES_REQUIRE_CHROME=1` makes the tests that need Chrome fail instead
+of skipping when none is found; `FASTFRAMES_TEST_GSAP` names a local
+`gsap.min.js` (3.15.0) that the HyperFrames import tests map to the
+compositions' CDN URL, so they run without the network; and
+`FASTFRAMES_TEST_LOTTIE_DIR` names a directory holding the vendor files of
+[`examples/lottie`](../examples/lottie), for that example's full test. CI
+sets the first two.
