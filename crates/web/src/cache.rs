@@ -43,8 +43,9 @@ const FORMAT: &str = "fastframes-html-cache";
 /// The cache format and key version. 3: frames live in generations. 4:
 /// pages see a fixed time zone, locale and display preferences. 5: the
 /// form controls follow a fixed language. 6: pages are rastered and composited
-/// on the CPU and drawn anew for every frame.
-const VERSION: u64 = 6;
+/// on the CPU and drawn anew for every frame. 7: videos show the picture for
+/// the frame's time, the first frame included.
+const VERSION: u64 = 7;
 /// The marker of a key whose page used the network.
 const NETWORK_USED: &str = "network-used";
 /// Prefix of generation directories.

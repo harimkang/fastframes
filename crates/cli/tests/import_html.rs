@@ -710,12 +710,39 @@ fn imported_video_page_seeks_its_video() {
         return;
     }
     let w = Work::new();
+    video_scene(&w);
+    let o = w.run(&[
+        "import-html",
+        "video-korean-9x16-6s",
+        "--skip-html",
+        "--json",
+    ]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    // The page's video is muted: no audio node.
+    let doc_v = w.read_json("video-korean-9x16-6s/composition.ff.json");
+    assert_eq!(doc_v["tracks"].as_array().unwrap().len(), 1, "{doc_v:#}");
+    let map = map_gsap(&gsap);
+    let doc = "video-korean-9x16-6s/composition.ff.json";
+    let a = frame(&w, doc, 1.0, &chrome, &["--map-url", &map]);
+    let b = frame(&w, doc, 2.0, &chrome, &["--map-url", &map]);
+    // The background above the title (rows 0..200) is the video only.
+    let region = |img: &image::RgbaImage| -> Vec<u8> {
+        (0..200)
+            .flat_map(|y| (0..1080).map(move |x| (x, y)))
+            .flat_map(|(x, y)| img.get_pixel(x, y).0)
+            .collect()
+    };
+    assert_ne!(region(&a), region(&b));
+}
+
+/// Copies the bench video scene into `w` with the clip `bench/run.sh`
+/// generates for it.
+fn video_scene(w: &Work) {
     let dir = w.copy(
         &repo().join("bench/hyperframes/video-korean-9x16-6s"),
         "video-korean-9x16-6s",
     );
     std::fs::create_dir_all(dir.join("assets")).unwrap();
-    // The clip `bench/run.sh` generates for this scene.
     let clip = dir.join("assets/clip.mp4");
     ffmpeg(&[
         "-f",
@@ -743,28 +770,89 @@ fn imported_video_page_seeks_its_video() {
         "-shortest",
         clip.to_str().unwrap(),
     ]);
-    let o = w.run(&[
-        "import-html",
-        "video-korean-9x16-6s",
-        "--skip-html",
-        "--json",
-    ]);
+}
+
+/// The first frame shows the video's first frame: a paused video already at
+/// the frame's time is still seeked, so the page waits for its picture.
+/// (Without the seek chrome-headless-shell captured the page with no video.)
+#[test]
+fn imported_video_page_shows_the_video_in_its_first_frame() {
+    let test = "imported_video_page_shows_the_video_in_its_first_frame";
+    let Some((chrome, gsap)) = chrome_and_gsap(test) else {
+        return;
+    };
+    if !have_ffmpeg(test) {
+        return;
+    }
+    let w = Work::new();
+    video_scene(&w);
+    let o = w.run(&["import-html", "video-korean-9x16-6s", "--skip-html"]);
     assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
-    // The page's video is muted: no audio node.
-    let doc_v = w.read_json("video-korean-9x16-6s/composition.ff.json");
-    assert_eq!(doc_v["tracks"].as_array().unwrap().len(), 1, "{doc_v:#}");
+    let map = map_gsap(&gsap);
+    let img = frame(
+        &w,
+        "video-korean-9x16-6s/composition.ff.json",
+        0.0,
+        &chrome,
+        &["--map-url", &map, "--no-cache"],
+    );
+    // Above the title (rows 0..200) only the video is drawn; the test
+    // pattern is bright there, the page background is near black.
+    let bright = (0..200)
+        .flat_map(|y| (0..1080).map(move |x| (x, y)))
+        .filter(|&(x, y)| img.get_pixel(x, y).0[..3].iter().any(|&c| c > 128))
+        .count();
+    assert!(
+        bright > 1080 * 200 / 2,
+        "only {bright} bright pixels: no video"
+    );
+}
+
+/// Each frame shows the video's picture for its time: the clip's pictures
+/// all differ in the first second, so neighbouring frames must too. (A
+/// seek to exactly `n / 30` s once showed the picture before it in every
+/// third frame: the clip's timestamps, stored in 1/15360 s and offset by
+/// its B-frame delay, round to just after the frame time.)
+#[test]
+fn imported_video_page_shows_a_new_picture_in_every_frame() {
+    let test = "imported_video_page_shows_a_new_picture_in_every_frame";
+    let Some((chrome, gsap)) = chrome_and_gsap(test) else {
+        return;
+    };
+    if !have_ffmpeg(test) {
+        return;
+    }
+    let w = Work::new();
+    video_scene(&w);
+    let o = w.run(&["import-html", "video-korean-9x16-6s", "--skip-html"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
     let map = map_gsap(&gsap);
     let doc = "video-korean-9x16-6s/composition.ff.json";
-    let a = frame(&w, doc, 1.0, &chrome, &["--map-url", &map]);
-    let b = frame(&w, doc, 2.0, &chrome, &["--map-url", &map]);
-    // The background above the title (rows 0..200) is the video only.
+    // Above the title (rows 0..200) only the video is drawn.
     let region = |img: &image::RgbaImage| -> Vec<u8> {
         (0..200)
             .flat_map(|y| (0..1080).map(move |x| (x, y)))
             .flat_map(|(x, y)| img.get_pixel(x, y).0)
             .collect()
     };
-    assert_ne!(region(&a), region(&b));
+    let pictures: Vec<Vec<u8>> = (0..7)
+        .map(|n| {
+            region(&frame(
+                &w,
+                doc,
+                f64::from(n) / 30.0,
+                &chrome,
+                &["--map-url", &map],
+            ))
+        })
+        .collect();
+    let repeated: Vec<usize> = (1..pictures.len())
+        .filter(|&n| pictures[n] == pictures[n - 1])
+        .collect();
+    assert!(
+        repeated.is_empty(),
+        "frames repeat the picture before them: {repeated:?}"
+    );
 }
 
 // --- fix round 1 ------------------------------------------------------------------

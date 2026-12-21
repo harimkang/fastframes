@@ -1668,10 +1668,13 @@ start), fastframes then:
    animations (`animation-timeline: scroll()` or `view()`) follow the
    page's scrolling, which its own seek sets, and are left alone;
 4. pauses every `<video>` and `<audio>` and sets it to `t - data-start`
-   (plus `data-media-start`, if present), or to `t` when it has no
+   (plus `data-media-start`, if present; then 0.1 ms more, so a picture
+   whose stored timestamp rounds to just after its time is still the one
+   shown), or to `t` when it has no
    `data-start` (an `autoplay` element is not captured wherever playback
-   happened to be); a `loop` element wraps around its duration. It waits
-   until each has seeked;
+   happened to be); a `loop` element wraps around its duration. It seeks
+   even an element already at that time (so a video hands its picture to
+   Chrome again) and waits until each has seeked;
 5. inside every element with `data-composition-id` (an HTML composition
    root, as HyperFrames writes them), hides each element with a numeric
    `data-start` while `t` is outside `[data-start, data-start +
@@ -1859,9 +1862,10 @@ page's picture depends on `t` only (see above). To make that hold, Chrome
 draws pages on the CPU (rasterizing and compositing; GPU drawing through
 SwiftShader rounded anti-aliased edges differently from run to run and when
 several tabs drew at once), and every frame is drawn anew: while a frame is
-sought and settles the page's content is hidden (opacity 0 on the root
-element, from a style sheet of the shim's own) and shown again just before
-the capture. Chrome otherwise redraws only what changed since the frame the
+sought the page's content is hidden (opacity 0 on the root element, from a
+style sheet of the shim's own) for one drawn frame, and shown again before
+the frame settles, so the settling frames draw everything, video pictures
+included. Chrome otherwise redraws only what changed since the frame the
 tab drew last, and ignores very small changes of a transform until they add
 up, so a frame would come out slightly different after its neighbour than
 after a jump. WebGL still runs on SwiftShader.

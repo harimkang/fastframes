@@ -402,15 +402,17 @@
     if (!isFinite(start)) return Promise.resolve();
     var offset = parseFloat(el.getAttribute("data-media-start"));
     if (!isFinite(offset)) offset = 0;
-    var target = Math.max(0, t - start + offset);
+    // A tenth of a millisecond past the time: a picture's timestamp, in the
+    // file's own units and shifted by its start offset, can round to just
+    // after the time it belongs to, and a seek to exactly that time would
+    // show the picture before it.
+    var target = Math.max(0, t - start + offset) + 1e-4;
     // A looping element wraps around, as it would while playing.
     if (el.loop && isFinite(el.duration) && el.duration > 0) target = target % el.duration;
     try { el.pause(); } catch (e) {}
-    if (el.currentTime === target && !el.seeking) {
-      // Already there: only wait for the frame at this position to arrive.
-      if (el.readyState >= 2) return Promise.resolve();
-      return Promise.race([firstEvent(el, ["loadeddata", "error", "emptied"]), sleep(1000)]);
-    }
+    // Seeks even when already at the target: a seek makes the element hand
+    // the picture at that position to the compositor again, which the first
+    // frame of a page needs (a paused video may not have shown any yet).
     var settled = firstEvent(el, ["seeked", "error", "emptied"]);
     el.currentTime = target;
     // A seek starts synchronously; if none started, no `seeked` will come.
@@ -444,9 +446,9 @@
       (document.head || document.documentElement).appendChild(style);
     }
   }
-  // While a frame of the top document is sought and settles, its content is
-  // hidden (opacity 0 on the root, from a style sheet of the shim's own), and
-  // shown again just before the capture. Chrome redraws only what it finds
+  // While a frame of the top document is sought, its content is hidden
+  // (opacity 0 on the root, from a style sheet of the shim's own) for one
+  // drawn frame, and shown again before it settles. Chrome redraws only what it finds
   // changed since the last drawn frame and ignores very small transform
   // changes (it keeps the last drawn pixels until they add up), so without
   // this a frame would look slightly different after its neighbour than
@@ -588,11 +590,16 @@
     // frame uses for the first time (a font starts loading when layout
     // first needs it), and give observers (intersection, resize, mutation)
     // a task and a frame to apply what they saw, when there are any.
-    try {
-      await settle(frames);
-    } finally {
-      if (!sub) setVeil(false);
+    // The veil comes off after one hidden frame and before settling, so the
+    // settling frames draw the content anew, video pictures included.
+    if (!sub) {
+      try {
+        await frames();
+      } finally {
+        setVeil(false);
+      }
     }
+    await settle(frames);
     return true;
   }
 
