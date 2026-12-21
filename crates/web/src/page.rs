@@ -32,6 +32,13 @@ pub(crate) fn scripts_digest() -> String {
     crate::server::hex(&h.finalize())
 }
 
+/// `Network.enable` parameters: no response bodies are kept for DevTools
+/// (nothing reads them), which would otherwise hold on to every picture a
+/// page loads, decoded video pictures included, up to Chrome's buffer limit.
+fn network_enable() -> Value {
+    json!({"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
+}
+
 /// The page shim with its configuration.
 fn page_shim(config: &Value) -> String {
     SHIM.replace("__FF_CLOCK__", CLOCK)
@@ -536,7 +543,7 @@ impl Page {
         page.cmd("Log.enable", json!({}), deadline, "open")?;
         // WebSockets bypass request interception; their creation is reported
         // through the Network domain.
-        page.cmd("Network.enable", json!({}), deadline, "open")?;
+        page.cmd("Network.enable", network_enable(), deadline, "open")?;
         // Workers and out-of-process frames: attach to them, paused before
         // their first line, so their WebSockets and requests are seen and
         // their clock is virtual (see `attach_child`).
@@ -1350,7 +1357,7 @@ fn event_loop(
 /// once or refuses a command is never left paused.
 fn attach_child(conn: &Connection, session: &str, child: &str, info: &Value, ctx: &Intercept) {
     conn.alias(child, session);
-    let _ = conn.notify("Network.enable", json!({}), Some(child));
+    let _ = conn.notify("Network.enable", network_enable(), Some(child));
     if info["type"] == "iframe" {
         let _ = conn.notify(
             "Target.setAutoAttach",

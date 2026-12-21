@@ -599,9 +599,13 @@
   }
 
   // Starts loading and decoding picture `index`; `done` resolves to the
-  // image, or null when it cannot be loaded.
+  // image, or null when it cannot be loaded. Each element loads into two
+  // images in turn, the one it does not show: a picture is let go as soon
+  // as the next but one is loaded, not when the page's garbage is
+  // collected, so a tab holds a few pictures at most.
   function loadPicture(st, index) {
-    var img = new OrigImage();
+    if (!st.images) st.images = [new OrigImage(), new OrigImage()];
+    var img = st.images[0] === st.img ? st.images[1] : st.images[0];
     img.src = videoCfg.endpoint + "frame?src=" + encodeURIComponent(st.url) + "&i=" + index;
     return {
       index: index,
