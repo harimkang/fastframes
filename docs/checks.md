@@ -157,7 +157,8 @@ other node lies entirely outside the canvas.
   ("its wiggle" for the node's own, "a wiggle in its stack" or "a wiggle of a
   group around it" for other nodes'), and when only the peaks carry it out,
   it names the span those wiggles run in rather than a time, and `at` is
-  left out. A
+  left out. For text the message then says it "can be carried outside" the
+  canvas, with the bounds where it is drawn at the sampled frame. A
   wiggle of the position counts as an animation, so no fix is offered.
 - For a wiggled text `size` the reach is taken on both axes, so text near a
   corner can be reported although it stays inside.

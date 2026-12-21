@@ -156,10 +156,21 @@ struct Info<'a> {
     settles_at: Option<i64>,
 }
 
+/// Text reaching outside the canvas at one sampled frame.
+struct OffText {
+    /// Its bounds at that frame.
+    bounds: [f32; 4],
+    /// The farthest a wiggle can carry it, in canvas pixels.
+    reach: f32,
+    /// Whether only a wiggle carries it out: the bounds themselves are
+    /// within 2 px of the canvas.
+    only_peaks: bool,
+}
+
 /// What the probes of one text-like node found, over all its sampled frames.
 #[derive(Default)]
 struct Agg {
-    off: Option<Worst<[f32; 4]>>,
+    off: Option<Worst<OffText>>,
     small: Option<Worst<f32>>,
     contrast: Option<Worst<f64>>,
     skip: Option<String>,
