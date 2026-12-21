@@ -29,7 +29,8 @@ pub fn run(args: &HashArgs) -> Result<Outcome, Failure> {
     let pages = args
         .html_pages
         .map_or(default_pages(workers), |n| n as usize);
-    let html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    let mut html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    html.browsers = args.html_browsers.unwrap_or(1) as usize;
     let mut pipeline = Pipeline::new(renderer, &loaded.loader, workers, !args.no_cache, html)?;
     let mut hashes: Vec<(u64, String)> = Vec::with_capacity(frames.len());
     let cancel = pipeline.html_cancel();

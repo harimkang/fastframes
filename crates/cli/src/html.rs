@@ -38,6 +38,9 @@ pub struct HtmlOptions {
     pub map_url: BTreeMap<String, PathBuf>,
     /// Open tabs at most, over all html nodes (1..=16).
     pub pages: usize,
+    /// Browser processes the tabs are split over (1..=4; never more than
+    /// `pages`).
+    pub browsers: usize,
     /// Read and write the frame cache under `.fastframes/`.
     pub cache: bool,
 }
@@ -49,6 +52,7 @@ impl Default for HtmlOptions {
             allow_network: false,
             map_url: BTreeMap::new(),
             pages: 1,
+            browsers: 1,
             cache: true,
         }
     }
@@ -71,6 +75,7 @@ impl HtmlOptions {
             allow_network: args.allow_network,
             map_url,
             pages: pages.clamp(1, MAX_PAGES),
+            browsers: 1,
             cache,
         })
     }
@@ -78,6 +83,9 @@ impl HtmlOptions {
 
 /// The most tabs `--html-pages` allows.
 pub const MAX_PAGES: usize = 16;
+
+/// The most browser processes `--html-browsers` allows.
+pub const MAX_BROWSERS: usize = 4;
 
 /// The tabs `hash` uses when `--html-pages` is not given: one per worker, at
 /// most 4 (`render` has its own default).
@@ -387,15 +395,26 @@ fn start(
             loader.root().display()
         ))
     })?;
-    let browser = Browser::launch(&ChromeConfig {
+    let browser = launch_browser(chrome, opts, &server, timeouts)?;
+    Ok((browser, server))
+}
+
+/// Starts one browser process for `server`'s pages. Every process gets the
+/// same flags and limits, and a profile of its own.
+fn launch_browser(
+    chrome: &Chrome,
+    opts: &HtmlOptions,
+    server: &ProjectServer,
+    timeouts: Timeouts,
+) -> Result<Browser, Failure> {
+    Browser::launch(&ChromeConfig {
         path: chrome.path.clone(),
         extra_args: chrome.identity.args.clone(),
         allow_network: opts.allow_network,
         proxy: Some(server.address()),
         timeouts,
     })
-    .map_err(|e| environment(None, &e))?;
-    Ok((browser, server))
+    .map_err(|e| environment(None, &e))
 }
 
 /// Frames after the current batch whose captures are taken while a node's
@@ -481,6 +500,8 @@ struct Tab {
     proxied_seen: usize,
     /// Load counter at last use, for closing the least recently used tab.
     used: u64,
+    /// The browser process (index into the pool's browsers) it is in.
+    browser: usize,
 }
 
 /// The stored form of a page event that is replayed as a warning when the
@@ -547,10 +568,12 @@ pub struct HtmlPool<'a> {
     /// Captures taken ahead: node -> local time -> PNG.
     ahead: BTreeMap<String, BTreeMap<Ticks, Vec<u8>>>,
     ahead_bytes: usize,
-    /// Field order matters on drop: tabs close before the browser, the
-    /// browser before the server.
+    /// Field order matters on drop: tabs close before the browsers, the
+    /// browsers before the server.
     tabs: Vec<Tab>,
-    browser: Option<Browser>,
+    /// One browser process, or `--html-browsers` of them; empty until the
+    /// first page is needed.
+    browsers: Vec<Browser>,
     server: Option<ProjectServer>,
     clock: u64,
     /// Every page file this run's frames came from (see [`Snapshot`]).
@@ -590,7 +613,7 @@ impl<'a> HtmlPool<'a> {
             ahead: BTreeMap::new(),
             ahead_bytes: 0,
             tabs: Vec::new(),
-            browser: None,
+            browsers: Vec::new(),
             server: None,
             clock: 0,
             snapshot: Snapshot::default(),
@@ -1274,7 +1297,7 @@ impl<'a> HtmlPool<'a> {
         later: &[String],
         cancel: Option<&'static Arc<AtomicBool>>,
     ) -> Result<(), Failure> {
-        if self.browser.is_none() {
+        if self.browsers.is_empty() {
             self.launch()?;
         }
         while self.tabs.iter().filter(|t| t.id == id).count() < n {
@@ -1305,21 +1328,57 @@ impl<'a> HtmlPool<'a> {
         Ok(())
     }
 
-    /// Starts Chrome and the server, and reopens the caches with the
-    /// browser's product.
+    /// Starts Chrome (each of its processes at once) and the server, and
+    /// reopens the caches with the browser's product.
     fn launch(&mut self) -> Result<(), Failure> {
         let chrome = self
             .chrome
             .as_ref()
             .ok_or_else(|| Failure::Internal("html pool without Chrome".into()))?;
         let (browser, server) = start(chrome, self.loader, &self.opts, self.timeouts)?;
+        let more = self
+            .opts
+            .browsers
+            .clamp(1, MAX_BROWSERS)
+            .min(self.opts.pages.max(1))
+            - 1;
+        let (opts, timeouts) = (&self.opts, self.timeouts);
+        // Started side by side; when one fails, those that started close
+        // again as they drop.
+        let others: Vec<Result<Browser, Failure>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..more)
+                .map(|_| s.spawn(|| launch_browser(chrome, opts, &server, timeouts)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(Failure::Internal("browser launch panicked".into()))
+                    })
+                })
+                .collect()
+        });
+        let mut browsers = vec![browser];
+        let mut failed = None;
+        for b in others {
+            match b {
+                Ok(b) => browsers.push(b),
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        self.launches += browsers.len() as u32;
+        if let Some(e) = failed {
+            for b in browsers {
+                let _ = b.close();
+            }
+            return Err(e);
+        }
         server.set_video_frames(
             self.frames.clone().map(|f| f as Arc<dyn VideoFrames>),
             self.opts.map_url.clone(),
         );
-        self.launches += 1;
-        let product = browser.product().to_string();
-        self.browser = Some(browser);
+        let product = browsers[0].product().to_string();
+        self.browsers = browsers;
         self.server = Some(server);
         // Now that the product is known it is recorded, and a cache made by
         // another Chrome build is reset.
@@ -1348,8 +1407,14 @@ impl<'a> HtmlPool<'a> {
         id: &str,
         cancel: Option<&'static Arc<AtomicBool>>,
     ) -> Result<Tab, Failure> {
-        let (Some(browser), Some(server)) = (&self.browser, &self.server) else {
+        // The browser process with the fewest tabs (the first of those).
+        let Some(which) = (0..self.browsers.len())
+            .min_by_key(|&b| self.tabs.iter().filter(|t| t.browser == b).count())
+        else {
             return Err(Failure::Internal("html pool without a browser".into()));
+        };
+        let (browser, Some(server)) = (&self.browsers[which], &self.server) else {
+            return Err(Failure::Internal("html pool without a server".into()));
         };
         let scope = server.scope();
         let node = self.nodes.get_mut(id).expect("known node");
@@ -1385,13 +1450,14 @@ impl<'a> HtmlPool<'a> {
             missing_seen: missing.len(),
             proxied_seen: proxied.len(),
             used: self.clock,
+            browser: which,
         })
     }
 
     /// Closes every tab, the browser and the server. Also run on drop.
     pub fn shutdown(&mut self) {
         self.tabs.clear();
-        if let Some(browser) = self.browser.take() {
+        for browser in self.browsers.drain(..) {
             let _ = browser.close();
         }
         self.server = None;

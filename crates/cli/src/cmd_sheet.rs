@@ -68,7 +68,8 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
     }
 
     let pages = args.html_pages.unwrap_or(1) as usize;
-    let html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    let mut html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    html.browsers = args.html_browsers.unwrap_or(1) as usize;
     let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, !args.no_cache, html)?;
     let mut cell = 0u32;
     let cancel = pipeline.html_cancel();

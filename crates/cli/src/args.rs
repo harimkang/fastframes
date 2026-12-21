@@ -141,6 +141,11 @@ pub struct FrameArgs {
     /// Chrome tabs for html layers, 1 to 16 (default 1)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
     pub html_pages: Option<u32>,
+    /// Chrome processes the tabs are split over, 1 to 4 (default 1): helps
+    /// when frames are large images (full-frame video, photos), costs about
+    /// 1 GB each
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=4))]
+    pub html_browsers: Option<u32>,
     #[command(flatten)]
     pub html: HtmlArgs,
     #[arg(long)]
@@ -175,6 +180,11 @@ pub struct SheetArgs {
     /// Chrome tabs for html layers, 1 to 16 (default 1)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
     pub html_pages: Option<u32>,
+    /// Chrome processes the tabs are split over, 1 to 4 (default 1): helps
+    /// when frames are large images (full-frame video, photos), costs about
+    /// 1 GB each
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=4))]
+    pub html_browsers: Option<u32>,
     #[command(flatten)]
     pub html: HtmlArgs,
     #[arg(long)]
@@ -296,6 +306,11 @@ pub struct HashArgs {
     /// Chrome tabs for html layers, 1 to 16 (default: workers, at most 4)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
     pub html_pages: Option<u32>,
+    /// Chrome processes the tabs are split over, 1 to 4 (default 1): helps
+    /// when frames are large images (full-frame video, photos), costs about
+    /// 1 GB each
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=4))]
+    pub html_browsers: Option<u32>,
     #[command(flatten)]
     pub html: HtmlArgs,
     #[arg(long)]
@@ -343,6 +358,11 @@ pub struct RenderArgs {
     /// Chrome tabs for html layers, 1 to 16 (default: two per worker, at most 8)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
     pub html_pages: Option<u32>,
+    /// Chrome processes the tabs are split over, 1 to 4 (default 1): helps
+    /// when frames are large images (full-frame video, photos), costs about
+    /// 1 GB each
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=4))]
+    pub html_browsers: Option<u32>,
     #[command(flatten)]
     pub html: HtmlArgs,
     /// Also write the summary and timing statistics to this JSON file

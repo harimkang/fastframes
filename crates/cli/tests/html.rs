@@ -2637,6 +2637,284 @@ fn sixteen_tabs_draw_every_element_of_every_frame() {
     }
 }
 
+// --- several browser processes --------------------------------------------------------
+
+/// A page of two CSS animations, 20 frames at 160x120.
+fn css_doc(p: &Project) {
+    p.write(
+        "css.html",
+        "<!doctype html><html><style>@keyframes mv{from{left:0}to{left:120px}}\
+         @keyframes col{from{background:red}to{background:blue}}\
+         #b{position:absolute;top:20px;width:30px;height:30px;\
+         animation:mv 1.3s ease-in-out infinite alternate, col 2s linear}\
+         #c{position:absolute;top:70px;width:20px;height:20px;background:#0a0;\
+         animation:mv .7s steps(5) infinite}</style>\
+         <body style=\"background:#fff\"><div id=b></div><div id=c></div></html>\n",
+    );
+    p.doc(
+        "doc.ff.json",
+        &json!({
+            "format": "fastframes", "version": 1,
+            "canvas": {"width": 160, "height": 120, "fps": 10},
+            "tracks": [{"id": "web", "clips": [
+                {"type": "html", "id": "page", "src": "css.html", "dur": 2}
+            ]}]
+        }),
+    );
+}
+
+#[test]
+fn html_browsers_must_be_1_to_4() {
+    let p = Project::new();
+    css_doc(&p);
+    for n in ["0", "5"] {
+        for cmd in [
+            vec!["hash", "doc.ff.json"],
+            vec!["render", "doc.ff.json", "-o", "out.mp4"],
+            vec!["frame", "doc.ff.json", "-o", "f.png"],
+            vec!["sheet", "doc.ff.json", "-o", "s.png"],
+        ] {
+            let mut args = cmd.clone();
+            args.extend(["--html-browsers", n]);
+            let o = p.run(&args);
+            assert_eq!(code(&o), 2, "{args:?}: {}", stderr(&o));
+            assert!(stderr(&o).contains("--html-browsers"), "{}", stderr(&o));
+        }
+    }
+}
+
+/// Tabs split over several browser processes draw the same frames as tabs
+/// in one, and each process is started once (no more than there are tabs).
+#[cfg(unix)]
+#[test]
+fn several_browsers_draw_the_same_frames_as_one() {
+    let Some(chrome) = chrome_or_skip("several_browsers_draw_the_same_frames_as_one") else {
+        return;
+    };
+    let p = Project::new();
+    css_doc(&p);
+    let wrapper = logging_wrapper(&p.dir, Path::new(chrome.arg()));
+    let run = |pages: &str, browsers: &str, workers: &str| {
+        let before = launches(&p.dir);
+        let h = hashes(
+            &p,
+            &[
+                "hash",
+                "doc.ff.json",
+                "--no-cache",
+                "--workers",
+                workers,
+                "--html-pages",
+                pages,
+                "--html-browsers",
+                browsers,
+                "--chrome-path",
+                wrapper.to_str().unwrap(),
+            ],
+        );
+        (h, launches(&p.dir) - before)
+    };
+    let (first, n) = run("1", "1", "1");
+    assert_eq!(first.len(), 20);
+    assert_eq!(n, 1);
+    for (pages, browsers, workers, want) in [
+        ("4", "2", "4", 2),
+        ("16", "4", "8", 4),
+        ("3", "3", "2", 3),
+        ("2", "4", "2", 2),
+    ] {
+        let (other, n) = run(pages, browsers, workers);
+        let differ = differing(&first, &other);
+        assert!(
+            differ.is_empty(),
+            "{pages} tabs in {browsers} browsers: {} frames differ: {differ:?}",
+            differ.len()
+        );
+        assert_eq!(n, want, "{pages} tabs, --html-browsers {browsers}");
+    }
+}
+
+/// `--stats-json` counts every browser process started.
+#[test]
+fn render_stats_count_every_browser() {
+    let Some(chrome) = chrome_or_skip("render_stats_count_every_browser") else {
+        return;
+    };
+    if !have_ffmpeg("render_stats_count_every_browser") {
+        return;
+    }
+    let p = Project::new();
+    p.doc(
+        "doc.ff.json",
+        &many_nodes_doc("counter.html", 4, 20.0 / 30.0),
+    );
+    let mut outputs = Vec::new();
+    for browsers in ["1", "2"] {
+        let stats = p.path(&format!("stats-{browsers}.json"));
+        let out = format!("out-{browsers}.mp4");
+        let o = p.run(&[
+            "render",
+            "doc.ff.json",
+            "-o",
+            &out,
+            "--workers",
+            "2",
+            "--html-pages",
+            "4",
+            "--html-browsers",
+            browsers,
+            "--no-cache",
+            "--crf",
+            "0",
+            "--stats-json",
+            stats.to_str().unwrap(),
+            "--chrome-path",
+            chrome.arg(),
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let s: Value = serde_json::from_slice(&std::fs::read(&stats).unwrap()).unwrap();
+        assert_eq!(
+            s["html_browsers"],
+            browsers.parse::<u32>().unwrap(),
+            "{s:#}"
+        );
+        assert_eq!(s["html_page_loads"], 4, "{s:#}");
+        outputs.push(std::fs::read(p.path(&out)).unwrap());
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
+/// Every browser process is confined: pages in the second one cannot reach
+/// another address either.
+#[test]
+fn several_browsers_block_the_network_in_each() {
+    let Some(chrome) = chrome_or_skip("several_browsers_block_the_network_in_each") else {
+        return;
+    };
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(s);
+        }
+    });
+    let p = Project::new();
+    p.write(
+        "net.html",
+        &format!(
+            "<!doctype html><html><body><script>\
+             window.__ff.seek = t => {{ fetch('http://127.0.0.1:{port}/seek-' + t).catch(() => {{}});\
+             new Image().src = 'http://127.0.0.1:{port}/img-' + t; }};</script></body></html>"
+        ),
+    );
+    p.doc("doc.ff.json", &html_doc("net.html", 0.4, json!({})));
+    let o = p.run(&[
+        "hash",
+        "doc.ff.json",
+        "--json",
+        "--no-cache",
+        "--workers",
+        "2",
+        "--html-pages",
+        "2",
+        "--html-browsers",
+        "2",
+        "--chrome-path",
+        chrome.arg(),
+    ]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let v = json_of(&o);
+    let all = json!({ "diagnostics": v["warnings"] });
+    assert!(!diags(&all, "html_network_blocked").is_empty(), "{v:#}");
+}
+
+/// Whether any process still names the profile of run `pid`.
+fn chrome_left(pid: u32) -> String {
+    let o = Command::new("pgrep")
+        .args(["-f", &format!("fastframes-chrome-{pid}-")])
+        .output()
+        .unwrap();
+    stdout(&o)
+}
+
+/// A run that stops (on a signal, or with an error) closes every browser
+/// process it started and removes every profile.
+#[cfg(unix)]
+#[test]
+fn several_browsers_are_all_closed_on_a_signal_and_on_an_error() {
+    let Some(chrome) =
+        chrome_or_skip("several_browsers_are_all_closed_on_a_signal_and_on_an_error")
+    else {
+        return;
+    };
+    let p = Project::new();
+    p.doc("doc.ff.json", &html_doc("never-ready.html", 1.0, json!({})));
+    let args = [
+        "hash",
+        "doc.ff.json",
+        "--json",
+        "--html-pages",
+        "3",
+        "--html-browsers",
+        "3",
+        "--chrome-path",
+        chrome.arg(),
+    ];
+    let gone = |pid: u32| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !chrome_left(pid).is_empty() || !profiles_of(pid).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "left: {} {:?}",
+                chrome_left(pid),
+                profiles_of(pid)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    // A signal while the first page loads, all three browsers started.
+    let mut child = p
+        .command(&args)
+        .env("FASTFRAMES_HTML_TIMEOUT_SCALE", "100")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    while profiles_of(pid).len() < 3 {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "ended before Chrome started"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    gone(pid);
+    // A load timeout.
+    let child = p
+        .command(&args)
+        .env("FASTFRAMES_HTML_TIMEOUT_SCALE", "0.05")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(code(&o), 2, "{}{}", stdout(&o), stderr(&o));
+    gone(pid);
+}
+
 // --- videos decoded by FFmpeg ----------------------------------------------------------
 
 /// Runs ffmpeg with `args` in the project directory.
@@ -2744,12 +3022,14 @@ fn html_video_shows_the_video_layer_picture_in_every_frame() {
     );
     let layer = hashes(&p, &["hash", "layer.ff.json"]);
     assert_eq!(layer.len(), 60);
-    for (doc, pages) in [
-        ("page.ff.json", "1"),
-        ("page.ff.json", "4"),
-        ("page.ff.json", "16"),
-        ("busy.ff.json", "1"),
-        ("busy.ff.json", "5"),
+    for (doc, pages, browsers) in [
+        ("page.ff.json", "1", "1"),
+        ("page.ff.json", "4", "1"),
+        ("page.ff.json", "16", "1"),
+        ("page.ff.json", "8", "2"),
+        ("busy.ff.json", "1", "1"),
+        ("busy.ff.json", "5", "1"),
+        ("busy.ff.json", "5", "3"),
     ] {
         let page = hashes(
             &p,
@@ -2759,6 +3039,8 @@ fn html_video_shows_the_video_layer_picture_in_every_frame() {
                 "--no-cache",
                 "--html-pages",
                 pages,
+                "--html-browsers",
+                browsers,
                 "--workers",
                 pages,
                 "--chrome-path",
@@ -2768,7 +3050,7 @@ fn html_video_shows_the_video_layer_picture_in_every_frame() {
         let differ = differing(&layer, &page);
         assert!(
             differ.is_empty(),
-            "{doc}, {pages} tabs: {} of 60 frames differ from the video layer: {differ:?}",
+            "{doc}, {pages} tabs in {browsers} browsers: {} of 60 frames differ from the video layer: {differ:?}",
             differ.len()
         );
     }
