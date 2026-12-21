@@ -145,6 +145,8 @@ pub(crate) struct TextEngine {
     /// Color glyphs measured so far (bounds, layers and drawing plan). Layouts
     /// made while rendering may add to it.
     colors: Mutex<BTreeMap<(u32, u16, ColorKind), Arc<ColorInfo>>>,
+    /// Color glyph estimates by glyph, scale and reach (see `estimate`).
+    estimates: Mutex<BTreeMap<EstimateKey, crate::color_glyph::Estimate>>,
     /// Bitmap glyphs checked so far, by (font, glyph, strike).
     bitmaps: Mutex<Bitmaps>,
     nodes: BTreeMap<String, Prepared>,
@@ -397,11 +399,14 @@ impl TextEngine {
         // The same transform (font units, y up, to device pixels) and
         // raster size as the check made before drawing each frame, at `c`
         // times the largest scale.
-        let at = |c: f32| -> crate::color_glyph::Estimate {
-            let k = k * c;
+        let at = |cx: f32, cy: f32| -> crate::color_glyph::Estimate {
+            let k = k * cx.max(cy);
             match &reach.turn {
                 Turn::None => {
-                    let (kx, ky) = (k * reach.axis[0], k * reach.axis[1]);
+                    let (kx, ky) = (
+                        k * cx / cx.max(cy) * reach.axis[0],
+                        k * cy / cx.max(cy) * reach.axis[1],
+                    );
                     let (w, h) = raster_extent((bw * kx) as f64, (bh * ky) as f64, surface);
                     info.estimate(&Transform::from_scale(kx, ky).pre_concat(flip()), w, h)
                 }
@@ -433,24 +438,65 @@ impl TextEngine {
         // A glyph larger than its surface costs less the larger it gets
         // (less of it shows), so a smaller scale the node also reaches may
         // cost more: scales down to where the glyph fits are tried too.
-        let mut e = at(1.0);
-        let d = libm::hypotf(bw, bh) * k * reach.norm;
-        let fits = 0.9 * surface.0.min(surface.1) as f32 / d;
-        if fits.is_finite() && fits > 0.0 && fits < 1.0 {
-            // Steps of at most 1.25 from where it fits, fewer for a glyph
-            // very much larger than its surface.
-            let n = (libm::logf(1.0 / fits) / libm::logf(1.25))
-                .ceil()
-                .min(MOST_SCALES as f32);
-            let step = libm::powf(1.0 / fits, 1.0 / n);
-            let mut c = fits;
-            for _ in 0..n as usize {
-                let m = at(c);
-                e.cost = e.cost.max(m.cost);
-                e.bytes = e.bytes.max(m.bytes);
-                c *= step;
+        let key = (
+            font.0,
+            glyph,
+            kind,
+            k.to_bits(),
+            reach.axis.map(f32::to_bits),
+            reach.norm.to_bits(),
+            match &reach.turn {
+                Turn::None => vec![],
+                Turn::Angles(a) => a.iter().map(|a| a.to_bits()).collect(),
+                Turn::Any => vec![u32::MAX],
+            },
+            reach.effects,
+        );
+        let found = self
+            .estimates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied();
+        let mut e = match found {
+            Some(e) => e,
+            None => {
+                // Each axis from where the glyph fits its surface up to the
+                // largest scale (a turned glyph: both axes together).
+                let (lx, ly) = match &reach.turn {
+                    Turn::None => (
+                        ladder(0.9 * surface.0 as f32 / (bw * k * reach.axis[0])),
+                        ladder(0.9 * surface.1 as f32 / (bh * k * reach.axis[1])),
+                    ),
+                    _ => {
+                        let d = libm::hypotf(bw, bh) * k * reach.norm;
+                        (ladder(0.9 * surface.0.min(surface.1) as f32 / d), vec![])
+                    }
+                };
+                let mut e = crate::color_glyph::Estimate::default();
+                let mut try_at = |cx: f32, cy: f32| {
+                    let m = at(cx, cy);
+                    e.cost = e.cost.max(m.cost);
+                    e.bytes = e.bytes.max(m.bytes);
+                };
+                if ly.is_empty() {
+                    for c in &lx {
+                        try_at(*c, *c);
+                    }
+                } else {
+                    for cx in &lx {
+                        for cy in &ly {
+                            try_at(*cx, *cy);
+                        }
+                    }
+                }
+                self.estimates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, e);
+                e
             }
-        }
+        };
         if let ColorKind::Bitmap { strike_ppem } = kind {
             if let Some((_, w, h)) = self.bitmap_id(font, glyph, strike_ppem) {
                 e.cost += w as f64 * h as f64 * crate::color_glyph::W_DECODE;
@@ -557,9 +603,31 @@ impl TextEngine {
     }
 }
 
-/// Most smaller scales a color glyph larger than its surface is estimated
+/// Font, glyph, kind, pixels per font unit, and the reach's axes, norm,
+/// turn and effects (bits).
+type EstimateKey = (u32, u16, ColorKind, u32, [u32; 2], u32, Vec<u32>, bool);
+
+/// Most scales per axis a color glyph larger than its surface is estimated
 /// at (see `TextEngine::estimate`), from where it fits up.
-const MOST_SCALES: usize = 48;
+const MOST_SCALES: usize = 16;
+
+/// Factors of a scale from `fits` (where a glyph fits its surface) up to 1,
+/// 1 included, in steps of at most 1.25 (fewer, longer steps when `fits` is
+/// very small); just 1 when the glyph fits at 1.
+fn ladder(fits: f32) -> Vec<f32> {
+    if !(fits.is_finite() && fits > 0.0 && fits < 1.0) {
+        return vec![1.0];
+    }
+    let n = (libm::logf(1.0 / fits) / libm::logf(1.25))
+        .ceil()
+        .clamp(1.0, MOST_SCALES as f32);
+    let step = libm::powf(1.0 / fits, 1.0 / n);
+    let mut out: Vec<f32> = (0..n as usize)
+        .map(|i| fits * libm::powf(step, i as f32))
+        .collect();
+    out.push(1.0);
+    out
+}
 
 /// A font size in whole pixels, rounded up.
 pub(crate) fn size_px(size: f32) -> u32 {
@@ -721,6 +789,7 @@ pub(crate) fn prepare(
         fonts_key: h.finish(),
         glyphs: BTreeMap::new(),
         colors: Mutex::new(BTreeMap::new()),
+        estimates: Mutex::new(BTreeMap::new()),
         bitmaps: Mutex::new(Bitmaps::default()),
         nodes: BTreeMap::new(),
         relayouts: Mutex::new(Relayouts::new(layout_cap(
@@ -945,6 +1014,21 @@ fn prepare_node(
         .anims
         .iter()
         .any(|a| matches!(a.prop, Prop::Size | Prop::BoxW) && a.animates());
+    // A layout that changes over time (an animated size or box, or a width a
+    // stack gives) places glyphs at other sub-pixel positions than the one
+    // checked: each color glyph is priced as a raster of its own.
+    let rewraps = dynamic
+        || stretched
+        || node
+            .common
+            .anims
+            .iter()
+            .any(|a| a.prop == Prop::BoxH && a.animates());
+    if rewraps && engine.reach(&node.id).exact {
+        let mut r = (*engine.reach(&node.id)).clone();
+        r.exact = false;
+        engine.reaches.insert(node.id.clone(), Arc::new(r));
+    }
     // Color glyphs are chosen and checked at the largest size the node
     // reaches.
     if node

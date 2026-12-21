@@ -651,11 +651,14 @@ mod tests {
         let r = match built {
             Ok((r, _)) => r,
             Err(diags) => {
+                let codes: Vec<String> = diags.iter().map(|d| d.code.clone()).collect();
                 return Some(
                     diags
                         .into_iter()
                         .find(|d| d.code == "missing_glyph" || d.code == "color_glyphs_too_heavy")
-                        .unwrap_or_else(|| panic!("refused for its color glyphs: {doc}")),
+                        .unwrap_or_else(|| {
+                            panic!("refused for its color glyphs ({codes:?}): {doc}")
+                        }),
                 );
             }
         };
@@ -1116,19 +1119,61 @@ mod tests {
 
         fn text(&mut self, in_stack: bool) -> String {
             let id = self.id("t");
-            let size = self.rng.range(150.0, 1500.0);
-            let glyphs = ["\u{1F900}", "\u{1F900}\u{1F900}", "\u{1F900}\n\u{1F900}"];
+            // Text that re-wraps is sized near the limit of a glyph, where
+            // counting its rasters matters.
+            let rewrap = self.rng.chance(0.3);
+            let size = if rewrap {
+                self.rng.range(900.0, 1450.0)
+            } else {
+                self.rng.range(150.0, 1500.0)
+            };
+            let glyphs = [
+                "\u{1F900}",
+                "\u{1F900}\u{1F900}",
+                "\u{1F900}\n\u{1F900}",
+                "\u{1F900}\u{1F900}\u{1F900}",
+            ];
             let text = self.rng.pick(&glyphs).replace('\n', "\\n");
+            // Widths around where the text wraps (a glyph is about an em
+            // wide): animated across them, the text re-wraps.
+            let width = |g: &mut Self| g.rng.range(0.8, 3.6) * size;
+            let w = if rewrap { width(self) } else { 4000.0 };
             let place = if in_stack {
                 String::new()
             } else {
-                let (x, y) = (
-                    self.rng.range(-1200.0, 1800.0),
-                    self.rng.range(-1200.0, 1800.0),
-                );
-                format!(r#", "box": {{"x": {x:.3}, "y": {y:.3}, "w": 4000}}"#)
+                // Re-wrapping text mostly on the canvas, where it is drawn.
+                let (lo, hi) = if rewrap {
+                    (-200.0, 400.0)
+                } else {
+                    (-1200.0, 1800.0)
+                };
+                let (x, y) = (self.rng.range(lo, hi), self.rng.range(lo, hi));
+                format!(r#", "box": {{"x": {x:.3}, "y": {y:.3}, "w": {w:.3}}}"#)
             };
-            let (fields, mut anims) = self.motion();
+            let (mut fields, mut anims) = if rewrap && self.rng.chance(0.5) {
+                (String::new(), Vec::new())
+            } else {
+                self.motion()
+            };
+            if rewrap {
+                if !in_stack {
+                    let to = width(self);
+                    let ease = self.ease();
+                    anims.push(format!(
+                        r#"{{"prop": "box.w", "from": {w:.3}, "to": {to:.3}, "dur": 0.5, "ease": {ease}}}"#
+                    ));
+                }
+                let spacing = self.rng.pick(&["0", "0.5", "0.25", "0.37"]);
+                let line = self.rng.pick(&["1.0", "1.0003", "1.5"]);
+                fields.push_str(&format!(
+                    r#", "letter_spacing": {spacing}, "line_height": {line}"#
+                ));
+                if self.rng.chance(0.5) {
+                    fields.push_str(
+                        r##", "shadow": {"dx": 3, "dy": 3, "blur": 0, "color": "#000000"}"##,
+                    );
+                }
+            }
             if self.rng.chance(0.2) {
                 anims.push(self.tween("size", size * 0.3, size * 1.1));
             }
@@ -1157,7 +1202,61 @@ mod tests {
             )
         }
 
+        /// Heavy glyphs near the limit whose box width animates across the
+        /// widths where they wrap: the layout, and the sub-pixel positions
+        /// of its glyphs, change over time.
+        fn rewrapping(&mut self) -> String {
+            let id = self.id("w");
+            // A whole number of pixels: lines a whole number apart.
+            let size = self.rng.range(1100.0, 1450.0).round();
+            let (narrow, wide) = (
+                self.rng.range(1.0, 1.15) * size,
+                self.rng.range(2.2, 3.3) * size,
+            );
+            let (from, to) = if self.rng.chance(0.5) {
+                (narrow, wide)
+            } else {
+                (wide, narrow)
+            };
+            // Lines a whole number of pixels apart share rasters when the
+            // text wraps one glyph per line; letter spacing moves glyphs on
+            // one line to other sub-pixel positions.
+            let spacing = self.rng.pick(&["0", "0.5", "0.37", "0.25"]);
+            let line = if self.rng.chance(0.8) {
+                "1.0"
+            } else {
+                "1.0003"
+            };
+            let shadow = if self.rng.chance(0.8) {
+                r##", "shadow": {"dx": 3, "dy": 3, "blur": 0, "color": "#000000"}"##
+            } else {
+                ""
+            };
+            let (x, y) = (self.rng.range(0.0, 100.0), self.rng.range(0.0, 100.0));
+            let text = "\u{1F900}\u{1F900}\u{1F900}";
+            if self.rng.chance(0.3) {
+                let sid = self.id("s");
+                return format!(
+                    r#"{{"type": "stack", "id": "{sid}", "dur": 0.6, "direction": "column", "align": "stretch",
+                        "box": {{"x": {x:.2}, "y": {y:.2}, "w": {from:.2}}},
+                        "animate": [{{"prop": "box.w", "from": {from:.2}, "to": {to:.2}, "dur": 0.5}}],
+                        "children": [{{"type": "text", "id": "{id}", "dur": 0.6, "font": "emoji", "size": {size:.3},
+                            "text": "{text}", "overflow": "visible", "letter_spacing": {spacing},
+                            "line_height": {line}{shadow}}}]}}"#
+                );
+            }
+            format!(
+                r#"{{"type": "text", "id": "{id}", "dur": 0.6, "font": "emoji", "size": {size:.3},
+                    "box": {{"x": {x:.2}, "y": {y:.2}, "w": {from:.2}}}, "text": "{text}", "overflow": "visible",
+                    "letter_spacing": {spacing}, "line_height": {line}{shadow},
+                    "animate": [{{"prop": "box.w", "from": {from:.2}, "to": {to:.2}, "dur": 0.5}}]}}"#
+            )
+        }
+
         fn node(&mut self, depth: u32) -> String {
+            if depth == 0 && self.rng.chance(0.25) {
+                return self.rewrapping();
+            }
             let roll = self.rng.range(0.0, 1.0);
             if depth >= 3 || roll < 0.4 {
                 return self.text(false);
@@ -1203,9 +1302,18 @@ mod tests {
                     self.rng.range(-600.0, 1200.0),
                 );
                 let dir = self.rng.pick(&["row", "column"]);
+                // A column stretching its text to an animated width.
+                let stretch = if dir == "column" && self.rng.chance(0.5) {
+                    let (from, to) = (self.rng.range(600.0, 4000.0), self.rng.range(600.0, 4000.0));
+                    format!(
+                        r#", "align": "stretch", "box": {{"x": {x:.2}, "y": {y:.2}, "w": {from:.2}}},
+                           "animate": [{{"prop": "box.w", "from": {from:.2}, "to": {to:.2}, "dur": 0.5}}]"#
+                    )
+                } else {
+                    format!(r#", "box": {{"x": {x:.2}, "y": {y:.2}}}{anims}"#)
+                };
                 format!(
-                    r#"{{"type": "stack", "id": "{id}", "dur": 0.6, "direction": "{dir}", "gap": 10,
-                        "box": {{"x": {x:.2}, "y": {y:.2}}}{fields}{anims}, "children": [{}]}}"#,
+                    r#"{{"type": "stack", "id": "{id}", "dur": 0.6, "direction": "{dir}", "gap": 10{stretch}{fields}, "children": [{}]}}"#,
                     children.join(", ")
                 )
             }
@@ -1215,19 +1323,23 @@ mod tests {
     /// Runs `cases` random documents from `seed`: whatever `check` accepts,
     /// every frame passes the check made before drawing it, and no glyph is
     /// drawn larger than its node's reach. The numbers accepted and not
-    /// valid.
+    /// valid or refused for another reason.
     fn random_documents(seed: u64, cases: u32) -> (u32, u32) {
         let (mut accepted, mut invalid) = (0, 0);
-        let canvases = [(1000, 1000), (1080, 1920), (2048, 2048)];
+        let canvases = [(1000, 1000), (1080, 1920), (2048, 2048), (3840, 2160)];
         for case in 0..cases {
+            // SplitMix64 of the seed and case: unrelated starting states.
+            let mut z = seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((case as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
             let mut g = Gen {
-                rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (case as u64 + 1)),
+                rng: Rng(z | 1),
                 ids: 0,
             };
-            for _ in 0..4 {
-                g.rng.next();
-            }
-            let canvas = canvases[(g.rng.next() % 3) as usize];
+            let canvas = canvases[(g.rng.next() % 4) as usize];
             let clip = g.node(0);
             let built = match try_build_on(canvas, &clip, &[("emoji", "COLRv1Gradients")]) {
                 Some(Ok(b)) => b,
@@ -1238,6 +1350,16 @@ mod tests {
                 }
                 None => return (0, 0),
             };
+            // Refused for something else (text that overflows its box).
+            if let Err(d) = &built {
+                if !d
+                    .iter()
+                    .any(|d| d.code == "missing_glyph" || d.code == "color_glyphs_too_heavy")
+                {
+                    invalid += 1;
+                    continue;
+                }
+            }
             if verdict(built, &format!("case {case} on {canvas:?}: {clip}")).is_none() {
                 accepted += 1;
             }

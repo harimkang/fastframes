@@ -311,6 +311,44 @@ fn delayed_repeat_copies_count_while_they_show() {
     heavy(&report);
 }
 
+/// Text whose layout changes over time is priced for every layout it can
+/// take: re-wrapping moves glyphs to other sub-pixel positions, so each
+/// color glyph counts as a raster of its own. Three 1,300 px glyphs that
+/// wrap one per line at the start share one raster there, but not once the
+/// box is wide enough for one line; `check` refuses what a frame would.
+#[test]
+fn text_that_rewraps_is_priced_for_every_layout() {
+    let Some(font) = emoji_font("COLRv1Gradients") else {
+        return;
+    };
+    let three = "\u{1F900}\u{1F900}\u{1F900}";
+    let wrapping = |extra: &str| {
+        let clip = format!(
+            r##"{{"type": "text", "id": "x", "dur": 1, "font": "emoji", "size": 1300,
+                "box": {{"x": 0, "y": 0, "w": 1400}}, "text": "{three}", "overflow": "visible",
+                "line_height": 1.0, "letter_spacing": 0.5,
+                "shadow": {{"dx": 3, "dy": 3, "blur": 0, "color": "#000000"}}{extra}}}"##
+        );
+        doc(3840, &clip)
+    };
+    // Static: one line per glyph, one raster.
+    assert!(build(&wrapping(""), font.clone()).is_ok());
+    let animated = r#", "animate": [{"prop": "box.w", "from": 1400, "to": 3840, "dur": 1}]"#;
+    let (d, _) = refused(&wrapping(animated), font.clone());
+    assert!(d.message.contains("drawn together"), "{}", d.message);
+    // A column stack stretching the text to its animated width.
+    let stack = format!(
+        r##"{{"type": "stack", "id": "s", "dur": 1, "direction": "column", "align": "stretch",
+            "box": {{"x": 0, "y": 0, "w": 4000}},
+            "animate": [{{"prop": "box.w", "from": 4000, "to": 1400, "dur": 1}}],
+            "children": [{{"type": "text", "id": "x", "dur": 1, "font": "emoji", "size": 1300,
+                "text": "{three}", "overflow": "visible", "line_height": 1.0003,
+                "shadow": {{"dx": 3, "dy": 3, "blur": 0, "color": "#000000"}}}}]}}"##
+    );
+    let report = build(&doc(3840, &stack), font).err().expect("refused");
+    missing(&report);
+}
+
 /// Bitmap images are decoded (to find damaged ones) only once the frame
 /// budget is met: fifteen nodes of twenty different 2,048 x 2,048 images
 /// each are refused together from the images' headers, quickly.

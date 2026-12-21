@@ -957,8 +957,12 @@ at that largest size: every raster it draws in a frame adds to the node's
 cost, which may reach about three times that of one glyph (twice as much with
 a shadow, which draws the glyphs again). A glyph repeated at the same size
 and sub-pixel position is drawn once when nothing scales, turns or moves the
-glyphs apart and it is no larger than the canvas (copies the canvas cuts
-reuse the whole raster); otherwise each counts. Each distinct bitmap image is decoded
+glyphs apart, the layout does not change over time and the glyph is no
+larger than the canvas (copies the canvas cuts reuse the whole raster);
+otherwise each counts. A layout changes when the text's `size`, `box.w` or
+`box.h` is animated or wiggled, or a stack gives it its width: re-wrapping
+moves glyphs to other sub-pixel positions, so each color glyph of such text
+counts as drawn on its own, also where drawing could share one. Each distinct bitmap image is decoded
 once a frame, if the node's images fit in 64 MB decoded, else once per
 glyph. A node over its budget is `missing_glyph`.
 
