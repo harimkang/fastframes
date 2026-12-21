@@ -1688,7 +1688,8 @@ start), fastframes then:
    style sheet of its own, so the page's inline styles are left alone. This
    step is skipped with `seek` `function`, where the page's own seek is in
    charge;
-6. waits for two animation frames; if that layout started loading web
+6. waits for two animation frames: one drawn with the content hidden (see
+   below) and one that draws it again; if that layout started loading web
    fonts (a font loads when it is first used), waits for them and two more
    frames; then, when the page may have observers, gives them a task and
    two more frames to apply what they saw, and captures the viewport. A
@@ -1697,7 +1698,10 @@ start), fastframes then:
    an element with `loading="lazy"`, loaded a web font in this seek,
    changed its document by itself during those frames (work it queued in
    the seek), or has a frame whose state cannot be read (another origin);
-   other pages skip this round, which makes each frame faster.
+   other pages skip this round, which makes each frame faster. Animation
+   frame work the seek queues is in the capture when it ends within four
+   frames; a longer chain that does not change the document on the way may
+   be left out.
 
 **`seek(t)` must depend on `t` only.** Frames are captured in no particular
 order, on several tabs at once, and a tab that captured one frame goes on to

@@ -302,6 +302,11 @@
     return new Promise(function (r) { origRaf(function () { origRaf(function () { r(); }); }); });
   }
 
+  // Resolves at the next animation frame.
+  function oneFrame() {
+    return new Promise(function (r) { origRaf(function () { r(); }); });
+  }
+
   // Pause every animation that still plays, then wait for those pauses to
   // settle: a pause takes effect at the next frame, and a time set while it
   // is pending would drift by the frame delay. An animation that was running
@@ -785,8 +790,9 @@
     // frame uses for the first time (a font starts loading when layout
     // first needs it), and give observers (intersection, resize, mutation)
     // a task and a frame to apply what they saw, when there are any.
-    // The veil comes off after one hidden frame and before settling, so the
-    // settling frames draw the content anew, video pictures included.
+    // The veil comes off at the start of the frame after the hidden one,
+    // so the settling frames draw the content anew, video pictures
+    // included. That frame is the first of the two settling ones.
     if (!sub) {
       try {
         await frames();
@@ -794,7 +800,7 @@
         setVeil(false);
       }
     }
-    await settle(frames);
+    await settle(frames, sub ? frames : oneFrame);
     return true;
   }
 
@@ -805,7 +811,10 @@
   // observer was ever made in the frame or the frames inside it, no web
   // font loaded during the seek, the document did not change during the
   // first round, and every frame inside it can be checked.
-  async function settle(frames) {
+  //
+  // `first` waits for the first round (by default `frames`): after the
+  // veil, the frame it came off in has already begun.
+  async function settle(frames, first) {
     frames = frames || twoFrames;
     // Whether the page changes its document by itself while the first round
     // runs (work it queued in the seek, a scheduler of its own): then it
@@ -818,7 +827,7 @@
         subtree: true, childList: true, attributes: true, characterData: true
       });
     } catch (e) { changed = true; }
-    await frames();
+    await (first || frames)();
     for (var f = 0; f < 10 && document.fonts && document.fonts.status === "loading"; f++) {
       fontsLoadedInSeek = true;
       await document.fonts.ready;
