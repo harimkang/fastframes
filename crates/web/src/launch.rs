@@ -75,7 +75,7 @@ const REFUSED_ALWAYS: [&str; 10] = [
 /// resolved or which proxy is used, and so could route around the project
 /// server. With the network allowed they are the user's choice (a company
 /// proxy, say).
-const REFUSED_OFFLINE: [&str; 7] = [
+const REFUSED_OFFLINE: [&str; 9] = [
     "proxy-server",
     "no-proxy-server",
     "proxy-bypass-list",
@@ -83,6 +83,8 @@ const REFUSED_OFFLINE: [&str; 7] = [
     "proxy-auto-detect",
     "host-resolver-rules",
     "host-rules",
+    "webrtc-ip-handling-policy",
+    "force-webrtc-ip-handling-policy",
 ];
 
 /// The switch name of a command-line flag (`--Name=v` gives `name`), or
@@ -172,6 +174,10 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
     args.push(format!("--disable-features={}", disabled.join(",")));
     if !cfg.allow_network {
         args.push("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".to_string());
+        // WebRTC sends UDP straight to IP addresses, past the resolver and
+        // the proxy: only proxied (TCP) connections, which the project
+        // server refuses.
+        args.push("--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
         if let Some(addr) = &cfg.proxy {
             args.push(format!("--proxy-server=http://{addr}"));
             // Loopback is direct by default; `<-loopback>` (which must come
@@ -638,6 +644,7 @@ mod tests {
             "--host-resolver-rules=MAP * 1.2.3.4",
             "--host-rules=MAP * 1.2.3.4",
             "--winhttp-proxy-resolver",
+            "--webrtc-ip-handling-policy=default",
         ] {
             assert!(refused(&[f], false), "{f}");
             assert!(

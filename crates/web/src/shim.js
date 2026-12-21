@@ -118,9 +118,14 @@
       }
       return Reflect.construct(Orig, arguments, new.target);
     };
-    // Statics (WebSocket.OPEN, EventSource.CONNECTING, ...) through the
-    // prototype chain; `prototype.constructor` must not lead back to Orig.
-    Object.setPrototypeOf(Guarded, Orig);
+    // Statics (WebSocket.OPEN, RTCPeerConnection.generateCertificate, ...)
+    // are copied. Nothing may lead back to Orig: not the guard's own
+    // prototype (`Object.getPrototypeOf(Guarded)` would be a working
+    // constructor) and not `prototype.constructor`.
+    Object.getOwnPropertyNames(Orig).forEach(function (k) {
+      if (k === "prototype" || k === "length" || k === "name" || k === "arguments" || k === "caller") return;
+      try { Object.defineProperty(Guarded, k, Object.getOwnPropertyDescriptor(Orig, k)); } catch (e) {}
+    });
     try { Object.defineProperty(Guarded, "name", { value: name }); } catch (e) {}
     Guarded.prototype = Orig.prototype;
     try {

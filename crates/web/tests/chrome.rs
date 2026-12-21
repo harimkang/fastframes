@@ -1555,6 +1555,102 @@ fn sandboxed_frames_are_driven_and_confined() {
     }
 }
 
+/// Every way a page has found to reach a real `RTCPeerConnection`, each
+/// sending STUN to its own UDP port.
+fn webrtc_page(ports: &[u16]) -> String {
+    let go = "function go(C,port){try{var p=new C({iceServers:[{urls:'stun:127.0.0.1:'+port}]});\
+              p.createDataChannel('x');p.createOffer().then(function(o){return p.setLocalDescription(o)});\
+              return 'made'}catch(e){return 'ERR '+e.name}}";
+    let inner = |a: u16, b: u16| {
+        format!(
+            "<script>{go}go(RTCPeerConnection,{a});go(Object.getPrototypeOf(RTCPeerConnection),{b});</script>"
+        )
+        .replace('"', "&quot;")
+    };
+    let data = format!(
+        "data:text/html,<script>{go}go(RTCPeerConnection,{});go(Object.getPrototypeOf(RTCPeerConnection),{});</script>",
+        ports[5], ports[6]
+    )
+    .replace('"', "&quot;")
+    .replace('%', "%25")
+    .replace('#', "%23");
+    format!(
+        r#"<!doctype html><html><body>
+<iframe sandbox="allow-scripts" srcdoc="{sb}"></iframe>
+<iframe src="{data}"></iframe>
+<script>{go}
+go(RTCPeerConnection,{p0});
+go(Object.getPrototypeOf(RTCPeerConnection),{p1});
+if (window.webkitRTCPeerConnection) go(Object.getPrototypeOf(webkitRTCPeerConnection),{p2});
+var f=document.createElement('iframe');document.body.appendChild(f);
+go(f.contentWindow.RTCPeerConnection,{p3});
+go(Object.getPrototypeOf(f.contentWindow.RTCPeerConnection),{p4});
+window.__ff.ready=new Promise(function(r){{setTimeout(r,2000)}});
+</script></body></html>"#,
+        sb = inner(ports[7], ports[8]),
+        p0 = ports[0],
+        p1 = ports[1],
+        p2 = ports[2],
+        p3 = ports[3],
+        p4 = ports[4],
+    )
+}
+
+#[test]
+fn webrtc_cannot_send_without_the_network() {
+    let Some(chrome) = common::chrome_or_skip("webrtc_cannot_send_without_the_network") else {
+        return;
+    };
+    let t = TempDir::new("chrome-rtc");
+    let udp: Vec<UdpListener> = (0..9).map(|_| udp_listener()).collect();
+    let ports: Vec<u16> = udp.iter().map(|u| u.port).collect();
+    common::write(&t.path().join("rtc.html"), webrtc_page(&ports).as_bytes());
+    let server = ProjectServer::start(t.path()).unwrap();
+    // As the CLI runs it: the project server is the proxy.
+    let browser = Browser::launch(&ChromeConfig {
+        path: chrome.to_path_buf(),
+        extra_args: fastframes_web::extra_args_from_env(),
+        allow_network: false,
+        proxy: Some(server.address()),
+        timeouts: Timeouts::scaled(1.0),
+    })
+    .expect("Chrome launches");
+    let mut page = browser
+        .open(&spec("rtc.html", [100, 100]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    page.capture(0.0).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let events = page.take_events();
+    let names = [
+        "main frame",
+        "prototype trick",
+        "webkit alias",
+        "fresh iframe",
+        "fresh iframe prototype",
+        "data: iframe",
+        "data: iframe prototype",
+        "sandboxed srcdoc",
+        "sandboxed srcdoc prototype",
+    ];
+    let leaked: Vec<&str> = names
+        .iter()
+        .zip(&udp)
+        .filter(|(_, u)| u.hits.load(std::sync::atomic::Ordering::SeqCst) > 0)
+        .map(|(n, _)| *n)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "STUN left from {leaked:?}; events {events:?}"
+    );
+    assert!(
+        events.contains(&PageEvent::NetworkBlocked(
+            "webrtc:RTCPeerConnection".into()
+        )),
+        "not reported: {events:?}"
+    );
+}
+
 /// A same-origin iframe and a long-lived worker answer every seek with
 /// their clock and a random number.
 const FRAMES_AND_WORKERS_PAGE: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8">

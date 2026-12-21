@@ -1717,7 +1717,11 @@ refused and reported as a warning (`html_network_blocked`). This includes
 what the browser would fetch on its own on a page's behalf (prerendering,
 `<script type="speculationrules">`, `<link rel="preconnect">`): without
 network access Chrome connects to nothing but the project server, which
-refuses every other address. So that such a refusal can be blamed on its
+refuses every other address. WebRTC, which sends UDP straight to IP
+addresses, may then use only proxied connections, so it reaches nothing
+either; constructing an `RTCPeerConnection` (or a `WebSocket`,
+`WebTransport` or `EventSource` to another host) throws a `SecurityError`
+and is reported. So that such a refusal can be blamed on its
 page, files are then served with `Referrer-Policy: unsafe-url` (a page's
 own policy still applies to its requests). Downloads are refused: a page
 that clicks an `<a download>` link or opens a file the browser cannot show
