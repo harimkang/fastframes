@@ -1442,7 +1442,8 @@ pub fn skip_html(renderer: &Renderer, reason: &str) -> Report {
 /// awaited, and captured at 60 % of the node's duration. Page problems are
 /// reported (`html_load_timeout`, `html_frame_timeout`, `html_seek_failed`, `html_page_navigated`,
 /// `html_path_outside_project`, `html_network_blocked`, `html_file_missing`,
-/// `html_script_error`, `html_no_seek_target`, `html_unregistered_tweens`).
+/// `html_script_error`, `html_no_seek_target`, `html_unregistered_tweens`,
+/// `html_video_sought`).
 /// Without a usable Chrome every node gets a `skipped` entry instead.
 pub fn check_html(
     renderer: &Renderer,
@@ -1488,6 +1489,13 @@ pub fn check_html(
         Ok(b) => b,
         Err(f) => return Ok(skip_html(renderer, &failure_text(&f))),
     };
+    // Videos are shown as a render would show them, so a video it would
+    // leave to Chrome is named here too.
+    let (video, frames, _) = video_source(&loaded.loader);
+    server.set_video_frames(
+        frames.map(|f| f as Arc<dyn VideoFrames>),
+        opts.map_url.clone(),
+    );
     let network = NetworkPolicy {
         allow: opts.allow_network,
         map: opts.map_url.clone(),
@@ -1500,7 +1508,7 @@ pub fn check_html(
         // Each node in its own scope, so a refused request is blamed on the
         // page that made it.
         let scope = server.scope();
-        match probe_node(&browser, &scope, info, &network, &timeouts, cancel) {
+        match probe_node(&browser, &scope, info, &network, &video, &timeouts, cancel) {
             Ok(diags) => report.diagnostics.extend(diags),
             Err(None) => return Err(Failure::Interrupted),
             Err(Some(reason)) => report.skipped.push(Skipped {
@@ -1539,11 +1547,12 @@ fn probe_node(
     server: &ProjectServer,
     info: &HtmlNodeInfo,
     network: &NetworkPolicy,
+    video: &VideoMode,
     timeouts: &Timeouts,
     cancel: Option<&'static Arc<AtomicBool>>,
 ) -> Result<Vec<Diagnostic>, Option<String>> {
     let mut out = Vec::new();
-    let mut page = match browser.open(&page_spec(info, network, &VideoMode::Element), server) {
+    let mut page = match browser.open(&page_spec(info, network, video), server) {
         Ok(p) => p,
         Err(e) => {
             return match web_diag(info, &e, timeouts) {

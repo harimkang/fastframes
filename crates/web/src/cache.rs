@@ -45,8 +45,10 @@ const FORMAT: &str = "fastframes-html-cache";
 /// form controls follow a fixed language. 6: pages are rastered and composited
 /// on the CPU and drawn anew for every frame. 7: videos show the picture for
 /// the frame's time, the first frame included. 8: video pictures are decoded
-/// by FFmpeg, and the key records which program showed them.
-const VERSION: u64 = 8;
+/// by FFmpeg, and the key records which program showed them. 9: a frame
+/// settles one animation frame sooner, so work a page queues for more frames
+/// after its seek may be left out.
+const VERSION: u64 = 9;
 /// The marker of a key whose page used the network.
 const NETWORK_USED: &str = "network-used";
 /// Prefix of generation directories.

@@ -2246,3 +2246,48 @@ window.__ff.seek = () => {
         assert!(red(img.at(50, 5)), "t {t}: {:?}", img.at(50, 5));
     }
 }
+
+/// Work a seek queues for a few animation frames (here a chain of one to
+/// four frames that ends by setting the colour, with no change to the
+/// document before) is in the capture of that frame.
+#[test]
+fn work_queued_for_a_few_animation_frames_is_in_the_frame() {
+    let Some(chrome) =
+        common::chrome_or_skip("work_queued_for_a_few_animation_frames_is_in_the_frame")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-chain");
+    for n in 1..=4 {
+        let mut chain = String::from("b.style.background = 'rgb(255, 0, 0)';");
+        for _ in 0..n {
+            chain = format!("requestAnimationFrame(() => {{ {chain} }});");
+        }
+        common::write(
+            &t.path().join(format!("chain{n}.html")),
+            format!(
+                r#"<!doctype html><html><head><style>html,body{{margin:0}}
+#b{{width:100px;height:10px;background:blue}}</style></head><body><div id=b></div><script>
+window.__ff.seek = () => {{
+  const b = document.getElementById('b');
+  b.style.background = 'blue';
+  {chain}
+}};
+</script></body></html>"#
+            )
+            .as_bytes(),
+        );
+    }
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    for n in 1..=4 {
+        let mut page = browser
+            .open(&spec(&format!("chain{n}.html"), [100, 10]), &server)
+            .unwrap();
+        page.wait_ready().unwrap();
+        for t in [0.5, 1.0, 0.5] {
+            let img = Image::decode(&page.capture(t).unwrap());
+            assert!(red(img.at(50, 5)), "{n} frames, t {t}: {:?}", img.at(50, 5));
+        }
+    }
+}
