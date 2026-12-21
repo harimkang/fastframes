@@ -1555,6 +1555,102 @@ fn sandboxed_frames_are_driven_and_confined() {
     }
 }
 
+/// Every way a page has found to reach a real `RTCPeerConnection`, each
+/// sending STUN to its own UDP port.
+fn webrtc_page(ports: &[u16]) -> String {
+    let go = "function go(C,port){try{var p=new C({iceServers:[{urls:'stun:127.0.0.1:'+port}]});\
+              p.createDataChannel('x');p.createOffer().then(function(o){return p.setLocalDescription(o)});\
+              return 'made'}catch(e){return 'ERR '+e.name}}";
+    let inner = |a: u16, b: u16| {
+        format!(
+            "<script>{go}go(RTCPeerConnection,{a});go(Object.getPrototypeOf(RTCPeerConnection),{b});</script>"
+        )
+        .replace('"', "&quot;")
+    };
+    let data = format!(
+        "data:text/html,<script>{go}go(RTCPeerConnection,{});go(Object.getPrototypeOf(RTCPeerConnection),{});</script>",
+        ports[5], ports[6]
+    )
+    .replace('"', "&quot;")
+    .replace('%', "%25")
+    .replace('#', "%23");
+    format!(
+        r#"<!doctype html><html><body>
+<iframe sandbox="allow-scripts" srcdoc="{sb}"></iframe>
+<iframe src="{data}"></iframe>
+<script>{go}
+go(RTCPeerConnection,{p0});
+go(Object.getPrototypeOf(RTCPeerConnection),{p1});
+if (window.webkitRTCPeerConnection) go(Object.getPrototypeOf(webkitRTCPeerConnection),{p2});
+var f=document.createElement('iframe');document.body.appendChild(f);
+go(f.contentWindow.RTCPeerConnection,{p3});
+go(Object.getPrototypeOf(f.contentWindow.RTCPeerConnection),{p4});
+window.__ff.ready=new Promise(function(r){{setTimeout(r,2000)}});
+</script></body></html>"#,
+        sb = inner(ports[7], ports[8]),
+        p0 = ports[0],
+        p1 = ports[1],
+        p2 = ports[2],
+        p3 = ports[3],
+        p4 = ports[4],
+    )
+}
+
+#[test]
+fn webrtc_cannot_send_without_the_network() {
+    let Some(chrome) = common::chrome_or_skip("webrtc_cannot_send_without_the_network") else {
+        return;
+    };
+    let t = TempDir::new("chrome-rtc");
+    let udp: Vec<UdpListener> = (0..9).map(|_| udp_listener()).collect();
+    let ports: Vec<u16> = udp.iter().map(|u| u.port).collect();
+    common::write(&t.path().join("rtc.html"), webrtc_page(&ports).as_bytes());
+    let server = ProjectServer::start(t.path()).unwrap();
+    // As the CLI runs it: the project server is the proxy.
+    let browser = Browser::launch(&ChromeConfig {
+        path: chrome.to_path_buf(),
+        extra_args: fastframes_web::extra_args_from_env(),
+        allow_network: false,
+        proxy: Some(server.address()),
+        timeouts: Timeouts::scaled(1.0),
+    })
+    .expect("Chrome launches");
+    let mut page = browser
+        .open(&spec("rtc.html", [100, 100]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    page.capture(0.0).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let events = page.take_events();
+    let names = [
+        "main frame",
+        "prototype trick",
+        "webkit alias",
+        "fresh iframe",
+        "fresh iframe prototype",
+        "data: iframe",
+        "data: iframe prototype",
+        "sandboxed srcdoc",
+        "sandboxed srcdoc prototype",
+    ];
+    let leaked: Vec<&str> = names
+        .iter()
+        .zip(&udp)
+        .filter(|(_, u)| u.hits.load(std::sync::atomic::Ordering::SeqCst) > 0)
+        .map(|(n, _)| *n)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "STUN left from {leaked:?}; events {events:?}"
+    );
+    assert!(
+        events.contains(&PageEvent::NetworkBlocked(
+            "webrtc:RTCPeerConnection".into()
+        )),
+        "not reported: {events:?}"
+    );
+}
+
 /// A same-origin iframe and a long-lived worker answer every seek with
 /// their clock and a random number.
 const FRAMES_AND_WORKERS_PAGE: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8">
@@ -1915,4 +2011,118 @@ window.__ff.ready = new Promise(r => setTimeout(r, 300));
         let img = Image::decode(&page.capture(time).unwrap());
         assert_eq!(checks_passed(&img), 4, "t={time}");
     }
+}
+
+/// CSS animations and media inside an iframe follow the frame time like
+/// those of the page itself: the page's seek, which runs after every frame
+/// has been set, reads them.
+#[test]
+fn animations_and_media_in_frames_follow_the_frame_time() {
+    let Some(chrome) =
+        common::chrome_or_skip("animations_and_media_in_frames_follow_the_frame_time")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-frame-anim");
+    common::write(&t.path().join("a.wav"), &wav());
+    common::write(
+        &t.path().join("leaf.html"),
+        b"<!doctype html><style>@keyframes m{from{margin-left:0}to{margin-left:120px}}\
+          #b{width:10px;height:10px;background:#00f;animation:m 4s linear}</style>\
+          <div id=b></div><audio id=a src=a.wav autoplay muted loop></audio>",
+    );
+    common::write(
+        &t.path().join("host.html"),
+        &checks_page(
+            r#"<iframe id="f" src="leaf.html" width="150" height="20"></iframe>
+<script>
+let t = 0;
+const near = (x, y) => Math.abs(x - y) < 0.01;
+function checks() {
+  const d = document.getElementById("f").contentDocument;
+  const anim = d.getAnimations()[0], a = d.getElementById("a");
+  return [anim.playState === "paused", near(anim.currentTime, t * 1000),
+          a.paused, near(a.currentTime, t % 2)];
+}
+window.__ff.seek = async s => { t = s; await drawChecks(); };
+window.__ff.ready = new Promise(r => setTimeout(r, 300));
+</script>"#,
+        ),
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("host.html", [400, 40]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    for time in [0.5, 2.5, 1.25] {
+        let img = Image::decode(&page.capture(time).unwrap());
+        assert_eq!(checks_passed(&img), 4, "t={time}");
+    }
+}
+
+/// An iframe that the page's seek creates starts at the frame time, and is
+/// settled like the others before the capture.
+#[test]
+fn frames_created_by_a_seek_start_at_the_frame_time() {
+    let Some(chrome) = common::chrome_or_skip("frames_created_by_a_seek_start_at_the_frame_time")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-late-frame");
+    // Draws its clock once, as it loads, then a CSS animation moves a box.
+    common::write(
+        &t.path().join("leaf.html"),
+        b"<!doctype html><style>html,body{margin:0;background:transparent}\
+          @keyframes m{from{margin-left:0}to{margin-left:200px}}\
+          #b{width:10px;height:10px;background:rgb(255,0,0);animation:m 2s linear}</style>\
+          <canvas id=c width=400 height=10></canvas><div id=b></div><script>\
+          const x = document.getElementById('c').getContext('2d');\
+          x.fillStyle = 'rgb(255,0,0)'; x.fillRect(0, 0, Math.round(performance.now() / 10), 10);\
+          </script>",
+    );
+    common::write(
+        &t.path().join("late.html"),
+        br#"<!doctype html><html><head><style>html,body{margin:0;background:transparent}
+iframe{border:0;display:block}</style></head><body><div id="host"></div><script>
+let f = null;
+window.__ff.seek = t => {
+  if (t >= 0.5) {
+    if (!f) {
+      f = document.createElement("iframe");
+      f.width = 400; f.height = 30; f.src = "leaf.html";
+      const p = new Promise(r => { f.onload = r; });
+      document.getElementById("host").appendChild(f);
+      return p;
+    }
+  } else if (f) { f.remove(); f = null; }
+};
+</script></body></html>"#,
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let shot = |times: &[f64]| {
+        let mut page = browser
+            .open(&spec("late.html", [400, 30]), &server)
+            .unwrap();
+        page.wait_ready().unwrap();
+        let mut last = None;
+        for &time in times {
+            last = Some(Image::decode(&page.capture(time).unwrap()));
+        }
+        last.unwrap()
+    };
+    let fresh = shot(&[1.0]);
+    assert_near(
+        fresh.span(8, red).unwrap_or((0, 0)),
+        (0, 100),
+        "clock at load",
+    );
+    assert_near(
+        fresh.span(24, red).unwrap_or((0, 0)),
+        (100, 110),
+        "animation",
+    );
+    let after = shot(&[0.2, 1.0]);
+    assert_same(&after, &fresh, "the same frame after another");
 }

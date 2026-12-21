@@ -53,11 +53,14 @@ fn worker_clock(t_seconds: f64) -> String {
     )
 }
 
+/// Rounds of seeking the frames and workers that the previous round created.
+const MAX_LATE_ROUNDS: usize = 4;
+
 /// Sets the time of a worker (`{t}` is replaced by the time in seconds).
 const WORKER_SET_TIME: &str = "self.__ffClockSet && self.__ffClockSet({t})";
-/// Sets the time of a frame other than the top one and waits until it has
-/// rendered with it.
-const FRAME_SET_TIME: &str = "self.__ffShim && self.__ffShim.setTime({t})";
+/// Seeks a frame other than the top one: its clock, animations, media and
+/// timelines, as the top frame's seek does, and waits until it has rendered.
+const FRAME_SET_TIME: &str = "self.__ffShim && self.__ffShim.subFrame({t})";
 
 /// What every page and frame sees of its environment, whatever the machine:
 /// the time zone, the language and the user's display preferences. The
@@ -197,6 +200,10 @@ struct StateInner {
     /// Every frame but the top one, in the page's process or its own.
     frames: Vec<FrameContext>,
     loaded: bool,
+    /// Whether the entry page has committed in the top frame.
+    entered: bool,
+    /// Where the top frame went after the entry page.
+    navigated: Option<String>,
     crashed: bool,
     /// The tab went away or the connection closed.
     gone: bool,
@@ -232,6 +239,9 @@ pub struct Page {
     /// `/`, removed from reported URLs (see [`relative_urls`]).
     base: String,
     origin: String,
+    /// The script that starts every new document at the current seek time
+    /// (`Page.addScriptToEvaluateOnNewDocument` identifier).
+    time_script: Option<String>,
 }
 
 /// `text` with the project server's URLs made project-relative: `base`
@@ -497,6 +507,7 @@ impl Page {
             stop: None,
             base: base.clone(),
             origin: origin_of(&base),
+            time_script: None,
         };
 
         let deadline = Instant::now() + budget;
@@ -593,6 +604,9 @@ impl Page {
             return Some(WebError::Cancelled);
         }
         let s = self.state.lock();
+        if let Some(url) = &s.navigated {
+            return Some(WebError::Navigated(self.relative(url)));
+        }
         if s.crashed {
             return Some(WebError::PageCrashed);
         }
@@ -666,6 +680,37 @@ impl Page {
     /// `window.__ff.ready` (if any) has resolved, within the load timeout
     /// counted from navigation. Returns what the page offers to seek.
     pub fn wait_ready(&mut self) -> Result<PageProbe, WebError> {
+        let r = self.wait_ready_inner();
+        self.unless_navigated(r)
+    }
+
+    /// `r`, unless the page left itself meanwhile: then
+    /// [`WebError::Navigated`]. A seek or load that failed because its
+    /// document went away waits a moment for the navigation's event.
+    fn unless_navigated<T>(&self, r: Result<T, WebError>) -> Result<T, WebError> {
+        let failed_by_navigation = matches!(
+            &r,
+            Err(WebError::Protocol(_) | WebError::SeekFailed(_) | WebError::PageCrashed)
+        );
+        let mut s = self.state.lock();
+        if failed_by_navigation {
+            let until = Instant::now() + Duration::from_millis(300);
+            while s.navigated.is_none() && Instant::now() < until {
+                s = self
+                    .state
+                    .changed
+                    .wait_timeout(s, Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        match &s.navigated {
+            Some(url) => Err(WebError::Navigated(self.relative(url))),
+            None => r,
+        }
+    }
+
+    fn wait_ready_inner(&mut self) -> Result<PageProbe, WebError> {
         let deadline = self.nav_started + self.timeouts.load;
         {
             let mut s = self.state.lock();
@@ -750,7 +795,11 @@ impl Page {
             ));
         }
         let r = self.capture_inner(t_seconds);
-        if matches!(r, Err(WebError::Timeout { .. } | WebError::Cancelled)) {
+        let r = self.unless_navigated(r);
+        if matches!(
+            r,
+            Err(WebError::Timeout { .. } | WebError::Cancelled | WebError::Navigated(_))
+        ) {
             self.poisoned = true;
         }
         r
@@ -763,10 +812,50 @@ impl Page {
         let deadline = Instant::now() + self.timeouts.frame;
         let t = serde_json::to_string(&t_seconds).map_err(|e| WebError::Protocol(e.to_string()))?;
         self.time.store(t_seconds.to_bits(), Ordering::SeqCst);
-        self.set_others_time(&t, deadline)?;
+        self.start_new_documents_at(&t, deadline)?;
+        let mut seen = {
+            let s = self.state.lock();
+            (s.workers.clone(), s.frames.clone())
+        };
+        self.set_others_time(&seen.0, &seen.1, &t, deadline)?;
         match self.evaluate(&format!("window.__ffShim.frame({t})"), deadline, "frame")? {
             Ok(_) => {}
             Err(msg) => return Err(WebError::SeekFailed(self.relative(&msg))),
+        }
+        // Frames and workers the seek created: seek them too, then let the
+        // page settle with what they drew (a few rounds, for frames that
+        // create frames).
+        for _ in 0..MAX_LATE_ROUNDS {
+            let (workers, frames) = {
+                let s = self.state.lock();
+                let workers: Vec<String> = s
+                    .workers
+                    .iter()
+                    .filter(|w| !seen.0.contains(w))
+                    .cloned()
+                    .collect();
+                let frames: Vec<FrameContext> = s
+                    .frames
+                    .iter()
+                    .filter(|f| {
+                        !seen
+                            .1
+                            .iter()
+                            .any(|o| o.session == f.session && o.id == f.id)
+                    })
+                    .cloned()
+                    .collect();
+                (workers, frames)
+            };
+            if workers.is_empty() && frames.is_empty() {
+                break;
+            }
+            self.set_others_time(&workers, &frames, &t, deadline)?;
+            if let Err(msg) = self.evaluate("window.__ffShim.settle()", deadline, "frame")? {
+                return Err(WebError::SeekFailed(self.relative(&msg)));
+            }
+            seen.0.extend(workers);
+            seen.1.extend(frames);
         }
         let shot = self.cmd(
             "Page.captureScreenshot",
@@ -792,13 +881,15 @@ impl Page {
     /// them is answered at that time and with numbers that depend only on
     /// it. A target that went away meanwhile is skipped; one that does not
     /// answer by `deadline` is a frame timeout.
-    fn set_others_time(&mut self, t: &str, deadline: Instant) -> Result<(), WebError> {
-        let (workers, frames) = {
-            let s = self.state.lock();
-            (s.workers.clone(), s.frames.clone())
-        };
+    fn set_others_time(
+        &mut self,
+        workers: &[String],
+        frames: &[FrameContext],
+        t: &str,
+        deadline: Instant,
+    ) -> Result<(), WebError> {
         let mut pending = Vec::new();
-        for w in &workers {
+        for w in workers {
             let expression = WORKER_SET_TIME.replace("{t}", t);
             let p = self.conn.send(
                 "Runtime.evaluate",
@@ -807,7 +898,7 @@ impl Page {
             )?;
             pending.push((p, w.clone(), None));
         }
-        for f in &frames {
+        for f in frames {
             let mut params = json!({
                 "expression": FRAME_SET_TIME.replace("{t}", t),
                 "awaitPromise": true,
@@ -841,6 +932,28 @@ impl Page {
                 Err(e) => return Err(e),
             }
         }
+        Ok(())
+    }
+
+    /// Makes every document that starts from now on (an iframe the seek
+    /// creates) begin at time `t` (seconds, as JSON) before its own scripts
+    /// run, replacing the script registered for the previous seek.
+    fn start_new_documents_at(&mut self, t: &str, deadline: Instant) -> Result<(), WebError> {
+        if let Some(id) = self.time_script.take() {
+            self.cmd(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": id }),
+                deadline,
+                "frame",
+            )?;
+        }
+        let r = self.cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": format!("self.__ffShim && self.__ffShim.setTime({t});") }),
+            deadline,
+            "frame",
+        )?;
+        self.time_script = r["identifier"].as_str().map(str::to_string);
         Ok(())
     }
 
@@ -986,6 +1099,32 @@ fn event_loop(
             "Page.loadEventFired" if own => {
                 state.lock().loaded = true;
                 state.changed.notify_all();
+            }
+            // A document in the top frame after the entry page: the page
+            // left itself (a link, a `location` change, a form, a download
+            // Chrome turned into a navigation), also while it was loading.
+            // A refused one commits Chrome's error page, whose
+            // `unreachableUrl` names the target. The tab's first
+            // `about:blank` is no page.
+            "Page.frameNavigated" if own => {
+                let frame = &params["frame"];
+                let top = frame["parentId"].as_str().is_none_or(str::is_empty);
+                let url = frame["unreachableUrl"]
+                    .as_str()
+                    .filter(|u| !u.is_empty())
+                    .or(frame["url"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut s = state.lock();
+                if top && url != "about:blank" {
+                    if !s.entered {
+                        s.entered = true;
+                    } else if s.navigated.is_none() {
+                        s.navigated = Some(url);
+                        drop(s);
+                        state.changed.notify_all();
+                    }
+                }
             }
             "Runtime.bindingCalled" if params["name"] == REPORT_BINDING => {
                 let report: Value = serde_json::from_str(params["payload"].as_str().unwrap_or(""))

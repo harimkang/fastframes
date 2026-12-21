@@ -1636,11 +1636,20 @@ Before any script of the page runs, fastframes installs a small shim:
   sandboxed or not, `srcdoc` and `data:` frames) and in its dedicated
   workers: before each seek fastframes sets their clock to the frame time,
   which also reseeds their `Math.random` (each frame draws its own numbers),
-  and lets each frame render twice. A worker or frame that is busy and does
-  not answer makes the frame time out (`html_frame_timeout`). Every frame of
+  and runs steps 1 to 6 below in every frame, so CSS animations, timelines
+  and media inside an iframe follow the frame time too (a frame's waits for
+  rendering last at most 200 ms each, since a hidden iframe may not render).
+  A frame or worker that starts during a seek (an iframe the page's seek
+  adds, say) starts at that seek's time, is seeked once the page's seek is
+  done, and the page then settles again before the capture. A worker or frame that is busy and does
+  not answer makes the frame time out (`html_frame_timeout`). Workers that
+  start workers are not supported with more than one page (`--html-pages`
+  above 1): now and then an inner worker never starts and the frame times
+  out; with one page they work. Every frame of
   the page is kept in the page's own browser process (Chrome's site
   isolation is off for html layers), where the shim and the network rules
-  reach it.
+  reach it. With `--allow-network`, frames from other sites share the
+  page's process; give the network only to pages you trust.
 
 The page is ready when it has loaded, its fonts are ready and
 `window.__ff.ready` (if set) has resolved; a global GSAP timeline is then
@@ -1719,11 +1728,20 @@ refused and reported as a warning (`html_network_blocked`). This includes
 what the browser would fetch on its own on a page's behalf (prerendering,
 `<script type="speculationrules">`, `<link rel="preconnect">`): without
 network access Chrome connects to nothing but the project server, which
-refuses every other address. So that such a refusal can be blamed on its
+refuses every other address. WebRTC, which sends UDP straight to IP
+addresses, may then use only proxied connections, so it reaches nothing
+either; constructing an `RTCPeerConnection` (or a `WebSocket`,
+`WebTransport` or `EventSource` to another host) throws a `SecurityError`
+and is reported. A connection to an `https://` address that Chrome opens on
+a page's behalf (a preconnect, prefetch or prerender of an `https://` URL)
+is refused as well but not reported: Chrome asks for such connections
+without naming the page, as it does for its own background connections,
+so they cannot be told apart. So that such a refusal can be blamed on its
 page, files are then served with `Referrer-Policy: unsafe-url` (a page's
 own policy still applies to its requests). Downloads are refused: a page
 that clicks an `<a download>` link or opens a file the browser cannot show
-saves nothing anywhere. Two command-line
+saves nothing anywhere (a download link to another host is opened as a
+page, and so is `html_page_navigated`). Two command-line
 options open it up (see [cli.md](cli.md)):
 
 - `--map-url <URL>=<FILE>` answers requests for exactly that URL with a
@@ -1807,7 +1825,8 @@ without `html` nodes never look for Chrome.
 
 Pages see the same environment on every machine: the time zone is UTC, the
 language and locale are `en-US` (`navigator.language`, `Intl`,
-`toLocaleString`), the colour scheme is light with no reduced motion,
+`toLocaleString`, and the labels and date formats Chrome draws in form
+controls, whatever the system's language), the colour scheme is light with no reduced motion,
 transparency or contrast preference and no forced colours, and
 `navigator.hardwareConcurrency` and `navigator.deviceMemory` are 4 and 8.
 This holds in every frame and dedicated worker of the page. A page sees the
@@ -1827,6 +1846,7 @@ depends on `t` only (see above).
 | `html_load_timeout` | error | The page was not ready within the load time limit (30 s). |
 | `html_frame_timeout` | error | Seeking and capturing one frame took longer than the frame limit (10 s), including media seeks. |
 | `html_seek_failed` | error | `window.__ff.seek` threw or rejected (or `window.__ff.ready` rejected); the message has the error. |
+| `html_page_navigated` | error | The page left itself for another document (a `location` change, a link or form it follows, a download link to another host, which Chrome opens as a page), while loading or later; the message names where it went. Changes within the page (`history.pushState`, `#fragment`) are fine. |
 | `html_path_outside_project` | error | The page requested a file outside the document's directory, or a `file://` URL. |
 | `html_network_blocked` | warning | A network request was refused; the message names the URL. |
 | `html_file_missing` | warning | The page asked for a file below the document's directory that does not exist; the message names the file and the page, as project paths. |
@@ -2189,7 +2209,7 @@ Codes by stage:
   legibility), `letter_spacing_in_cursive_script` (warning),
   `color_glyph_fallback` (warning, legibility), `color_glyphs_too_heavy`.
 - **HTML layers** (see [HTML layers](#html-layers)): `html_load_timeout`,
-  `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
+  `html_frame_timeout`, `html_seek_failed`, `html_page_navigated`, `html_path_outside_project`,
   `html_network_blocked` (warning), `html_file_missing` (warning),
   `html_script_error` (warning), `html_no_seek_target` (warning), `html_unregistered_tweens` (warning),
   `html_files_changed_during_render`, `html_cache_disabled` (warning); from

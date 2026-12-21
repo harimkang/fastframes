@@ -58,7 +58,9 @@ const DISABLED_FEATURES: [&str; 3] = [
 /// browser to other local processes (a DevTools port), move its profile out
 /// of fastframes' hands, turn site isolation back on (frames the shim and
 /// the request rules do not reach) or turn off the same-origin rules.
-const REFUSED_ALWAYS: [&str; 10] = [
+const REFUSED_ALWAYS: [&str; 12] = [
+    "applelanguages",
+    "applelocale",
     "remote-debugging-port",
     "remote-debugging-address",
     "remote-debugging-pipe",
@@ -75,7 +77,7 @@ const REFUSED_ALWAYS: [&str; 10] = [
 /// resolved or which proxy is used, and so could route around the project
 /// server. With the network allowed they are the user's choice (a company
 /// proxy, say).
-const REFUSED_OFFLINE: [&str; 7] = [
+const REFUSED_OFFLINE: [&str; 9] = [
     "proxy-server",
     "no-proxy-server",
     "proxy-bypass-list",
@@ -83,6 +85,8 @@ const REFUSED_OFFLINE: [&str; 7] = [
     "proxy-auto-detect",
     "host-resolver-rules",
     "host-rules",
+    "webrtc-ip-handling-policy",
+    "force-webrtc-ip-handling-policy",
 ];
 
 /// The switch name of a command-line flag (`--Name=v` gives `name`), or
@@ -96,12 +100,13 @@ fn switch_name(arg: &str) -> Option<String> {
 /// Refuses user flags that would undo the boundaries html layers rely on
 /// (see [`REFUSED_ALWAYS`] and [`REFUSED_OFFLINE`]); `--enable-features`
 /// may not turn a feature of [`DISABLED_FEATURES`] back on.
-pub(crate) fn check_extra_args(cfg: &ChromeConfig) -> Result<(), WebError> {
+pub fn check_extra_args(cfg: &ChromeConfig) -> Result<(), WebError> {
     for arg in &cfg.extra_args {
         let Some(name) = switch_name(arg) else {
             continue;
         };
         let refused = REFUSED_ALWAYS.contains(&name.as_str())
+            || name.starts_with("remote-debugging-")
             || (!cfg.allow_network
                 && (REFUSED_OFFLINE.contains(&name.as_str()) || name.starts_with("winhttp-proxy")))
             || (name == "enable-features"
@@ -172,6 +177,10 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
     args.push(format!("--disable-features={}", disabled.join(",")));
     if !cfg.allow_network {
         args.push("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".to_string());
+        // WebRTC sends UDP straight to IP addresses, past the resolver and
+        // the proxy: only proxied (TCP) connections, which the project
+        // server refuses.
+        args.push("--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
         if let Some(addr) = &cfg.proxy {
             args.push(format!("--proxy-server=http://{addr}"));
             // Loopback is direct by default; `<-loopback>` (which must come
@@ -185,6 +194,15 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
             .filter(|a| switch_name(a).as_deref() != Some("disable-features"))
             .cloned(),
     );
+    // On macOS Chrome ignores `--lang` and takes its interface language from
+    // the system's preferred languages; this pair overrides them for this
+    // process (the last pair given wins over a wrapper's). Chrome also reads
+    // `(en-US)` as a page to open in its first tab, which is never used:
+    // only one such argument may be given in headless mode.
+    if cfg!(target_os = "macos") {
+        args.push("-AppleLanguages".to_string());
+        args.push("(en-US)".to_string());
+    }
     args
 }
 
@@ -432,7 +450,42 @@ fn profile_pid(name: &str) -> Option<u32> {
 /// alone.
 #[cfg(unix)]
 fn sweep_profiles(own: &Path) {
+    sweep_profiles_with(own, &PS_PROGRAMS)
+}
+
+/// Where `ps` is looked for: fixed paths, never `PATH` (a `ps` there need
+/// not answer truthfully).
+#[cfg(unix)]
+const PS_PROGRAMS: [&str; 2] = ["/bin/ps", "/usr/bin/ps"];
+
+/// Whether process `pid` is alive: from `/proc` where there is one (Linux),
+/// else from the first of `ps_programs` that exists. `None` when it cannot
+/// be told.
+#[cfg(unix)]
+fn pid_alive(pid: u32, ps_programs: &[&str]) -> Option<bool> {
+    if Path::new("/proc/self").exists() {
+        return Some(Path::new(&format!("/proc/{pid}")).exists());
+    }
+    let ps = ps_programs.iter().find(|p| Path::new(p).is_file())?;
+    // `ps -p` succeeds for any live process, whoever owns it.
+    std::process::Command::new(ps)
+        .args(["-p", &pid.to_string(), "-o", "pid="])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()
+        .map(|s| s.success())
+}
+
+/// [`sweep_profiles`] with `ps` looked for in `ps_programs`. Nothing is
+/// removed unless the check finds this very process alive: a check that
+/// cannot tell would take every process for dead.
+#[cfg(unix)]
+fn sweep_profiles_with(own: &Path, ps_programs: &[&str]) {
     use std::os::unix::fs::MetadataExt;
+    if pid_alive(std::process::id(), ps_programs) != Some(true) {
+        return;
+    }
     let (Some(dir), Ok(mine)) = (own.parent(), std::fs::symlink_metadata(own)) else {
         return;
     };
@@ -450,15 +503,7 @@ fn sweep_profiles(own: &Path) {
         if !ours || pid == std::process::id() {
             continue;
         }
-        // `ps -p` succeeds for any live process, whoever owns it.
-        let alive = std::process::Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "pid="])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(true);
-        if !alive {
+        if pid_alive(pid, ps_programs) == Some(false) {
             let _ = std::fs::remove_dir_all(&path);
         }
     }
@@ -490,6 +535,14 @@ fn launch_impl(cfg: &ChromeConfig) -> Result<Browser, WebError> {
         // The page environment does not follow the machine's (the time zone
         // is also set per page; see `Page::open`).
         .env("TZ", "UTC")
+        // Chrome on Linux takes its interface language (the labels of form
+        // controls, date formats) from these. `en_US.UTF-8` rather than
+        // `C.UTF-8`: where it is not installed, the C library keeps the
+        // "C" locale and Chrome falls back to `--lang`, which is en-US too,
+        // while "C" itself would make the default locale `en-US-POSIX`.
+        .env("LANGUAGE", "en_US")
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LANG", "en_US.UTF-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -616,6 +669,8 @@ mod tests {
             "--disable-web-security",
             "--load-extension=/tmp/ext",
             "--proxy-server=http://1.2.3.4:80",
+            "-AppleLanguages",
+            "-AppleLocale",
         ] {
             assert!(refused(&[f], false), "{f} with the network off");
         }
@@ -638,6 +693,7 @@ mod tests {
             "--host-resolver-rules=MAP * 1.2.3.4",
             "--host-rules=MAP * 1.2.3.4",
             "--winhttp-proxy-resolver",
+            "--webrtc-ip-handling-policy=default",
         ] {
             assert!(refused(&[f], false), "{f}");
             assert!(
@@ -651,6 +707,7 @@ mod tests {
             false
         ));
         assert!(refused(&["-remote-debugging-port=1"], false));
+        assert!(refused(&["--remote-debugging-socket-name=x"], true));
         assert!(refused(&["--Remote-Debugging-Port=1"], false));
     }
 
@@ -679,6 +736,36 @@ mod tests {
         assert!(args.contains(&"--no-sandbox".to_string()));
     }
 
+    /// A `ps` that cannot check process ids (it fails for every one) must
+    /// not make every profile look abandoned.
+    #[cfg(unix)]
+    #[test]
+    fn a_ps_that_cannot_check_sweeps_nothing() {
+        if Path::new("/proc/self").exists() {
+            return; // `ps` is not used where there is `/proc`.
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ff-sweep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("ps");
+        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let own = dir.join(format!("fastframes-chrome-{}-0", std::process::id()));
+        let other = dir.join("fastframes-chrome-1-0"); // launchd: alive
+        let gone = dir.join("fastframes-chrome-999999-0");
+        for d in [&own, &other, &gone] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        sweep_profiles_with(&own, &[fake.to_str().unwrap()]);
+        let kept = (other.exists(), gone.exists());
+        // The real `ps` sweeps the dead one and keeps the live one.
+        sweep_profiles_with(&own, &PS_PROGRAMS);
+        let real = (other.exists(), gone.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, (true, true), "a failing ps swept profiles");
+        assert_eq!(real, (true, false), "the real ps");
+    }
+
     #[test]
     fn profile_names_are_matched_exactly() {
         assert_eq!(profile_pid("fastframes-chrome-123-0"), Some(123));
@@ -701,7 +788,7 @@ mod tests {
         // `<-loopback>` must come first, or Chrome sends the server's own
         // requests to the proxy too.
         assert!(args.contains(&"--proxy-bypass-list=<-loopback>;127.0.0.1:4000".to_string()));
-        assert_eq!(args.last().map(String::as_str), Some("--extra"));
+        assert!(args.contains(&"--extra".to_string()));
         let open = chrome_args(&cfg(true), Path::new("/tmp/p"));
         assert!(!open.iter().any(|a| a.starts_with("--proxy")), "{open:?}");
     }

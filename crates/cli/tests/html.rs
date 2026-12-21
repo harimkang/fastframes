@@ -265,12 +265,24 @@ fn chrome_args_that_undo_the_limits_are_refused() {
             ],
             &[("FASTFRAMES_CHROME_ARGS", flags)],
         );
-        assert_ne!(code(&o), 0, "{flags}: {}", stdout(&o));
+        assert_eq!(code(&o), 3, "{flags}: {}", stdout(&o));
         let all = format!("{}{}", stdout(&o), stderr(&o));
         assert!(
             all.contains("FASTFRAMES_CHROME_ARGS may not contain"),
             "{flags}: {all}"
         );
+        // `check` too: a setup error, not a skipped stage.
+        let o = p.run_env(
+            &[
+                "check",
+                "doc.ff.json",
+                "--chrome-path",
+                "/usr/bin/true",
+                "--json",
+            ],
+            &[("FASTFRAMES_CHROME_ARGS", flags)],
+        );
+        assert_eq!(code(&o), 3, "check with {flags}: {}", stdout(&o));
     }
 }
 
@@ -2353,4 +2365,147 @@ fn frame_and_sheet_can_skip_the_cache() {
         std::fs::read(p.path("s.png")).unwrap(),
         std::fs::read(p.path("s2.png")).unwrap()
     );
+}
+
+/// A wrapper in `dir/<sub>/` around `chrome` that stands for a macOS system
+/// whose preferred language is `lang`: the system's setting applies unless
+/// the arguments give `-AppleLanguages` themselves (which overrides it).
+#[cfg(unix)]
+fn system_language_wrapper(dir: &Path, sub: &str, chrome: &Path, lang: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let name = chrome.file_name().unwrap().to_string_lossy();
+    let bin = dir.join(sub);
+    std::fs::create_dir_all(&bin).unwrap();
+    let wrapper = bin.join(if name.contains("headless-shell") {
+        "chrome-headless-shell"
+    } else {
+        "chrome-wrapper"
+    });
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" -AppleLanguages \"*) exec '{c}' \"$@\" ;;\n  \
+             *) exec '{c}' -AppleLanguages '({lang})' \"$@\" ;;\nesac\n",
+            c = chrome.display()
+        ),
+    )
+    .unwrap();
+    let mut perm = std::fs::metadata(&wrapper).unwrap().permissions();
+    perm.set_mode(0o755);
+    std::fs::set_permissions(&wrapper, perm).unwrap();
+    wrapper
+}
+
+/// Form controls draw their labels in Chrome's interface language, which
+/// must not follow the machine's (the environment or, on macOS, the
+/// system's preferred languages).
+#[cfg(unix)]
+#[test]
+fn form_controls_do_not_follow_the_machine_language() {
+    let Some(chrome) = chrome_or_skip("form_controls_do_not_follow_the_machine_language") else {
+        return;
+    };
+    let p = Project::new();
+    p.write(
+        "form.html",
+        "<!doctype html><body style=\"margin:0;background:#fff;font:12px sans-serif\">\
+         <input type=file><br><input type=date value=\"2024-03-05\"><br>\
+         <input type=submit><input type=reset><details><p>x</p></details>\
+         <script>window.__ff.seek = function () {};</script></body>",
+    );
+    p.doc("doc.ff.json", &html_doc("form.html", 0.1, json!({})));
+    let hash = |chrome: &Path, env: &[(&str, &str)]| {
+        let o = p.run_env(
+            &[
+                "hash",
+                "doc.ff.json",
+                "--no-cache",
+                "--chrome-path",
+                chrome.to_str().unwrap(),
+            ],
+            env,
+        );
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        stdout(&o)
+    };
+    let plain = hash(&chrome.0, &[]);
+    let korean_env = hash(
+        &chrome.0,
+        &[
+            ("LANG", "ko_KR.UTF-8"),
+            ("LC_ALL", "ko_KR.UTF-8"),
+            ("LANGUAGE", "ko"),
+        ],
+    );
+    assert_eq!(korean_env, plain, "LANG=ko_KR changed the frame");
+    if cfg!(target_os = "macos") {
+        let ko = system_language_wrapper(&p.dir, "ko", &chrome.0, "ko");
+        let en = system_language_wrapper(&p.dir, "en", &chrome.0, "en-US");
+        assert_eq!(
+            hash(&ko, &[]),
+            plain,
+            "a Korean system language changed the frame"
+        );
+        assert_eq!(
+            hash(&en, &[]),
+            plain,
+            "an English system language changed the frame"
+        );
+    }
+    // Nor may FASTFRAMES_CHROME_ARGS set it.
+    let o = p.run_env(
+        &[
+            "hash",
+            "doc.ff.json",
+            "--no-cache",
+            "--chrome-path",
+            chrome.0.to_str().unwrap(),
+        ],
+        &[("FASTFRAMES_CHROME_ARGS", "-AppleLanguages (ko)")],
+    );
+    assert_eq!(code(&o), 3, "{}", stderr(&o));
+}
+
+/// A page that leaves itself after loading (a link of another host that
+/// Chrome cannot download, a `location` change) is an error in `check` and
+/// when rendering, not a capture of whatever page came next.
+#[cfg(unix)]
+#[test]
+fn a_page_that_navigates_away_is_an_error() {
+    let Some(chrome) = chrome_or_skip("a_page_that_navigates_away_is_an_error") else {
+        return;
+    };
+    let p = Project::new();
+    let ready = "<script>window.__ff.ready = new Promise(r => setTimeout(r, 800));\
+                 window.__ff.seek = function () {};</script>";
+    p.write(
+        "away.html",
+        &format!(
+            "<!doctype html><body>{ready}<script>setTimeout(function () \
+             {{ location.href = 'other.html'; }}, 100);</script></body>"
+        ),
+    );
+    p.write("other.html", "<!doctype html><body>other</body>");
+    p.write(
+        "download.html",
+        &format!(
+            "<!doctype html><body>{ready}<script>var a = document.createElement('a');\
+             a.href = 'http://127.0.0.1:9/file'; a.download = 'f.txt';\
+             document.body.appendChild(a); a.click();</script></body>"
+        ),
+    );
+    for page in ["away.html", "download.html"] {
+        p.doc("doc.ff.json", &html_doc(page, 0.2, json!({})));
+        let w = chrome.0.to_str().unwrap();
+        for args in [
+            ["check", "doc.ff.json", "--json", "--chrome-path", w],
+            ["hash", "doc.ff.json", "--no-cache", "--chrome-path", w],
+        ] {
+            let cmd = args[0];
+            let o = p.run(&args);
+            assert_eq!(code(&o), 2, "{page} {cmd}: {}{}", stdout(&o), stderr(&o));
+            let all = format!("{}{}", stdout(&o), stderr(&o));
+            assert!(all.contains("html_page_navigated"), "{page} {cmd}: {all}");
+        }
+    }
 }

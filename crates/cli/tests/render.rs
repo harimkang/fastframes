@@ -1252,3 +1252,45 @@ fn sigterm_stops_a_render_waiting_on_a_slow_video_decoder() {
         .unwrap();
     assert!(left.stdout.is_empty(), "the decoder is still running");
 }
+
+/// A signal that comes before the render has started (while the document is
+/// still being read) also ends the process with exit code 130, not by the
+/// signal itself.
+#[cfg(unix)]
+#[test]
+fn a_signal_before_the_render_starts_exits_130() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.write("doc.ff.json", DOC);
+    // Reading the inputs blocks until someone opens the pipe for writing.
+    let fifo = p.path("inputs.json");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let child = p
+        .command(&[
+            "render",
+            "doc.ff.json",
+            "-o",
+            "out.mp4",
+            "--inputs",
+            "inputs.json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(130), "{:?}: {}", o.status, stderr(&o));
+    assert!(!p.path("out.mp4").exists());
+}

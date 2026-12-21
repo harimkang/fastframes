@@ -102,9 +102,9 @@ print their text as usual.
 | --- | --- |
 | 0 | Success. |
 | 1 | Internal error, including a panic (one line `internal error: ...` on stderr). |
-| 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). An asset the document names that is missing or cannot be decoded (an image, video or audio file) is a document error: `asset_not_found`, `invalid_media`, `no_video_stream` or `unsupported_media_format`. So is a page of an html layer that does not load or seek in time, fails, reads outside the project or changes during the run (`html_load_timeout`, `html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`, `html_files_changed_during_render`). |
+| 2 | Document error (any error diagnostic) or a usage error (unknown flag, missing argument, frame out of range). An asset the document names that is missing or cannot be decoded (an image, video or audio file) is a document error: `asset_not_found`, `invalid_media`, `no_video_stream` or `unsupported_media_format`. So is a page of an html layer that does not load or seek in time, fails, leaves itself, reads outside the project or changes during the run (`html_load_timeout`, `html_frame_timeout`, `html_seek_failed`, `html_page_navigated`, `html_path_outside_project`, `html_files_changed_during_render`). |
 | 3 | Environment error: FFmpeg missing when the scene needs video frames (always for `render`), Chrome missing, failing to start, crashing or not answering when the scene has html nodes (not for `check`, which skips them), the document or job file not found, an output that cannot be written or already exists (`render` without `--force`), FFmpeg failing while decoding or encoding, an html frame cache directory that cannot be created (a cache that exists but cannot be written is a warning, see [format.md](format.md#frame-cache)). |
-| 130 | `render` was interrupted with Ctrl-C, SIGTERM or SIGHUP. |
+| 130 | Interrupted with Ctrl-C, SIGTERM or SIGHUP (any command, at any moment; `render` first stops the encoder, closes Chrome and removes the partial file). |
 
 **Pixels.** Frames are rendered as premultiplied RGBA8; PNG files are written
 with straight alpha. `hash` hashes the premultiplied buffer.
@@ -126,7 +126,7 @@ listed under `skipped` with the reason `document has errors`.
 The html stage opens the page of every `html` node once in Chrome, waits
 until it is ready, captures it at 60 % of the node's duration and reports
 what went wrong (`html_load_timeout`, `html_frame_timeout`,
-`html_seek_failed`, `html_path_outside_project`, `html_network_blocked`,
+`html_seek_failed`, `html_page_navigated`, `html_path_outside_project`, `html_network_blocked`,
 `html_file_missing`, `html_script_error`, `html_no_seek_target`, `html_unregistered_tweens`; see
 [format.md](format.md#html-layers)). Without a usable Chrome, or with
 `--skip-html`, each html node is listed under `skipped` instead, as
@@ -656,7 +656,7 @@ recently used first. While a node's page is open, its frames for the next 64
 frames are captured as well (kept in the cache, and in memory up to 256 MiB),
 so with more html nodes than tabs each page is still loaded only about once
 per 64 frames. A page error (`html_load_timeout`,
-`html_frame_timeout`, `html_seek_failed`, `html_path_outside_project`,
+`html_frame_timeout`, `html_seek_failed`, `html_page_navigated`, `html_path_outside_project`,
 `html_files_changed_during_render`) stops
 `render`, `hash`, `frame` and `sheet` with exit 2; page warnings are printed on
 stderr, and with `--json` listed under `warnings` (`render`, `hash`, `frame`
@@ -668,7 +668,7 @@ seeking is abandoned at once.
 | Variable | Meaning |
 | --- | --- |
 | `FASTFRAMES_CHROME` | The Chrome program, when `--chrome-path` is not given. |
-| `FASTFRAMES_CHROME_ARGS` | Extra Chrome flags, separated by spaces (for example `--no-sandbox` in a container). They are part of the html cache key. Flags that would undo the limits html layers run under make Chrome refuse to start (exit 3): a DevTools port or address, `--user-data-dir`, `--load-extension`, `--disable-web-security`, anything that turns site isolation back on (`--site-per-process`, `--isolate-origins`, `--enable-features` with `site-per-process`, `IsolateOrigins` or `IsolateSandboxedIframes`), and, without `--allow-network`, proxy and host-resolver flags. A `--disable-features` list is added to the features fastframes turns off. |
+| `FASTFRAMES_CHROME_ARGS` | Extra Chrome flags, separated by spaces (for example `--no-sandbox` in a container). They are part of the html cache key. Flags that would undo the limits html layers run under make Chrome refuse to start (exit 3): a DevTools port or address, `-AppleLanguages` and `-AppleLocale` (the interface language is en-US), `--user-data-dir`, `--load-extension`, `--disable-web-security`, anything that turns site isolation back on (`--site-per-process`, `--isolate-origins`, `--enable-features` with `site-per-process`, `IsolateOrigins` or `IsolateSandboxedIframes`), and, without `--allow-network`, proxy and host-resolver flags. A `--disable-features` list is added to the features fastframes turns off. |
 | `FASTFRAMES_HTML_TIMEOUT_SCALE` | Multiplies the page limits (page load 30 s, one frame 10 s); default 1. A scale above 1 also lengthens the browser's limits (start 20 s, shutdown 2 s), but a scale below 1 leaves them as they are, so shortening the page limits never makes a slow Chrome start fail. |
 
 More variables are read only by the test suite:
