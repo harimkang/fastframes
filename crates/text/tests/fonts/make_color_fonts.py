@@ -383,6 +383,43 @@ def build_sbix(path):
     fb.save(path)
 
 
+def build_sbix_strikes(path, damaged_side):
+    """Strikes at 32, 64 and 128 ppem; every image of the 64 ppem strike is
+    damaged: a valid header declaring `damaged_side` pixels square, but
+    almost no pixel data. Text whose size moves through 33 to 64 px draws
+    from that strike on some frames only."""
+    fb = base_font("FFTestEmoji sbixStrikes", False)
+    font = fb.font
+    sbix = newTable("sbix")
+    sbix.version = 1
+    sbix.flags = 1
+
+    def chunk(kind, data):
+        c = struct.pack(">I", len(data)) + kind + data
+        return c + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    damaged = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", damaged_side, damaged_side, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(bytes(8)))
+        + chunk(b"IEND", b"")
+    )
+    for ppem in (32, 64, 128):
+        strike = SbixStrike(ppem=ppem, resolution=72)
+        for n in VISIBLE:
+            data = damaged if ppem == 64 else bitmap(n, ppem, (255, 140, 0), (60, 30, 0))
+            strike.glyphs[n] = SbixGlyph(
+                glyphName=n,
+                graphicType="png ",
+                originOffsetX=0,
+                originOffsetY=-round(200 * ppem / UPEM),
+                imageData=data,
+            )
+        sbix.strikes[ppem] = strike
+    font["sbix"] = sbix
+    fb.save(path)
+
+
 # Code points of the glyphs of the `sbixLarge` fixture.
 LARGE_GLYPHS = [0x1FA00 + i for i in range(120)]
 
@@ -801,6 +838,8 @@ def main():
     build_colr1(os.path.join(here, "FFTestEmoji-COLRv1.ttf"))
     build_sbix(os.path.join(here, "FFTestEmoji-sbix.ttf"))
     build_sbix_large(os.path.join(here, "FFTestEmoji-sbixLarge.ttf"))
+    build_sbix_strikes(os.path.join(here, "FFTestEmoji-sbixStrikes.ttf"), 64)
+    build_sbix_strikes(os.path.join(here, "FFTestEmoji-sbixStrikesLarge.ttf"), 1024)
     build_cbdt(os.path.join(here, "FFTestEmoji-CBDT.ttf"))
     build_empty(os.path.join(here, "FFTestEmoji-Empty.ttf"))
     build_colr1_sweep(os.path.join(here, "FFTestEmoji-COLRv1Sweep.ttf"))

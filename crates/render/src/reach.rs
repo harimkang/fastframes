@@ -52,6 +52,9 @@ pub(crate) struct Reach {
     /// The scale an animated `size` reaches over the node's own size (1
     /// when it does not grow).
     pub grow: f32,
+    /// The scale an animated `size` falls to under the node's own size (1
+    /// when it does not shrink).
+    pub low: f32,
     /// Glyphs at the same position up to whole pixels draw the same raster:
     /// nothing scales, turns or moves glyphs apart from one another.
     pub exact: bool,
@@ -76,6 +79,7 @@ impl Default for Reach {
             norm: 1.0,
             turn: Turn::None,
             grow: 1.0,
+            low: 1.0,
             exact: true,
             copies: 1.0,
             shows: vec![Show {

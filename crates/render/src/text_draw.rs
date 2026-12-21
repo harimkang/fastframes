@@ -892,6 +892,15 @@ impl TextFrame {
             if whole && seen.find(&key, dev.tx, dev.ty).is_some() {
                 continue;
             }
+            // A bitmap that does not decode is never left out of a frame.
+            if let ColorKind::Bitmap { strike_ppem } = g.kind {
+                if engine.bitmap(g.font, g.id, strike_ppem).is_none() {
+                    return Err(format!(
+                        "the color glyph for {} has a damaged image",
+                        self.describe_char(engine, node, g.byte)
+                    ));
+                }
+            }
             let info = engine.color_info(g.font, g.id, g.kind);
             let e = info.estimate(&dev.pre_concat(flip()), w, h);
             if info.refused

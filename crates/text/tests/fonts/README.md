@@ -37,6 +37,8 @@ fixed timestamps, so running it again gives byte-identical files.
 | `FFTestEmoji-CBDTHuge.ttf` | hostile: the CBDT font with every PNG header declaring 20000 x 20000 pixels |
 | `FFTestEmoji-CBDTCorrupt.ttf` | hostile: the CBDT font with valid PNG headers but garbled compressed pixels |
 | `FFTestEmoji-sbixLarge.ttf` | hostile: U+1FA00 to U+1FA77 map to 120 sbix glyphs at 64 ppem whose PNG headers declare 2048 x 2048 pixels, each image different, with almost no pixel data (decoding fails): a hundred of them are over one text node's budget for decoding, refused from their headers |
+| `FFTestEmoji-sbixStrikes.ttf` | hostile: the sbix glyphs of `FFTestEmoji-sbix.ttf` in strikes at 32, 64 and 128 ppem, every 64 ppem image damaged (a valid 64 x 64 header with almost no pixel data): text whose size passes through 33 to 64 px draws from the damaged strike on some frames only |
+| `FFTestEmoji-sbixStrikesLarge.ttf` | the same with damaged images declaring 1024 x 1024 pixels, which are decoded only once a document is within its budgets |
 
 `make_color_fonts.py` builds the hostile fonts with the attack shape at the
 smallest counts that still cross the limits, to keep them small.

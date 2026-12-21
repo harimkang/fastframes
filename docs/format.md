@@ -923,10 +923,16 @@ refused:
   effects (or a group with them) is drawn on a layer that may reach 750 px
   past each side of the canvas, and is checked on that larger surface;
 - a bitmap that is not a valid PNG, cannot be decoded, or is larger than 2048
-  pixels on a side. Small images (up to 512 px on a side) are decoded while
-  laying out, and text using a damaged one is laid out again with the next
-  font; larger ones are decoded only once the whole document is within the
-  budgets below, and a damaged one is then `missing_glyph`.
+  pixels on a side, in any strike the text's sizes draw from (a font may
+  hold its bitmaps at several sizes, and an animated `size` moves through
+  them). Small images (up to 512 px on a side) are decoded while laying out;
+  larger ones only once the whole document is within the budgets below, and
+  text using a damaged one is then laid out again. Either way the glyph goes
+  to the next font of the list for the whole animation, with the
+  `color_glyph_fallback` warning; with no later font it is `missing_glyph`.
+  (Text a stack gives its width is refused with `missing_glyph` for a large
+  damaged image.) A frame never leaves a glyph out: drawing fails with
+  `missing_glyph` should an image not decode all the same.
 
 The `missing_glyph` message says which of these applies to each character:
 too complex at any size, too complex at a given size, too large, or damaged.

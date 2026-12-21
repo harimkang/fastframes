@@ -733,6 +733,42 @@ impl FontDb {
         })
     }
 
+    /// The pixels per em of every bitmap strike `glyph` is drawn from at
+    /// some size from `lo` to `hi` pixels per em, in increasing order (a
+    /// strike is chosen for each size: the smallest of at least that size,
+    /// else the largest).
+    pub fn bitmap_strikes(&self, font: FontId, glyph: u16, lo: f32, hi: f32) -> Vec<u16> {
+        let Some(face) = self.ttf_face(font) else {
+            return Vec::new();
+        };
+        let (mut p, hi) = (ppem_of(lo), ppem_of(hi));
+        let mut out: Vec<u16> = Vec::new();
+        // One step per strike, so a font's few strikes bound the loop.
+        for _ in 0..256 {
+            let Some(image) = raster_of(&face, glyph, p) else {
+                // No image at this size: try the next strike up, if any.
+                match p.checked_add(1) {
+                    Some(n) if n <= hi && out.len() < 256 => {
+                        p = n;
+                        continue;
+                    }
+                    _ => break,
+                }
+            };
+            let s = image.pixels_per_em;
+            if !out.contains(&s) {
+                out.push(s);
+            }
+            // Every larger size picks the same strike once none is larger.
+            if s < p || s >= hi {
+                break;
+            }
+            p = s + 1;
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// Feeds the COLR paint operations of `glyph` (palette 0) to `painter`.
     /// `foreground` (non-premultiplied RGBA) is used for palette index 0xFFFF.
     /// Returns false if the glyph has no COLR data.
