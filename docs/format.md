@@ -1612,9 +1612,11 @@ start), fastframes then:
    and sets it to `t` (`auto` or `animations`); scroll- and view-driven
    animations (`animation-timeline: scroll()` or `view()`) follow the
    page's scrolling, which its own seek sets, and are left alone;
-4. sets every `<video>` and `<audio>` with a `data-start` attribute to
-   `t - data-start` (plus `data-media-start`, if present) and waits until it
-   has seeked;
+4. pauses every `<video>` and `<audio>` and sets it to `t - data-start`
+   (plus `data-media-start`, if present), or to `t` when it has no
+   `data-start` (an `autoplay` element is not captured wherever playback
+   happened to be); a `loop` element wraps around its duration. It waits
+   until each has seeked;
 5. inside every element with `data-composition-id` (an HTML composition
    root, as HyperFrames writes them), hides each element with a numeric
    `data-start` while `t` is outside `[data-start, data-start +
@@ -1625,7 +1627,10 @@ start), fastframes then:
    style sheet of its own, so the page's inline styles are left alone. This
    step is skipped with `seek` `function`, where the page's own seek is in
    charge;
-6. waits for two animation frames and captures the viewport.
+6. waits for two animation frames; if that layout started loading web
+   fonts (a font loads when it is first used), waits for them and two more
+   frames; then gives observers (intersection, resize, mutation) a task
+   and two more frames to apply what they saw, and captures the viewport.
 
 **`seek(t)` must depend on `t` only.** Frames are captured in no particular
 order, on several tabs at once, and a tab that captured one frame goes on to

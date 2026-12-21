@@ -296,8 +296,10 @@
     return probe();
   }
 
+  // Every media element follows the frame time: one with `data-start` from
+  // that time on, one without from the start.
   function mediaElements() {
-    return document.querySelectorAll("video[data-start], audio[data-start]");
+    return document.querySelectorAll("video, audio");
   }
 
   // True when a media element can never seek: it failed or has no source.
@@ -342,11 +344,13 @@
 
   function seekMedia(el, t) {
     if (mediaDead(el) || el.readyState === 0) return Promise.resolve();
-    var start = parseFloat(el.getAttribute("data-start"));
+    var start = el.hasAttribute("data-start") ? parseFloat(el.getAttribute("data-start")) : 0;
     if (!isFinite(start)) return Promise.resolve();
     var offset = parseFloat(el.getAttribute("data-media-start"));
     if (!isFinite(offset)) offset = 0;
     var target = Math.max(0, t - start + offset);
+    // A looping element wraps around, as it would while playing.
+    if (el.loop && isFinite(el.duration) && el.duration > 0) target = target % el.duration;
     try { el.pause(); } catch (e) {}
     if (el.currentTime === target && !el.seeking) {
       // Already there: only wait for the frame at this position to arrive.
@@ -473,7 +477,16 @@
     await Promise.all(waits);
     // 5. Clip visibility of HTML compositions.
     clipVisibility(t);
-    // 6. Let style, layout and paint settle.
+    // 6. Let style, layout and paint settle, loading the web fonts this
+    // frame uses for the first time (a font starts loading when layout
+    // first needs it), and give observers (intersection, resize, mutation)
+    // a task and a frame to apply what they saw.
+    await twoFrames();
+    for (var f = 0; f < 10 && document.fonts && document.fonts.status === "loading"; f++) {
+      await document.fonts.ready;
+      await twoFrames();
+    }
+    await sleep(0);
     await twoFrames();
     return true;
   }

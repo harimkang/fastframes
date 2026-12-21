@@ -1792,3 +1792,127 @@ html,body{margin:0;background:transparent}
         "time-driven box",
     );
 }
+
+/// A web font first used by a seek is loaded before the frame is captured.
+#[test]
+fn a_font_first_used_by_a_seek_is_loaded_before_the_capture() {
+    let Some(chrome) =
+        common::chrome_or_skip("a_font_first_used_by_a_seek_is_loaded_before_the_capture")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-late-font");
+    let font = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/short-9x16/fonts/Pretendard-Bold.otf");
+    common::write(&t.path().join("late.otf"), &std::fs::read(font).unwrap());
+    common::write(
+        &t.path().join("late.html"),
+        br#"<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;background:#fff}
+@font-face { font-family: Late; src: url(late.otf); }
+#l { display: none; font: 40px Late, monospace; }
+</style></head><body><div id="l">Late WWW iii</div>
+<script>window.__ff.seek = t => { document.getElementById("l").style.display = t >= 0.5 ? "block" : "none"; };</script>
+</body></html>"#,
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let first = |times: &[f64]| {
+        let mut page = browser
+            .open(&spec("late.html", [300, 60]), &server)
+            .unwrap();
+        page.wait_ready().unwrap();
+        capture_all(&mut page, times).pop().unwrap()
+    };
+    // The first frame that shows the text, and the same frame once the font
+    // has surely loaded.
+    let fresh = first(&[1.0]);
+    let settled = first(&[1.0, 0.0, 1.0]);
+    assert!(fresh == settled, "the first frame with the font differs");
+}
+
+/// What intersection observers do after a seek's scrolling is in the frame.
+#[test]
+fn observer_changes_are_in_the_frame() {
+    let Some(chrome) = common::chrome_or_skip("observer_changes_are_in_the_frame") else {
+        return;
+    };
+    let t = TempDir::new("chrome-observers");
+    common::write(
+        &t.path().join("obs.html"),
+        br#"<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;background:transparent}
+#box { height: 10px; width: 50px; background: rgb(0,0,255); }
+#bar { height: 10px; width: 0; background: rgb(255,0,0); }
+#far { height: 20px; width: 100px; background: rgb(0,0,255); }
+</style></head><body><div id="box"></div><div id="bar"></div><div style="height:300px"></div><div id="far"></div>
+<div style="height:600px"></div><script>
+const bar = document.getElementById("bar"), far = document.getElementById("far");
+new ResizeObserver(es => { bar.style.width = Math.round(es[0].contentRect.width) + "px"; })
+  .observe(document.getElementById("box"));
+new IntersectionObserver(es => { far.style.background = es[0].isIntersecting ? "rgb(255,0,0)" : "rgb(0,0,255)"; })
+  .observe(far);
+window.__ff.seek = t => {
+  document.getElementById("box").style.width = (50 + t * 100) + "px";
+  window.scrollTo(0, t * 300);
+};
+</script></body></html>"#,
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser.open(&spec("obs.html", [300, 60]), &server).unwrap();
+    page.wait_ready().unwrap();
+    for _ in 0..3 {
+        let img = Image::decode(&page.capture(1.0).unwrap());
+        // Scrolled by 300 px: #far is at y 20..40, observed visible.
+        assert!(red(img.at(50, 30)), "intersection observer change missing");
+        let img = Image::decode(&page.capture(0.0).unwrap());
+        assert_near(
+            img.span(15, red).unwrap_or((0, 0)),
+            (0, 50),
+            "resize observer at t=0",
+        );
+    }
+}
+
+/// Media without `data-start` is paused at the frame time (a looping one
+/// wraps), not captured wherever playback happens to be.
+#[test]
+fn media_without_data_start_follows_the_frame_time() {
+    let Some(chrome) = common::chrome_or_skip("media_without_data_start_follows_the_frame_time")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-autoplay");
+    common::write(&t.path().join("a.wav"), &wav());
+    common::write(
+        &t.path().join("auto.html"),
+        &checks_page(
+            r#"<audio id="a" src="a.wav" autoplay muted></audio>
+<audio id="b" src="a.wav" autoplay muted loop></audio>
+<script>
+let t = 0;
+const near = (x, y) => Math.abs(x - y) < 0.01;
+function checks() {
+  const a = document.getElementById("a"), b = document.getElementById("b");
+  return [a.paused, b.paused, near(a.currentTime, Math.min(t, 2)), near(b.currentTime, t % 2)];
+}
+// Checks the state the previous capture left, then moves on.
+window.__ff.seek = async s => { await drawChecks(); t = s; };
+window.__ff.ready = new Promise(r => setTimeout(r, 300));
+</script>"#,
+        ),
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("auto.html", [400, 10]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    for time in [0.5, 2.5, 1.25] {
+        // The checks run in the next frame's seek; capture twice.
+        page.capture(time).unwrap();
+        let img = Image::decode(&page.capture(time).unwrap());
+        assert_eq!(checks_passed(&img), 4, "t={time}");
+    }
+}
