@@ -59,11 +59,17 @@ without them ignore the flags and never look for Chrome.
 | `--map-url <URL>=<FILE>` | Answer requests for exactly `URL` (`http://` or `https://`) with the local `FILE`, which must exist (exit 3 otherwise). Repeatable. The split is at the last `=`, so URLs with a query work, but a file path that contains `=` cannot be given (rename or link the file). |
 
 Without `--chrome-path`, the program is searched for in this order: the
-environment variable `FASTFRAMES_CHROME`; on macOS `Google Chrome.app` and
-`Chromium.app` in `/Applications` and `~/Applications`; `PATH`
-(`google-chrome-stable`, `google-chrome`, `chromium`, `chromium-browser`,
-`chrome-headless-shell`); then the Puppeteer cache
-(`~/.cache/puppeteer`, newest version first). A path given with
+environment variable `FASTFRAMES_CHROME`; then a chrome-headless-shell,
+`chrome-headless-shell` on `PATH` and then in the Puppeteer cache
+(`~/.cache/puppeteer/chrome-headless-shell`, newest version first); then a
+full Chrome: on macOS `Google Chrome.app` and `Chromium.app` in
+`/Applications` and `~/Applications`, `PATH` (`google-chrome-stable`,
+`google-chrome`, `chromium`, `chromium-browser`), and the Puppeteer cache's
+`chrome`. The headless shell comes first because it starts faster (about
+1.5 s less per browser start on a laptop) and is made for this kind of
+use; a full Chrome draws html layers the same way, but a different Chrome
+build may draw text slightly differently, so the html frame cache keeps the
+frames of each browser apart. A path given with
 `--chrome-path` or `FASTFRAMES_CHROME` that does not exist is used as is
 (no search), so it fails. When none is found, the rendering commands exit
 with code 3 and list every place they looked, with the install command

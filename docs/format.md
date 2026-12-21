@@ -1818,7 +1818,9 @@ whenever no render is running; it is rebuilt as needed.
 
 HTML layers need Chrome, Chromium or chrome-headless-shell (`npx
 @puppeteer/browsers install chrome-headless-shell@stable` installs one);
-`--chrome-path` and `FASTFRAMES_CHROME` choose it. Without one, `check`
+`--chrome-path` and `FASTFRAMES_CHROME` choose it. Otherwise a
+chrome-headless-shell is preferred over a full Chrome when both are found,
+since it starts faster (see [cli.md](cli.md) for the search order). Without one, `check`
 lists the html nodes as skipped and the rendering commands fail with exit
 code 3. HTML layers are not supported on Windows in this version. Documents
 without `html` nodes never look for Chrome.

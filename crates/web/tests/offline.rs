@@ -97,7 +97,6 @@ fn path_names_follow_the_pinned_order() {
     // name order wins over the directory order.
     fake_exe(&a.join("chromium"));
     fake_exe(&b.join("google-chrome"));
-    fake_exe(&b.join("chrome-headless-shell"));
     let path_var = std::env::join_paths([&a, &b]).unwrap();
     let got = find_chrome_in(None, None, Some(t.path()), Some(&path_var), t.path()).unwrap();
     assert_eq!(got, b.join("google-chrome"));
@@ -105,6 +104,49 @@ fn path_names_follow_the_pinned_order() {
     fake_exe(&a.join("google-chrome-stable"));
     let got = find_chrome_in(None, None, Some(t.path()), Some(&path_var), t.path()).unwrap();
     assert_eq!(got, a.join("google-chrome-stable"));
+}
+
+/// A chrome-headless-shell (it starts faster and draws the same) is picked
+/// before any full Chrome: first on `PATH`, then in the Puppeteer cache.
+#[cfg(unix)]
+#[test]
+fn a_headless_shell_comes_before_a_full_chrome() {
+    let t = TempDir::new("disc-shell");
+    let root = t.path().join("root");
+    let home = t.path().join("home");
+    let bin = t.path().join("bin");
+    fake_exe(&root.join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+    fake_exe(&bin.join("google-chrome"));
+    fake_exe(&home.join(".cache/puppeteer/chrome/mac_arm-140.0.1/chrome-mac-arm64/chrome"));
+    let path_var = OsString::from(bin.as_os_str());
+    let find = || find_chrome_in(None, None, Some(&home), Some(&path_var), &root).unwrap();
+    let full = find();
+    assert!(!full.ends_with("chrome-headless-shell"), "{full:?}");
+
+    let cached = home.join(
+        ".cache/puppeteer/chrome-headless-shell/mac_arm-140.0.1/\
+         chrome-headless-shell-mac-arm64/chrome-headless-shell",
+    );
+    fake_exe(&cached);
+    assert_eq!(
+        find(),
+        cached,
+        "the Puppeteer cache's shell over full Chromes"
+    );
+
+    fake_exe(&bin.join("chrome-headless-shell"));
+    assert_eq!(
+        find(),
+        bin.join("chrome-headless-shell"),
+        "PATH's shell first"
+    );
+
+    // An explicit choice still wins.
+    let env = OsString::from(full.as_os_str());
+    assert_eq!(
+        find_chrome_in(None, Some(&env), Some(&home), Some(&path_var), &root).unwrap(),
+        full
+    );
 }
 
 #[cfg(unix)]

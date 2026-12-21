@@ -1,21 +1,26 @@
 //! Locating a Chrome binary.
 //!
-//! Order: an explicit path, env `FASTFRAMES_CHROME`, the macOS application
-//! bundles (system then per-user), the `PATH` names, then the Puppeteer cache
-//! (highest version first). An explicit or env path that does not exist is an
-//! error with no fallback, so a typo never silently picks another browser.
+//! Order: an explicit path, env `FASTFRAMES_CHROME`, then a
+//! chrome-headless-shell (on `PATH`, then in the Puppeteer cache, highest
+//! version first), which starts faster than a full Chrome and draws the same
+//! pages, then a full Chrome: the macOS application bundles (system then
+//! per-user), the `PATH` names, the Puppeteer cache's `chrome`. An explicit
+//! or env path that does not exist is an error with no fallback, so a typo
+//! never silently picks another browser.
 
 use crate::WebError;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// Program names looked up in `PATH`, in order.
-pub const PATH_NAMES: [&str; 5] = [
+/// The headless shell's program name, looked up in `PATH` first.
+pub const SHELL_NAME: &str = "chrome-headless-shell";
+
+/// Full Chrome program names looked up in `PATH`, in order.
+pub const PATH_NAMES: [&str; 4] = [
     "google-chrome-stable",
     "google-chrome",
     "chromium",
     "chromium-browser",
-    "chrome-headless-shell",
 ];
 
 /// macOS application executables, relative to an `Applications` folder.
@@ -24,8 +29,7 @@ const MAC_APPS: [&str; 2] = [
     "Chromium.app/Contents/MacOS/Chromium",
 ];
 
-/// Puppeteer cache kinds, in order, and the executable names inside them.
-const PUPPETEER_KINDS: [&str; 2] = ["chrome-headless-shell", "chrome"];
+/// Executable names inside a Puppeteer cache kind.
 const PUPPETEER_EXES: [&str; 3] = [
     "chrome-headless-shell",
     "chrome",
@@ -80,6 +84,29 @@ pub fn find_chrome_in(
             None
         }
     };
+    let path_dirs: Vec<PathBuf> = match path_var {
+        Some(pv) if cfg!(unix) => std::env::split_paths(pv)
+            .filter(|d| !d.as_os_str().is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let puppeteer = |kind: &str, tried: &mut Vec<PathBuf>| -> Option<PathBuf> {
+        let kind_dir = home?.join(".cache/puppeteer").join(kind);
+        tried.push(kind_dir.clone());
+        versions_desc(&kind_dir)
+            .into_iter()
+            .find_map(|v| find_exe_below(&v, 4))
+    };
+    // A headless shell first.
+    for dir in &path_dirs {
+        if let Some(p) = check(dir.join(SHELL_NAME), &mut tried) {
+            return Ok(p);
+        }
+    }
+    if let Some(p) = puppeteer("chrome-headless-shell", &mut tried) {
+        return Ok(p);
+    }
+    // Then a full Chrome.
     if cfg!(target_os = "macos") {
         let mut roots = vec![system_root.join("Applications")];
         if let Some(h) = home {
@@ -93,31 +120,15 @@ pub fn find_chrome_in(
             }
         }
     }
-    if cfg!(unix) {
-        if let Some(pv) = path_var {
-            let dirs: Vec<PathBuf> = std::env::split_paths(pv)
-                .filter(|d| !d.as_os_str().is_empty())
-                .collect();
-            for name in PATH_NAMES {
-                for dir in &dirs {
-                    if let Some(p) = check(dir.join(name), &mut tried) {
-                        return Ok(p);
-                    }
-                }
+    for name in PATH_NAMES {
+        for dir in &path_dirs {
+            if let Some(p) = check(dir.join(name), &mut tried) {
+                return Ok(p);
             }
         }
     }
-    if let Some(h) = home {
-        let cache = h.join(".cache/puppeteer");
-        for kind in PUPPETEER_KINDS {
-            let kind_dir = cache.join(kind);
-            tried.push(kind_dir.clone());
-            for version_dir in versions_desc(&kind_dir) {
-                if let Some(p) = find_exe_below(&version_dir, 4) {
-                    return Ok(p);
-                }
-            }
-        }
+    if let Some(p) = puppeteer("chrome", &mut tried) {
+        return Ok(p);
     }
     Err(WebError::ChromeNotFound { tried })
 }
