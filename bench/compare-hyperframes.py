@@ -12,11 +12,14 @@ prints a Markdown table:
 Usage:
     bench/run.sh target/release/fastframes        # once: creates bench/assets
     python3 bench/compare-hyperframes.py target/release/fastframes \
-        /path/to/node_modules/.bin/hyperframes [runs] [--gsap /path/to/gsap.min.js]
+        /path/to/node_modules/.bin/hyperframes [runs] [--gsap /path/to/gsap.min.js] \
+        [--chrome-path /path/to/chrome]
 
 `--gsap` names a local copy of GSAP 3.15.0, which the html layer gets for
 the compositions' CDN URL through `--map-url`; without it the html layer
 renders with `--allow-network` and downloads GSAP like HyperFrames does.
+`--chrome-path` passes the browser the html layer uses (by default it is
+found as `fastframes` always finds it).
 
 For every run it records the wall time and two memory peaks, sampled from
 `ps` every 30 ms: the summed resident memory of the tool's whole process
@@ -116,6 +119,13 @@ def main():
         del args[i:i + 2]
         if not os.path.isfile(gsap):
             sys.exit(f"--gsap: no such file: {gsap}")
+    chrome = []
+    if "--chrome-path" in args:
+        i = args.index("--chrome-path")
+        if i + 1 >= len(args):
+            sys.exit(__doc__)
+        chrome = ["--chrome-path", os.path.abspath(args[i + 1])]
+        del args[i:i + 2]
     if len(args) < 2:
         sys.exit(__doc__)
     fastframes = os.path.abspath(args[0])
@@ -153,7 +163,7 @@ def main():
             (
                 "fastframes (html layer)",
                 [fastframes, "render", html_doc, "-o", os.path.join(work, "cmp-html.mp4"),
-                 "--force", "--crf", "20", "--no-cache"] + html_flags,
+                 "--force", "--crf", "20", "--no-cache"] + html_flags + chrome,
                 bench,
             ),
         ]
