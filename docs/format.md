@@ -1636,7 +1636,10 @@ Before any script of the page runs, fastframes installs a small shim:
   which also reseeds their `Math.random` (each frame draws its own numbers),
   and runs steps 1 to 6 below in every frame, so CSS animations, timelines
   and media inside an iframe follow the frame time too (a frame's waits for
-  rendering last at most 200 ms each, since a hidden iframe may not render). A worker or frame that is busy and does
+  rendering last at most 200 ms each, since a hidden iframe may not render).
+  A frame or worker that starts during a seek (an iframe the page's seek
+  adds, say) starts at that seek's time, is seeked once the page's seek is
+  done, and the page then settles again before the capture. A worker or frame that is busy and does
   not answer makes the frame time out (`html_frame_timeout`). Every frame of
   the page is kept in the page's own browser process (Chrome's site
   isolation is off for html layers), where the shim and the network rules

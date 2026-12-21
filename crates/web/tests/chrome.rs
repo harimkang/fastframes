@@ -2060,3 +2060,69 @@ window.__ff.ready = new Promise(r => setTimeout(r, 300));
         assert_eq!(checks_passed(&img), 4, "t={time}");
     }
 }
+
+/// An iframe that the page's seek creates starts at the frame time, and is
+/// settled like the others before the capture.
+#[test]
+fn frames_created_by_a_seek_start_at_the_frame_time() {
+    let Some(chrome) = common::chrome_or_skip("frames_created_by_a_seek_start_at_the_frame_time")
+    else {
+        return;
+    };
+    let t = TempDir::new("chrome-late-frame");
+    // Draws its clock once, as it loads, then a CSS animation moves a box.
+    common::write(
+        &t.path().join("leaf.html"),
+        b"<!doctype html><style>html,body{margin:0;background:transparent}\
+          @keyframes m{from{margin-left:0}to{margin-left:200px}}\
+          #b{width:10px;height:10px;background:rgb(255,0,0);animation:m 2s linear}</style>\
+          <canvas id=c width=400 height=10></canvas><div id=b></div><script>\
+          const x = document.getElementById('c').getContext('2d');\
+          x.fillStyle = 'rgb(255,0,0)'; x.fillRect(0, 0, Math.round(performance.now() / 10), 10);\
+          </script>",
+    );
+    common::write(
+        &t.path().join("late.html"),
+        br#"<!doctype html><html><head><style>html,body{margin:0;background:transparent}
+iframe{border:0;display:block}</style></head><body><div id="host"></div><script>
+let f = null;
+window.__ff.seek = t => {
+  if (t >= 0.5) {
+    if (!f) {
+      f = document.createElement("iframe");
+      f.width = 400; f.height = 30; f.src = "leaf.html";
+      const p = new Promise(r => { f.onload = r; });
+      document.getElementById("host").appendChild(f);
+      return p;
+    }
+  } else if (f) { f.remove(); f = null; }
+};
+</script></body></html>"#,
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let shot = |times: &[f64]| {
+        let mut page = browser
+            .open(&spec("late.html", [400, 30]), &server)
+            .unwrap();
+        page.wait_ready().unwrap();
+        let mut last = None;
+        for &time in times {
+            last = Some(Image::decode(&page.capture(time).unwrap()));
+        }
+        last.unwrap()
+    };
+    let fresh = shot(&[1.0]);
+    assert_near(
+        fresh.span(8, red).unwrap_or((0, 0)),
+        (0, 100),
+        "clock at load",
+    );
+    assert_near(
+        fresh.span(24, red).unwrap_or((0, 0)),
+        (100, 110),
+        "animation",
+    );
+    let after = shot(&[0.2, 1.0]);
+    assert_same(&after, &fresh, "the same frame after another");
+}

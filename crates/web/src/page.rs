@@ -53,6 +53,9 @@ fn worker_clock(t_seconds: f64) -> String {
     )
 }
 
+/// Rounds of seeking the frames and workers that the previous round created.
+const MAX_LATE_ROUNDS: usize = 4;
+
 /// Sets the time of a worker (`{t}` is replaced by the time in seconds).
 const WORKER_SET_TIME: &str = "self.__ffClockSet && self.__ffClockSet({t})";
 /// Seeks a frame other than the top one: its clock, animations, media and
@@ -232,6 +235,9 @@ pub struct Page {
     /// `/`, removed from reported URLs (see [`relative_urls`]).
     base: String,
     origin: String,
+    /// The script that starts every new document at the current seek time
+    /// (`Page.addScriptToEvaluateOnNewDocument` identifier).
+    time_script: Option<String>,
 }
 
 /// `text` with the project server's URLs made project-relative: `base`
@@ -497,6 +503,7 @@ impl Page {
             stop: None,
             base: base.clone(),
             origin: origin_of(&base),
+            time_script: None,
         };
 
         let deadline = Instant::now() + budget;
@@ -763,10 +770,50 @@ impl Page {
         let deadline = Instant::now() + self.timeouts.frame;
         let t = serde_json::to_string(&t_seconds).map_err(|e| WebError::Protocol(e.to_string()))?;
         self.time.store(t_seconds.to_bits(), Ordering::SeqCst);
-        self.set_others_time(&t, deadline)?;
+        self.start_new_documents_at(&t, deadline)?;
+        let mut seen = {
+            let s = self.state.lock();
+            (s.workers.clone(), s.frames.clone())
+        };
+        self.set_others_time(&seen.0, &seen.1, &t, deadline)?;
         match self.evaluate(&format!("window.__ffShim.frame({t})"), deadline, "frame")? {
             Ok(_) => {}
             Err(msg) => return Err(WebError::SeekFailed(self.relative(&msg))),
+        }
+        // Frames and workers the seek created: seek them too, then let the
+        // page settle with what they drew (a few rounds, for frames that
+        // create frames).
+        for _ in 0..MAX_LATE_ROUNDS {
+            let (workers, frames) = {
+                let s = self.state.lock();
+                let workers: Vec<String> = s
+                    .workers
+                    .iter()
+                    .filter(|w| !seen.0.contains(w))
+                    .cloned()
+                    .collect();
+                let frames: Vec<FrameContext> = s
+                    .frames
+                    .iter()
+                    .filter(|f| {
+                        !seen
+                            .1
+                            .iter()
+                            .any(|o| o.session == f.session && o.id == f.id)
+                    })
+                    .cloned()
+                    .collect();
+                (workers, frames)
+            };
+            if workers.is_empty() && frames.is_empty() {
+                break;
+            }
+            self.set_others_time(&workers, &frames, &t, deadline)?;
+            if let Err(msg) = self.evaluate("window.__ffShim.settle()", deadline, "frame")? {
+                return Err(WebError::SeekFailed(self.relative(&msg)));
+            }
+            seen.0.extend(workers);
+            seen.1.extend(frames);
         }
         let shot = self.cmd(
             "Page.captureScreenshot",
@@ -792,13 +839,15 @@ impl Page {
     /// them is answered at that time and with numbers that depend only on
     /// it. A target that went away meanwhile is skipped; one that does not
     /// answer by `deadline` is a frame timeout.
-    fn set_others_time(&mut self, t: &str, deadline: Instant) -> Result<(), WebError> {
-        let (workers, frames) = {
-            let s = self.state.lock();
-            (s.workers.clone(), s.frames.clone())
-        };
+    fn set_others_time(
+        &mut self,
+        workers: &[String],
+        frames: &[FrameContext],
+        t: &str,
+        deadline: Instant,
+    ) -> Result<(), WebError> {
         let mut pending = Vec::new();
-        for w in &workers {
+        for w in workers {
             let expression = WORKER_SET_TIME.replace("{t}", t);
             let p = self.conn.send(
                 "Runtime.evaluate",
@@ -807,7 +856,7 @@ impl Page {
             )?;
             pending.push((p, w.clone(), None));
         }
-        for f in &frames {
+        for f in frames {
             let mut params = json!({
                 "expression": FRAME_SET_TIME.replace("{t}", t),
                 "awaitPromise": true,
@@ -841,6 +890,28 @@ impl Page {
                 Err(e) => return Err(e),
             }
         }
+        Ok(())
+    }
+
+    /// Makes every document that starts from now on (an iframe the seek
+    /// creates) begin at time `t` (seconds, as JSON) before its own scripts
+    /// run, replacing the script registered for the previous seek.
+    fn start_new_documents_at(&mut self, t: &str, deadline: Instant) -> Result<(), WebError> {
+        if let Some(id) = self.time_script.take() {
+            self.cmd(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": id }),
+                deadline,
+                "frame",
+            )?;
+        }
+        let r = self.cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": format!("self.__ffShim && self.__ffShim.setTime({t});") }),
+            deadline,
+            "frame",
+        )?;
+        self.time_script = r["identifier"].as_str().map(str::to_string);
         Ok(())
     }
 
