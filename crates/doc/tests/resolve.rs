@@ -642,6 +642,19 @@ fn letter_spacing_is_bounded_by_the_size() {
         "invalid_value",
     );
     assert!(d.message.contains("from -5 to 100 px"), "{}", d.message);
+    // The node's value, inherited by a smaller span, is checked against it.
+    let d = fails(
+        &text(-10.0, json!({"text": "y", "size": 10})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/spans/1/size");
+    assert!(d.message.contains("the node's"), "{}", d.message);
+    assert!(d.message.contains("from -5 to 100 px"), "{}", d.message);
+    // Its own value wins.
+    ok(&text(
+        -10.0,
+        json!({"text": "y", "size": 10, "letter_spacing": -5}),
+    ));
 }
 
 #[test]

@@ -254,15 +254,30 @@ impl Lower<'_> {
                 Some(c) => Some(self.color(e, &format!("{at}/highlight"), c)),
                 None => props.highlight,
             },
-            letter_spacing: span.letter_spacing.map_or(props.letter_spacing, |v| {
-                self.spacing(
+            letter_spacing: match span.letter_spacing {
+                Some(v) => self.spacing(
                     e,
                     &format!("{at}/letter_spacing"),
                     v,
                     size,
                     "span letter_spacing",
-                )
-            }),
+                ),
+                None => {
+                    // The node's value, against the span's own size (once
+                    // the node's value is in range for the node).
+                    let v = f64::from(props.letter_spacing);
+                    if in_range(v, props.size) && !in_range(v, size) {
+                        self.spacing(
+                            e,
+                            &format!("{at}/size"),
+                            v,
+                            size,
+                            &format!("letter_spacing (the node's) of span {k}"),
+                        );
+                    }
+                    props.letter_spacing
+                }
+            },
             ligatures: span.ligatures.unwrap_or(props.ligatures),
         }
     }
@@ -270,8 +285,8 @@ impl Lower<'_> {
     /// A `letter_spacing` of text at `size` px: from minus half the size
     /// (characters overlap by half an em at most) to 10 times the size.
     fn spacing(&mut self, e: &Entry, field: &str, v: f64, size: f32, what: &str) -> f32 {
-        let (lo, hi) = (-0.5 * f64::from(size), 10.0 * f64::from(size));
-        if !(v.is_finite() && (lo..=hi).contains(&v)) {
+        let (lo, hi) = spacing_range(size);
+        if !in_range(v, size) {
             self.err(
                 e,
                 "invalid_value",
@@ -555,6 +570,17 @@ fn transform_words(s: &str, t: TextTransform) -> String {
     }
     out.push_str(&transform_text(&word, t, &mut None));
     out
+}
+
+/// The `letter_spacing` allowed for text at `size` px: minus half the size
+/// to 10 times the size.
+fn spacing_range(size: f32) -> (f64, f64) {
+    (-0.5 * f64::from(size), 10.0 * f64::from(size))
+}
+
+fn in_range(v: f64, size: f32) -> bool {
+    let (lo, hi) = spacing_range(size);
+    v.is_finite() && (lo..=hi).contains(&v)
 }
 
 #[cfg(test)]

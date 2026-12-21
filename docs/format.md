@@ -587,7 +587,7 @@ nodes on another track. The lint warns about it (`blend_in_transition`).
 | `align` | `left`, `center`, `right` | `left` | Horizontal alignment of each line in the box. |
 | `valign` | `top`, `middle`, `bottom` | `top` | Vertical placement in the box when `box.h` is given. |
 | `line_height` | multiplier | `1.2` | Line spacing as a multiple of `size`. |
-| `letter_spacing` | px | `0` | Extra space after each character, from minus half the `size` to 10 times it. Turns off the `liga` and `clig` ligatures. |
+| `letter_spacing` | px | `0` | Extra space after each character, from minus half the `size` to 10 times it (the size as written: neither `shrink` nor an animated `size` changes the range). Turns off the `liga` and `clig` ligatures. |
 | `ligatures` | bool | `true` | `false` turns off the font's `liga`, `clig`, `dlig` and `calt` features, so characters are never joined into one glyph. |
 | `break` | `word`, `char` | `word` | Where lines may break. |
 | `underline` | bool | `false` | Underline the text. |
@@ -733,7 +733,7 @@ those only moving the boundary helps.
 | `size` | px or `"<k>x"` | the node's `size` | A size in pixels, or a multiple of the node size such as `"1.5x"` (`invalid_value` otherwise). |
 | `underline`, `strike` | bool | the node's | Decorations of the span. |
 | `highlight` | color | the node's | A rectangle behind the span. |
-| `letter_spacing` | px | the node's | Extra space after each character of the span, from minus half the span's size to 10 times it. |
+| `letter_spacing` | px | the node's | Extra space after each character of the span, from minus half the span's size (as written) to 10 times it; the node's value, when the span inherits it, must be in that range too. |
 | `ligatures` | bool | the node's | Whether the span's characters may be joined into ligatures. |
 
 The node fields `underline`, `strike`, `highlight` and `letter_spacing` are
