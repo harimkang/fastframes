@@ -429,7 +429,7 @@ and, when the scene has sound, an AAC stereo track at 48 kHz.
 | `--crf <n>` | x264 constant rate factor, `0` (lossless) to `51`. Default `20`. |
 | `--preset <name>` | x264 preset, `ultrafast` ... `placebo`. Default `fast`. |
 | `--no-cache` | Render without the frame cache and the html frame cache (slower; the pixels are the same). Nothing is written to `.fastframes/`. |
-| `--html-pages <n>` | Chrome tabs open at once for html layers, 1 to 16, shared by all html nodes. Default: `--workers`, at most 4. The output does not depend on it. |
+| `--html-pages <n>` | Chrome tabs open at once for html layers, 1 to 16, shared by all html nodes. Default: two per worker, at most 8 (with the default workers about one per CPU; more tabs than workers capture frames ahead). The output does not depend on it. |
 | `--stats-json <file>` | Also write the summary and timings to this file. |
 | `--ffmpeg-path`, `--ffprobe-path` | Use these programs instead of the ones on `PATH`. |
 | `--force` | Replace an existing output file. It is replaced only when the render succeeded. |

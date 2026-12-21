@@ -78,7 +78,8 @@ impl HtmlOptions {
 /// The most tabs `--html-pages` allows.
 pub const MAX_PAGES: usize = 16;
 
-/// The tabs used when `--html-pages` is not given: one per worker, at most 4.
+/// The tabs `hash` uses when `--html-pages` is not given: one per worker, at
+/// most 4 (`render` has its own default).
 pub fn default_pages(workers: usize) -> usize {
     workers.clamp(1, 4)
 }
