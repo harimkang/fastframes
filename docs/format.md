@@ -1643,7 +1643,8 @@ Before any script of the page runs, fastframes installs a small shim:
   not answer makes the frame time out (`html_frame_timeout`). Every frame of
   the page is kept in the page's own browser process (Chrome's site
   isolation is off for html layers), where the shim and the network rules
-  reach it.
+  reach it. With `--allow-network`, frames from other sites share the
+  page's process; give the network only to pages you trust.
 
 The page is ready when it has loaded, its fonts are ready and
 `window.__ff.ready` (if set) has resolved; a global GSAP timeline is then
@@ -1726,11 +1727,16 @@ refuses every other address. WebRTC, which sends UDP straight to IP
 addresses, may then use only proxied connections, so it reaches nothing
 either; constructing an `RTCPeerConnection` (or a `WebSocket`,
 `WebTransport` or `EventSource` to another host) throws a `SecurityError`
-and is reported. So that such a refusal can be blamed on its
+and is reported. A connection to an `https://` address that Chrome opens on
+a page's behalf (a preconnect, prefetch or prerender of an `https://` URL)
+is refused as well but not reported: Chrome asks for such connections
+without naming the page, as it does for its own background connections,
+so they cannot be told apart. So that such a refusal can be blamed on its
 page, files are then served with `Referrer-Policy: unsafe-url` (a page's
 own policy still applies to its requests). Downloads are refused: a page
 that clicks an `<a download>` link or opens a file the browser cannot show
-saves nothing anywhere. Two command-line
+saves nothing anywhere (a download link to another host is opened as a
+page, and so is `html_page_navigated`). Two command-line
 options open it up (see [cli.md](cli.md)):
 
 - `--map-url <URL>=<FILE>` answers requests for exactly that URL with a
