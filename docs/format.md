@@ -1658,17 +1658,23 @@ start), fastframes then:
 
 1. awaits `window.__ff.seek(t)` if it is a function (`seek` `auto` or
    `function`);
-2. pauses every timeline in `window.__timelines` and seeks it to `t`
-   (`auto` or `timelines`);
+2. pauses every timeline in `window.__timelines` and seeks it to `0`,
+   then to `t` (`auto` or `timelines`): a library may update only what
+   changed since its previous seek (GSAP chooses between 3D and 2D
+   transforms by the tweens it updated last), so seeking from the start
+   leaves the same styles whatever frame the tab showed before;
 3. pauses every CSS and Web Animation of the document that runs on time
    and sets it to `t` (`auto` or `animations`); scroll- and view-driven
    animations (`animation-timeline: scroll()` or `view()`) follow the
    page's scrolling, which its own seek sets, and are left alone;
 4. pauses every `<video>` and `<audio>` and sets it to `t - data-start`
-   (plus `data-media-start`, if present), or to `t` when it has no
+   (plus `data-media-start`, if present; then 0.1 ms more, so a picture
+   whose stored timestamp rounds to just after its time is still the one
+   shown), or to `t` when it has no
    `data-start` (an `autoplay` element is not captured wherever playback
-   happened to be); a `loop` element wraps around its duration. It waits
-   until each has seeked;
+   happened to be); a `loop` element wraps around its duration. It seeks
+   even an element already at that time (so a video hands its picture to
+   Chrome again) and waits until each has seeked;
 5. inside every element with `data-composition-id` (an HTML composition
    root, as HyperFrames writes them), hides each element with a numeric
    `data-start` while `t` is outside `[data-start, data-start +
@@ -1765,6 +1771,13 @@ stored by local time, so changing the frame rate or rendering another range
 reuses what matches. A render whose frames are all cached does not start
 Chrome at all. `--no-cache` turns the cache off.
 
+A cached frame is the frame Chrome drew when it was captured. It equals a
+fresh capture under the conditions in
+[Requirements and determinism](#requirements-and-determinism) (one Chrome
+build, a page whose picture depends on the frame time only); for a page
+that does not meet them, the cache keeps whichever version was captured
+first, and a run with `--no-cache` may differ from it.
+
 Inside that directory, frames are grouped by the exact contents of every
 file the page loaded (stylesheets, scripts, images, and files it asked for
 that did not exist or could not be read), by the path the page asked for (a
@@ -1843,9 +1856,38 @@ file, or frames differ between machines.
 
 The pixels of an html layer depend on the Chrome build and the platform:
 another Chrome version may draw text or anti-aliasing slightly differently.
-With one Chrome on one machine they are the same for any `--workers` and
-`--html-pages`, and with the cache on or off, as long as the page's `seek(t)`
-depends on `t` only (see above).
+With one Chrome on one machine, a frame is the same in every run, for any
+`--workers` and `--html-pages`, and with the cache on or off, as long as the
+page's picture depends on `t` only (see above). To make that hold, Chrome
+draws pages on the CPU (rasterizing and compositing; GPU drawing through
+SwiftShader rounded anti-aliased edges differently from run to run and when
+several tabs drew at once), and every frame is drawn anew: while a frame is
+sought the page's content is hidden (opacity 0 on the root element, from a
+style sheet of the shim's own) for one drawn frame, and shown again before
+the frame settles, so the settling frames draw everything, video pictures
+included. Chrome otherwise redraws only what changed since the frame the
+tab drew last, and ignores very small changes of a transform until they add
+up, so a frame would come out slightly different after its neighbour than
+after a jump. WebGL still runs on SwiftShader.
+
+What is not guaranteed:
+
+- Pages whose picture depends on what happened in earlier seeks: state kept
+  in the page, a library seeked by the page's own `seek` that updates only
+  what changed (registered timelines are seeked from their start, see
+  above), animation frame or timer work that does not depend on the frame
+  time.
+- A transition the page itself runs on the root element's `opacity` does
+  not play (the hiding above cancels it), and a root element with an inline
+  `opacity: ... !important` is not hidden, so its frames are not drawn anew.
+- Workers that start workers, with more than one tab (see above).
+- Video frames are decoded by Chrome; a decoder that answers a seek with a
+  different frame on different runs would show here. In our tests the
+  imported video scene gave the same frames in every run.
+
+`fastframes hash` with `--no-cache` and different `--html-pages` values is
+the way to check a page: every frame's hash, not only the last one, should
+agree between runs.
 
 ### Diagnostics
 

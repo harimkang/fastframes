@@ -686,16 +686,24 @@ impl Page {
 
     /// `r`, unless the page left itself meanwhile: then
     /// [`WebError::Navigated`]. A seek or load that failed because its
-    /// document went away waits a moment for the navigation's event.
+    /// document went away waits for the navigation's event (see
+    /// [`navigation_grace`]). A target that went away without navigating
+    /// (a page cannot close its own tab, so the renderer or the browser
+    /// died) reports that instead.
     fn unless_navigated<T>(&self, r: Result<T, WebError>) -> Result<T, WebError> {
-        let failed_by_navigation = matches!(
-            &r,
-            Err(WebError::Protocol(_) | WebError::SeekFailed(_) | WebError::PageCrashed)
-        );
+        let grace = match &r {
+            Err(e) => navigation_grace(e, &self.timeouts),
+            Ok(_) => None,
+        };
         let mut s = self.state.lock();
-        if failed_by_navigation {
-            let until = Instant::now() + Duration::from_millis(300);
-            while s.navigated.is_none() && Instant::now() < until {
+        if let Some(grace) = grace {
+            let until = Instant::now() + grace;
+            while s.navigated.is_none()
+                && !s.gone
+                && !s.crashed
+                && !self.stopped()
+                && Instant::now() < until
+            {
                 s = self
                     .state
                     .changed
@@ -703,6 +711,13 @@ impl Page {
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
+        }
+        if s.navigated.is_none() && grace.is_some() && (s.gone || s.crashed) {
+            drop(s);
+            if let Some(e) = self.broken() {
+                return Err(e);
+            }
+            s = self.state.lock();
         }
         match &s.navigated {
             Some(url) => Err(WebError::Navigated(self.relative(url))),
@@ -971,6 +986,29 @@ impl Page {
         relative_urls(text, &self.base, &self.origin)
     }
 }
+
+/// How long a failed load or seek waits for the event of a navigation that
+/// may have caused it: as long as a frame may take when the error itself says
+/// the document went away (the event can lag far behind it on a busy
+/// machine), a moment for other errors that a navigation can cause, and not
+/// at all for the rest.
+fn navigation_grace(e: &WebError, timeouts: &Timeouts) -> Option<Duration> {
+    let says_left = |m: &str| {
+        m.contains("navigated or closed")
+            || m.contains("Execution context was destroyed")
+            || m.contains("Cannot find context with specified id")
+    };
+    match e {
+        WebError::Protocol(m) | WebError::SeekFailed(m) if says_left(m) => Some(timeouts.frame),
+        WebError::Protocol(_) | WebError::SeekFailed(_) | WebError::PageCrashed => {
+            Some(SHORT_NAVIGATION_GRACE)
+        }
+        _ => None,
+    }
+}
+
+/// The wait for a navigation's event after an error that does not name one.
+const SHORT_NAVIGATION_GRACE: Duration = Duration::from_millis(300);
 
 impl Drop for Page {
     fn drop(&mut self) {
@@ -1390,6 +1428,24 @@ mod tests {
 
     const BASE: &str = "http://127.0.0.1:4000/0123456789abcdef0123456789abcdef/";
     const ORIGIN: &str = "http://127.0.0.1:4000/";
+
+    #[test]
+    fn an_error_that_says_the_target_left_waits_for_the_navigation_as_long_as_a_frame() {
+        let t = Timeouts::scaled(4.0);
+        let left = WebError::Protocol(
+            "DevTools protocol error: Inspected target navigated or closed".into(),
+        );
+        assert_eq!(navigation_grace(&left, &t), Some(t.frame));
+        let destroyed = WebError::SeekFailed("Execution context was destroyed.".into());
+        assert_eq!(navigation_grace(&destroyed, &t), Some(t.frame));
+        let other = WebError::Protocol("DevTools protocol error: Something else".into());
+        assert_eq!(navigation_grace(&other, &t), Some(SHORT_NAVIGATION_GRACE));
+        assert_eq!(
+            navigation_grace(&WebError::PageCrashed, &t),
+            Some(SHORT_NAVIGATION_GRACE)
+        );
+        assert_eq!(navigation_grace(&WebError::LoadTimeout, &t), None);
+    }
 
     #[test]
     fn classify_routes_every_kind_of_url() {

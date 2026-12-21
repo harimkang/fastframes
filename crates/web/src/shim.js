@@ -402,15 +402,17 @@
     if (!isFinite(start)) return Promise.resolve();
     var offset = parseFloat(el.getAttribute("data-media-start"));
     if (!isFinite(offset)) offset = 0;
-    var target = Math.max(0, t - start + offset);
+    // A tenth of a millisecond past the time: a picture's timestamp, in the
+    // file's own units and shifted by its start offset, can round to just
+    // after the time it belongs to, and a seek to exactly that time would
+    // show the picture before it.
+    var target = Math.max(0, t - start + offset) + 1e-4;
     // A looping element wraps around, as it would while playing.
     if (el.loop && isFinite(el.duration) && el.duration > 0) target = target % el.duration;
     try { el.pause(); } catch (e) {}
-    if (el.currentTime === target && !el.seeking) {
-      // Already there: only wait for the frame at this position to arrive.
-      if (el.readyState >= 2) return Promise.resolve();
-      return Promise.race([firstEvent(el, ["loadeddata", "error", "emptied"]), sleep(1000)]);
-    }
+    // Seeks even when already at the target: a seek makes the element hand
+    // the picture at that position to the compositor again, which the first
+    // frame of a page needs (a paused video may not have shown any yet).
     var settled = firstEvent(el, ["seeked", "error", "emptied"]);
     el.currentTime = target;
     // A seek starts synchronously; if none started, no `seeked` will come.
@@ -442,6 +444,39 @@
       var style = document.createElement("style");
       style.textContent = rule;
       (document.head || document.documentElement).appendChild(style);
+    }
+  }
+  // While a frame of the top document is sought, its content is hidden
+  // (opacity 0 on the root, from a style sheet of the shim's own) for one
+  // drawn frame, and shown again before it settles. Chrome redraws only what it finds
+  // changed since the last drawn frame and ignores very small transform
+  // changes (it keeps the last drawn pixels until they add up), so without
+  // this a frame would look slightly different after its neighbour than
+  // after a jump. Content that reappears is always drawn anew.
+  var veilSheet = null;
+  function setVeil(on) {
+    var root = document.documentElement;
+    var before = on || !root ? null : root.getAnimations ? root.getAnimations() : null;
+    try {
+      if (!veilSheet) veilSheet = new CSSStyleSheet();
+      if (document.adoptedStyleSheets.indexOf(veilSheet) < 0) {
+        document.adoptedStyleSheets = document.adoptedStyleSheets.concat([veilSheet]);
+      }
+      veilSheet.replaceSync(on ? ":root{opacity:0!important;transition:none!important}" : "");
+    } catch (e) {
+      return;
+    }
+    if (before) {
+      // A transition of the root's opacity that showing it again started is
+      // not the page's: drop it.
+      getComputedStyle(root).opacity;
+      var after = root.getAnimations();
+      for (var i = 0; i < after.length; i++) {
+        var a = after[i];
+        if (before.indexOf(a) < 0 && a.transitionProperty === "opacity") {
+          try { a.cancel(); } catch (e) {}
+        }
+      }
     }
   }
   var plainNumber = /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/;
@@ -511,6 +546,7 @@
   async function frame(t, sub) {
     var frames = sub ? twoFramesBounded : twoFrames;
     fontsLoadedInSeek = false;
+    if (!sub) setVeil(true);
     clock.set(t);
     var ff = window.__ff || {};
     // 1. The page's own seek function.
@@ -521,13 +557,17 @@
         throw new Error("window.__ff.seek(" + t + ") failed: " + message(e));
       }
     }
-    // 2. Registered timelines.
+    // 2. Registered timelines, each from its start: a library may render
+    // only what changed since its last seek (GSAP's 3D or 2D choice for a
+    // transform depends on which tweens rendered last), so a seek from the
+    // previous frame's time could leave other styles than one from far away.
     if (uses("timelines")) {
       var timelines = timelineValues();
       for (var i = 0; i < timelines.length; i++) {
         var tl = timelines[i];
         if (tl && typeof tl.pause === "function" && typeof tl.seek === "function") {
           tl.pause();
+          tl.seek(0, false);
           tl.seek(t, false);
         }
       }
@@ -550,6 +590,15 @@
     // frame uses for the first time (a font starts loading when layout
     // first needs it), and give observers (intersection, resize, mutation)
     // a task and a frame to apply what they saw, when there are any.
+    // The veil comes off after one hidden frame and before settling, so the
+    // settling frames draw the content anew, video pictures included.
+    if (!sub) {
+      try {
+        await frames();
+      } finally {
+        setVeil(false);
+      }
+    }
     await settle(frames);
     return true;
   }
