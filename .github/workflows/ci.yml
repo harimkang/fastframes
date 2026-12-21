@@ -35,9 +35,11 @@ jobs:
       FASTFRAMES_REQUIRE_ALL: "1"
       FASTFRAMES_REQUIRE_CHROME: "1"
       FASTFRAMES_REQUIRE_FFMPEG: "1"
-      # Shared runners are slower than a desktop; double the page load and
-      # frame time limits of html layers.
-      FASTFRAMES_HTML_TIMEOUT_SCALE: "2"
+      # The page load and frame time limits of html layers, times 4: the
+      # same patient scale the command-line tests use by default
+      # (crates/cli/tests/support/mod.rs), also applied to the Chrome driver
+      # crate's own tests. Tests of the limits set their own scale.
+      FASTFRAMES_HTML_TIMEOUT_SCALE: "4"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
