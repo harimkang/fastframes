@@ -19,6 +19,12 @@ pub struct AudioClip {
     pub volume: f32,
     pub fade_in: f64,
     pub fade_out: f64,
+    /// Seconds cut from the start of the clip after it is shaped (trimmed,
+    /// sped up, faded): a render of a frame range that starts inside the
+    /// clip plays exactly that part of it, mid-fade included. `start` is
+    /// where the remaining part starts; `duration`, `trim_in` and the fades
+    /// still describe the whole clip.
+    pub skip: f64,
 }
 
 /// Formats a number for a filter argument: fixed precision, no trailing zeros.
@@ -93,6 +99,10 @@ fn clip_chain(clip: &AudioClip, input: usize, label: &str) -> String {
             num(clip.fade_out)
         ));
     }
+    if clip.skip > 0.0 {
+        f.push(format!("atrim=start={}", num(clip.skip)));
+        f.push(RESTAMP.to_string());
+    }
     let delay_ms = (clip.start * 1000.0).round() as i64;
     if delay_ms > 0 {
         f.push(format!("adelay={delay_ms}:all=1"));
@@ -136,6 +146,7 @@ mod tests {
             volume: 0.5,
             fade_in: 0.1,
             fade_out: 0.2,
+            skip: 0.0,
         }
     }
 
@@ -176,6 +187,19 @@ afade=t=out:st=1.8:d=0.2,adelay=1500:all=1,asetpts=N/SR/TB[a0];[a0]apad=whole_du
         assert!(
             g.ends_with(
                 "[a0][a1]amix=inputs=2:normalize=0:duration=longest,apad=whole_dur=5[aout]"
+            ),
+            "{g}"
+        );
+    }
+
+    #[test]
+    fn a_skipped_start_is_cut_after_the_fades() {
+        let mut c = clip();
+        c.skip = 0.5;
+        let g = filter_graph(&[c], 1, 5.0);
+        assert!(
+            g.contains(
+                "afade=t=out:st=1.8:d=0.2,atrim=start=0.5,asetpts=N/SR/TB,adelay=1500:all=1"
             ),
             "{g}"
         );

@@ -344,8 +344,9 @@ fn move_into_place(partial: &Path, output: &Path, force: bool) -> Result<(), Fai
 /// Audio comes from every `audio` node and from every `video` node that is
 /// not muted, has a volume above zero and whose file has an audio stream.
 /// Clip times are moved so the range starts at zero: clips entirely outside
-/// the range are dropped, and a clip that starts before the range has its
-/// source offset advanced by the part that is cut off.
+/// the range are dropped, and a clip that starts before the range is shaped
+/// whole and has the part before the range cut off (`skip`), so its fades
+/// sound as in the full render.
 fn plan_media(
     scene: &Scene,
     loader: &FsLoader,
@@ -409,16 +410,20 @@ fn plan_media(
         if end <= range_start || start >= range_end {
             continue;
         }
+        // A clip the range starts inside is shaped whole (its fades keep
+        // their place) and its first `cut` seconds are then dropped, so the
+        // range sounds exactly like that span of the full render.
         let cut = (range_start - start).max(0.0);
         clips.push(AudioClip {
             path: loader.resolve(src).map_err(Failure::Environment)?,
             start: (start - range_start).max(0.0),
-            duration: end - start - cut,
-            trim_in: trim_in.seconds() + cut * speed,
+            duration: end - start,
+            trim_in: trim_in.seconds(),
             speed,
             volume,
-            fade_in: (fade_in - cut).max(0.0),
+            fade_in,
             fade_out,
+            skip: cut,
         });
     }
     Ok(clips)

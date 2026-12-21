@@ -476,7 +476,8 @@ What happens, in order:
 an audio stream. Clips are placed at their scene times with their `trim`,
 `speed`, `volume` and fades; with `--range` they are shifted so the range
 starts at zero, clips outside the range are dropped and a clip that starts
-before the range starts that much later in its file.
+before the range plays from where the range cuts it, mid-fade included: a
+range sounds exactly like the same span of the full render.
 
 **Memory and decoding.** At most two batches of rendered frames and the
 decoded video frames of two batches are held (`2 * workers` frames of each).
