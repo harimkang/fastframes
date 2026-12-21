@@ -1814,7 +1814,8 @@ without `html` nodes never look for Chrome.
 
 Pages see the same environment on every machine: the time zone is UTC, the
 language and locale are `en-US` (`navigator.language`, `Intl`,
-`toLocaleString`), the colour scheme is light with no reduced motion,
+`toLocaleString`, and the labels and date formats Chrome draws in form
+controls, whatever the system's language), the colour scheme is light with no reduced motion,
 transparency or contrast preference and no forced colours, and
 `navigator.hardwareConcurrency` and `navigator.deviceMemory` are 4 and 8.
 This holds in every frame and dedicated worker of the page. A page sees the

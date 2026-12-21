@@ -58,7 +58,9 @@ const DISABLED_FEATURES: [&str; 3] = [
 /// browser to other local processes (a DevTools port), move its profile out
 /// of fastframes' hands, turn site isolation back on (frames the shim and
 /// the request rules do not reach) or turn off the same-origin rules.
-const REFUSED_ALWAYS: [&str; 10] = [
+const REFUSED_ALWAYS: [&str; 12] = [
+    "applelanguages",
+    "applelocale",
     "remote-debugging-port",
     "remote-debugging-address",
     "remote-debugging-pipe",
@@ -191,6 +193,15 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
             .filter(|a| switch_name(a).as_deref() != Some("disable-features"))
             .cloned(),
     );
+    // On macOS Chrome ignores `--lang` and takes its interface language from
+    // the system's preferred languages; this pair overrides them for this
+    // process (the last pair given wins over a wrapper's). Chrome also reads
+    // `(en-US)` as a page to open in its first tab, which is never used:
+    // only one such argument may be given in headless mode.
+    if cfg!(target_os = "macos") {
+        args.push("-AppleLanguages".to_string());
+        args.push("(en-US)".to_string());
+    }
     args
 }
 
@@ -496,6 +507,14 @@ fn launch_impl(cfg: &ChromeConfig) -> Result<Browser, WebError> {
         // The page environment does not follow the machine's (the time zone
         // is also set per page; see `Page::open`).
         .env("TZ", "UTC")
+        // Chrome on Linux takes its interface language (the labels of form
+        // controls, date formats) from these. `en_US.UTF-8` rather than
+        // `C.UTF-8`: where it is not installed, the C library keeps the
+        // "C" locale and Chrome falls back to `--lang`, which is en-US too,
+        // while "C" itself would make the default locale `en-US-POSIX`.
+        .env("LANGUAGE", "en_US")
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LANG", "en_US.UTF-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -622,6 +641,8 @@ mod tests {
             "--disable-web-security",
             "--load-extension=/tmp/ext",
             "--proxy-server=http://1.2.3.4:80",
+            "-AppleLanguages",
+            "-AppleLocale",
         ] {
             assert!(refused(&[f], false), "{f} with the network off");
         }
@@ -708,7 +729,7 @@ mod tests {
         // `<-loopback>` must come first, or Chrome sends the server's own
         // requests to the proxy too.
         assert!(args.contains(&"--proxy-bypass-list=<-loopback>;127.0.0.1:4000".to_string()));
-        assert_eq!(args.last().map(String::as_str), Some("--extra"));
+        assert!(args.contains(&"--extra".to_string()));
         let open = chrome_args(&cfg(true), Path::new("/tmp/p"));
         assert!(!open.iter().any(|a| a.starts_with("--proxy")), "{open:?}");
     }
