@@ -55,31 +55,60 @@ Because the settled frame is the one that counts, an element that slides in
 from outside the canvas is fine as long as it has arrived by then.
 
 A wiggle can peak between the sampled frames, so for `off_canvas` and
-`outside_safe_zone` the bounds are grown by how far the wiggles of
-`box.*`, `transform.*` and `size` running at the sampled frame can move the
-node (and its groups) at their full amplitude, separately along x and y: a
-position or size wiggle by its amplitude in canvas pixels along its own axis
-(`box.x`, `box.w` and `transform.translate.x` along x; the others along y);
-rotation and scale by the change their amplitude makes over the distance
-from the transform origin to the farthest corner of the node's bounds, and
-a text or captions `size` by the change it makes over the node's diagonal
-(text grows from where it is aligned, not from the origin), along both. A
-child of a `stack` is also moved along the stack's main axis by how much
+`outside_safe_zone` the bounds are grown by how far the wiggles running at
+the sampled frame can move the node at their full amplitude, separately
+along x and y:
+
+- `box.x`, `box.y`, `transform.translate.*` and `box.w`/`box.h` move it
+  by their amplitude along their own axis. Position and size add up: a
+  right-aligned node whose `box.x` and `box.w` both wiggle can move by both
+  amplitudes. Size grows along the node's own axes, so on a node turned a
+  quarter `box.w` reaches along y.
+- `transform.rotate` and `transform.scale*` move each point by the change
+  their amplitude makes over the point's distance from the transform
+  origin. A wiggling group turns or scales everything it holds, so the
+  distance is taken from the group's origin to each descendant, however far
+  outside the group's own box that descendant is.
+- `motion.progress` moves the node by the amplitude times the length of
+  the path, and, on a path with `rotate: true`, may also turn it.
+- On a repeat, `offset.x` and `offset.y` add up over the copies: the n-th
+  copy can move by n times the amplitude. `offset.rotate` and
+  `offset.scale` turn and scale the copies about the repeat's origin, n
+  times over.
+- A text or captions `size` wiggle grows the node over its whole diagonal
+  (text grows from where it is aligned, not from the origin), along both
+  axes.
+
+A child of a `stack` is also moved along the stack's main axis by how much
 longer the wiggles of other children can make them (their own size
-wiggles, a text `size` wiggle, and wiggles inside a nested stack) and how
-much wider the `gap` wiggle can make the gaps: with `justify: "start"`, of
-the children placed before it; with any other `justify`, of every other
-child and of the stack's own main size. Across the main axis, unless
-`align` is `"start"`, it is moved by the stack's own cross size wiggle and,
-in a stack sized by its content, by how much larger another child can grow
-across it. This is a conservative estimate,
-not the exact peak, so a node that shakes close to an edge can be reported
-although it never quite crosses it; a text `size` wiggle in particular is
-counted along both axes, so wide text that only grows sideways can be
-reported at the top or bottom edge. One case is missed instead: when a stack
-holds a row stack whose children's heights wiggle, the row growing taller
-is not counted as growth across the outer stack, so a sibling that the outer
-stack centres or end-aligns across that axis is not moved by it.
+wiggles, a text `size` wiggle, and wiggles inside a nested stack, along
+both axes) and how much wider the `gap` wiggle can make the gaps: with
+`justify: "start"`, of the children placed before it; with any other
+`justify`, of every other child and of the stack's own main size. Across
+the main axis, unless `align` is `"start"`, it is moved by the stack's own
+cross size wiggle and, in a stack sized by its content, by how much larger
+another child can grow across it. In a stack that wraps, a size or gap
+wiggle can move a child to another line, so it is moved along the main
+axis back to the start of the line or on to its end, and across by the
+other children's sizes together.
+
+A node in a stack is also checked at each frame where something in the
+outermost stack around it starts or ends: a child shown only between the
+sampled frames still moves its siblings.
+
+This is a conservative estimate, not the exact peak, so a node that shakes
+close to an edge can be reported although it never quite crosses it. A
+text `size` wiggle in particular is counted along both axes, so wide text
+that only grows sideways can be reported at the top or bottom edge, and a
+turning group counts the full turn for its farthest child.
+
+Wiggles that change how a node looks rather than where its box is are not
+counted: `opacity`, `radius`, `clip.*`, `backdrop.*`, `stroke.dash_offset`
+and `stroke.trim.*` draw inside the box. `stroke.width`, `shadow.*`,
+`offset.opacity` and the numbers of `effects` change what is drawn past
+the box (a wider stroke, a shadow, a blur, how faint a copy is); the
+off-canvas checks use the node's box and text ink and do not count them,
+wiggling or not.
 
 Inside a repeat, the frames are taken from the child's own start and end, and
 every copy is checked at those frames. A copy with a `delay` runs behind

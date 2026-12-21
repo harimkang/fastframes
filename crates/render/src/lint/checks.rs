@@ -100,14 +100,30 @@ impl Cx<'_> {
                             .map(|&f| self.sample(node, f))
                             .collect(),
                     };
+                    let moved = match &node.kind {
+                        SKind::Text(_) => self.stack_change_frames(i),
+                        _ => BTreeSet::new(),
+                    };
                     for (frame, cue) in probes {
                         plan.entry(frame).or_default().probes.push((i, cue));
+                    }
+                    for frame in moved {
+                        let probes = &mut plan.entry(frame).or_default().probes;
+                        if !probes.contains(&(i, None)) {
+                            probes.push((i, None));
+                        }
                     }
                     for frame in samples {
                         plan.entry(frame).or_default().sampled.insert(i);
                     }
                 }
-                _ => plan.entry(self.settled(node)).or_default().shapes.push(i),
+                _ => {
+                    let mut frames = self.stack_change_frames(i);
+                    frames.insert(self.settled(node));
+                    for frame in frames {
+                        plan.entry(frame).or_default().shapes.push(i);
+                    }
+                }
             }
         }
         // One layout at a time, in time order.
@@ -153,6 +169,14 @@ impl Cx<'_> {
 
     fn check_shape_off_canvas(&mut self, i: usize, frame: u64, view: &FrameView) {
         let node = self.infos[i].node;
+        // Checked at several frames inside a stack: reported once.
+        let reported = self
+            .out
+            .iter()
+            .any(|d| d.code == "off_canvas" && d.target.as_ref().is_some_and(|t| t.id == node.id));
+        if reported {
+            return;
+        }
         let (w, h) = self.canvas();
         // The first box (of the first copy, inside a repeat) that is outside.
         // A wiggle may carry the box that far at its peaks.
@@ -376,6 +400,41 @@ impl Cx<'_> {
                         let t = n.start.0.saturating_add(t);
                         frames.insert(self.frame_ceil(t).clamp(first, last));
                     }
+                }
+            }
+        }
+        frames
+    }
+
+    /// Frames, while node `i` is on screen, at which something in the
+    /// outermost stack around it starts or ends, so the stack may place it
+    /// elsewhere: a child that appears only between the frames checked
+    /// otherwise still moves its siblings. Empty outside stacks.
+    fn stack_change_frames(&self, i: usize) -> BTreeSet<u64> {
+        let node = self.infos[i].node;
+        let mut frames = BTreeSet::new();
+        let Some(root) = self.infos[i]
+            .ancestors
+            .iter()
+            .find(|a| matches!(a.kind, SKind::Stack(_)))
+        else {
+            return frames;
+        };
+        let (first, last) = (self.first_frame(node), self.last_frame(node));
+        fn tree(n: &fastframes_doc::SNode, out: &mut Vec<(i64, i64)>) {
+            out.push((n.start.0, n.end.0));
+            if let SKind::Stack(st) = &n.kind {
+                for c in &st.children {
+                    tree(c, out);
+                }
+            }
+        }
+        let mut spans = Vec::new();
+        tree(root, &mut spans);
+        for (a, z) in spans {
+            for t in [a, z] {
+                if node.start.0 < t && t < node.end.0 {
+                    frames.insert(self.frame_ceil(t).clamp(first, last));
                 }
             }
         }

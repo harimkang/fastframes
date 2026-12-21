@@ -1487,8 +1487,13 @@ fn bf_text_width() -> f64 {
 /// axis (`column`) past its last child `last`, or that node `last` is never
 /// entirely past the canvas's right edge.
 enum BfCheck {
-    Overflow { stack: &'static str, column: bool },
+    Overflow {
+        stack: &'static str,
+        column: bool,
+    },
     OffCanvas,
+    /// Text (every copy of it) reaching more than 2 px past any canvas edge.
+    TextOut,
 }
 
 /// A brute-force case of `kind`: the document, what it checks and the node
@@ -1657,44 +1662,104 @@ fn bf_case(kind: &str, seed: u64, text_w: f64) -> (String, BfCheck, String) {
                 "children": [bf_text("t", vec![bf_wiggle("size", amp, seed)]), bf_rect("k", 20.0, 20.0, vec![])]});
             (bf_doc(st), BfCheck::OffCanvas, "k".into())
         }
+        "box_xw" => {
+            // Right-aligned text whose `box.x` and `box.w` both wiggle.
+            let amp = r.pick(&[10.0, 15.0]);
+            let w = 286.0;
+            let x = 800.0 - w - r.num(0.0, amp * 2.6);
+            let t = json!({"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello", "font": "bold",
+                "size": 24, "fill": "#ffffff", "box": {"x": x.round(), "y": 100, "w": w}, "align": "right",
+                "animate": [bf_wiggle("box.x", amp, seed), bf_wiggle("box.w", amp, seed)]});
+            (bf_doc(t), BfCheck::TextOut, "txt".into())
+        }
+        "turned" => {
+            // Text turned a quarter, whose `box.w` wiggles toward the bottom.
+            let amp = r.pick(&[40.0, 80.0]);
+            let y = 520.0 + r.num(-20.0, 20.0);
+            let t = json!({"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello", "font": "bold",
+                "size": 24, "fill": "#ffffff", "box": {"x": 150, "y": y.round(), "w": 100, "h": 30},
+                "align": "right", "overflow": "visible", "transform": {"rotate": 90},
+                "animate": [bf_wiggle("box.w", amp, seed)]});
+            (bf_doc(t), BfCheck::TextOut, "txt".into())
+        }
+        "group_turn" => {
+            // A small group turning or scaling a child far outside its box.
+            let anim = if r.pick(&[1.0, 0.0]) > 0.5 {
+                bf_wiggle("transform.rotate", r.pick(&[10.0, 20.0]), seed)
+            } else {
+                bf_wiggle("transform.scale", r.pick(&[0.1, 0.3]), seed)
+            };
+            let x = (650.0 + r.num(0.0, 60.0)).round();
+            let g = json!({"id": "g", "type": "group", "dur": BF_DUR,
+                "box": {"x": 20, "y": 300, "w": 10, "h": 10}, "animate": [anim],
+                "children": [{"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello", "font": "bold",
+                    "size": 24, "fill": "#ffffff", "box": {"x": x, "y": -110}}]});
+            (bf_doc(g), BfCheck::TextOut, "txt".into())
+        }
+        "motion" => {
+            // Text on a vertical path whose progress wiggles.
+            let amp = r.pick(&[0.1, 0.2, 0.3]);
+            let t = json!({"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello", "font": "bold",
+                "size": 24, "fill": "#ffffff", "box": {},
+                "motion": {"path": "M200 150 L 200 -200", "progress": 0.3 + r.num(0.0, 0.1)},
+                "animate": [bf_wiggle("motion.progress", amp, seed)]});
+            (bf_doc(t), BfCheck::TextOut, "txt".into())
+        }
+        "repeat" => {
+            // Eight copies whose `offset.x` wiggles.
+            let amp = r.pick(&[5.0, 10.0, 20.0]);
+            let step = (95.0 + r.num(0.0, 10.0)).round();
+            let rp = json!({"id": "rp", "type": "repeat", "dur": BF_DUR, "count": 8, "offset": {"x": step},
+                "box": {"x": 0, "y": 0, "w": 800, "h": 600}, "animate": [bf_wiggle("offset.x", amp, seed)],
+                "children": [{"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello", "font": "bold",
+                    "size": 24, "fill": "#ffffff", "box": {"x": 10, "y": 100}}]});
+            (bf_doc(rp), BfCheck::TextOut, "txt".into())
+        }
+        "appear" => {
+            // A row child shown for a moment pushes the text after it out.
+            let at = (r.num(1.0, 8.5) * 30.0).round() / 30.0 + 1.0 / 60.0;
+            let s = json!({"id": "s", "type": "stack", "dur": BF_DUR, "direction": "row",
+                "box": {"x": (500.0 + r.num(0.0, 100.0)).round(), "y": 100}, "gap": 4,
+                "children": [
+                    {"id": "a", "type": "rect", "dur": r.pick(&[0.5, 1.0]), "at": at,
+                     "box": {"w": 200, "h": 40}, "fill": "#f00"},
+                    {"id": "txt", "type": "text", "dur": BF_DUR, "text": "Hello", "font": "bold",
+                     "size": 24, "fill": "#ffffff"}]});
+            (bf_doc(s), BfCheck::TextOut, "txt".into())
+        }
         _ => unreachable!(),
     }
 }
 
-/// For each kind of wiggle a stack check has to cover, ten generated
-/// documents laid out at every frame of 10 s: every frame where a stack
-/// really overflows (or a node is really off the canvas) must be covered by
-/// a diagnostic. Prints the false negatives (must be 0) and the false
-/// positives. Slow: run with `--release -- --ignored`.
-#[test]
-#[ignore]
-fn wiggle_checks_cover_every_frame() {
+/// Runs `seeds` generated documents of each of `kinds`, laid out at every
+/// `step`-th frame of 10 s, and returns how many really go past (a stack
+/// overflows or a node leaves the canvas), how many of those no diagnostic
+/// covers (false negatives) and how many are flagged without going past
+/// (false positives).
+fn bf_run(kinds: &[&str], seeds: u64, step: usize) -> (usize, usize, usize) {
     let text_w = bf_text_width();
-    let kinds = [
-        "child",
-        "own",
-        "gap",
-        "tween",
-        "column",
-        "nested",
-        "parent",
-        "textsize",
-        "sib_nested",
-        "sib_text",
-    ];
     let (mut fneg, mut fpos, mut real_cases) = (0, 0, 0);
-    for kind in kinds {
+    for &kind in kinds {
         let (mut kneg, mut kpos, mut kreal) = (0, 0, 0);
-        for seed in 0..10 {
+        for seed in 0..seeds {
             let (json, check, last) = bf_case(kind, seed, text_w);
             let (r, _) = text_renderer(&json);
             let mut worst = f32::MIN;
-            for f in 0..(BF_DUR as u64 * 30) {
-                let boxes: BTreeMap<String, NodeBox> = r
-                    .layout_at(f)
-                    .into_iter()
-                    .map(|b| (b.id.clone(), b))
-                    .collect();
+            for f in (0..(BF_DUR as u64 * 30)).step_by(step) {
+                let all = r.layout_at(f);
+                if matches!(check, BfCheck::TextOut) {
+                    // Every copy: ids of repeat copies end in `#i`.
+                    for b in all
+                        .iter()
+                        .filter(|b| b.id.split('#').next() == Some(&last[..]))
+                    {
+                        let [x0, y0, x1, y1] = b.bounds;
+                        worst = worst.max((-x0).max(-y0).max(x1 - 800.0).max(y1 - 600.0));
+                    }
+                    continue;
+                }
+                let boxes: BTreeMap<String, NodeBox> =
+                    all.into_iter().map(|b| (b.id.clone(), b)).collect();
                 let Some(k) = boxes.get(&last) else { continue };
                 worst = worst.max(match &check {
                     BfCheck::Overflow { stack, column } => {
@@ -1702,6 +1767,7 @@ fn wiggle_checks_cover_every_frame() {
                         k.bounds[a] - boxes[*stack].bounds[a]
                     }
                     BfCheck::OffCanvas => k.bounds[0] - 800.0,
+                    BfCheck::TextOut => unreachable!(),
                 });
             }
             let report = lint(&r, &LintOptions::default());
@@ -1711,12 +1777,15 @@ fn wiggle_checks_cover_every_frame() {
                     BfCheck::Overflow { stack, .. } => {
                         d.code == "stack_overflow" && id == Some(*stack)
                     }
-                    BfCheck::OffCanvas => d.code == "off_canvas" && id == Some(last.as_str()),
+                    BfCheck::OffCanvas | BfCheck::TextOut => {
+                        d.code == "off_canvas" && id == Some(last.as_str())
+                    }
                 }
             });
             let real = match check {
                 BfCheck::Overflow { .. } => worst > 0.01,
                 BfCheck::OffCanvas => worst >= 0.0,
+                BfCheck::TextOut => worst > 2.0,
             };
             if real {
                 kreal += 1;
@@ -1729,11 +1798,65 @@ fn wiggle_checks_cover_every_frame() {
                 kpos += 1;
             }
         }
-        println!("{kind}: {kreal} of 10 really go past, {kneg} missed, {kpos} flagged without");
+        println!(
+            "{kind}: {kreal} of {seeds} really go past, {kneg} missed, {kpos} flagged without"
+        );
         fneg += kneg;
         fpos += kpos;
         real_cases += kreal;
     }
     println!("{real_cases} real, {fneg} false negatives, {fpos} false positives");
+    (real_cases, fneg, fpos)
+}
+
+/// For each kind of wiggle a check has to cover, ten generated documents
+/// laid out at every frame of 10 s: every case where a stack really
+/// overflows (or a node really leaves the canvas) must be covered by a
+/// diagnostic. Prints the false negatives (must be 0) and the false
+/// positives. Slow: run with `--release -- --ignored`.
+#[test]
+#[ignore]
+fn wiggle_checks_cover_every_frame() {
+    let kinds = [
+        "child",
+        "own",
+        "gap",
+        "tween",
+        "column",
+        "nested",
+        "parent",
+        "textsize",
+        "sib_nested",
+        "sib_text",
+        "box_xw",
+        "turned",
+        "group_turn",
+        "motion",
+        "repeat",
+        "appear",
+    ];
+    let (_, fneg, _) = bf_run(&kinds, 10, 1);
+    assert_eq!(fneg, 0);
+}
+
+/// The shapes the brute-force check once missed, a few of each, at every
+/// frame: position plus size wiggles, size wiggles of turned text, a
+/// turning or scaling group around a far child, `motion.progress`,
+/// repeat offsets, and a stack child shown only between sampled frames.
+#[test]
+fn wiggle_reach_covers_turns_paths_copies_and_brief_children() {
+    let kinds = [
+        "box_xw",
+        "turned",
+        "group_turn",
+        "motion",
+        "repeat",
+        "appear",
+    ];
+    let (real, fneg, _) = bf_run(&kinds, 3, 1);
+    assert!(
+        real >= 6,
+        "the shapes should really leave the canvas: {real}"
+    );
     assert_eq!(fneg, 0);
 }

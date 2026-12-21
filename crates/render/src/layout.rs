@@ -204,6 +204,7 @@ pub(crate) fn layout_with(
             visible: true,
             suffix: String::new(),
             reach: [0.0; 2],
+            pivots: Vec::new(),
         };
         for node in &tr.nodes {
             walk(node, text, t, &ctx, None, &mut out, facts);
@@ -224,6 +225,26 @@ struct Ctx {
     /// The wiggle reach the node gets from around it (enclosing groups and
     /// stacks), in canvas pixels along x and y.
     reach: [f32; 2],
+    /// Wiggling turns and scales of the enclosing nodes: each moves a point
+    /// of the node by its `k` times the point's distance from its origin.
+    pivots: Vec<Pivot>,
+}
+
+/// A wiggle that turns or scales what it holds about a point.
+#[derive(Clone, Copy, Debug)]
+struct Pivot {
+    /// The point turned or scaled about, in canvas pixels.
+    origin: [f32; 2],
+    /// How far a point can move, per pixel of its distance from `origin`.
+    k: f32,
+}
+
+/// The farthest corner of `bounds` from `origin`, in pixels.
+fn arm(bounds: [f32; 4], origin: [f32; 2]) -> f32 {
+    [bounds[0], bounds[2]]
+        .iter()
+        .flat_map(|x| [bounds[1], bounds[3]].map(|y| (x - origin[0]).hypot(y - origin[1])))
+        .fold(0.0f32, f32::max)
 }
 
 /// How far along x and y a move of up to `v[0]` along x and `v[1]` along y
@@ -236,10 +257,84 @@ fn map_reach(m: &Transform, v: [f32; 2]) -> [f32; 2] {
     r.map(|x| if x.is_finite() { x } else { f32::MAX })
 }
 
-/// How far, in canvas pixels along x and y, the wiggles of `node` running
-/// at `t` can move what it draws, given its state `s`, its canvas `bounds`,
-/// its transform origin `origin` in canvas pixels and the parent transform
-/// `parent`.
+/// Animated properties whose wiggles [`wiggle_reach`] (with the stack and
+/// repeat reaches in [`walk`]) takes into account: they move or grow what
+/// a node draws.
+pub(crate) const REACH_PROPS: [Prop; 17] = [
+    Prop::BoxX,
+    Prop::BoxY,
+    Prop::BoxW,
+    Prop::BoxH,
+    Prop::TransformTranslateX,
+    Prop::TransformTranslateY,
+    Prop::TransformScale,
+    Prop::TransformScaleX,
+    Prop::TransformScaleY,
+    Prop::TransformRotate,
+    Prop::Size,
+    Prop::MotionProgress,
+    Prop::OffsetX,
+    Prop::OffsetY,
+    Prop::OffsetRotate,
+    Prop::OffsetScale,
+    Prop::Gap,
+];
+
+/// Numeric animated properties whose wiggles do not count toward the reach:
+/// they change how a node looks inside or around its box, not where the box
+/// is. Opacity, corner radius, clip, backdrop, dash and trim draw within the
+/// box. Stroke width, shadow offset and blur, `offset.opacity` and the
+/// numeric fields of `effects` change what is drawn past it, which the
+/// off-canvas checks do not count at all. Listed in `docs/checks.md` under
+/// "Sampled frames".
+#[cfg(test)]
+const NO_REACH_PROPS: [Prop; 19] = [
+    Prop::Opacity,
+    Prop::Radius,
+    Prop::ClipX,
+    Prop::ClipY,
+    Prop::ClipW,
+    Prop::ClipH,
+    Prop::ClipRadius,
+    Prop::ShadowDx,
+    Prop::ShadowDy,
+    Prop::ShadowBlur,
+    Prop::BackdropBlur,
+    Prop::BackdropBrightness,
+    Prop::BackdropSaturate,
+    Prop::StrokeWidth,
+    Prop::StrokeDashOffset,
+    Prop::StrokeTrimStart,
+    Prop::StrokeTrimEnd,
+    Prop::StrokeTrimOffset,
+    Prop::OffsetOpacity,
+];
+
+/// Whether `node` has a wiggle on one of [`REACH_PROPS`].
+fn moves_with_wiggle(node: &SNode) -> bool {
+    node.common
+        .anims
+        .iter()
+        .any(|a| a.wiggle.is_some() && REACH_PROPS.contains(&a.prop))
+}
+
+/// What the wiggles of one node can do to what it and its descendants draw.
+struct Reach {
+    /// Moves along x and y, in canvas pixels, the same for every point of
+    /// the node and what it holds.
+    moved: [f32; 2],
+    /// Moves of the node's own edges as its size changes, along x and y.
+    grown: [f32; 2],
+    /// Turning and scaling about its origin, for it and what it holds.
+    pivot: Option<Pivot>,
+    /// Moves of the node's own drawing only (text growing with `size`), in
+    /// canvas pixels in any direction.
+    own: f32,
+}
+
+/// What the wiggles of `node` running at `t` can do (see [`Reach`]), given
+/// its state `s`, its canvas `bounds`, its transform origin `origin` in
+/// canvas pixels, the parent transform `parent` and its own `matrix`.
 fn wiggle_reach(
     node: &SNode,
     t: Ticks,
@@ -247,43 +342,116 @@ fn wiggle_reach(
     bounds: [f32; 4],
     origin: [f32; 2],
     parent: &Transform,
-) -> [f32; 2] {
+    matrix: &Transform,
+) -> Reach {
+    let none = Reach {
+        moved: [0.0; 2],
+        grown: [0.0; 2],
+        pivot: None,
+        own: 0.0,
+    };
     let anims = &node.common.anims;
-    if !anims.iter().any(|a| a.wiggle.is_some()) {
-        return [0.0; 2];
+    if !moves_with_wiggle(node) {
+        return none;
     }
     let local = Ticks(t.0 - node.start.0);
     let amp = |prop: Prop| wiggle_span(anims, prop, local, 0.0).1;
-    // Turning or scaling about the origin moves no point of the bounds
-    // further than its distance from the origin times the change.
-    let arm = [bounds[0], bounds[2]]
-        .iter()
-        .flat_map(|x| [bounds[1], bounds[3]].map(|y| (x - origin[0]).hypot(y - origin[1])))
-        .fold(0.0f32, f32::max);
-    // Position and size move the box along their own axis in parent space.
-    let moved = [
-        amp(Prop::BoxX).max(amp(Prop::BoxW)) + amp(Prop::TransformTranslateX),
-        amp(Prop::BoxY).max(amp(Prop::BoxH)) + amp(Prop::TransformTranslateY),
+    // Position moves the box along its own axis in parent space.
+    let at = [
+        amp(Prop::BoxX) + amp(Prop::TransformTranslateX),
+        amp(Prop::BoxY) + amp(Prop::TransformTranslateY),
     ];
-    let [mut rx, mut ry] = map_reach(parent, moved);
+    let mut moved = map_reach(parent, at);
+    // Size moves the far edges along the node's own axes (turned with it).
+    // When the node turns or scales, it also moves the transform origin,
+    // which sits at a fraction of the box, and with it everything the node
+    // holds.
+    let size = [amp(Prop::BoxW), amp(Prop::BoxH)];
+    let turned = s.rotate.rem_euclid(360.0) != 0.0 || s.scale != [1.0, 1.0];
+    let grown = map_reach(matrix, size);
+    if turned {
+        let f = [s.origin[0] * size[0], s.origin[1] * size[1]];
+        let (a, b) = (map_reach(parent, f), map_reach(matrix, f));
+        moved = [moved[0] + a[0] + b[0], moved[1] + a[1] + b[1]];
+    }
+    // A wiggle of `motion.progress` moves the origin along the path, at
+    // most that fraction of its length; along a turning path it may face
+    // any way, which moves a point by up to twice its distance from it.
+    let mut k = 0.0;
+    if let Some(m) = &node.common.motion {
+        let d = amp(Prop::MotionProgress) * crate::motion::motion_length(m);
+        let r = map_reach(parent, [d, d]);
+        moved = [moved[0] + r[0], moved[1] + r[1]];
+        if m.rotate && d > 0.0 {
+            k += 2.0;
+        }
+    }
     // Turning by `a` degrees moves a point by at most `a` radians times
-    // its distance from the origin, in any direction.
-    let mut any = amp(Prop::TransformRotate).to_radians() * arm;
-    // Scaling by `a` more moves a point by `a / scale` of its distance.
+    // its distance from the origin; scaling by `a` more by `a / scale` of it.
+    k += amp(Prop::TransformRotate).to_radians();
     let scale = s.scale[0].abs().min(s.scale[1].abs()).max(0.05);
-    let scaled =
-        amp(Prop::TransformScale) + amp(Prop::TransformScaleX).max(amp(Prop::TransformScaleY));
-    any += scaled / scale * arm;
+    k += (amp(Prop::TransformScale) + amp(Prop::TransformScaleX).max(amp(Prop::TransformScaleY)))
+        / scale;
     // Text grows from where it is aligned, not from the origin, so a size
     // wiggle is taken over the whole diagonal.
+    let mut own = 0.0;
     if let SKind::Text(SText { props, .. }) | SKind::Captions(SCaptions { props, .. }) = &node.kind
     {
         let diag = (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]);
-        any += amp(Prop::Size) / props.size.max(1.0) * diag;
+        own = amp(Prop::Size) / props.size.max(1.0) * diag;
     }
-    rx += any;
-    ry += any;
-    [rx, ry].map(|r| if r.is_finite() { r } else { f32::MAX })
+    let fin = |v: f32| if v.is_finite() { v } else { f32::MAX };
+    Reach {
+        moved: moved.map(fin),
+        grown: grown.map(fin),
+        pivot: (k > 0.0).then_some(Pivot { origin, k: fin(k) }),
+        own: fin(own),
+    }
+}
+
+/// How far the wiggles of the copies of repeat `node` (state `s`, transform
+/// `matrix`) can move copy `i`: `offset.x`/`offset.y` wiggles add up over
+/// the copies before it, and `offset.rotate`/`offset.scale` wiggles turn and
+/// scale it about the repeat's origin `origin` (canvas pixels) as often.
+fn copy_reach(
+    node: &SNode,
+    t: Ticks,
+    s: &NodeState,
+    matrix: &Transform,
+    origin: [f32; 2],
+    i: u32,
+) -> ([f32; 2], Option<Pivot>) {
+    let anims = &node.common.anims;
+    if i == 0 || !moves_with_wiggle(node) {
+        return ([0.0; 2], None);
+    }
+    let local = Ticks(t.0 - node.start.0);
+    let amp = |prop: Prop| wiggle_span(anims, prop, local, 0.0).1;
+    let (ax, ay, ar, as_) = (
+        amp(Prop::OffsetX),
+        amp(Prop::OffsetY),
+        amp(Prop::OffsetRotate),
+        amp(Prop::OffsetScale),
+    );
+    let n = i as f32;
+    // Each step scales the steps after it; the largest scale a step can
+    // have bounds how far the steps before copy `i` carry it.
+    let g = (s.offset[3].abs() + as_).max(1.0);
+    let steps: f32 = (0..i).map(|j| libm::powf(g, j as f32)).sum();
+    let step = if s.offset[2] != 0.0 || ar > 0.0 {
+        let d = ax.hypot(ay);
+        [d, d]
+    } else {
+        [ax, ay]
+    };
+    let moved = map_reach(matrix, [step[0] * steps, step[1] * steps]);
+    let sc = s.offset[3].abs().max(0.05);
+    let k = n * ar.to_radians() + (libm::powf((sc + as_) / sc, n) - 1.0);
+    let fin = |v: f32| if v.is_finite() { v } else { f32::MAX };
+    (
+        moved.map(fin),
+        (k > 0.0).then_some(Pivot { origin, k: fin(k) }),
+    )
 }
 
 /// For each child of `stack`, how far (in the stack's own pixels, along x
@@ -294,12 +462,16 @@ fn wiggle_reach(
 /// gap, and of the stack's own main size, otherwise. Across it, unless
 /// `align` is `"start"`: the stack's own cross size wiggle, and, for a stack
 /// sized by its content, the most any other sibling can grow across it.
+/// In a stack that wraps (`size` is its own), a wiggle can move a child to
+/// another line: it may then be anywhere along the main axis, and as far
+/// across as all the other children and gaps together.
 fn sibling_reach(
     stack: &SNode,
     st: &SStack,
     boxes: &[Option<ChildBox>],
     t: Ticks,
     engine: &TextEngine,
+    size: [f32; 2],
 ) -> Vec<[f32; 2]> {
     let amp =
         |n: &SNode, prop: Prop| wiggle_span(&n.common.anims, prop, Ticks(t.0 - n.start.0), 0.0).1;
@@ -325,6 +497,30 @@ fn sibling_reach(
     let active = boxes.iter().filter(|b| b.is_some()).count();
     let all =
         growth.iter().map(|g| g[m]).sum::<f32>() + gap * active.saturating_sub(1) as f32 + own_main;
+    if st.wrap && (all > 0.0 || growth.iter().any(|g| g[c] > 0.0)) {
+        let full_gap = st.gap + gap;
+        let lines: f32 = boxes
+            .iter()
+            .zip(&growth)
+            .filter_map(|(b, g)| b.as_ref().map(|b| [b.w, b.h][c] + g[c]))
+            .sum::<f32>()
+            + full_gap * active.saturating_sub(1) as f32;
+        // A child can go back to the start of a line or on to its end, and
+        // to a line before it or below all the others.
+        return boxes
+            .iter()
+            .zip(&growth)
+            .map(|(b, g)| {
+                let mut r = [0.0; 2];
+                if let Some(b) = b {
+                    let (pos, len) = ([b.x, b.y], [b.w, b.h]);
+                    r[m] = pos[m].max(size[m] - pos[m] - len[m] + all);
+                    r[c] = pos[c].max(lines - len[c] - g[c]);
+                }
+                r.map(|v| if v.is_finite() { v.max(0.0) } else { f32::MAX })
+            })
+            .collect();
+    }
     let content_cross = match st.direction {
         StackDirection::Row => stack.common.boxx.h.is_none(),
         StackDirection::Column => stack.common.boxx.w.is_none(),
@@ -406,12 +602,25 @@ fn walk(
         }
     }
     let (ox, oy) = (s.origin[0] * s.w, s.origin[1] * s.h);
+    let origin_canvas = [
+        matrix.sx * ox + matrix.kx * oy + matrix.tx,
+        matrix.ky * ox + matrix.sy * oy + matrix.ty,
+    ];
     let origin = [
         matrix.sx * ox + matrix.kx * oy + matrix.tx,
         matrix.ky * ox + matrix.sy * oy + matrix.ty,
     ];
-    let own = wiggle_reach(node, t, &s, bounds, origin, &ctx.matrix);
-    let reach = [ctx.reach[0] + own[0], ctx.reach[1] + own[1]];
+    let w = wiggle_reach(node, t, &s, bounds, origin, &ctx.matrix, &matrix);
+    // What reaches the node's children: the moves around it and its own.
+    let carried = [ctx.reach[0] + w.moved[0], ctx.reach[1] + w.moved[1]];
+    let mut pivots = ctx.pivots.clone();
+    pivots.extend(w.pivot);
+    let turned: f32 = pivots.iter().map(|p| p.k * arm(bounds, p.origin)).sum();
+    let reach = [
+        carried[0] + w.grown[0] + turned + w.own,
+        carried[1] + w.grown[1] + turned + w.own,
+    ]
+    .map(|v| if v.is_finite() { v } else { f32::MAX });
     out.push(NodeBox {
         id: format!("{}{}", node.id, ctx.suffix),
         kind: kind_name(&node.kind),
@@ -433,7 +642,7 @@ fn walk(
     match &node.kind {
         SKind::Stack(st) => {
             let boxes = arranged.as_ref().map_or(&[][..], |a| &a.children);
-            let moves = sibling_reach(node, st, boxes, t, text);
+            let moves = sibling_reach(node, st, boxes, t, text, [s.w, s.h]);
             for ((child, b), extra) in st.children.iter().zip(boxes).zip(moves) {
                 if let Some(b) = b {
                     let inner = Ctx {
@@ -445,8 +654,9 @@ fn walk(
                         suffix: ctx.suffix.clone(),
                         reach: {
                             let e = map_reach(&matrix, extra);
-                            [reach[0] + e[0], reach[1] + e[1]]
+                            [carried[0] + e[0], carried[1] + e[1]]
                         },
+                        pivots: pivots.clone(),
                     };
                     walk(child, text, t, &inner, Some(b), out, facts);
                 }
@@ -460,7 +670,8 @@ fn walk(
                 opacity,
                 visible,
                 suffix: ctx.suffix.clone(),
-                reach,
+                reach: carried,
+                pivots: pivots.clone(),
             };
             for child in children {
                 walk(child, text, t, &inner, None, out, facts);
@@ -471,6 +682,9 @@ fn walk(
             for i in 0..r.count {
                 let (ct, copy_opacity) = copy_transform(r, s.offset, origin, i);
                 let m = matrix.pre_concat(ct);
+                let (moved, pivot) = copy_reach(node, t, &s, &matrix, origin_canvas, i);
+                let mut copy_pivots = pivots.clone();
+                copy_pivots.extend(pivot);
                 let inner = Ctx {
                     track: ctx.track,
                     matrix: m,
@@ -478,7 +692,8 @@ fn walk(
                     opacity: opacity * copy_opacity,
                     visible: visible && copy_shows(copy_opacity) && is_finite(&m),
                     suffix: format!("{}#{i}", ctx.suffix),
-                    reach,
+                    reach: [carried[0] + moved[0], carried[1] + moved[1]],
+                    pivots: copy_pivots,
                 };
                 let ct = copy_time(t, r.delay, i);
                 for child in &r.children {
@@ -487,5 +702,29 @@ fn walk(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use fastframes_doc::Prop;
+
+    use super::{NO_REACH_PROPS, REACH_PROPS};
+
+    #[test]
+    fn every_numeric_property_is_in_the_reach_or_listed_as_not() {
+        for name in Prop::all_names() {
+            let p = Prop::parse(&name).expect("names parse");
+            if p.is_color() || matches!(p, Prop::Effect(..)) {
+                // Colors cannot wiggle; effect fields are listed as a group.
+                continue;
+            }
+            let reach = REACH_PROPS.contains(&p);
+            let not = NO_REACH_PROPS.contains(&p);
+            assert!(
+                reach != not,
+                "`{name}` must be in exactly one of REACH_PROPS and NO_REACH_PROPS"
+            );
+        }
     }
 }
