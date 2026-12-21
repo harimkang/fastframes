@@ -178,23 +178,27 @@ Memory is the peak of the whole process tree, FFmpeg and Chrome included.
 
 | Scene | fastframes | HyperFrames | fastframes, html layer |
 | --- | ---: | ---: | ---: |
-| Animated shape, 1080x1920, 5 s | 0.59 s, 940 MB | 3.56 s, 2534 MB | 7.38 s, 2434 MB |
-| Kinetic typography, 1920x1080, 4 s | 0.46 s, 1032 MB | 4.08 s, 2490 MB | 6.44 s, 2657 MB |
-| Video layer with Korean text, 1080x1920, 6 s | 1.54 s, 1227 MB | 5.30 s, 3729 MB | 13.05 s, 2864 MB |
+| Animated shape, 1080x1920, 5 s | 0.62 s, 940 MB | 3.69 s, 2541 MB | 4.22 s, 2825 MB |
+| Kinetic typography, 1920x1080, 4 s | 0.55 s, 1033 MB | 4.06 s, 2551 MB | 3.93 s, 3245 MB |
+| Video layer with Korean text, 1080x1920, 6 s | 1.54 s, 1219 MB | 5.24 s, 3736 MB | 7.63 s, 5442 MB |
 
-Native drawing is 3.4 to 8.9 times faster than HyperFrames here. The html
-layer is the slowest of the three (1.6 to 2.5 times HyperFrames' time),
-because every frame is a screenshot taken through Chrome's DevTools
-protocol; it is there for what the format cannot draw. A second render of
-an unchanged page reads its frames from the html frame cache and does not
-start Chrome. HyperFrames and the html layer can render anything a browser
-draws, native fastframes only what its document format describes; the clips
-are short, so starting a browser weighs heavily; and the machine was under
-other load during the runs. The method, the caveats, the expressive scene's
-numbers and the scripts to repeat the measurement are in
+Native drawing is 3.4 to 7.4 times faster than HyperFrames here. The html
+layer takes about as long as HyperFrames on the two scenes without video
+and 1.5 times as long on the video scene, because every frame is a lossless
+PNG screenshot taken through Chrome's DevTools protocol; it is there for
+what the format cannot draw. In this table it ran in the desktop Google
+Chrome found on the machine; with chrome-headless-shell, the kind of
+browser HyperFrames brings along, the same three scenes took 3.49 s, 3.44 s
+and 7.10 s (HyperFrames in those runs: 3.86 s, 4.22 s and 5.29 s). A second
+render of an unchanged page reads its frames from the html frame cache and
+does not start Chrome. HyperFrames and the html layer can render anything a
+browser draws, native fastframes only what its document format describes;
+the clips are short, so starting a browser weighs heavily; and the machine
+was under other load during the runs. The method, the caveats, the
+expressive scene's numbers and the scripts to repeat the measurement are in
 [bench/README.md](bench/README.md).
 
-The release binary is 7.1 MiB and needs only FFmpeg at run time (and
+The release binary is 7.2 MiB and needs only FFmpeg at run time (and
 Chrome for html layers).
 
 ## License

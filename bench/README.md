@@ -83,43 +83,70 @@ git). Memory is sampled from `ps` every 30 ms as the sum over each tool's
 whole process tree, because both Chrome-based paths draw in Chrome processes
 started as children.
 
-- Date: 2026-12-21; fastframes commit `ca08e39`; HyperFrames 0.10.56 with
+- Date: 2026-12-22; fastframes commit `e27ecb2`; HyperFrames 0.10.56 with
   its bundled chrome-headless-shell 158.0.8127.107; the html layer used
   Google Chrome 159.0.8154.108 (headless), the Chrome installed on the
-  machine.
+  machine, and in a second set of runs HyperFrames' chrome-headless-shell
+  (through `--chrome-path`).
 - Machine: Apple M5 (10 CPUs), 32 GB, macOS 27.0.1; FFmpeg 8.0.1; Node 25.6.1.
 - All three ran with their default settings and worker counts (fastframes 5
-  workers and, for the html layer, 4 Chrome tabs), H.264 at CRF 20, three
-  runs each, interleaved.
-- The machine was shared with other builds: the one-minute load average
-  was 4.8 when the runs started and 5.7 when they ended (10 CPUs).
+  workers and, for the html layer, 8 Chrome tabs in one Chrome process),
+  H.264 at CRF 20, three runs each, interleaved.
+- The machine was shared with other work: the one-minute load average
+  was 2.3 when the runs started and between 10.6 and 11.5 during and after
+  them (10 CPUs).
+
+The html layer in the desktop Google Chrome:
 
 | scene | tool | wall median (s) | wall min (s) | fps (median) | peak memory, process tree (MB) | peak memory without FFmpeg (MB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| shapes-9x16-5s | fastframes | 0.59 | 0.59 | 253 | 940 | 91 |
-| shapes-9x16-5s | HyperFrames | 3.56 | 3.52 | 42 | 2534 | 2519 |
-| shapes-9x16-5s | fastframes (html layer) | 7.38 | 7.33 | 20 | 2434 | 1684 |
-| kinetic-16x9-4s | fastframes | 0.46 | 0.45 | 261 | 1032 | 201 |
-| kinetic-16x9-4s | HyperFrames | 4.08 | 4.04 | 29 | 2490 | 2479 |
-| kinetic-16x9-4s | fastframes (html layer) | 6.44 | 6.40 | 19 | 2657 | 1910 |
-| video-korean-9x16-6s | fastframes | 1.54 | 1.51 | 117 | 1227 | 184 |
-| video-korean-9x16-6s | HyperFrames | 5.30 | 5.25 | 34 | 3729 | 3321 |
-| video-korean-9x16-6s | fastframes (html layer) | 13.05 | 12.70 | 14 | 2864 | 2122 |
+| shapes-9x16-5s | fastframes | 0.62 | 0.61 | 242 | 940 | 91 |
+| shapes-9x16-5s | HyperFrames | 3.69 | 3.57 | 41 | 2541 | 2526 |
+| shapes-9x16-5s | fastframes (html layer) | 4.22 | 4.17 | 36 | 2825 | 2123 |
+| kinetic-16x9-4s | fastframes | 0.55 | 0.47 | 218 | 1033 | 201 |
+| kinetic-16x9-4s | HyperFrames | 4.06 | 4.00 | 30 | 2551 | 2540 |
+| kinetic-16x9-4s | fastframes (html layer) | 3.93 | 3.86 | 31 | 3245 | 2533 |
+| video-korean-9x16-6s | fastframes | 1.54 | 1.47 | 117 | 1219 | 184 |
+| video-korean-9x16-6s | HyperFrames | 5.24 | 5.21 | 34 | 3736 | 3337 |
+| video-korean-9x16-6s | fastframes (html layer) | 7.63 | 7.56 | 24 | 5442 | 4428 |
 
-**Native.** On these scenes native fastframes finishes in 11 to 29 % of
-HyperFrames' time (3.4 to 8.9 times faster), and its whole process tree
-peaks at 33 to 41 % of the memory.
+The html layer in HyperFrames' chrome-headless-shell (a separate set of
+runs, so the other two rows were measured again):
 
-**The html layer costs more than HyperFrames.** Rendering the same
-compositions through fastframes' html layer took 1.6 to 2.5 times as long
-as HyperFrames (7.38 s against 3.56 s, 6.44 s against 4.08 s, 13.05 s against
-5.30 s) and 8 to 14 times as long as the native scenes. Its process tree
-peaked close to HyperFrames' on the two scenes without video and well
-below it on the video scene. Every frame is a PNG screenshot taken over
-Chrome's DevTools protocol and decoded again, after the page has been
-seeked, together with every frame inside it, and has drawn two animation
-frames; a page with a `<video>` also waits for the video to seek. Use the html layer for what the format cannot
-draw, not for what it can.
+| scene | tool | wall median (s) | wall min (s) | fps (median) | peak memory, process tree (MB) | peak memory without FFmpeg (MB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| shapes-9x16-5s | fastframes | 0.65 | 0.65 | 230 | 938 | 91 |
+| shapes-9x16-5s | HyperFrames | 3.86 | 3.77 | 39 | 2551 | 2539 |
+| shapes-9x16-5s | fastframes (html layer) | 3.49 | 3.47 | 43 | 2160 | 1389 |
+| kinetic-16x9-4s | fastframes | 0.56 | 0.50 | 215 | 1031 | 201 |
+| kinetic-16x9-4s | HyperFrames | 4.22 | 4.07 | 28 | 2518 | 2507 |
+| kinetic-16x9-4s | fastframes (html layer) | 3.44 | 3.31 | 35 | 2576 | 1832 |
+| video-korean-9x16-6s | fastframes | 1.89 | 1.52 | 95 | 1208 | 192 |
+| video-korean-9x16-6s | HyperFrames | 5.29 | 5.17 | 34 | 3757 | 3361 |
+| video-korean-9x16-6s | fastframes (html layer) | 7.10 | 6.98 | 25 | 4824 | 3800 |
+
+**Native.** On these scenes native fastframes finishes in 14 to 29 % of
+HyperFrames' time (3.4 to 7.4 times faster), and its whole process tree
+peaks at 33 to 40 % of the memory.
+
+**The html layer against HyperFrames.** Rendering the same compositions
+through fastframes' html layer took 0.97 to 1.46 times as long as
+HyperFrames in the desktop Chrome (4.22 s against 3.69 s, 3.93 s against
+4.06 s, 7.63 s against 5.24 s) and 0.82 to 1.34 times as long in the
+headless shell (3.49 s against 3.86 s, 3.44 s against 4.22 s, 7.10 s
+against 5.29 s). It is 5 to 7 times as long as the native scenes. Its
+process tree peaks above HyperFrames' in the desktop Chrome on every scene
+and on the video scene in either browser. Every frame is a lossless PNG
+screenshot taken over Chrome's DevTools protocol and decoded again, after
+the page has been seeked, together with every frame inside it, and has
+drawn three animation frames; HyperFrames captures JPEG at quality 80.
+Chrome encodes the PNGs of all tabs on one thread, which is what keeps the
+video scene, whose frames compress poorly, behind: `--html-browsers 2`
+splits the tabs over two Chrome processes and brought that scene from
+about 7.0 s to about 6.5 s in the headless shell in a separate measurement,
+for about 1 GB more memory. The pictures of a page's `<video>` are decoded
+by FFmpeg, not by seeking the element. Use the html layer for what the
+format cannot draw, not for what it can.
 
 **Cached html frames.** Captured frames are kept in the html frame cache,
 so a second render of an unchanged page does not start Chrome. One cached
@@ -139,15 +166,13 @@ and scaling the video).
   and Chrome is a large part of the Chrome-based times. On longer videos
   the ratios will differ; a one-minute scene would be needed to say by how
   much.
-- The two Chrome-based paths did not use the same browser: HyperFrames
-  brings its own chrome-headless-shell 158, while the html layer found the
-  full Google Chrome 159 installed on the machine (run with
-  `--headless=new`). The two builds differ in version and in kind, so part
-  of the difference between those rows may be the browser. To compare like
-  with like, render the html layer with HyperFrames' browser, for example
-  `--chrome-path ~/.cache/hyperframes/chrome/chrome-headless-shell/mac_arm-158.0.8127.107/chrome-headless-shell-mac-arm64/chrome-headless-shell`
-  added to its command in `compare-hyperframes.py` (the path differs by
-  platform and version); that was not measured here.
+- The two Chrome-based paths do not use the same browser by default:
+  HyperFrames brings its own chrome-headless-shell 158, while the html
+  layer uses a chrome-headless-shell if it finds one on the `PATH` or in
+  Puppeteer's cache and otherwise the installed Chrome (here Google Chrome
+  159, run with `--headless=new`). The second table gives the html layer
+  HyperFrames' browser through `--chrome-path`, so that like is compared
+  with like.
 - Encoder settings are not identical. All encode with libx264 at CRF 20,
   but fastframes uses preset `fast` and HyperFrames a lighter one (its
   streams report `subme=4`, `rc_lookahead=20` against `subme=6`,
@@ -229,10 +254,10 @@ it varied by up to about 30 MB between runs.
   271 to 199 MB, 346 to 167 MB). The process-tree peak did not, because it
   is the FFmpeg encoder's; lowering it would mean changing the encoder's
   threading or lookahead, which changes speed and the encoded stream.
-- **Binary size.** 7,489,248 bytes (7.1 MiB; macOS arm64, stripped) at
-  commit `ca08e39`, with the SVG rasterizer and the html layer client; it
+- **Binary size.** 7,571,952 bytes (7.2 MiB; macOS arm64, stripped) at
+  commit `e27ecb2`, with the SVG rasterizer and the html layer client; it
   was 4.9 MB at commit `e33de08`, before them. The test suite at that
-  commit: 1,193 tests pass, 7 are ignored (macOS, with Chrome and GSAP).
+  commit: 1,225 tests pass, 7 are ignored (macOS, with Chrome and GSAP).
 - **Workers:** frames held in memory grow with the number of workers (two
   batches of `workers` frames rendered and two decoded, 8 MB each at
   1080x1920), while more than about five workers did not make these scenes
