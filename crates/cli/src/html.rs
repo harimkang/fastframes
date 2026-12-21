@@ -330,6 +330,7 @@ fn start(
         path: chrome.path.clone(),
         extra_args: chrome.identity.args.clone(),
         allow_network: opts.allow_network,
+        proxy: Some(server.address()),
         timeouts,
     })
     .map_err(|e| environment(None, &e))?;
@@ -415,6 +416,8 @@ struct Tab {
     violations_seen: usize,
     /// Missing files of `scope` already reported.
     missing_seen: usize,
+    /// Requests for other hosts refused by `scope` already reported.
+    proxied_seen: usize,
     /// Load counter at last use, for closing the least recently used tab.
     used: u64,
 }
@@ -1016,6 +1019,11 @@ impl<'a> HtmlPool<'a> {
                 events.push(PageEvent::FileMissing(path.clone(), page.clone()));
             }
             tab.missing_seen = missing.len();
+            let proxied = tab.scope.proxied();
+            for url in proxied.iter().skip(tab.proxied_seen) {
+                events.push(PageEvent::NetworkBlocked(url.clone()));
+            }
+            tab.proxied_seen = proxied.len();
         }
         events
     }
@@ -1247,6 +1255,8 @@ impl<'a> HtmlPool<'a> {
                 .iter()
                 .map(|(path, page)| PageEvent::FileMissing(path.clone(), page.clone())),
         );
+        let proxied = scope.proxied();
+        events.extend(proxied.iter().cloned().map(PageEvent::NetworkBlocked));
         self.handle_events(id, events)?;
         ready.map_err(|e| failure(&info, &e, &self.timeouts))?;
         Ok(Tab {
@@ -1255,6 +1265,7 @@ impl<'a> HtmlPool<'a> {
             scope,
             violations_seen: violations.len(),
             missing_seen: missing.len(),
+            proxied_seen: proxied.len(),
             used: self.clock,
         })
     }
@@ -1435,6 +1446,9 @@ fn probe_node(
     }
     for (path, page) in server.missing() {
         events.push(PageEvent::FileMissing(path, page));
+    }
+    for url in server.proxied() {
+        events.push(PageEvent::NetworkBlocked(url));
     }
     out.extend(events.iter().filter_map(|e| event_diag(info, e)));
     if let Err(e) = outcome {

@@ -593,6 +593,27 @@ fn server_scopes_record_their_own_requests() {
 }
 
 #[test]
+fn server_refuses_requests_for_other_hosts() {
+    let t = TempDir::new("srv-proxy");
+    let root = t.path().join("doc");
+    write(&root.join("p.html"), b"<p>");
+    let server = ProjectServer::start(&root).unwrap();
+    let a = server.scope();
+    let from_page = format!("Referer: {}p.html\r\n", a.base_url());
+    // Sent to the server as a proxy, for a page of `a`.
+    let (status, _, _) = http(&a, "http://127.0.0.1:9/spec?x=1", &from_page);
+    assert_eq!(status, 403);
+    // The browser's own traffic, with no page: only in the server's list.
+    assert_eq!(http(&a, "http://update.example/x", "").0, 403);
+    assert_eq!(http(&a, "http://127.0.0.1:9/spec?x=1", &from_page).0, 403);
+    assert_eq!(a.proxied(), vec!["http://127.0.0.1:9/spec?x=1".to_string()]);
+    assert_eq!(server.proxied().len(), 2, "{:?}", server.proxied());
+    assert!(a.violations().is_empty() && a.missing().is_empty());
+    // The server's own files are still served.
+    assert_eq!(http(&a, &format!("{}p.html", token_prefix(&a)), "").0, 200);
+}
+
+#[test]
 fn server_lists_missing_files_a_page_asked_for() {
     let t = TempDir::new("srv-missing");
     let root = t.path().join("doc");

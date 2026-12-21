@@ -1657,7 +1657,13 @@ captures the page again. After adding a page, look at a frame (`frame` or
 `sheet`) to see that everything it needs is in place.
 
 There is no network access by default. A request to any other host is
-refused and reported as a warning (`html_network_blocked`). Two command-line
+refused and reported as a warning (`html_network_blocked`). This includes
+what the browser would fetch on its own on a page's behalf (prerendering,
+`<script type="speculationrules">`, `<link rel="preconnect">`): without
+network access Chrome connects to nothing but the project server, which
+refuses every other address. So that such a refusal can be blamed on its
+page, files are then served with `Referrer-Policy: unsafe-url` (a page's
+own policy still applies to its requests). Two command-line
 options open it up (see [cli.md](cli.md)):
 
 - `--map-url <URL>=<FILE>` answers requests for exactly that URL with a

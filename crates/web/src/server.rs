@@ -75,6 +75,8 @@ struct Record {
     /// Files inside the root that a page asked for and that are not there:
     /// (path, the asking page's path), one entry per path.
     missing: Mutex<Vec<(String, String)>>,
+    /// Requests for other hosts, sent to the server as a proxy.
+    proxied: Mutex<Vec<String>>,
 }
 
 /// The most missing files one record keeps.
@@ -175,6 +177,19 @@ impl ProjectServer {
             token,
             thread: None,
         }
+    }
+
+    /// `127.0.0.1:<port>`.
+    pub fn address(&self) -> String {
+        self.addr.to_string()
+    }
+
+    /// Requests the server refused because they were for another host:
+    /// the browser sent them to the server as its proxy (see
+    /// [`ChromeConfig::proxy`](crate::ChromeConfig::proxy)). Each URL once,
+    /// at most 10 000.
+    pub fn proxied(&self) -> Vec<String> {
+        lock(&self.record.proxied).clone()
     }
 
     /// `http://127.0.0.1:<port>/<token>/`, ending with a slash.
@@ -358,7 +373,15 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     else {
         return Ok(None);
     };
-    if !version.starts_with("HTTP/1.") || !target.starts_with('/') {
+    // Origin form, or what a browser sends a proxy: an absolute URL or
+    // CONNECT with an authority.
+    let proxied = method == "CONNECT"
+        || ["http://", "https://", "ws://", "wss://"].iter().any(|p| {
+            target
+                .get(..p.len())
+                .is_some_and(|t| t.eq_ignore_ascii_case(p))
+        });
+    if !version.starts_with("HTTP/1.") || !(target.starts_with('/') || proxied) {
         return Ok(None);
     }
     let mut range = None;
@@ -409,6 +432,29 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
     let Some(req) = read_request(&mut stream)? else {
         return respond_status(&mut stream, "400 Bad Request", "");
     };
+    // A request for another host (an absolute URL, or CONNECT): the browser
+    // took the server for its proxy. Refused, and recorded for the page
+    // that caused it (by its Referer), if any.
+    if req.method == "CONNECT" || !req.target.starts_with('/') {
+        let url = if req.method == "CONNECT" {
+            format!("https://{}/", req.target)
+        } else {
+            req.target.clone()
+        };
+        let mut r = vec![Arc::clone(&sh.all)];
+        if let Some(s) = scope_of(sh, "", req.referer.as_deref()) {
+            if !Arc::ptr_eq(&s, &sh.all) {
+                r.push(s);
+            }
+        }
+        for rec in r {
+            let mut p = lock(&rec.proxied);
+            if p.len() < MAX_MISSING && !p.contains(&url) {
+                p.push(url.clone());
+            }
+        }
+        return respond_status(&mut stream, "403 Forbidden", "");
+    }
     let head_only = match req.method.as_str() {
         "GET" => false,
         "HEAD" => true,
@@ -483,7 +529,10 @@ fn handle(mut stream: TcpStream, sh: &Shared) -> io::Result<()> {
     let mime = mime_for(&file_path);
     let csp = lock(&sh.csp)
         .as_ref()
-        .map(|p| format!("Content-Security-Policy: {p}\r\n"))
+        // With the policy (the network is off) requests to other hosts can
+        // only reach this server as their proxy; the full referrer, with
+        // the token, lets it tell which page made them.
+        .map(|p| format!("Content-Security-Policy: {p}\r\nReferrer-Policy: unsafe-url\r\n"))
         .unwrap_or_default();
     let (status, start, count, range_header) =
         match req.range.as_deref().map(|r| parse_range(r, len)) {

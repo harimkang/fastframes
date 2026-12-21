@@ -16,6 +16,7 @@ fn launch(chrome: &Path, scale: f64) -> Browser {
         path: chrome.to_path_buf(),
         extra_args: fastframes_web::extra_args_from_env(),
         allow_network: false,
+        proxy: None,
         timeouts: Timeouts::scaled(scale),
     })
     .expect("Chrome launches")
@@ -187,6 +188,7 @@ fn never_ready_page_is_a_load_timeout() {
         path: chrome.to_path_buf(),
         extra_args: fastframes_web::extra_args_from_env(),
         allow_network: false,
+        proxy: None,
         timeouts: fastframes_web::Timeouts {
             load: std::time::Duration::from_millis(1500),
             ..Timeouts::scaled(1.0)
@@ -476,6 +478,7 @@ fn launch_with(chrome: &Path, timeouts: Timeouts, allow_network: bool) -> Browse
         path: chrome.to_path_buf(),
         extra_args: fastframes_web::extra_args_from_env(),
         allow_network,
+        proxy: None,
         timeouts,
     })
     .expect("Chrome launches")
@@ -539,24 +542,38 @@ a.addEventListener("seeked", () => {
     );
 }
 
-/// Accepts connections on a loopback port and counts them.
+/// Accepts connections on a loopback port, counts them and keeps the first
+/// line each sent (empty for a connection that sent nothing).
 struct Listener {
     port: u16,
     hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 fn listener() -> Listener {
+    use std::io::Read;
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let h = hits.clone();
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (h, ls) = (hits.clone(), lines.clone());
     std::thread::spawn(move || {
         for s in l.incoming() {
             h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            drop(s);
+            let ls = ls.clone();
+            std::thread::spawn(move || {
+                let Ok(mut s) = s else { return };
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                let mut buf = [0u8; 256];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                ls.lock()
+                    .unwrap()
+                    .push(text.lines().next().unwrap_or("").to_string());
+            });
         }
     });
-    Listener { port, hits }
+    Listener { port, hits, lines }
 }
 
 const NET_APIS_PAGE: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"></head><body>
@@ -1604,4 +1621,61 @@ fn frames_and_workers_follow_every_seek() {
         a_frames[0] != a_frames[1],
         "different times should draw differently"
     );
+}
+
+#[test]
+fn hints_and_speculation_open_no_connection() {
+    let Some(chrome) = common::chrome_or_skip("hints_and_speculation_open_no_connection") else {
+        return;
+    };
+    let t = TempDir::new("chrome-hints");
+    let local = listener();
+    let u = format!("http://127.0.0.1:{}", local.port);
+    common::write(
+        &t.path().join("hints.html"),
+        format!(
+            "<!doctype html><html><head>\
+             <link rel=preconnect href=\"{u}/\">\
+             <link rel=dns-prefetch href=\"{u}/\">\
+             <link rel=prefetch href=\"{u}/prefetch\">\
+             <link rel=prerender href=\"{u}/prerender\">\
+             <script type=speculationrules>{{\"prerender\":[{{\"urls\":[\"{u}/spec-prerender\"]}}],\
+             \"prefetch\":[{{\"urls\":[\"{u}/spec-prefetch\"]}}]}}</script>\
+             </head><body>x<script>\
+             const l = document.createElement('link'); l.rel = 'prerender'; l.href = '{u}/dyn';\
+             document.head.appendChild(l);\
+             window.__ff.ready = new Promise(r => setTimeout(r, 1500));\
+             </script></body></html>"
+        )
+        .as_bytes(),
+    );
+    let server = ProjectServer::start(t.path()).unwrap();
+    let browser = Browser::launch(&ChromeConfig {
+        path: chrome.to_path_buf(),
+        extra_args: fastframes_web::extra_args_from_env(),
+        allow_network: false,
+        proxy: Some(server.address()),
+        timeouts: Timeouts::scaled(1.0),
+    })
+    .expect("Chrome launches");
+    let mut page = browser
+        .open(&spec("hints.html", [50, 50]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    page.capture(0.0).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(
+        local.hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a hint or speculation rule connected: {:?} {:?}",
+        local.lines.lock().unwrap(),
+        page.take_events()
+    );
+    // What the browser tried itself went to the server and is listed.
+    let proxied = server.proxied();
+    assert!(
+        proxied.contains(&format!("{u}/spec-prefetch")),
+        "{proxied:?}"
+    );
+    assert!(server.violations().is_empty(), "{:?}", server.violations());
 }

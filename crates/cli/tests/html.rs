@@ -1972,3 +1972,54 @@ fn check_warns_about_a_missing_project_file() {
         .unwrap()
         .contains("pages/img/missing.png"));
 }
+
+#[test]
+fn speculation_and_hints_reach_no_other_address() {
+    let Some(chrome) = chrome_or_skip("speculation_and_hints_reach_no_other_address") else {
+        return;
+    };
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(s);
+        }
+    });
+    let u = format!("http://127.0.0.1:{port}");
+    let p = Project::new();
+    p.write(
+        "spec.html",
+        &format!(
+            "<!doctype html><html><head>\
+             <link rel=preconnect href=\"{u}/\"><link rel=prerender href=\"{u}/prerender\">\
+             <script type=speculationrules>{{\"prerender\":[{{\"urls\":[\"{u}/spec-prerender\"]}}],\
+             \"prefetch\":[{{\"urls\":[\"{u}/spec-prefetch\"]}}]}}</script></head><body><script>\
+             window.__ff.ready = new Promise(r => setTimeout(r, 1500));\
+             window.__ff.seek = () => {{}};</script></body></html>"
+        ),
+    );
+    p.doc("doc.ff.json", &html_doc("spec.html", 0.1, json!({})));
+    let o = p.run(&[
+        "hash",
+        "doc.ff.json",
+        "--json",
+        "--no-cache",
+        "--chrome-path",
+        chrome.arg(),
+    ]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let v = json_of(&o);
+    let all = json!({ "diagnostics": v["warnings"] });
+    let blocked = diags(&all, "html_network_blocked");
+    assert!(
+        blocked
+            .iter()
+            .any(|d| d["message"].as_str().unwrap().contains("/spec-prefetch")),
+        "{v:#}"
+    );
+}

@@ -26,6 +26,13 @@ pub struct ChromeConfig {
     pub extra_args: Vec<String>,
     /// Without it, host resolution is disabled for everything but loopback.
     pub allow_network: bool,
+    /// The project server's address (`127.0.0.1:<port>`, see
+    /// [`ProjectServer::address`](crate::ProjectServer::address)). Without
+    /// network access it is the only address the browser connects to
+    /// directly: everything else goes to it as a proxy, which refuses. This
+    /// stops what request interception does not see (prerendering,
+    /// speculation rules, preconnects).
+    pub proxy: Option<String>,
     pub timeouts: Timeouts,
 }
 
@@ -83,6 +90,12 @@ pub(crate) fn chrome_args(cfg: &ChromeConfig, profile: &Path) -> Vec<String> {
     }
     if !cfg.allow_network {
         args.push("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".to_string());
+        if let Some(addr) = &cfg.proxy {
+            args.push(format!("--proxy-server=http://{addr}"));
+            // Loopback is direct by default; `<-loopback>` (which must come
+            // first) takes that back, so only the server itself is.
+            args.push(format!("--proxy-bypass-list=<-loopback>;{addr}"));
+        }
     }
     args.extend(cfg.extra_args.iter().cloned());
     args
@@ -404,5 +417,32 @@ fn launch_impl(cfg: &ChromeConfig) -> Result<Browser, WebError> {
                 other => other,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(allow_network: bool) -> ChromeConfig {
+        ChromeConfig {
+            path: PathBuf::from("/bin/chrome"),
+            extra_args: vec!["--extra".into()],
+            allow_network,
+            proxy: Some("127.0.0.1:4000".into()),
+            timeouts: Timeouts::scaled(1.0),
+        }
+    }
+
+    #[test]
+    fn without_network_the_server_is_the_only_direct_address() {
+        let args = chrome_args(&cfg(false), Path::new("/tmp/p"));
+        assert!(args.contains(&"--proxy-server=http://127.0.0.1:4000".to_string()));
+        // `<-loopback>` must come first, or Chrome sends the server's own
+        // requests to the proxy too.
+        assert!(args.contains(&"--proxy-bypass-list=<-loopback>;127.0.0.1:4000".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("--extra"));
+        let open = chrome_args(&cfg(true), Path::new("/tmp/p"));
+        assert!(!open.iter().any(|a| a.starts_with("--proxy")), "{open:?}");
     }
 }

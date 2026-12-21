@@ -20,6 +20,7 @@ fn config(script: &Path, extra: Vec<String>) -> ChromeConfig {
         path: script.to_path_buf(),
         extra_args: extra,
         allow_network: false,
+        proxy: None,
         timeouts: Timeouts::scaled(0.05),
     }
 }
