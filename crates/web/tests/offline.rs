@@ -721,7 +721,7 @@ fn html_cache_key_covers_the_injected_scripts() {
     let t = TempDir::new("cache-scripts");
     let key = base_key(t.path());
     let v: serde_json::Value = serde_json::from_str(&key.canonical_json()).unwrap();
-    assert_eq!(v["v"], 9);
+    assert_eq!(v["v"], 10);
     assert_eq!(v["scripts"].as_str().unwrap().len(), 64);
 }
 
@@ -761,7 +761,7 @@ fn html_cache_round_trips_and_resets_on_changed_files() {
     let meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(cache.dir().join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["format"], "fastframes-html-cache");
-    assert_eq!(meta["version"], 9);
+    assert_eq!(meta["version"], 10);
     assert_eq!(meta["chrome_product"], "HeadlessChrome/1");
     drop((gen, cache));
 

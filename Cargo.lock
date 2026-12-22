@@ -441,6 +441,7 @@ dependencies = [
 name = "fastframes-web"
 version = "0.1.0"
 dependencies = [
+ "nix",
  "png",
  "serde_json",
  "sha2",

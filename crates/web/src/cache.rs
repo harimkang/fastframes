@@ -47,8 +47,9 @@ const FORMAT: &str = "fastframes-html-cache";
 /// the frame's time, the first frame included. 8: video pictures are decoded
 /// by FFmpeg, and the key records which program showed them. 9: a frame
 /// settles one animation frame sooner, so work a page queues for more frames
-/// after its seek may be left out.
-const VERSION: u64 = 9;
+/// after its seek may be left out. 10: animations do not run between frames,
+/// so one that ended before the first seek is sought too.
+const VERSION: u64 = 10;
 /// The marker of a key whose page used the network.
 const NETWORK_USED: &str = "network-used";
 /// Prefix of generation directories.
