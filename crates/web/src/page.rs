@@ -447,9 +447,13 @@ impl Page {
         // Setting the tab up is the browser's business (start timeout); the
         // load timeout runs from navigation.
         let budget = timeouts.start;
+        // Each tab in a window of its own: on Linux, tabs that share a
+        // window are drawn only while they are the window's front tab, so
+        // the others got animation frames late and their screenshots never
+        // finished (macOS drew them all).
         let created = conn.call(
             "Target.createTarget",
-            json!({"url": "about:blank", "background": false}),
+            json!({"url": "about:blank", "background": false, "newWindow": true}),
             None,
             "open",
             budget,

@@ -1913,13 +1913,15 @@ host's installed fonts; declare every font with `@font-face` from a project
 file, or frames differ between machines.
 
 The pixels of an html layer depend on the Chrome build and the platform:
-another Chrome version may draw text or anti-aliasing slightly differently.
-With one Chrome on one machine, a frame is the same in every run, for any
-`--workers` and `--html-pages`, and with the cache on or off, as long as the
+another Chrome version, or the same version on Linux and on macOS, may draw
+text or anti-aliasing slightly differently. With one Chrome on one machine, a
+frame is the same in every run, for any `--workers`, `--html-pages` and
+`--html-browsers`, and with the cache on or off, as long as the
 page's picture depends on `t` only (see above). To make that hold, Chrome
 draws pages on the CPU (rasterizing and compositing; GPU drawing through
 SwiftShader rounded anti-aliased edges differently from run to run and when
-several tabs drew at once), and every frame is drawn anew: while a frame is
+several tabs drew at once), each tab is a window of its own (on Linux, Chrome
+draws only the front tab of a window), and every frame is drawn anew: while a frame is
 sought the page's content is hidden (opacity 0 on the root element, from a
 style sheet of the shim's own) for one drawn frame, and shown again before
 the frame settles, so the settling frames draw everything, video pictures
