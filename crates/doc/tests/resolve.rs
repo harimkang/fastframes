@@ -611,6 +611,52 @@ fn degenerate_geometry_is_accepted_or_reported_never_a_panic() {
     assert_eq!(report.diagnostics[0].code, "empty_scene");
 }
 
+/// `letter_spacing` runs from minus half the size to 10 times the size, on
+/// the node and on a span (against the span's own size).
+#[test]
+fn letter_spacing_is_bounded_by_the_size() {
+    let text = |spacing: f64, span: Value| {
+        doc(vec![
+            json!({"type": "text", "id": "t", "dur": 1, "font": "main", "size": 20,
+            "letter_spacing": spacing, "spans": [{"text": "x"}, span]}),
+        ])
+    };
+    ok(&text(-10.0, json!({"text": "y", "letter_spacing": 200})));
+    ok(&text(
+        200.0,
+        json!({"text": "y", "size": 40, "letter_spacing": -20}),
+    ));
+    let d = fails(&text(-500.0, json!({"text": "y"})), "invalid_value");
+    assert_eq!(d.path, "/tracks/0/clips/0/letter_spacing");
+    assert!(d.message.contains("from -10 to 200 px"), "{}", d.message);
+    let d = fails(
+        &text(0.0, json!({"text": "y", "letter_spacing": 201})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/spans/1/letter_spacing");
+    let d = fails(
+        &text(
+            0.0,
+            json!({"text": "y", "size": "0.5x", "letter_spacing": -6}),
+        ),
+        "invalid_value",
+    );
+    assert!(d.message.contains("from -5 to 100 px"), "{}", d.message);
+    // The node's value, inherited by a smaller span, is checked against it.
+    let d = fails(
+        &text(-10.0, json!({"text": "y", "size": 10})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/spans/1/size");
+    assert!(d.message.contains("the node's"), "{}", d.message);
+    assert!(d.message.contains("from -5 to 100 px"), "{}", d.message);
+    // Its own value wins.
+    ok(&text(
+        -10.0,
+        json!({"text": "y", "size": 10, "letter_spacing": -5}),
+    ));
+}
+
 #[test]
 fn nesting_is_bounded() {
     fn nested(depth: usize) -> Value {
@@ -1098,7 +1144,18 @@ fn absurd_numbers_are_errors_not_panics() {
         json!({"type": "rect", "id": "a", "dur": 1, "fill": "#fff",
         "animate": [{"prop": "opacity", "keyframes": [{"t": 1e300, "value": 1}]}]}),
     ]);
-    diag(&build(&kf).1, "invalid_keyframes");
+    let report = build(&kf).1;
+    let d = diag(&report, "invalid_keyframes");
+    // The time is written in exponent form, not as 300 digits.
+    assert!(d.message.contains("1e300 s"), "{}", d.message);
+    assert!(d.message.len() < 120, "{}", d.message);
+    let back = doc(vec![
+        json!({"type": "rect", "id": "a", "dur": 1, "fill": "#fff",
+        "animate": [{"prop": "opacity", "keyframes": [{"t": 0.5, "value": 1}, {"t": 1e-9, "value": 0}]}]}),
+    ]);
+    let report = build(&back).1;
+    let d = diag(&report, "invalid_keyframes");
+    assert!(d.message.contains("1e-9 s"), "{}", d.message);
     let clip = doc(vec![
         json!({"type": "video", "id": "v", "src": "a.mp4", "speed": 1e-300, "dur": 1e300}),
     ]);
@@ -1261,4 +1318,339 @@ fn a_clip_whose_incoming_and_outgoing_transitions_overlap_is_rejected() {
         clip("b", 3.0, 2.0, Some(0.5)),
     ]);
     ok(&raw);
+}
+
+// --- effects, blend and backdrop ------------------------------------------------
+
+fn fx(extra: Value) -> Value {
+    let mut r = json!({"type": "rect", "id": "r", "dur": 1, "fill": "#fff"});
+    for (k, v) in extra.as_object().unwrap() {
+        r[k] = v.clone();
+    }
+    doc(vec![r])
+}
+
+#[test]
+fn effects_lower_to_the_scene() {
+    use fastframes_doc::{Blend, SBackdrop, SEffect, SShadow};
+    let scene = ok(&fx(json!({
+        "effects": [{"type": "blur", "radius": 8},
+                    {"type": "drop_shadow", "dx": 0, "dy": 8, "blur": 24, "color": "#00000080"}],
+        "blend": "color-dodge",
+        "backdrop": {"blur": 20}
+    })));
+    let c = &node(&scene, "r").common;
+    assert_eq!(
+        c.effects,
+        vec![
+            SEffect::Blur(8.0),
+            SEffect::DropShadow(SShadow {
+                dx: 0.0,
+                dy: 8.0,
+                blur: 24.0,
+                color: [0, 0, 0, 128]
+            })
+        ]
+    );
+    assert_eq!(c.blend, Blend::ColorDodge);
+    assert_eq!(
+        c.backdrop,
+        Some(SBackdrop {
+            blur: 20.0,
+            brightness: 1.0,
+            saturate: 1.0
+        })
+    );
+    // Defaults.
+    let plain = ok(&fx(json!({})));
+    let c = &node(&plain, "r").common;
+    assert!(c.effects.is_empty());
+    assert_eq!(c.blend, Blend::Normal);
+    assert_eq!(c.backdrop, None);
+}
+
+#[test]
+fn effect_values_out_of_range_are_invalid() {
+    let d = fails(
+        &fx(json!({"effects": [{"type": "blur", "radius": 300}]})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/effects/0/radius");
+    assert!(!d.next.is_empty());
+    for (effect, path) in [
+        (json!({"type": "brightness", "amount": 10.5}), "amount"),
+        (json!({"type": "grayscale", "amount": 1.5}), "amount"),
+        (json!({"type": "invert", "amount": -0.1}), "amount"),
+        (
+            json!({"type": "drop_shadow", "dx": 0, "dy": 0, "blur": 251, "color": "#000"}),
+            "blur",
+        ),
+    ] {
+        let d = fails(&fx(json!({"effects": [effect]})), "invalid_value");
+        assert_eq!(d.path, format!("/tracks/0/clips/0/effects/0/{path}"));
+    }
+    let d = fails(
+        &fx(json!({"backdrop": {"blur": 10, "saturate": 11}})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/backdrop/saturate");
+    let d = fails(
+        &fx(
+            json!({"effects": [{"type": "drop_shadow", "dx": 0, "dy": 0, "blur": 1, "color": "red"}]}),
+        ),
+        "invalid_color",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/effects/0/color");
+    // Extremes of the ranges are fine.
+    ok(&fx(
+        json!({"effects": [{"type": "blur", "radius": 250}, {"type": "brightness", "amount": 10},
+                              {"type": "hue_rotate", "deg": -720}]}),
+    ));
+}
+
+#[test]
+fn backdrop_needs_a_shape() {
+    let raw = doc(vec![json!({
+        "type": "text", "id": "t", "dur": 1, "text": "Hi", "font": "main", "size": 40,
+        "box": {"w": 100}, "backdrop": {"blur": 10}
+    })]);
+    let d = fails(&raw, "backdrop_needs_shape");
+    assert_eq!(d.path, "/tracks/0/clips/0/backdrop");
+    assert!(!d.next.is_empty());
+    for shape in [
+        json!({"type": "ellipse", "id": "e", "dur": 1, "fill": "#fff", "backdrop": {"blur": 4}}),
+        json!({"type": "path", "id": "p", "dur": 1, "d": "M0 0 L10 0 L10 10 Z", "backdrop": {"blur": 4}}),
+    ] {
+        ok(&doc(vec![shape]));
+    }
+}
+
+#[test]
+fn effects_on_audio_are_not_applicable() {
+    let loader = MemLoader::default().with_media("a.wav", 5.0);
+    let raw = doc(vec![json!({
+        "type": "audio", "id": "a", "src": "a.wav", "dur": 1,
+        "effects": [{"type": "blur", "radius": 1}], "blend": "screen"
+    })]);
+    let d = fails_with(&raw, "field_not_applicable", &loader);
+    assert_eq!(d.path, "/tracks/0/clips/0/effects");
+    assert!(!d.next.is_empty());
+    assert_eq!(
+        d.fix,
+        Some(vec![
+            json!({"op": "set", "id": "a", "path": "effects", "value": null})
+        ])
+    );
+    let (_, report) = build_with(&raw, &loader);
+    assert_eq!(
+        code_list(&report)
+            .iter()
+            .filter(|c| **c == "field_not_applicable")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn effect_props_must_match_the_effect() {
+    let anim = |prop: &str, to: Value| json!([{"prop": prop, "to": to, "dur": 1}]);
+    let d = fails(
+        &fx(json!({"effects": [{"type": "blur", "radius": 4}],
+                   "animate": anim("effects.0.amount", json!(0.5))})),
+        "invalid_anim_prop",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/animate/0/prop");
+    assert!(d.message.contains("blur"), "{}", d.message);
+    let d = fails(
+        &fx(json!({"effects": [{"type": "blur", "radius": 4}],
+                   "animate": anim("effects.1.radius", json!(1))})),
+        "invalid_anim_prop",
+    );
+    assert!(d.message.contains("effect 1"), "{}", d.message);
+    fails(
+        &fx(json!({"animate": anim("backdrop.blur", json!(1))})),
+        "invalid_anim_prop",
+    );
+
+    let scene = ok(&fx(json!({
+        "effects": [{"type": "brightness", "amount": 1},
+                    {"type": "drop_shadow", "dx": 0, "dy": 0, "blur": 4, "color": "#000"}],
+        "backdrop": {"blur": 2},
+        "animate": [anim("effects.0.amount", json!(2))[0].clone(),
+                    anim("effects.1.color", json!("#ff0000"))[0].clone(),
+                    anim("backdrop.saturate", json!(3))[0].clone()]
+    })));
+    let anims = &node(&scene, "r").common.anims;
+    assert_eq!(anims.len(), 3);
+    // `from` defaults to the static value.
+    assert_eq!(anims[0].keys[0].value, AnimValue::Number(1.0));
+    assert_eq!(anims[1].keys[0].value, AnimValue::Color([0, 0, 0, 255]));
+    assert_eq!(anims[1].keys[1].value, AnimValue::Color([255, 0, 0, 255]));
+    assert_eq!(anims[2].keys[0].value, AnimValue::Number(1.0));
+}
+
+#[test]
+fn animated_effect_values_must_be_in_range() {
+    let d = fails(
+        &fx(json!({"effects": [{"type": "grayscale", "amount": 0}],
+                   "animate": [{"prop": "effects.0.amount", "to": 2, "dur": 1}]})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/animate/0/to");
+    let d = fails(
+        &fx(json!({"backdrop": {"blur": 2},
+                   "animate": [{"prop": "backdrop.blur", "keyframes": [{"t": 0, "value": 0}, {"t": 1, "value": 300}]}]})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/animate/0/keyframes/1/value");
+}
+
+#[test]
+fn overrides_reach_into_effects() {
+    use fastframes_doc::{Override, SEffect};
+    let raw = fx(json!({"effects": [{"type": "blur", "radius": 8}]}));
+    let extra = BindInputs {
+        overrides: vec![Override {
+            id: "r".into(),
+            set: [("effects.0.radius".to_string(), json!(4))]
+                .into_iter()
+                .collect(),
+        }],
+        ..BindInputs::default()
+    };
+    let (scene, report) = fastframes_doc::build_scene(&raw, &extra, &MemLoader::default());
+    assert!(report.ok(), "{:#?}", report.diagnostics);
+    assert_eq!(
+        node(&scene.unwrap(), "r").common.effects,
+        vec![SEffect::Blur(4.0)]
+    );
+}
+
+#[test]
+fn effect_offsets_and_angles_are_bounded() {
+    let d = fails(
+        &fx(
+            json!({"effects": [{"type": "drop_shadow", "dx": 1e300, "dy": 0, "blur": 0, "color": "#000"}]}),
+        ),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/effects/0/dx");
+    assert!(d.message.contains("too large"), "{}", d.message);
+    assert!(d.message.contains("1e300"), "{}", d.message);
+    assert!(d.message.contains("1e6"), "{}", d.message);
+    assert!(d.message.len() < 200, "{}", d.message);
+    // Animated values obey the same limit.
+    let d = fails(
+        &fx(json!({"effects": [{"type": "hue_rotate", "deg": 0}],
+                   "animate": [{"prop": "effects.0.deg", "to": 2e6, "dur": 1}]})),
+        "invalid_value",
+    );
+    assert_eq!(d.path, "/tracks/0/clips/0/animate/0/to");
+    assert!(d.message.contains("2e6"), "{}", d.message);
+    fails(
+        &fx(
+            json!({"effects": [{"type": "drop_shadow", "dx": 0, "dy": 0, "blur": 0, "color": "#000"}],
+                   "animate": [{"prop": "effects.0.dy", "from": -2e6, "to": 0, "dur": 1}]}),
+        ),
+        "invalid_value",
+    );
+    ok(&fx(json!({"effects": [{"type": "hue_rotate", "deg": 0}],
+                  "animate": [{"prop": "effects.0.deg", "to": 720, "dur": 1}]})));
+}
+
+// --- html layers -------------------------------------------------------------------
+
+fn html(extra: Value) -> Value {
+    let mut node = json!({"type": "html", "id": "page", "dur": 2, "src": "page.html",
+                          "box": {"x": 0, "y": 0, "w": 1080, "h": 1920}});
+    for (k, v) in extra.as_object().unwrap() {
+        node[k] = v.clone();
+    }
+    doc(vec![node])
+}
+
+#[test]
+fn html_nodes_lower_with_defaults() {
+    use fastframes_doc::{Fit, HtmlSeek};
+    let scene = ok(&html(json!({})));
+    let SKind::Html(h) = &scene.tracks[0].nodes[0].kind else {
+        panic!("html")
+    };
+    assert_eq!(h.src, "page.html");
+    assert_eq!(h.vars, json!({}));
+    assert_eq!(h.viewport, None);
+    assert!(h.transparent);
+    assert_eq!(h.seek, HtmlSeek::Auto);
+    assert_eq!(h.fit, Fit::Fill);
+
+    let scene = ok(&html(
+        json!({"src": "intro/", "viewport": {"w": 4096, "h": 1},
+        "transparent": false, "seek": "function", "fit": "cover", "vars": {"a": [1, 2]}}),
+    ));
+    let SKind::Html(h) = &scene.tracks[0].nodes[0].kind else {
+        panic!("html")
+    };
+    assert_eq!(h.src, "intro/index.html");
+    assert_eq!(h.viewport, Some([4096, 1]));
+    assert!(!h.transparent);
+    assert_eq!(h.seek, HtmlSeek::Function);
+    assert_eq!(h.fit, Fit::Cover);
+    assert_eq!(h.vars, json!({"a": [1, 2]}));
+    for src in ["a.HTM", "b.Html", "c/d.htm"] {
+        ok(&html(json!({"src": src})));
+    }
+}
+
+#[test]
+fn html_needs_a_duration() {
+    let mut raw = html(json!({}));
+    raw["tracks"][0]["clips"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("dur");
+    let d = fails(&raw, "missing_duration");
+    assert!(!d.next.is_empty());
+}
+
+#[test]
+fn html_src_must_be_an_html_file_or_a_directory() {
+    for src in ["page.txt", "page.html.png", "", "page"] {
+        let d = fails(&html(json!({"src": src})), "invalid_value");
+        assert_eq!(d.path, "/tracks/0/clips/0/src", "{src}");
+        assert!(d.message.contains(".html"), "{}", d.message);
+        assert!(!d.next.is_empty());
+    }
+}
+
+#[test]
+fn html_viewport_and_vars_are_checked() {
+    for (w, h) in [(0, 10), (10, 0), (4097, 10), (10, 5000)] {
+        let d = fails(
+            &html(json!({"viewport": {"w": w, "h": h}})),
+            "invalid_value",
+        );
+        assert!(
+            d.path.starts_with("/tracks/0/clips/0/viewport/"),
+            "{}",
+            d.path
+        );
+    }
+    fails(&html(json!({"viewport": {"w": 10}})), "missing_field");
+    fails(&html(json!({"vars": [1, 2]})), "wrong_type");
+    fails(&html(json!({"seek": "gsap"})), "invalid_value");
+}
+
+#[test]
+fn html_vars_may_hold_bindings() {
+    let mut raw = html(json!({"vars": {"title": "$title", "nested": {"c": "$tokens.accent"}}}));
+    raw["inputs"] = json!({"title": {"type": "text", "default": "Hello"}});
+    raw["tokens"] = json!({"accent": "#ff0000"});
+    let scene = ok(&raw);
+    let SKind::Html(h) = &scene.tracks[0].nodes[0].kind else {
+        panic!("html")
+    };
+    assert_eq!(
+        h.vars,
+        json!({"title": "Hello", "nested": {"c": "#ff0000"}})
+    );
 }

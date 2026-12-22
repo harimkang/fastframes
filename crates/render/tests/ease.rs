@@ -1,7 +1,7 @@
 mod common;
 
 use fastframes_doc::{AnimValue, EaseDir, EaseFamily, Easing, Prop, SKind, Ticks};
-use fastframes_render::{ease, value_at};
+use fastframes_render::{ease, value_at, wiggle_noise};
 
 fn all_named() -> Vec<Easing> {
     let mut out = vec![
@@ -202,4 +202,49 @@ fn in_out_back_uses_the_standard_overshoot() {
         assert!((got - want(x)).abs() < 1e-5, "{x}: {got} vs {}", want(x));
     }
     assert!(ease(&e, 0.25) < -0.09);
+}
+
+// --- wiggle --------------------------------------------------------------------
+
+#[test]
+fn wiggle_noise_is_zero_at_whole_numbers() {
+    for seed in [0, 1, 7, 0xdead_beef, u32::MAX] {
+        for k in -20..=20 {
+            assert_eq!(wiggle_noise(seed, f64::from(k)), 0.0, "seed {seed}, x {k}");
+        }
+        for i in 0..1000 {
+            let n = wiggle_noise(seed, f64::from(i) * 0.037 - 5.0);
+            assert!((-1.0..=1.0).contains(&n), "{n}");
+        }
+    }
+    assert_eq!(wiggle_noise(3, f64::NAN), 0.0);
+    assert_eq!(wiggle_noise(3, f64::INFINITY), 0.0);
+}
+
+#[test]
+fn wiggle_noise_matches_its_definition() {
+    // SplitMix32 of `seed ^ i * 0x9E3779B9`, mapped to -1..1, as lattice
+    // gradients of quintic-faded gradient noise.
+    fn splitmix32(x: u32) -> u32 {
+        let mut z = x.wrapping_add(0x9E37_79B9);
+        z = (z ^ (z >> 16)).wrapping_mul(0x85EB_CA6B);
+        z = (z ^ (z >> 13)).wrapping_mul(0xC2B2_AE35);
+        z ^ (z >> 16)
+    }
+    let g = |seed: u32, i: u32| {
+        (splitmix32(seed ^ i.wrapping_mul(0x9E37_79B9)) as f64 / 4_294_967_296.0) * 2.0 - 1.0
+    };
+    for (seed, x) in [(1u32, 0.3f64), (1, 2.75), (42, 7.5), (9, 0.01)] {
+        let i = x.floor();
+        let u = x - i;
+        let fade = 6.0 * u.powi(5) - 15.0 * u.powi(4) + 10.0 * u.powi(3);
+        let (g0, g1) = (g(seed, i as u32), g(seed, i as u32 + 1));
+        let (a, b) = (g0 * u, g1 * (u - 1.0));
+        let want = (2.0 * (a + (b - a) * fade)).clamp(-1.0, 1.0);
+        let got = f64::from(wiggle_noise(seed, x));
+        assert!(
+            (got - want).abs() < 1e-5,
+            "seed {seed} x {x}: {got} vs {want}"
+        );
+    }
 }

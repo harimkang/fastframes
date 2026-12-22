@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/doc", "crates/text", "crates/render", "crates/media", "crates/cli"]
+members = ["crates/doc", "crates/text", "crates/render", "crates/media", "crates/web", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +17,7 @@ rustybuzz = { version = "0.20", default-features = false, features = ["std"] }
 unicode-linebreak = "0.1"
 unicode-segmentation = "1"
 unicode-script = "0.5"
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["std", "hardcoded-data"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 libm = "0.2"
 png = "0.18"
@@ -25,6 +26,8 @@ sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 rayon = "1"
 ctrlc = { version = "3", features = ["termination"] }
+resvg = { version = "0.51.0", default-features = false }
+roxmltree = "0.21.3"
 
 [profile.release]
 opt-level = 3

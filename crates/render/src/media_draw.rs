@@ -1,13 +1,21 @@
 //! Images and video frames: which source frame a node needs and how it is
 //! fitted into the node's box.
 
+use std::cell::RefCell;
+
 use fastframes_doc::{Fit, SKind, SNode, SVideo, Ticks};
-use tiny_skia::{FillRule, FilterQuality, Paint, Pattern, PixmapRef, SpreadMode, Transform};
+use tiny_skia::{
+    FillRule, FilterQuality, Mask, Paint, Path, Pattern, PixmapPaint, PixmapRef, SpreadMode,
+    Transform,
+};
 
 use crate::assets::{Assets, Image};
+use crate::cache::{draw_leaf, FrameCache};
 use crate::eval::NodeState;
-use crate::paint::Target;
+use crate::layout::rect_bounds;
+use crate::paint::{IRect, Target};
 use crate::raster::rect_path;
+use crate::svg::{is_svg_src, SvgImage};
 use crate::RenderError;
 
 /// Fixed-point factor of the playback speed.
@@ -95,8 +103,10 @@ fn fitted(fit: Fit, iw: f32, ih: f32, bw: f32, bh: f32) -> Fitted {
 }
 
 /// Draws the image or the current video frame of `node` into its box placed
-/// by `m`. Media is not cached: the decoded pixels are borrowed and sampled
-/// with a bilinear filter.
+/// by `m`. Raster media is not cached: the decoded pixels are borrowed and
+/// sampled with a bilinear filter. SVG images are rasterized into a leaf
+/// under the full transform.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_media(
     node: &SNode,
     s: &NodeState,
@@ -105,7 +115,26 @@ pub(crate) fn draw_media(
     opacity: f32,
     target: &mut Target,
     assets: &dyn Assets,
+    cache: &RefCell<FrameCache>,
 ) -> Result<(), RenderError> {
+    if let SKind::Image { src, fit, .. } = &node.kind {
+        if is_svg_src(src) {
+            if let Some(svg) = assets.svg(src) {
+                draw_svg(
+                    &svg,
+                    src,
+                    *fit,
+                    s.radius.max(0.0),
+                    s,
+                    m,
+                    opacity,
+                    target,
+                    cache,
+                );
+                return Ok(());
+            }
+        }
+    }
     let (src, fit, radius, image) = match &node.kind {
         // `s.radius` is the static radius with animations applied.
         SKind::Image { src, fit, .. } => (src, *fit, s.radius.max(0.0), assets.image(src)),
@@ -119,8 +148,65 @@ pub(crate) fn draw_media(
     draw_image(&image, src, node, fit, radius, s, m, opacity, target)
 }
 
+/// The rectangle of the box that shows the media, with rounded corners.
+fn region_path(f: &Fitted, radius: f32) -> Option<Path> {
+    let r = &f.region;
+    rect_path(r[0], r[1], r[2] - r[0], r[3] - r[1], radius)
+}
+
+/// Draws an SVG fitted into the node's box through the leaf cache: the
+/// document is rasterized at the device transform (so it stays sharp under
+/// any scale) and cut to the fitted region, rounded by `radius`.
 #[allow(clippy::too_many_arguments)]
-fn draw_image(
+fn draw_svg(
+    svg: &SvgImage,
+    src: &str,
+    fit: Fit,
+    radius: f32,
+    s: &NodeState,
+    m: Transform,
+    opacity: f32,
+    target: &mut Target,
+    cache: &RefCell<FrameCache>,
+) {
+    let [iw, ih] = svg.size();
+    let f = fitted(fit, iw, ih, s.w, s.h);
+    let Some(clip) = region_path(&f, radius) else {
+        return;
+    };
+    let place = Transform::from_row(f.scale[0], 0.0, 0.0, f.scale[1], f.offset[0], f.offset[1]);
+    let r = f.region;
+    draw_leaf(
+        cache,
+        target,
+        m,
+        opacity,
+        |mf| {
+            let b = rect_bounds(mf, r[0], r[1], r[2] - r[0], r[3] - r[1]);
+            Some([b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0])
+        },
+        |h| {
+            h.str("svg");
+            h.str(src);
+            for v in f.region.iter().chain(&f.scale).chain(&f.offset) {
+                h.f32(*v);
+            }
+            h.f32(radius);
+        },
+        |leaf, mf| {
+            let ts = leaf.local(mf);
+            let (w, h) = (leaf.pixmap.width(), leaf.pixmap.height());
+            resvg::render(svg.tree(), ts.pre_concat(place), &mut leaf.pixmap.as_mut());
+            if let Some(mut mask) = Mask::new(w, h) {
+                mask.fill_path(&clip, FillRule::Winding, true, ts);
+                leaf.pixmap.apply_mask(&mask);
+            }
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_image(
     image: &Image,
     src: &str,
     node: &SNode,
@@ -138,21 +224,14 @@ fn draw_image(
     let pixels =
         PixmapRef::from_bytes(&image.rgba, image.width, image.height).ok_or_else(unusable)?;
     let f = fitted(fit, image.width as f32, image.height as f32, s.w, s.h);
-    let region = &f.region;
-    let Some(path) = rect_path(
-        region[0],
-        region[1],
-        region[2] - region[0],
-        region[3] - region[1],
-        radius,
-    ) else {
+    let Some(path) = region_path(&f, radius) else {
         return Ok(());
     };
     let pattern = Pattern::new(
         pixels,
         SpreadMode::Pad,
         FilterQuality::Bilinear,
-        opacity,
+        1.0,
         Transform::from_row(f.scale[0], 0.0, 0.0, f.scale[1], f.offset[0], f.offset[1]),
     );
     let paint = Paint {
@@ -160,10 +239,47 @@ fn draw_image(
         anti_alias: true,
         ..Paint::default()
     };
-    let ts = target.local(m);
-    target
+    if opacity >= 1.0 {
+        let ts = target.local(m);
+        target
+            .pixmap
+            .fill_path(&path, &paint, FillRule::Winding, ts, target.mask.as_ref());
+        return Ok(());
+    }
+    // A pattern's own opacity does not mix with anti-aliased edge coverage
+    // correctly (a bright fringe on rounded edges), so a translucent image is
+    // drawn opaque into a layer over its bounds and composited with its
+    // opacity, as a translucent group would be.
+    let r = f.region;
+    let b = rect_bounds(&m, r[0], r[1], r[2] - r[0], r[3] - r[1]);
+    let Some(area) = IRect::round_out([b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0])
+        .and_then(|a| a.intersect(&target.rect()))
+    else {
+        return Ok(());
+    };
+    let Some(mut layer) = Target::new(area) else {
+        return Err(RenderError::Canvas {
+            width: area.w as u32,
+            height: area.h as u32,
+        });
+    };
+    let ts = layer.local(m);
+    layer
         .pixmap
-        .fill_path(&path, &paint, FillRule::Winding, ts, target.mask.as_ref());
+        .fill_path(&path, &paint, FillRule::Winding, ts, None);
+    let paint = PixmapPaint {
+        opacity,
+        quality: FilterQuality::Nearest,
+        ..PixmapPaint::default()
+    };
+    target.pixmap.draw_pixmap(
+        layer.x - target.x,
+        layer.y - target.y,
+        layer.pixmap.as_ref(),
+        &paint,
+        Transform::identity(),
+        target.mask.as_ref(),
+    );
     Ok(())
 }
 

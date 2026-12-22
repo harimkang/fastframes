@@ -1,0 +1,138 @@
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "background": "#0b1020"
+  },
+  "assets": {
+    "fonts": {
+      "bold": {
+        "src": "fonts/Pretendard-Bold.otf"
+      }
+    }
+  },
+  "tracks": [
+    {
+      "id": "bg",
+      "clips": [
+        {
+          "id": "backdrop",
+          "type": "rect",
+          "dur": 4,
+          "fill": {
+            "type": "radial",
+            "center": [
+              0.5,
+              0.45
+            ],
+            "radius": 0.75,
+            "stops": [
+              {
+                "offset": 0,
+                "color": "#1e1b4b"
+              },
+              {
+                "offset": 1,
+                "color": "#0b1020"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "scene",
+      "clips": [
+        {
+          "id": "cube",
+          "type": "html",
+          "src": "webgl/",
+          "dur": 4,
+          "box": {
+            "x": 0,
+            "y": 420,
+            "w": 1080,
+            "h": 1080
+          },
+          "vars": {
+            "speed": 0.25
+          }
+        }
+      ]
+    },
+    {
+      "id": "titles",
+      "clips": [
+        {
+          "id": "title",
+          "type": "text",
+          "dur": 4,
+          "box": {
+            "x": 90,
+            "y": 200,
+            "w": 900
+          },
+          "text": "Raw WebGL, frame by frame",
+          "font": "bold",
+          "size": 80,
+          "fill": "#f8fafc",
+          "align": "center",
+          "animate": [
+            {
+              "prop": "opacity",
+              "from": 0,
+              "to": 1,
+              "dur": 0.5,
+              "ease": "out-cubic"
+            },
+            {
+              "prop": "transform.translate.y",
+              "from": 40,
+              "to": 0,
+              "dur": 0.7,
+              "ease": "out-cubic"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "captions",
+      "clips": [
+        {
+          "id": "caption",
+          "type": "text",
+          "at": 0.4,
+          "dur": 3.6,
+          "box": {
+            "x": 90,
+            "y": 1600,
+            "w": 900
+          },
+          "text": "A page drawn by headless Chrome, under native text",
+          "font": "bold",
+          "size": 46,
+          "fill": "#cbd5e1",
+          "align": "center",
+          "background": {
+            "fill": "#0f172acc",
+            "padding": 24,
+            "radius": 20
+          },
+          "animate": [
+            {
+              "prop": "opacity",
+              "from": 0,
+              "to": 1,
+              "dur": 0.4,
+              "ease": "out-cubic"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

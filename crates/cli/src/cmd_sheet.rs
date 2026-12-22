@@ -1,11 +1,12 @@
 //! `fastframes sheet`: a contact sheet of frames.
 
-use fastframes_doc::{SKind, SNode, Scene, Ticks};
+use fastframes_doc::{SAnim, SKind, SNode, Scene, Ticks, REPEAT_FOREVER};
 use fastframes_render::{frame_time, Image};
 use serde_json::json;
 
 use crate::args::SheetArgs;
 use crate::cmd_frame::{check_frame, ensure_frames, frame_at, save_png, visible_ids};
+use crate::html::HtmlOptions;
 use crate::load;
 use crate::output::{round3, Failure, Outcome};
 use crate::pipeline::Pipeline;
@@ -66,11 +67,15 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
         *px = image::Rgba([BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 255]);
     }
 
-    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, true)?;
+    let pages = args.html_pages.unwrap_or(1) as usize;
+    let mut html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    html.browsers = args.html_browsers.unwrap_or(1) as usize;
+    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, !args.no_cache, html)?;
     let mut cell = 0u32;
-    pipeline.run(
+    let cancel = pipeline.html_cancel();
+    let run = pipeline.run(
         &frames,
-        None,
+        cancel,
         |_, shot| {
             let (col, row) = (cell % columns, cell / columns);
             let x0 = GUTTER + col * (cell_w + GUTTER);
@@ -94,7 +99,9 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
             Ok(())
         },
         |_| {},
-    )?;
+    );
+    let warnings = pipeline.html_warnings(args.json);
+    run?;
     save_png(&args.output, &sheet)?;
 
     let fps = scene.canvas.fps;
@@ -122,6 +129,7 @@ pub fn run(args: &SheetArgs) -> Result<Outcome, Failure> {
             "height": height,
             "columns": columns,
             "cells": cells,
+            "warnings": warnings,
         }),
         human,
     ))
@@ -154,8 +162,7 @@ fn settled(node: &SNode) -> Ticks {
         .common
         .anims
         .iter()
-        .filter_map(|a| a.keys.last())
-        .map(|k| k.t.0)
+        .filter_map(|a| anim_end(a, len))
         .max()
         .unwrap_or(0)
         .clamp(0, len);
@@ -165,6 +172,23 @@ fn settled(node: &SNode) -> Ticks {
         anim_end + (len - anim_end) / 2
     };
     Ticks(node.start.0 + offset)
+}
+
+/// When `a` stops changing, in clip time: its last key, or the end of its
+/// last play when it repeats (the clip's end, `len`, when it repeats
+/// forever), or the end of a wiggle.
+fn anim_end(a: &SAnim, len: i64) -> Option<i64> {
+    if let Some(w) = &a.wiggle {
+        return Some(w.start.0.saturating_add(w.dur.0));
+    }
+    let (first, last) = (a.keys.first()?.t.0, a.keys.last()?.t.0);
+    let span = last - first;
+    Some(match a.repeat {
+        Some(_) if span <= 0 => last,
+        Some(REPEAT_FOREVER) => len,
+        Some(n) => last.saturating_add(span.saturating_mul(i64::from(n))),
+        None => last,
+    })
 }
 
 /// Keeps `count` entries of an ascending list, evenly spread and always
@@ -247,6 +271,58 @@ mod tests {
         assert_eq!((t[0], t[3]), (0, 9));
         assert!(t.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(thin(v.clone(), 2), vec![0, 9]);
+    }
+
+    struct NoFiles;
+
+    impl fastframes_doc::Loader for NoFiles {
+        fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+            Err(format!("no file {path}"))
+        }
+
+        fn media_duration(&self, _: &str, _: fastframes_doc::MediaKind) -> Option<f64> {
+            None
+        }
+    }
+
+    /// The settled time, in seconds, of a 4 s rect with `anim`.
+    fn settled_at(anim: &str) -> f64 {
+        let json = format!(
+            r##"{{"format": "fastframes", "version": 1,
+                "canvas": {{"width": 100, "height": 100, "fps": 30, "background": "#000000"}},
+                "tracks": [{{"id": "t", "clips": [{{"type": "rect", "id": "r", "dur": 4,
+                    "fill": "#ffffff", "animate": [{anim}]}}]}}]}}"##
+        );
+        let raw: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let (scene, report) =
+            fastframes_doc::build_scene(&raw, &fastframes_doc::BindInputs::default(), &NoFiles);
+        let scene = scene.unwrap_or_else(|| panic!("{:#?}", report.diagnostics));
+        let t = settled(&scene.tracks[0].nodes[0]);
+        t.0 as f64 / fastframes_doc::TICKS_PER_SECOND as f64
+    }
+
+    #[test]
+    fn settled_waits_for_every_play_of_a_repeat() {
+        let once = r#"{"prop": "box.x", "from": 0, "to": 10, "dur": 1}"#;
+        assert_eq!(settled_at(once), 2.5);
+        // Two plays end at 2 s.
+        let twice = r#"{"prop": "box.x", "from": 0, "to": 10, "dur": 1, "repeat": 1}"#;
+        assert_eq!(settled_at(twice), 3.0);
+        // Playing forever runs to the end of the clip.
+        let forever = r#"{"prop": "box.x", "from": 0, "to": 10, "dur": 1, "repeat": "forever"}"#;
+        assert_eq!(settled_at(forever), 2.0);
+        // More plays than fit also run to the end.
+        let many = r#"{"prop": "box.x", "from": 0, "to": 10, "dur": 1, "repeat": 100}"#;
+        assert_eq!(settled_at(many), 2.0);
+    }
+
+    #[test]
+    fn settled_waits_for_a_wiggle_to_end() {
+        let shake = r#"{"prop": "box.x", "wiggle": {"amp": 5, "freq": 3}, "dur": 3}"#;
+        assert_eq!(settled_at(shake), 3.5);
+        // Without `dur` it shakes until the clip ends.
+        let forever = r#"{"prop": "box.x", "wiggle": {"amp": 5, "freq": 3}, "at": 1}"#;
+        assert_eq!(settled_at(forever), 2.0);
     }
 
     #[test]

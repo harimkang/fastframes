@@ -148,7 +148,14 @@ fn full() -> Value {
                 {"id": "aud", "type": "audio", "src": "a.wav", "trim": {"in": 0}, "speed": 1, "volume": 1,
                  "fade_in": 0.2, "fade_out": 0.3},
                 {"id": "c", "type": "component", "dur": 3, "use": "lower", "vars": {"name": "x"}},
-                {"id": "x", "type": "external", "dur": 3, "provider": "chart", "params": {"k": 1}}
+                {"id": "x", "type": "external", "dur": 3, "provider": "chart", "params": {"k": 1}},
+                {"id": "rich", "type": "text", "dur": 2, "font": ["brand", "cjk"], "size": 48,
+                 "underline": true, "strike": false, "highlight": "#ff0", "text_transform": "uppercase",
+                 "direction": "ltr", "ligatures": false,
+                 "spans": [{"text": "a->b ", "fill": "#f00", "font": "brand", "size": "1.5x",
+                            "underline": false, "strike": true, "highlight": "#00f",
+                            "letter_spacing": 2, "ligatures": true},
+                           {"text": "rest", "font": ["cjk", "brand"], "size": 30}]}
             ]},
             {"id": "t2", "clips": []}
         ]
@@ -329,5 +336,147 @@ fn unknown_fields_are_rejected_on_captions_and_rational_fps() {
 
     let mut v = full();
     v["canvas"]["fps"]["x"] = json!(1);
+    assert!(serde_json::from_value::<Document>(v).is_err());
+}
+
+// --- effects, blend and backdrop ------------------------------------------------
+
+fn effects_rect() -> Value {
+    json!({
+        "id": "r", "type": "rect", "dur": 1, "fill": "#ffffff",
+        "effects": [
+            {"type": "blur", "radius": 8},
+            {"type": "drop_shadow", "dx": 0, "dy": 8, "blur": 24, "color": "#00000080"}
+        ],
+        "blend": "color-dodge",
+        "backdrop": {"blur": 20}
+    })
+}
+
+#[test]
+fn effects_blend_and_backdrop_round_trip() {
+    use fastframes_doc::{Backdrop, Blend, Effect};
+    let mut v = minimal();
+    v["tracks"][0]["clips"][0] = effects_rect();
+    let doc: Document = serde_json::from_value(v.clone()).unwrap();
+    let Node::Rect(r) = &doc.tracks[0].clips[0] else {
+        panic!("rect")
+    };
+    assert_eq!(
+        r.common.effects.as_deref(),
+        Some(
+            &[
+                Effect::Blur { radius: 8.0 },
+                Effect::DropShadow {
+                    dx: 0.0,
+                    dy: 8.0,
+                    blur: 24.0,
+                    color: "#00000080".into()
+                }
+            ][..]
+        )
+    );
+    assert_eq!(r.common.blend, Some(Blend::ColorDodge));
+    assert_eq!(
+        r.common.backdrop,
+        Some(Backdrop {
+            blur: 20.0,
+            brightness: None,
+            saturate: None
+        })
+    );
+    let back = serde_json::to_value(&doc).unwrap();
+    assert_eq!(back["tracks"][0]["clips"][0]["blend"], json!("color-dodge"));
+    assert_eq!(
+        back["tracks"][0]["clips"][0]["effects"][1]["type"],
+        json!("drop_shadow")
+    );
+    let again: Document = serde_json::from_value(back).unwrap();
+    assert_eq!(again, doc);
+}
+
+#[test]
+fn unknown_effect_fields_are_rejected() {
+    let mut v = minimal();
+    let mut r = effects_rect();
+    r["effects"][0]["amount"] = json!(1);
+    v["tracks"][0]["clips"][0] = r;
+    assert!(serde_json::from_value::<Document>(v).is_err());
+}
+
+#[test]
+fn prop_names_parse_and_round_trip() {
+    use fastframes_doc::EffectField;
+    assert_eq!(
+        Prop::parse("effects.3.deg"),
+        Some(Prop::Effect(3, EffectField::Deg))
+    );
+    assert_eq!(Prop::parse("backdrop.blur"), Some(Prop::BackdropBlur));
+    for bad in [
+        "effects.8.radius",
+        "effects.03.radius",
+        "effects.-1.radius",
+        "effects.0.glow",
+        "effects.0",
+        "effects..radius",
+        "bogus",
+    ] {
+        assert_eq!(Prop::parse(bad), None, "{bad}");
+    }
+    let names = Prop::all_names();
+    // 26 named before stroke and motion, 7 for them, 5 repeat offsets, the
+    // stack gap, 56 effect fields.
+    assert_eq!(names.len(), 95);
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("effects.")).count(),
+        56
+    );
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("backdrop.")).count(),
+        3
+    );
+    for n in &names {
+        let p = Prop::parse(n).unwrap_or_else(|| panic!("{n} parses"));
+        assert_eq!(&p.name(), n);
+        // serde uses the same string form
+        assert_eq!(serde_json::to_value(p).unwrap(), json!(n));
+        assert_eq!(serde_json::from_value::<Prop>(json!(n)).unwrap(), p);
+    }
+    assert!(serde_json::from_value::<Prop>(json!("effects.8.radius")).is_err());
+}
+
+// --- html layers -------------------------------------------------------------------
+
+#[test]
+fn html_node_round_trips() {
+    use fastframes_doc::{Fit, HtmlNode, HtmlSeek, Viewport};
+    let mut v = minimal();
+    v["tracks"][0]["clips"][0] = json!({
+        "id": "page", "type": "html", "dur": 2, "src": "pages/intro.html",
+        "vars": {"title": "Hi", "n": 3}, "viewport": {"w": 540, "h": 960},
+        "transparent": false, "seek": "timelines", "fit": "contain"
+    });
+    let doc: Document = serde_json::from_value(v.clone()).unwrap();
+    let Node::Html(h) = &doc.tracks[0].clips[0] else {
+        panic!("html")
+    };
+    assert_eq!(
+        h,
+        &HtmlNode {
+            common: h.common.clone(),
+            src: "pages/intro.html".into(),
+            vars: Some(json!({"title": "Hi", "n": 3})),
+            viewport: Some(Viewport { w: 540, h: 960 }),
+            transparent: Some(false),
+            seek: Some(HtmlSeek::Timelines),
+            fit: Some(Fit::Contain),
+        }
+    );
+    let back = serde_json::to_value(&doc).unwrap();
+    assert_eq!(back["tracks"][0]["clips"][0]["seek"], json!("timelines"));
+    let again: Document = serde_json::from_value(back).unwrap();
+    assert_eq!(again, doc);
+    // Unknown fields are refused, like on every node.
+    v["tracks"][0]["clips"][0]["zoom"] = json!(2);
     assert!(serde_json::from_value::<Document>(v).is_err());
 }

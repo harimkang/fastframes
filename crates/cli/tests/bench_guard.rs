@@ -11,6 +11,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
+mod support;
+
 fn have_ffmpeg() -> bool {
     let ok = |p: &str| {
         Command::new(p)
@@ -20,7 +22,11 @@ fn have_ffmpeg() -> bool {
     };
     let found = ok("ffmpeg") && ok("ffprobe");
     if !found {
-        eprintln!("note: ffmpeg/ffprobe not found; skipping");
+        support::skip(
+            "a bench guard test",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
     }
     found
 }

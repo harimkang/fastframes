@@ -19,6 +19,12 @@ pub struct AudioClip {
     pub volume: f32,
     pub fade_in: f64,
     pub fade_out: f64,
+    /// Seconds cut from the start of the clip after it is shaped (trimmed,
+    /// sped up, faded): a render of a frame range that starts inside the
+    /// clip plays exactly that part of it, mid-fade included. `start` is
+    /// where the remaining part starts; `duration`, `trim_in` and the fades
+    /// still describe the whole clip.
+    pub skip: f64,
 }
 
 /// Formats a number for a filter argument: fixed precision, no trailing zeros.
@@ -50,7 +56,18 @@ pub(crate) fn atempo_factors(speed: f64) -> Vec<f64> {
     factors
 }
 
+/// Timestamps counted from the samples themselves: the chain's audio is
+/// contiguous, so sample `N` is at `N / SR` whatever the filters before it
+/// did to the timestamps (a mid-frame `atrim`, `atempo`, or `adelay`, which
+/// prepends silence but keeps the first frame's timestamp, so the delayed
+/// audio would overlap the silence and land at the clip's start minus its
+/// delay, and a mix of such streams can get corrupt timestamps).
+const RESTAMP: &str = "asetpts=N/SR/TB";
+
 /// The filter chain of one clip, from input `[input:a]` to output `[label]`.
+/// Each step that may move timestamps is followed by [`RESTAMP`], so every
+/// clip leaves the chain starting at 0 (plus its delay) with gapless
+/// timestamps, whatever the source's own start time, rate or layout.
 fn clip_chain(clip: &AudioClip, input: usize, label: &str) -> String {
     let mut f: Vec<String> = vec![
         format!(
@@ -58,11 +75,15 @@ fn clip_chain(clip: &AudioClip, input: usize, label: &str) -> String {
             num(clip.trim_in),
             num(clip.duration * clip.speed)
         ),
-        "asetpts=PTS-STARTPTS".to_string(),
+        RESTAMP.to_string(),
         format!("aformat=sample_rates={SAMPLE_RATE}:channel_layouts=stereo"),
     ];
-    for factor in atempo_factors(clip.speed) {
-        f.push(format!("atempo={}", num(factor)));
+    let factors = atempo_factors(clip.speed);
+    for factor in &factors {
+        f.push(format!("atempo={}", num(*factor)));
+    }
+    if !factors.is_empty() {
+        f.push(RESTAMP.to_string());
     }
     if (clip.volume - 1.0).abs() > f32::EPSILON {
         f.push(format!("volume={}", num(clip.volume as f64)));
@@ -78,9 +99,14 @@ fn clip_chain(clip: &AudioClip, input: usize, label: &str) -> String {
             num(clip.fade_out)
         ));
     }
+    if clip.skip > 0.0 {
+        f.push(format!("atrim=start={}", num(clip.skip)));
+        f.push(RESTAMP.to_string());
+    }
     let delay_ms = (clip.start * 1000.0).round() as i64;
     if delay_ms > 0 {
         f.push(format!("adelay={delay_ms}:all=1"));
+        f.push(RESTAMP.to_string());
     }
     format!("[{input}:a]{}[{label}]", f.join(","))
 }
@@ -120,6 +146,7 @@ mod tests {
             volume: 0.5,
             fade_in: 0.1,
             fade_out: 0.2,
+            skip: 0.0,
         }
     }
 
@@ -138,9 +165,9 @@ mod tests {
         let g = filter_graph(&[clip()], 1, 5.0);
         assert_eq!(
             g,
-            "[1:a]atrim=start=0.25:duration=2,asetpts=PTS-STARTPTS,\
+            "[1:a]atrim=start=0.25:duration=2,asetpts=N/SR/TB,\
 aformat=sample_rates=48000:channel_layouts=stereo,volume=0.5,afade=t=in:st=0:d=0.1,\
-afade=t=out:st=1.8:d=0.2,adelay=1500:all=1[a0];[a0]apad=whole_dur=5[aout]"
+afade=t=out:st=1.8:d=0.2,adelay=1500:all=1,asetpts=N/SR/TB[a0];[a0]apad=whole_dur=5[aout]"
         );
     }
 
@@ -150,7 +177,7 @@ afade=t=out:st=1.8:d=0.2,adelay=1500:all=1[a0];[a0]apad=whole_dur=5[aout]"
         c.speed = 4.0;
         let g = filter_graph(&[c], 1, 5.0);
         assert!(g.contains("atrim=start=0.25:duration=8"), "{g}");
-        assert!(g.contains("atempo=2,atempo=2"), "{g}");
+        assert!(g.contains("atempo=2,atempo=2,asetpts=N/SR/TB"), "{g}");
     }
 
     #[test]
@@ -160,6 +187,19 @@ afade=t=out:st=1.8:d=0.2,adelay=1500:all=1[a0];[a0]apad=whole_dur=5[aout]"
         assert!(
             g.ends_with(
                 "[a0][a1]amix=inputs=2:normalize=0:duration=longest,apad=whole_dur=5[aout]"
+            ),
+            "{g}"
+        );
+    }
+
+    #[test]
+    fn a_skipped_start_is_cut_after_the_fades() {
+        let mut c = clip();
+        c.skip = 0.5;
+        let g = filter_graph(&[c], 1, 5.0);
+        assert!(
+            g.contains(
+                "afade=t=out:st=1.8:d=0.2,atrim=start=0.5,asetpts=N/SR/TB,adelay=1500:all=1"
             ),
             "{g}"
         );

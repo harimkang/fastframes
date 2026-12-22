@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::Value;
 
+mod support;
+
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// A temporary project directory with the example fonts copied in. Removed on
@@ -112,7 +114,11 @@ fn have_ffmpeg() -> bool {
     let ok = Command::new("ffmpeg").arg("-version").output().is_ok()
         && Command::new("ffprobe").arg("-version").output().is_ok();
     if !ok {
-        eprintln!("skipping: ffmpeg/ffprobe are not installed");
+        support::skip(
+            "a render test",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
     }
     ok
 }
@@ -261,6 +267,45 @@ fn renders_a_text_and_rect_scene_to_h264() {
     assert_eq!(video["nb_read_frames"], "60");
     assert!(stream(&info, "audio").is_none());
     assert!(p.partial_files().is_empty(), "{:?}", p.partial_files());
+}
+
+#[test]
+fn wiggles_render_the_same_with_one_or_eight_workers() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.write(
+        "w.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30, "background": "#101010"},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "repeat", "id": "row", "dur": 1, "count": 3, "delay": 0.1,
+                 "offset": {"y": 120},
+                 "children": [{"type": "rect", "id": "dot", "dur": 1, "fill": "#ffcc00",
+                     "box": {"x": 100, "y": 40, "w": 60, "h": 60},
+                     "animate": [
+                         {"prop": "box.x", "wiggle": {"amp": 30, "freq": 4, "seed": 8}},
+                         {"prop": "transform.rotate", "wiggle": {"amp": 10, "freq": 3}}]}]}
+            ]}]}"##,
+    );
+    for (workers, out) in [("1", "one.mp4"), ("8", "eight.mp4")] {
+        let o = p.run(&[
+            "render",
+            "w.ff.json",
+            "-o",
+            out,
+            "--crf",
+            "0",
+            "--workers",
+            workers,
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+    }
+    let one = frame_md5s(&p.path("one.mp4"));
+    assert_eq!(one.len(), 30);
+    assert_eq!(one, frame_md5s(&p.path("eight.mp4")));
+    assert_ne!(one[5], one[20]);
 }
 
 #[test]
@@ -1206,4 +1251,46 @@ fn sigterm_stops_a_render_waiting_on_a_slow_video_decoder() {
         .output()
         .unwrap();
     assert!(left.stdout.is_empty(), "the decoder is still running");
+}
+
+/// A signal that comes before the render has started (while the document is
+/// still being read) also ends the process with exit code 130, not by the
+/// signal itself.
+#[cfg(unix)]
+#[test]
+fn a_signal_before_the_render_starts_exits_130() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let p = Project::new();
+    p.write("doc.ff.json", DOC);
+    // Reading the inputs blocks until someone opens the pipe for writing.
+    let fifo = p.path("inputs.json");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let child = p
+        .command(&[
+            "render",
+            "doc.ff.json",
+            "-o",
+            "out.mp4",
+            "--inputs",
+            "inputs.json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(130), "{:?}: {}", o.status, stderr(&o));
+    assert!(!p.path("out.mp4").exists());
 }

@@ -162,8 +162,9 @@ fn structural_errors_are_still_rejected() {
         json!([{"type": "rect", "id": "r", "dur": 1, "colour": "#fff"}]),
         // Unknown node type.
         json!([{"type": "blob", "id": "r", "dur": 1}]),
-        // Required field missing and no style to supply it.
-        json!([{"type": "text", "id": "t", "dur": 1, "font": "main", "size": 40}]),
+        // Required field missing and no style to supply it. (`text` is not
+        // required by the schema since `spans` may replace it.)
+        json!([{"type": "text", "id": "t", "dur": 1, "font": "main", "text": "Hi"}]),
         // A literal string where a number goes.
         json!([{"type": "rect", "id": "r", "dur": 1, "opacity": "half"}]),
         // A node without an id, even with a style.
@@ -174,4 +175,19 @@ fn structural_errors_are_still_rejected() {
         assert!(!structurally_valid(&raw), "{clips}");
         assert!(validator.errors(&raw).is_some(), "accepted: {clips}");
     }
+}
+
+#[test]
+fn nine_effects_are_rejected_by_the_published_schema() {
+    let validator = Validator::new(authoring_schema(SchemaKind::Document));
+    let one = json!({"type": "invert", "amount": 1});
+    let raw =
+        doc_with(json!([{"type": "rect", "id": "r", "dur": 1, "effects": vec![one.clone(); 9]}]));
+    assert!(validator.errors(&raw).is_some(), "9 effects accepted");
+    let raw = doc_with(json!([{"type": "rect", "id": "r", "dur": 1, "effects": vec![one; 8]}]));
+    if let Some(e) = validator.errors(&raw) {
+        panic!("8 effects rejected:\n{e}");
+    }
+    let text = authoring_schema(SchemaKind::Document).to_string();
+    assert!(text.contains("\"maxItems\":8"), "maxItems 8 in the schema");
 }

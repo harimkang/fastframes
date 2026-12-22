@@ -3,9 +3,13 @@
 use serde_json::Value;
 
 use crate::diag::Diagnostic;
-use crate::model::{Anim, AnimAt, KeyframeAnim, Prop, Tween};
-use crate::scene::{AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, STextProps};
-use crate::syntax::{parse_color, parse_easing};
+use crate::model::{Anim, AnimAt, KeyframeAnim, Prop, Tween, WiggleAnim};
+use crate::model::{AnimRepeat, MAX_ANIM_REPEAT};
+use crate::scene::{
+    AnimValue, Easing, SAnim, SClip, SCommon, SKey, SKind, SStroke, STextProps, SWiggle,
+    REPEAT_FOREVER,
+};
+use crate::syntax::{is_wiggle_freq, parse_color, parse_easing, MAX_WIGGLE_AMP, MAX_WIGGLE_FREQ};
 use crate::time::{parse_local_at, Fps, LocalAt, Ticks};
 
 use super::flatten::Entry;
@@ -23,22 +27,7 @@ pub(crate) enum Target<'a> {
 }
 
 pub(crate) fn kind_name(kind: &SKind) -> &'static str {
-    match kind {
-        SKind::Rect { .. } => "rect",
-        SKind::Ellipse { .. } => "ellipse",
-        SKind::Path { .. } => "path",
-        SKind::Text(_) => "text",
-        SKind::Captions(_) => "captions",
-        SKind::Image { .. } => "image",
-        SKind::Video(_) => "video",
-        SKind::Audio(_) => "audio",
-        SKind::Group { .. } => "group",
-        SKind::External { .. } => "external",
-    }
-}
-
-fn is_color_prop(prop: Prop) -> bool {
-    matches!(prop, Prop::Fill | Prop::ShadowColor)
+    kind.type_name()
 }
 
 fn is_transform_prop(prop: Prop) -> bool {
@@ -61,11 +50,26 @@ fn text_props(kind: &SKind) -> Option<&STextProps> {
     }
 }
 
+/// The node's stroke, on shapes, stacks and text.
+fn stroke_of(kind: &SKind) -> Option<&SStroke> {
+    kind.stroke()
+}
+
+/// Shapes and stacks: nodes whose stroke follows an outline, so it can be
+/// dashed and trimmed.
+fn is_shape(kind: &SKind) -> bool {
+    matches!(
+        kind,
+        SKind::Rect { .. } | SKind::Ellipse { .. } | SKind::Path { .. } | SKind::Stack(_)
+    )
+}
+
 fn has_shadow(kind: &SKind) -> bool {
     match kind {
         SKind::Rect { shadow, .. } | SKind::Ellipse { shadow, .. } | SKind::Path { shadow, .. } => {
             shadow.is_some()
         }
+        SKind::Stack(st) => st.shadow.is_some(),
         _ => text_props(kind).is_some_and(|p| p.shadow.is_some()),
     }
 }
@@ -118,6 +122,10 @@ fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
                     Some(_) => Err(not_for("its fill is a gradient; only solid colors animate")),
                 }
             }
+            SKind::Stack(st) => match st.fill {
+                None | Some(crate::scene::SFill::Solid(_)) => Ok(()),
+                Some(_) => Err(not_for("its fill is a gradient; only solid colors animate")),
+            },
             SKind::Text(_) | SKind::Captions(_) => Ok(()),
             _ => Err(not_for("it has no fill")),
         },
@@ -129,8 +137,8 @@ fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
             }
         }
         Prop::Radius => match kind {
-            SKind::Rect { .. } | SKind::Image { .. } => Ok(()),
-            _ => Err(not_for("only rect and image have a radius")),
+            SKind::Rect { .. } | SKind::Image { .. } | SKind::Stack(_) => Ok(()),
+            _ => Err(not_for("only rect, image and stack have a radius")),
         },
         Prop::ShadowDx | Prop::ShadowDy | Prop::ShadowBlur | Prop::ShadowColor => {
             if has_shadow(kind) {
@@ -139,14 +147,74 @@ fn check_prop(target: &Target<'_>, prop: Prop) -> Result<(), String> {
                 Err(not_for("the node has no `shadow`"))
             }
         }
+        Prop::BackdropBlur | Prop::BackdropBrightness | Prop::BackdropSaturate => {
+            if common.backdrop.is_some() {
+                Ok(())
+            } else {
+                Err(not_for("the node has no `backdrop`"))
+            }
+        }
+        Prop::StrokeWidth | Prop::StrokeColor => match stroke_of(kind) {
+            Some(_) => Ok(()),
+            None => Err(not_for("the node has no `stroke`")),
+        },
+        Prop::StrokeDashOffset
+        | Prop::StrokeTrimStart
+        | Prop::StrokeTrimEnd
+        | Prop::StrokeTrimOffset => {
+            if !is_shape(kind) {
+                Err(not_for(
+                    "dash and trim are only for rect, ellipse, path and stack strokes",
+                ))
+            } else if stroke_of(kind).is_none() {
+                Err(not_for("the node has no `stroke`"))
+            } else {
+                Ok(())
+            }
+        }
+        Prop::MotionProgress => match common.motion {
+            Some(_) => Ok(()),
+            None => Err(not_for("the node has no `motion`")),
+        },
+        Prop::OffsetX
+        | Prop::OffsetY
+        | Prop::OffsetRotate
+        | Prop::OffsetScale
+        | Prop::OffsetOpacity => match kind {
+            SKind::Repeat(_) => Ok(()),
+            _ => Err(not_for("only repeat nodes have an `offset`")),
+        },
+        Prop::Gap => match kind {
+            SKind::Stack(_) => Ok(()),
+            _ => Err(not_for("only stack nodes have a `gap`")),
+        },
+        Prop::Effect(i, field) => match common.effects.get(i as usize) {
+            None => Err(not_for(&format!(
+                "the node has {} effect(s), so there is no effect {i}",
+                common.effects.len()
+            ))),
+            Some(effect) if !effect.fields().contains(&field) => Err(not_for(&format!(
+                "effect {i} is `{}`, which has no `{}`",
+                effect.type_name(),
+                field.name()
+            ))),
+            Some(_) => Ok(()),
+        },
     }
 }
 
 pub(crate) fn prop_name(prop: Prop) -> String {
-    serde_json::to_value(prop)
-        .ok()
-        .and_then(|v| v.as_str().map(String::from))
-        .unwrap_or_else(|| format!("{prop:?}"))
+    prop.name()
+}
+
+/// The range an animated value of `prop` must stay within, when it has one.
+fn prop_range(target: &Target<'_>, prop: Prop) -> Option<(f32, f32)> {
+    match (target, prop) {
+        (Target::Node { common, .. }, Prop::Effect(i, field)) => {
+            common.effects.get(i as usize)?.range(field)
+        }
+        (_, p) => p.value_range(),
+    }
 }
 
 /// The value `prop` has without animation, when there is one.
@@ -189,11 +257,16 @@ fn static_value(target: &Target<'_>, prop: Prop) -> Option<AnimValue> {
                     _ => None,
                 }
             }
+            SKind::Stack(st) => match st.fill {
+                Some(crate::scene::SFill::Solid(c)) => Some(AnimValue::Color(c)),
+                _ => None,
+            },
             _ => text_props(kind).map(|p| AnimValue::Color(p.fill)),
         },
         Prop::Size => text_props(kind).and_then(|p| num(p.size)),
         Prop::Radius => match kind {
             SKind::Rect { radius, .. } | SKind::Image { radius, .. } => num(*radius),
+            SKind::Stack(st) => num(st.radius),
             _ => None,
         },
         Prop::ClipX | Prop::ClipY | Prop::ClipW | Prop::ClipH | Prop::ClipRadius => {
@@ -215,6 +288,7 @@ fn static_value(target: &Target<'_>, prop: Prop) -> Option<AnimValue> {
                 SKind::Rect { shadow, .. }
                 | SKind::Ellipse { shadow, .. }
                 | SKind::Path { shadow, .. } => shadow.as_ref(),
+                SKind::Stack(st) => st.shadow.as_ref(),
                 _ => text_props(kind).and_then(|p| p.shadow.as_ref()),
             }?;
             match prop {
@@ -224,18 +298,43 @@ fn static_value(target: &Target<'_>, prop: Prop) -> Option<AnimValue> {
                 _ => Some(AnimValue::Color(shadow.color)),
             }
         }
+        Prop::BackdropBlur => common.backdrop.and_then(|b| num(b.blur)),
+        Prop::BackdropBrightness => common.backdrop.and_then(|b| num(b.brightness)),
+        Prop::BackdropSaturate => common.backdrop.and_then(|b| num(b.saturate)),
+        Prop::StrokeWidth => stroke_of(kind).and_then(|s| num(s.width)),
+        Prop::StrokeColor => stroke_of(kind).map(|s| AnimValue::Color(s.color)),
+        Prop::StrokeDashOffset => stroke_of(kind).and_then(|s| num(s.dash_offset)),
+        Prop::StrokeTrimStart => stroke_of(kind).and_then(|s| num(s.trim[0])),
+        Prop::StrokeTrimEnd => stroke_of(kind).and_then(|s| num(s.trim[1])),
+        Prop::StrokeTrimOffset => stroke_of(kind).and_then(|s| num(s.trim[2])),
+        Prop::MotionProgress => common.motion.as_ref().and_then(|m| num(m.progress)),
+        Prop::OffsetX
+        | Prop::OffsetY
+        | Prop::OffsetRotate
+        | Prop::OffsetScale
+        | Prop::OffsetOpacity => match kind {
+            SKind::Repeat(r) => num(r.offset[prop.offset_index()?]),
+            _ => None,
+        },
+        Prop::Gap => match kind {
+            SKind::Stack(st) => num(st.gap),
+            _ => None,
+        },
+        Prop::Effect(i, field) => common.effects.get(i as usize)?.value(field),
     }
 }
 
-/// Why a value was rejected: a malformed color is `invalid_color`, anything
+/// Why a value was rejected: a malformed color is `invalid_color`, a number
+/// outside the range of an effect or backdrop field `invalid_value`, anything
 /// else `invalid_keyframes`.
 enum ValueError {
     Color(String),
+    Range(String),
     Other(String),
 }
 
-fn anim_value(prop: Prop, v: &Value) -> Result<AnimValue, ValueError> {
-    if is_color_prop(prop) {
+fn anim_value(prop: Prop, v: &Value, range: Option<(f32, f32)>) -> Result<AnimValue, ValueError> {
+    if prop.is_color() {
         let s = v.as_str().ok_or_else(|| {
             ValueError::Other(format!(
                 "`{}` animates colors, but the value is {v}",
@@ -256,6 +355,17 @@ fn anim_value(prop: Prop, v: &Value) -> Result<AnimValue, ValueError> {
         return Err(ValueError::Other(format!(
             "opacity must be within 0..=1, got {n}"
         )));
+    }
+    if let Some((lo, hi)) = range {
+        if !(f64::from(lo)..=f64::from(hi)).contains(&n) {
+            return Err(ValueError::Range(format!(
+                "`{}` must be within {}..={}, got {}",
+                prop.name(),
+                super::compact(f64::from(lo)),
+                super::compact(f64::from(hi)),
+                super::compact(n)
+            )));
+        }
     }
     Ok(AnimValue::Number(n as f32))
 }
@@ -278,6 +388,16 @@ impl Lowering<'_> {
             let lowered = match anim {
                 Anim::Tween(t) => self.tween(t, &at, diags),
                 Anim::Keyframes(kf) => self.keyframes(kf, &at, diags),
+                Anim::Wiggle(w) => {
+                    // A wiggle shakes around a value: the static one, or a
+                    // tween's or keyframes' of the same property.
+                    let keyed = anims.iter().any(|a| match a {
+                        Anim::Tween(t) => t.prop == w.prop,
+                        Anim::Keyframes(kf) => kf.prop == w.prop,
+                        Anim::Wiggle(_) => false,
+                    });
+                    self.wiggle(w, keyed, &at, diags)
+                }
             };
             out.extend(lowered);
         }
@@ -329,8 +449,18 @@ impl Lowering<'_> {
         field: String,
         diags: &mut Vec<Diagnostic>,
     ) -> Option<AnimValue> {
-        match anim_value(prop, v) {
+        match anim_value(prop, v, prop_range(&self.target, prop)) {
             Ok(v) => Some(v),
+            Err(ValueError::Range(why)) => {
+                self.fail(
+                    diags,
+                    "invalid_value",
+                    field,
+                    format!("animation of \"{}\": {why}", self.entry.id),
+                    "Keep animated values within the property's range.",
+                );
+                None
+            }
             Err(ValueError::Color(why)) => {
                 self.fail(
                     diags,
@@ -422,28 +552,20 @@ impl Lowering<'_> {
                 diags,
                 "invalid_keyframes",
                 format!("{at}/dur"),
-                format!("animation `dur` must be above zero, got {}", t.dur),
+                format!(
+                    "animation `dur` must be above zero, got {}",
+                    super::compact(t.dur)
+                ),
                 "Give the animation a positive `dur`.",
             );
             ok = false;
         }
-        let start = match &t.at {
-            None => Some(Ticks(0)),
-            Some(AnimAt::Seconds(s)) => self.local_at(LocalAt::Seconds(*s)),
-            Some(AnimAt::Expr(e)) => match parse_local_at(e) {
-                Ok(l) => self.local_at(l),
-                Err(why) => {
-                    self.fail(
-                        diags,
-                        "invalid_keyframes",
-                        format!("{at}/at"),
-                        why,
-                        "Write `at` as seconds, \"start + n\" or \"end - n\".",
-                    );
-                    ok = false;
-                    None
-                }
-            },
+        let start = match self.start(&t.at, at, diags) {
+            Some(s) => s,
+            None => {
+                ok = false;
+                None
+            }
         };
         let (Some(to), Some(from), Some(ease), true) = (to, from, ease, ok) else {
             return None;
@@ -474,21 +596,74 @@ impl Lowering<'_> {
             );
             return None;
         };
+        let keys = vec![
+            SKey {
+                t: t0,
+                value: from,
+                ease: Easing::Linear,
+            },
+            SKey {
+                t: t1,
+                value: to,
+                ease,
+            },
+        ];
+        let repeat = self.repeat(&t.repeat, at, &keys, diags).ok()?;
         Some(SAnim {
             prop: t.prop,
-            keys: vec![
-                SKey {
-                    t: t0,
-                    value: from,
-                    ease: Easing::Linear,
-                },
-                SKey {
-                    t: t1,
-                    value: to,
-                    ease,
-                },
-            ],
+            keys,
+            repeat,
+            yoyo: t.yoyo.unwrap_or(false),
+            wiggle: None,
         })
+    }
+
+    /// The lowered `repeat` of an animation with `keys`: `None` without one,
+    /// [`REPEAT_FOREVER`] for `"forever"`. Repeating needs keys that span
+    /// some time (`invalid_repeat`).
+    fn repeat(
+        &self,
+        r: &Option<AnimRepeat>,
+        at: &str,
+        keys: &[SKey],
+        diags: &mut Vec<Diagnostic>,
+    ) -> Result<Option<u32>, ()> {
+        let n = match r {
+            None => return Ok(None),
+            Some(AnimRepeat::Forever(_)) => REPEAT_FOREVER,
+            Some(AnimRepeat::Times(n)) if *n > MAX_ANIM_REPEAT => {
+                self.fail(
+                    diags,
+                    "invalid_value",
+                    format!("{at}/repeat"),
+                    format!(
+                        "animation of \"{}\": `repeat` must be within 0..={MAX_ANIM_REPEAT} or \"forever\", got {n}",
+                        self.entry.id
+                    ),
+                    "Use a smaller count, or \"forever\" to repeat until the node ends.",
+                );
+                return Err(());
+            }
+            Some(AnimRepeat::Times(n)) => *n,
+        };
+        let span = match (keys.first(), keys.last()) {
+            (Some(a), Some(b)) => b.t - a.t,
+            _ => Ticks(0),
+        };
+        if span.0 <= 0 {
+            self.fail(
+                diags,
+                "invalid_repeat",
+                format!("{at}/repeat"),
+                format!(
+                    "animation of \"{}\" repeats, but its keys span no time, so there is nothing to play again",
+                    self.entry.id
+                ),
+                "Give the keyframes different times, or remove `repeat`.",
+            );
+            return Err(());
+        }
+        Ok(Some(n))
     }
 
     /// Resolves a local `at` to ticks from the node start; `None` when it
@@ -536,7 +711,7 @@ impl Lowering<'_> {
                         format!("{kat}/t"),
                         format!(
                             "keyframe time {} s is outside the node's 0..{:.3} s",
-                            k.t,
+                            super::compact(k.t),
                             self.duration.seconds()
                         ),
                         "Keep keyframe times within the node's duration.",
@@ -549,7 +724,10 @@ impl Lowering<'_> {
                             diags,
                             "invalid_keyframes",
                             format!("{kat}/t"),
-                            format!("keyframe times must not go backwards: {} s comes after a later key", k.t),
+                            format!(
+                                "keyframe times must not go backwards: {} s comes after a later key",
+                                super::compact(k.t)
+                            ),
                             "Sort the keyframes by `t`.",
                         );
                         ok = false;
@@ -566,9 +744,230 @@ impl Lowering<'_> {
                 ok = false;
             }
         }
-        ok.then_some(SAnim {
+        if !ok {
+            return None;
+        }
+        let repeat = self.repeat(&kf.repeat, at, &keys, diags).ok()?;
+        Some(SAnim {
             prop: kf.prop,
             keys,
+            repeat,
+            yoyo: kf.yoyo.unwrap_or(false),
+            wiggle: None,
+        })
+    }
+
+    /// The start of an animation from its `at` (0 without one): `None` when
+    /// `at` does not parse (reported), `Some(None)` when it lands before the
+    /// node (for the caller to report).
+    fn start(
+        &self,
+        a: &Option<AnimAt>,
+        at: &str,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<Option<Ticks>> {
+        match a {
+            None => Some(Some(Ticks(0))),
+            Some(AnimAt::Seconds(s)) => Some(self.local_at(LocalAt::Seconds(*s))),
+            Some(AnimAt::Expr(e)) => match parse_local_at(e) {
+                Ok(l) => Some(self.local_at(l)),
+                Err(why) => {
+                    self.fail(
+                        diags,
+                        "invalid_keyframes",
+                        format!("{at}/at"),
+                        why,
+                        "Write `at` as seconds, \"start + n\" or \"end - n\".",
+                    );
+                    None
+                }
+            },
+        }
+    }
+
+    fn wiggle(
+        &self,
+        w: &WiggleAnim,
+        keyed: bool,
+        at: &str,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<SAnim> {
+        if !self.check_prop(w.prop, at, diags) {
+            return None;
+        }
+        let id = &self.entry.id;
+        let name = prop_name(w.prop);
+        if !w.prop.is_color() && !keyed && static_value(&self.target, w.prop).is_none() {
+            if w.prop == Prop::TransformScale {
+                self.fail(
+                    diags,
+                    "invalid_anim_prop",
+                    format!("{at}/prop"),
+                    format!(
+                        "animation of \"{id}\": `transform.scale` wiggles a uniform scale, but the node's scale differs between x and y"
+                    ),
+                    "Wiggle `transform.scale.x` and `transform.scale.y` instead, or make the scale uniform.",
+                );
+                return None;
+            }
+            self.fail(
+                diags,
+                "invalid_anim_prop",
+                format!("{at}/prop"),
+                format!(
+                    "animation of \"{id}\": `{name}` has no value to wiggle around: the node does not set it and no tween or keyframes animate it"
+                ),
+                &format!("Set `{name}` on the node, or remove the wiggle."),
+            );
+            return None;
+        }
+        if w.prop.is_color() {
+            self.fail(
+                diags,
+                "invalid_anim_prop",
+                format!("{at}/prop"),
+                format!(
+                    "animation of \"{id}\": `{}` is a color, and only numbers can wiggle",
+                    prop_name(w.prop)
+                ),
+                "Wiggle a numeric property, or change the color with a tween or keyframes.",
+            );
+            return None;
+        }
+        let mut ok = true;
+        let (amp, freq) = (w.wiggle.amp, w.wiggle.freq);
+        if !(amp.is_finite() && amp > 0.0 && amp <= MAX_WIGGLE_AMP) {
+            self.fail(
+                diags,
+                "invalid_value",
+                format!("{at}/wiggle/amp"),
+                format!(
+                    "animation of \"{id}\": wiggle `amp` must be above 0 and at most {}, got {}",
+                    super::compact(MAX_WIGGLE_AMP),
+                    super::compact(amp)
+                ),
+                "Use a positive amplitude in the property's units, e.g. 3 (degrees) for `transform.rotate`.",
+            );
+            ok = false;
+        }
+        if !is_wiggle_freq(freq) {
+            self.fail(
+                diags,
+                "invalid_value",
+                format!("{at}/wiggle/freq"),
+                format!(
+                    "animation of \"{id}\": wiggle `freq` must be above 0 and at most {MAX_WIGGLE_FREQ} wiggles per second, got {}",
+                    super::compact(freq)
+                ),
+                "Use a frequency above 0 and up to 60, e.g. 4.",
+            );
+            ok = false;
+        }
+        if let Some(d) = w.dur {
+            if !(d.is_finite() && d > 0.0) {
+                self.fail(
+                    diags,
+                    "invalid_keyframes",
+                    format!("{at}/dur"),
+                    format!("wiggle `dur` must be above zero, got {d}"),
+                    "Give the wiggle a positive `dur`, or leave it out to shake until the node ends.",
+                );
+                ok = false;
+            }
+        }
+        let start = self.start(&w.at, at, diags);
+        let (Some(start), true) = (start, ok) else {
+            return None;
+        };
+        let Some(t0) = start else {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/at"),
+                "the wiggle starts before the node does".to_string(),
+                "Use a start inside the node's duration.",
+            );
+            return None;
+        };
+        let t1 = match w.dur {
+            Some(d) => t0 + super::ticks(d),
+            None => self.duration,
+        };
+        // Seconds to the millisecond, without trailing zeros.
+        let secs = |t: Ticks| format!("{}", (t.seconds() * 1000.0).round() / 1000.0);
+        let end = secs(self.duration);
+        let Some(t0) = self.in_range(t0) else {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/at"),
+                format!(
+                    "the wiggle starts at {} s, after the node ends at {end} s",
+                    secs(t0)
+                ),
+                "Start the wiggle inside the node's duration.",
+            );
+            return None;
+        };
+        let Some(t1) = self.in_range(t1) else {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/dur"),
+                format!(
+                    "the wiggle runs from {} s to {} s, past the node's end at {end} s",
+                    secs(t0),
+                    secs(t1)
+                ),
+                "Shorten the wiggle, move it earlier, or lengthen the node.",
+            );
+            return None;
+        };
+        if t1 <= t0 {
+            self.fail(
+                diags,
+                "invalid_keyframes",
+                format!("{at}/at"),
+                "the wiggle starts where the node ends, so it has no time to run".to_string(),
+                "Start the wiggle earlier.",
+            );
+            return None;
+        }
+        let dur = t1 - t0;
+        let half = dur.seconds() / 2.0;
+        let fade = match w.fade {
+            None => (1.0 / freq).min(half),
+            // A fade written as exactly half of `dur` may come out a hair
+            // above half of the tick-rounded length.
+            Some(f) if f.is_finite() && f >= 0.0 && f <= half + 1e-9 => f.min(half),
+            Some(f) => {
+                self.fail(
+                    diags,
+                    "invalid_value",
+                    format!("{at}/fade"),
+                    format!(
+                        "animation of \"{id}\": wiggle `fade` must be at least 0 and at most half of its {} s, got {}",
+                        super::compact(dur.seconds()),
+                        super::compact(f)
+                    ),
+                    "Use a fade from 0 up to half of the wiggle's `dur`, or leave it out.",
+                );
+                return None;
+            }
+        };
+        Some(SAnim {
+            prop: w.prop,
+            keys: Vec::new(),
+            repeat: None,
+            yoyo: false,
+            wiggle: Some(SWiggle {
+                start: t0,
+                dur,
+                amp,
+                freq,
+                seed: w.wiggle.seed.unwrap_or(0),
+                fade,
+            }),
         })
     }
 }

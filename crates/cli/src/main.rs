@@ -2,7 +2,9 @@
 //!
 //! Exit codes: 0 success, 1 internal error (including panics), 2 document or
 //! usage error, 3 environment error (FFmpeg missing, file not found or
-//! unwritable), 130 interrupted by Ctrl-C, SIGTERM or SIGHUP (`render`).
+//! unwritable), 130 interrupted by Ctrl-C, SIGTERM or SIGHUP (any command).
+
+#![forbid(unsafe_code)]
 
 mod args;
 mod assets;
@@ -10,11 +12,15 @@ mod cmd_check;
 mod cmd_edit;
 mod cmd_frame;
 mod cmd_hash;
+mod cmd_import_html;
 mod cmd_inspect;
 mod cmd_measure;
 mod cmd_render;
 mod cmd_schema;
 mod cmd_sheet;
+mod html;
+mod html_video;
+mod interrupt;
 mod load;
 mod output;
 mod pipeline;
@@ -28,6 +34,9 @@ use output::{emit, Failure, Outcome};
 static JSON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> std::process::ExitCode {
+    // First, so a signal at any moment ends the process with 130 (until a
+    // command takes signals over to clean up first; see `interrupt`).
+    interrupt::install();
     install_panic_hook();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -82,12 +91,18 @@ fn run(command: Command) -> Result<Outcome, Failure> {
         Command::Schema(a) => cmd_schema::run(&a),
         Command::Hash(a) => cmd_hash::run(&a),
         Command::Render(a) => cmd_render::run(&a),
+        Command::ImportHtml(a) => cmd_import_html::run(&a),
     }
 }
 
 /// A panic is a bug: say so on one line; `main` then exits 1.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
+        // A font whose tables make the shaper panic is reported as an
+        // invalid font by the text crate, which catches the panic.
+        if fastframes_text::shaping_panic_is_handled() {
+            return;
+        }
         let payload = info.payload();
         let message = payload
             .downcast_ref::<&str>()

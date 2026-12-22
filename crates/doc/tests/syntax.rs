@@ -127,6 +127,19 @@ fn path_data_accepts_the_svg_grammar_and_nothing_else() {
 }
 
 #[test]
+fn path_data_has_a_segment_cap() {
+    use fastframes_doc::syntax::MAX_PATH_SEGMENTS;
+    // A moveto and implicit linetos: exactly the cap is fine, one more is not.
+    let at_cap = format!("M0 0{}", " 1 1".repeat(MAX_PATH_SEGMENTS - 1));
+    assert_eq!(validate_path_data(&at_cap), Ok(()));
+    let over = format!("{at_cap} 2 2");
+    let err = validate_path_data(&over).unwrap_err();
+    assert!(err.contains("10000 segments"), "{err}");
+    let closes = format!("M0 0{}", " Z".repeat(MAX_PATH_SEGMENTS));
+    assert!(validate_path_data(&closes).is_err());
+}
+
+#[test]
 fn every_embedded_component_is_a_valid_component_file() {
     for (name, revision) in std_components::list() {
         let text = std_components::embedded(name, *revision).expect("listed");

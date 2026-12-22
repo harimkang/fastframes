@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::Value;
 
+mod support;
+
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// A temporary project directory with the example fonts copied in. Removed on
@@ -128,6 +130,43 @@ fn check_a_valid_document_passes() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["errors"], 0);
     assert!(v["diagnostics"].as_array().unwrap().is_empty(), "{v}");
+}
+
+#[test]
+fn groups_nested_past_what_json_can_read_are_nesting_too_deep() {
+    let p = Project::new();
+    let mut node = r#"{"id": "r", "type": "rect", "dur": 1}"#.to_string();
+    for i in 0..500 {
+        node = format!(r#"{{"id": "g{i}", "type": "group", "dur": 1, "children": [{node}]}}"#);
+    }
+    let doc = format!(
+        r#"{{"format": "fastframes", "version": 1, "canvas": {{"width": 100, "height": 100, "fps": 30}},
+            "tracks": [{{"id": "t", "clips": [{node}]}}]}}"#
+    );
+    p.write("deep.ff.json", &doc);
+    let o = p.run(&["check", "deep.ff.json", "--json"]);
+    let v = json(&o);
+    assert_eq!(codes(&v), ["nesting_too_deep"], "{v}");
+    let msg = v["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("32"), "{msg}");
+}
+
+#[test]
+fn deeply_nested_arrays_get_a_neutral_next_step() {
+    let p = Project::new();
+    let doc = format!(
+        r#"{{"format": "fastframes", "version": 1, "x": {}{}}}"#,
+        "[".repeat(300),
+        "]".repeat(300)
+    );
+    p.write("deep.ff.json", &doc);
+    let v = json(&p.run(&["check", "deep.ff.json", "--json"]));
+    assert_eq!(codes(&v), ["nesting_too_deep"], "{v}");
+    assert_eq!(
+        v["diagnostics"][0]["next"],
+        serde_json::json!(["Reduce how deeply the document's objects and arrays nest."]),
+        "{v}"
+    );
 }
 
 #[test]
@@ -750,6 +789,29 @@ fn measure_wraps_to_the_width_and_char_breaks_differ() {
 }
 
 #[test]
+fn measure_text_can_turn_ligatures_off() {
+    let (p, _) = project_with_doc();
+    let width = |extra: &[&str]| {
+        let mut a = vec![
+            "measure",
+            "doc.ff.json",
+            "--text",
+            "a->b",
+            "--font",
+            "regular",
+            "--size",
+            "40",
+            "--json",
+        ];
+        a.extend_from_slice(extra);
+        json(&p.run(&a))["width"].as_f64().unwrap()
+    };
+    // Pretendard joins "->" into an arrow glyph.
+    let (joined, apart) = (width(&[]), width(&["--no-ligatures"]));
+    assert!((joined - apart).abs() > 0.5, "{joined} vs {apart}");
+}
+
+#[test]
 fn measure_rejects_an_undeclared_font_and_missing_arguments() {
     let (p, _) = project_with_doc();
     let o = p.run(&[
@@ -772,6 +834,142 @@ fn measure_rejects_an_undeclared_font_and_missing_arguments() {
     assert_eq!(code(&p.run(&["measure", "doc.ff.json"])), 2);
     let o = p.run(&["measure", "doc.ff.json", "--node", "missing"]);
     assert_eq!(code(&o), 2);
+}
+
+/// A document with a two-span text node and an emoji text node.
+fn rich_doc(p: &Project, emoji: bool) {
+    let emoji_font =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../text/tests/fonts/FFTestEmoji-COLRv1.ttf");
+    let (font, clip) = if emoji && emoji_font.exists() {
+        std::fs::copy(&emoji_font, p.path("fonts/emoji.ttf")).unwrap();
+        (
+            r#", "emoji": {"src": "fonts/emoji.ttf"}"#,
+            r#"]}, {"id": "emoji", "clips": [{"id": "smile", "type": "text", "dur": 2,
+                 "text": "Hi \u{1F600}", "font": ["regular", "emoji"], "size": 64,
+                 "box": {"x": 90, "y": 400, "w": 900}}"#,
+        )
+    } else {
+        ("", "")
+    };
+    let doc = format!(
+        r##"{{
+  "format": "fastframes", "version": 1,
+  "canvas": {{"width": 1080, "height": 1920, "fps": 30, "background": "#101820"}},
+  "assets": {{"fonts": {{"bold": {{"src": "fonts/Pretendard-Bold.otf"}},
+                       "regular": {{"src": "fonts/Pretendard-Regular.otf"}}{font}}}}},
+  "tracks": [{{"id": "text", "clips": [
+    {{"id": "rich", "type": "text", "dur": 2, "font": "regular", "size": 64,
+     "box": {{"x": 90, "y": 800, "w": 900}},
+     "spans": [{{"text": "Big ", "font": "bold", "size": "2x"}},
+               {{"text": "sale today", "underline": true}}]}}{clip}]}}]
+}}"##
+    );
+    p.write("rich.ff.json", &doc.replace("\\u{1F600}", "\u{1F600}"));
+}
+
+#[test]
+fn measure_node_lays_out_spans_and_reports_line_text() {
+    let p = Project::new();
+    rich_doc(&p, false);
+    let o = p.run(&["measure", "rich.ff.json", "--node", "rich", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    assert_eq!(v["lines"][0]["text"], "Big sale today", "{v}");
+    // The 2x span makes the line taller than a 64 px line alone.
+    let plain = json(&p.run(&[
+        "measure",
+        "rich.ff.json",
+        "--text",
+        "Big sale today",
+        "--font",
+        "regular",
+        "--size",
+        "64",
+        "--json",
+    ]));
+    assert!(
+        v["height"].as_f64().unwrap() > plain["height"].as_f64().unwrap() * 1.5,
+        "{v} vs {plain}"
+    );
+}
+
+#[test]
+fn inspect_reports_spans_decorations_and_color_glyphs() {
+    let p = Project::new();
+    rich_doc(&p, true);
+    let features = |args: &[&str]| -> Vec<String> {
+        let o = p.run(args);
+        assert_eq!(code(&o), 0, "{} {}", stdout(&o), stderr(&o));
+        json(&o)["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_string())
+            .collect()
+    };
+    let f = features(&["inspect", "rich.ff.json", "--json"]);
+    assert!(
+        f.contains(&"spans".to_string()) && f.contains(&"text_decoration".to_string()),
+        "{f:?}"
+    );
+    let mut sorted = f.clone();
+    sorted.sort();
+    assert_eq!(f, sorted);
+    if p.path("fonts/emoji.ttf").exists() {
+        assert!(f.contains(&"color_glyphs".to_string()), "{f:?}");
+        let f = features(&["inspect", "rich.ff.json", "--layout", "--json"]);
+        assert!(f.contains(&"color_glyphs".to_string()), "{f:?}");
+        let human = stdout(&p.run(&["inspect", "rich.ff.json"]));
+        assert!(human.contains("color_glyphs"), "{human}");
+    } else {
+        support::skip(
+            "the color glyph part",
+            "the test emoji fonts are not generated",
+            "FASTFRAMES_REQUIRE_ALL",
+        );
+    }
+}
+
+#[test]
+fn inspect_reports_bidi_for_right_to_left_text() {
+    let p = Project::new();
+    let doc = |clip: &str| {
+        format!(
+            r##"{{"format": "fastframes", "version": 1,
+              "canvas": {{"width": 1080, "height": 1920, "fps": 30, "background": "#101820"}},
+              "assets": {{"fonts": {{"regular": {{"src": "fonts/Pretendard-Regular.otf"}}}}}},
+              "tracks": [{{"id": "text", "clips": [{clip}]}}]}}"##
+        )
+    };
+    let features = |name: &str, clip: &str| -> Vec<String> {
+        p.write(name, &doc(clip));
+        let o = p.run(&["inspect", name, "--json"]);
+        assert_eq!(code(&o), 0, "{} {}", stdout(&o), stderr(&o));
+        json(&o)["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_string())
+            .collect()
+    };
+    let text = |extra: &str| {
+        format!(
+            r#"{{"id": "t", "type": "text", "dur": 1, "font": "regular", "size": 64,
+                "box": {{"x": 90, "y": 800, "w": 900}}{extra}}}"#
+        )
+    };
+    let bidi = "bidi".to_string();
+    assert!(features("hebrew.ff.json", &text(r#", "text": "Hi \u05d0\u05d1""#)).contains(&bidi));
+    assert!(features(
+        "rtl.ff.json",
+        &text(r#", "text": "Hi", "direction": "rtl""#)
+    )
+    .contains(&bidi));
+    assert!(!features("plain.ff.json", &text(r#", "text": "Hi""#)).contains(&bidi));
+    let captions = r#"{"id": "c", "type": "captions", "dur": 1, "font": "regular", "size": 64,
+        "box": {"x": 90, "y": 800, "w": 900},
+        "cues": [{"text": "\u0645\u0631\u062d\u0628\u0627", "start": 0, "end": 1}]}"#;
+    assert!(features("captions.ff.json", captions).contains(&bidi));
 }
 
 // --- inspect ----------------------------------------------------------------
@@ -1019,7 +1217,11 @@ fn have_ffmpeg() -> bool {
 #[test]
 fn video_frames_are_decoded_for_frame_sheet_and_hash() {
     if !have_ffmpeg() {
-        eprintln!("skipping: ffmpeg is not installed");
+        support::skip(
+            "video_frames_are_decoded_for_frame_sheet_and_hash",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
         return;
     }
     let p = Project::new();
@@ -1400,4 +1602,471 @@ fn a_scene_without_frames_is_a_clear_error() {
         assert_eq!(code(&o), 2, "{args:?}: {}", stdout(&o));
         assert!(stderr(&o).contains("no frames"), "{args:?}: {}", stderr(&o));
     }
+}
+
+#[test]
+fn inspect_reports_effects_blend_and_backdrop() {
+    let p = Project::new();
+    p.write(
+        "fx.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "rect", "id": "a", "dur": 1, "fill": "#fff",
+                 "effects": [{"type": "blur", "radius": 4}]},
+                {"type": "group", "id": "g", "at": 1, "dur": 1, "children": [
+                    {"type": "ellipse", "id": "b", "dur": 1, "fill": "#fff", "blend": "screen",
+                     "backdrop": {"blur": 8}}
+                ]}
+            ]}]}"##,
+    );
+    let o = p.run(&["inspect", "fx.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let features: Vec<&str> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    for f in ["effects", "blend", "backdrop"] {
+        assert!(features.contains(&f), "{f} in {features:?}");
+    }
+}
+
+// --- SVG images -------------------------------------------------------------
+
+/// A project with the render crate's SVG fixtures under `img/` and a
+/// document showing `img/<svg>` as an image.
+fn svg_project(svg: &str) -> Project {
+    let p = Project::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../render/tests/fixtures/svg");
+    std::fs::create_dir_all(p.path("img")).unwrap();
+    for f in std::fs::read_dir(&fixtures).unwrap() {
+        let f = f.unwrap();
+        std::fs::copy(f.path(), p.path("img").join(f.file_name())).unwrap();
+    }
+    let doc = DOC.replace(
+        r##""tracks": ["##,
+        &format!(
+            r##""tracks": [{{"id": "pic", "clips": [{{"id": "logo", "type": "image", "dur": 6, "src": "img/{svg}", "fit": "contain", "box": {{"x": 140, "y": 300, "w": 800, "h": 400}}, "animate": [{{"prop": "transform.scale", "from": 1, "to": 2, "dur": 1}}]}}]}},"##
+        ),
+    );
+    p.write("doc.ff.json", &doc);
+    p
+}
+
+fn svg_check(svg: &str) -> (i32, Value) {
+    let p = svg_project(svg);
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    (code(&o), json(&o))
+}
+
+fn diag<'a>(v: &'a Value, code: &str) -> &'a Value {
+    v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == code)
+        .unwrap_or_else(|| panic!("no {code} in {v}"))
+}
+
+#[test]
+fn check_warns_about_svg_content_that_is_not_drawn() {
+    for (svg, code_) in [
+        ("script.svg", "svg_script_ignored"),
+        ("animated.svg", "svg_animation_ignored"),
+        ("external.svg", "svg_external_reference_ignored"),
+        ("text.svg", "svg_text_unsupported"),
+    ] {
+        let (c, v) = svg_check(svg);
+        assert_eq!(c, 0, "{svg}: {v}");
+        let d = diag(&v, code_);
+        assert_eq!(d["severity"], "warning", "{d}");
+        assert_eq!(d["path"], "/tracks/0/clips/0/src");
+        assert_eq!(d["target"]["id"], "logo");
+        assert!(!d["next"].as_array().unwrap().is_empty());
+    }
+    let (_, v) = svg_check("external.svg");
+    let m = diag(&v, "svg_external_reference_ignored")["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        m.contains("https://example.com/x.png") && m.contains("other.svg"),
+        "{m}"
+    );
+    diag(&v, "svg_image_ignored");
+    // A clean SVG has no SVG findings.
+    let (c, v) = svg_check("logo.svg");
+    assert_eq!(c, 0, "{v}");
+    assert!(!codes(&v).iter().any(|c| c.starts_with("svg_")), "{v}");
+}
+
+#[test]
+fn check_refuses_a_broken_svg() {
+    let (c, v) = svg_check("broken.svg");
+    assert_eq!(c, 2, "{v}");
+    let d = diag(&v, "svg_invalid");
+    assert_eq!(d["severity"], "error");
+    assert_eq!(d["target"]["id"], "logo");
+}
+
+#[test]
+fn svgz_is_not_an_svg_image() {
+    let p = svg_project("logo.svgz");
+    std::fs::write(p.path("img/logo.svgz"), b"\x1f\x8b\x08\x00garbage").unwrap();
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2);
+    diag(&json(&o), "invalid_media");
+}
+
+#[test]
+fn svg_images_render_hash_and_inspect() {
+    let p = svg_project("logo.svg");
+    let o = p.run(&["frame", "doc.ff.json", "--frame", "0", "-o", "f.png"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(!p.read("f.png").is_empty());
+    let a = p.run(&["hash", "doc.ff.json", "--frames", "0..12"]);
+    assert_eq!(code(&a), 0, "{}", stderr(&a));
+    let b = p.run(&["hash", "doc.ff.json", "--frames", "0..12", "--no-cache"]);
+    assert_eq!(stdout(&a), stdout(&b));
+    let o = p.run(&["inspect", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    assert!(
+        v["features"].as_array().unwrap().iter().any(|f| f == "svg"),
+        "{v}"
+    );
+    if !have_ffmpeg() {
+        support::skip(
+            "the svg render",
+            "ffmpeg/ffprobe are not installed",
+            "FASTFRAMES_REQUIRE_FFMPEG",
+        );
+        return;
+    }
+    let o = p.run(&["render", "doc.ff.json", "-o", "out.mp4", "--range", "0..15"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(p.path("out.mp4").exists());
+}
+
+#[test]
+fn a_gzip_file_named_svg_is_svg_invalid() {
+    let p = svg_project("packed.svg");
+    std::fs::write(
+        p.path("img/packed.svg"),
+        b"\x1f\x8b\x08\x00\x00\x00\x00\x00",
+    )
+    .unwrap();
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2);
+    let v = json(&o);
+    let d = diag(&v, "svg_invalid");
+    let m = d["message"].as_str().unwrap();
+    assert!(
+        m.contains("gzip-compressed SVG (.svgz) is not supported"),
+        "{m}"
+    );
+    assert!(!m.contains("feature"), "{m}");
+    let next = d["next"][0].as_str().unwrap();
+    assert!(next.contains("plain SVG"), "{next}");
+}
+
+#[test]
+fn css_references_in_an_svg_are_warned_about() {
+    let p = svg_project("css.svg");
+    p.write(
+        "img/css.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+            <style>@import "theme.css";</style>
+            <rect width="10" height="10" fill="url(other.svg#x)"/></svg>"##,
+    );
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stdout(&o));
+    let v = json(&o);
+    let m = diag(&v, "svg_external_reference_ignored")["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(m.contains("theme.css") && m.contains("other.svg#x"), "{m}");
+}
+
+#[test]
+fn an_image_inside_a_mask_is_scanned_for_escapes() {
+    let p = Project::new();
+    p.write(
+        "doc.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "rect", "id": "r", "dur": 1, "fill": "#fff",
+                 "mask": {"type": "alpha", "nodes": [
+                     {"type": "image", "id": "m", "dur": 1, "src": "../x.png"}]}}
+            ]}]}"##,
+    );
+    let o = p.run(&["check", "doc.ff.json", "--json"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    let v = json(&o);
+    let d = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "path_outside_project")
+        .unwrap_or_else(|| panic!("path_outside_project in {v}"));
+    assert_eq!(d["path"], "/tracks/0/clips/0/mask/nodes/0/src");
+}
+
+#[test]
+fn inspect_reports_masks_motion_dash_and_trim() {
+    let p = Project::new();
+    p.write(
+        "fx.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "path", "id": "a", "dur": 1, "d": "M0 0 L100 0",
+                 "stroke": {"color": "#fff", "width": 4, "dash": [4, 4]},
+                 "motion": {"path": "M0 0 L50 50"},
+                 "mask": {"type": "alpha", "nodes": [
+                     {"type": "rect", "id": "m", "dur": 1, "fill": "#fff"}]}},
+                {"type": "path", "id": "b", "at": 1, "dur": 1, "d": "M0 0 L100 0",
+                 "stroke": {"color": "#fff", "width": 4},
+                 "animate": [{"prop": "stroke.trim.end", "from": 0, "to": 1, "dur": 1}]}
+            ]}]}"##,
+    );
+    let o = p.run(&["inspect", "fx.ff.json", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let features: Vec<&str> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    for f in ["mask", "motion", "stroke_dash", "stroke_trim"] {
+        assert!(features.contains(&f), "{f} in {features:?}");
+    }
+    let nodes: Vec<&str> = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert!(nodes.contains(&"m"), "{nodes:?}");
+}
+
+#[test]
+fn inspect_reports_repeats_loops_and_wiggle() {
+    let p = Project::new();
+    p.write(
+        "rep.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "repeat", "id": "row", "dur": 2, "count": 3, "offset": {"x": 60},
+                 "children": [{"type": "rect", "id": "dot", "dur": 2, "fill": "#fff",
+                     "box": {"x": 0, "y": 0, "w": 40, "h": 40},
+                     "animate": [
+                         {"prop": "opacity", "from": 0, "to": 1, "dur": 0.5, "repeat": "forever", "yoyo": true},
+                         {"prop": "box.y", "wiggle": {"amp": 10, "freq": 3, "seed": 7}}]}]}
+            ]}]}"##,
+    );
+    let o = p.run(&[
+        "inspect",
+        "rep.ff.json",
+        "--json",
+        "--layout",
+        "--at",
+        "0.25",
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let features: Vec<&str> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    for f in ["repeat", "anim_repeat", "wiggle"] {
+        assert!(features.contains(&f), "{f} in {features:?}");
+    }
+    let ids: Vec<&str> = v["layout"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["row", "dot#0", "dot#1", "dot#2"]);
+    assert_eq!(v["layout"][2]["type"], "rect");
+}
+
+#[test]
+fn inspect_layout_prints_stack_child_boxes() {
+    let p = Project::new();
+    p.write(
+        "stack.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "stack", "id": "s", "dur": 2, "direction": "row", "gap": 10, "padding": 20,
+                 "align": "center", "fill": "#222222", "radius": 8,
+                 "children": [
+                     {"type": "rect", "id": "a", "dur": 2, "fill": "#fff", "box": {"w": 100, "h": 50}},
+                     {"type": "rect", "id": "b", "dur": 2, "fill": "#fff", "box": {"w": 60, "h": 80}}]}
+            ]}]}"##,
+    );
+    let o = p.run(&["inspect", "stack.ff.json", "--json", "--layout"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let features: Vec<&str> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    assert!(features.contains(&"stack"), "{features:?}");
+    let boxes: Vec<(&str, Vec<f64>)> = v["layout"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let r = b["bounds"].as_array().unwrap();
+            (
+                b["id"].as_str().unwrap(),
+                r.iter().map(|x| x.as_f64().unwrap()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(boxes[0], ("s", vec![0.0, 0.0, 210.0, 120.0]));
+    assert_eq!(boxes[1], ("a", vec![20.0, 35.0, 120.0, 85.0]));
+    assert_eq!(boxes[2], ("b", vec![130.0, 20.0, 190.0, 100.0]));
+    let o = p.run(&["inspect", "stack.ff.json", "--layout"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("  a rect [20, 35, 120, 85]"), "{text}");
+}
+
+#[test]
+fn measure_node_in_a_stack_matches_its_layout_width() {
+    let p = Project::new();
+    p.write(
+        "stack.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 1080, "height": 1920, "fps": 30},
+            "assets": {"fonts": {"bold": {"src": "fonts/Pretendard-Bold.otf"}}},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "stack", "id": "s", "dur": 2, "padding": 10,
+                 "children": [{"type": "text", "id": "label", "dur": 2, "text": "스택 안의 글자",
+                               "font": "bold", "size": 40}]}
+            ]}]}"##,
+    );
+    let m = p.run(&["measure", "stack.ff.json", "--node", "label", "--json"]);
+    assert_eq!(code(&m), 0, "{}", stderr(&m));
+    let width = json(&m)["width"].as_f64().unwrap();
+    let o = p.run(&["inspect", "stack.ff.json", "--json", "--layout"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let v = json(&o);
+    let stack_w = v["layout"][0]["bounds"][2].as_f64().unwrap();
+    // `measure` rounds to 0.01 px.
+    assert!(
+        (stack_w - 20.0 - width).abs() <= 0.01,
+        "{stack_w} vs {width}"
+    );
+}
+
+#[test]
+fn measure_node_uses_the_width_its_stack_gives() {
+    let p = Project::new();
+    let long = "스택이 늘린 글자는 스택의 너비에서 줄바꿈됩니다 긴 문장";
+    p.write(
+        "stack.ff.json",
+        &format!(
+            r##"{{"format": "fastframes", "version": 1,
+            "canvas": {{"width": 1080, "height": 1920, "fps": 30}},
+            "assets": {{"fonts": {{"bold": {{"src": "fonts/Pretendard-Bold.otf"}}}}}},
+            "tracks": [{{"id": "t", "clips": [
+                {{"type": "stack", "id": "col", "dur": 2, "box": {{"w": 300}}, "padding": 10,
+                  "align": "stretch", "gap": 8,
+                  "children": [
+                    {{"type": "text", "id": "stretched", "dur": 2, "text": "{long}", "font": "bold", "size": 40}},
+                    {{"type": "stack", "id": "row", "dur": 2, "direction": "row",
+                      "children": [{{"type": "text", "id": "sized", "dur": 2, "text": "{long}",
+                                     "font": "bold", "size": 20}}]}},
+                    {{"type": "stack", "id": "inner", "dur": 2, "padding": 20, "align": "stretch",
+                      "children": [{{"type": "text", "id": "nested", "dur": 2, "text": "{long}",
+                                     "font": "bold", "size": 30}}]}}]}}
+            ]}}]}}"##
+        ),
+    );
+    let layout = p.run(&["inspect", "stack.ff.json", "--json", "--layout"]);
+    assert_eq!(code(&layout), 0, "{}", stderr(&layout));
+    let layout = json(&layout);
+    let text_of = |id: &str| -> Value {
+        layout["layout"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == id)
+            .unwrap_or_else(|| panic!("no box {id}"))["text"]
+            .clone()
+    };
+    for (id, width) in [
+        ("stretched", Some(280.0)),
+        ("sized", None),
+        ("nested", Some(240.0)),
+    ] {
+        let m = p.run(&["measure", "stack.ff.json", "--node", id, "--json"]);
+        assert_eq!(code(&m), 0, "{}", stderr(&m));
+        let m = json(&m);
+        let t = text_of(id);
+        assert_eq!(
+            m["lines"].as_array().unwrap().len() as u64,
+            t["lines"],
+            "{id}: {m} vs {t}"
+        );
+        let content = t["content"].as_array().unwrap();
+        let drawn_h = content[3].as_f64().unwrap() - content[1].as_f64().unwrap();
+        assert!(
+            (m["height"].as_f64().unwrap() - drawn_h).abs() <= 0.01,
+            "{id}: {m} vs {t}"
+        );
+        match width {
+            Some(w) => {
+                assert!(t["lines"].as_u64().unwrap() > 1, "{id}: {t}");
+                assert!(m["width"].as_f64().unwrap() <= w, "{id}: {m}");
+            }
+            None => assert_eq!(t["lines"], 1, "{id}: {t}"),
+        }
+    }
+}
+
+#[test]
+fn wiggles_hash_the_same_with_and_without_the_cache() {
+    let p = Project::new();
+    p.write(
+        "w.ff.json",
+        r##"{"format": "fastframes", "version": 1,
+            "canvas": {"width": 270, "height": 480, "fps": 30, "background": "#101010"},
+            "tracks": [{"id": "t", "clips": [
+                {"type": "rect", "id": "card", "dur": 1, "fill": "#3366ff",
+                 "box": {"x": 60, "y": 120, "w": 150, "h": 150},
+                 "effects": [{"type": "blur", "radius": 4}],
+                 "animate": [
+                     {"prop": "box.x", "wiggle": {"amp": 12, "freq": 3, "seed": 1}},
+                     {"prop": "transform.rotate", "wiggle": {"amp": 6, "freq": 2, "seed": 2}},
+                     {"prop": "opacity", "wiggle": {"amp": 0.3, "freq": 4, "seed": 3}, "at": 0.2, "dur": 0.6},
+                     {"prop": "effects.0.radius", "wiggle": {"amp": 3, "freq": 5, "seed": 4}}]}
+            ]}]}"##,
+    );
+    let a = p.run(&["hash", "w.ff.json", "--frames", "0..30"]);
+    assert_eq!(code(&a), 0, "{}", stderr(&a));
+    let b = p.run(&["hash", "w.ff.json", "--frames", "0..30", "--no-cache"]);
+    assert_eq!(code(&b), 0, "{}", stderr(&b));
+    assert_eq!(stdout(&a), stdout(&b));
+    // The frames do change while it shakes.
+    let out = stdout(&a);
+    let lines: Vec<&str> = out.lines().collect();
+    let distinct: std::collections::BTreeSet<_> = lines.iter().collect();
+    assert!(distinct.len() > 20, "{lines:?}");
 }

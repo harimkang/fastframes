@@ -8,7 +8,7 @@
 //! file and leaves the output path untouched.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use fastframes_doc::{media_runs_out, Report, SKind, SNode, Scene, Severity, Target};
@@ -19,12 +19,10 @@ use serde_json::json;
 use crate::args::RenderArgs;
 use crate::cmd_frame::ensure_frames;
 use crate::cmd_hash::parse_range;
+use crate::html::HtmlOptions;
 use crate::load::{self, FsLoader};
 use crate::output::{error_diag, format_report, panicked, round3, write_stderr, Failure, Outcome};
 use crate::pipeline::Pipeline;
-
-/// Set by the Ctrl-C handler; checked between batches.
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// Progress lines are at least this far apart.
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
@@ -40,11 +38,11 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     )?;
     loaded.loader.set_tools(tools.clone());
 
-    let (report, renderer) = load::check_all(&loaded, None)?;
+    let (report, renderer) = load::check_all(&loaded, None, load::HtmlCheck::Off)?;
     let Some(renderer) = renderer else {
         return Err(Failure::Document(report));
     };
-    let warnings = Report {
+    let mut warnings = Report {
         diagnostics: report
             .diagnostics
             .into_iter()
@@ -84,7 +82,12 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
         None => default_workers(std::thread::available_parallelism().map_or(1, |n| n.get())),
     };
     let frames: Vec<u64> = (from..to).collect();
-    let mut pipeline = Pipeline::new(&renderer, &loaded.loader, workers, !args.no_cache)?;
+    let pages = args
+        .html_pages
+        .map_or(default_render_pages(workers), |n| n as usize);
+    let mut html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    html.browsers = args.html_browsers.unwrap_or(1) as usize;
+    let mut pipeline = Pipeline::new(&renderer, &loaded.loader, workers, !args.no_cache, html)?;
 
     let partial = partial_path(&args.output);
     if std::fs::symlink_metadata(&partial).is_ok() {
@@ -105,10 +108,10 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     cfg.audio = audio;
     let audio_clips = cfg.audio.len();
 
-    // Without a handler Ctrl-C simply ends the process; with one the
-    // encoder is stopped and the partial file removed first. The `ctrlc`
-    // `termination` feature routes SIGTERM and SIGHUP here too.
-    let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst));
+    // Until here a signal simply ends the process (exit 130); from now on
+    // the encoder is stopped, Chrome closed and the partial file removed
+    // first.
+    crate::interrupt::graceful(true);
     let started = Instant::now();
     let mut encoder = Encoder::start(&tools, &cfg).map_err(|e| encode_failure(&e))?;
 
@@ -117,7 +120,7 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     let json_mode = args.json;
     let result = pipeline.run(
         &frames,
-        Some(&INTERRUPTED),
+        Some(crate::interrupt::flag()),
         |_, image| {
             encoder
                 .write_frame(&image.rgba)
@@ -138,7 +141,7 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
     // Ctrl-C (or a crashed helper thread) after the last batch still
     // discards the file.
     let result = result.and_then(|()| {
-        if INTERRUPTED.load(Ordering::SeqCst) {
+        if crate::interrupt::flag().load(Ordering::SeqCst) {
             Err(Failure::Interrupted)
         } else if panicked() {
             Err(Failure::Internal("a background thread panicked".into()))
@@ -146,6 +149,15 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
             Ok(())
         }
     });
+    // Page warnings are reported whether or not the render succeeded.
+    let page_warnings = Report {
+        diagnostics: pipeline.take_html_warnings(),
+        skipped: Vec::new(),
+    };
+    if !json_mode && !page_warnings.diagnostics.is_empty() {
+        write_stderr(&format_report(&page_warnings, false));
+    }
+    warnings.diagnostics.extend(page_warnings.diagnostics);
     if let Err(e) = result {
         encoder.abort();
         return Err(interrupted_or(e));
@@ -194,6 +206,11 @@ pub fn run(args: &RenderArgs) -> Result<Outcome, Failure> {
             obj.insert("peak_batch_frames".into(), json!(stats.peak_rendered));
             obj.insert("peak_decoded_frames".into(), json!(stats.peak_decoded));
             obj.insert("decoder_opens".into(), json!(stats.decoder_opens));
+            obj.insert("html_browsers".into(), json!(pipeline.html_launches()));
+            obj.insert("html_page_loads".into(), json!(pipeline.html_page_loads()));
+            let video = pipeline.html_video_stats();
+            obj.insert("html_video_decoder_opens".into(), json!(video.opens));
+            obj.insert("html_video_peak_bytes".into(), json!(video.peak_bytes));
         }
         // The video is done; a stats file that cannot be written is only
         // worth a warning.
@@ -232,10 +249,20 @@ pub fn default_workers(cpus: usize) -> usize {
     (cpus / 2).clamp(1, 8)
 }
 
+/// Chrome tabs for html layers when `--html-pages` is not given: two per
+/// render worker, at most 8 (with the default workers, about one per CPU).
+/// Tabs capture frames ahead of the workers, so more tabs than workers keep
+/// the workers fed; on a 10-CPU machine 8 tabs rendered the html benchmark
+/// scenes up to a fifth faster than 4 and no scene slower, while 10 were
+/// slower than 8.
+pub fn default_render_pages(workers: usize) -> usize {
+    (workers * 2).clamp(1, 8)
+}
+
 /// Ctrl-C makes FFmpeg (in the same process group) fail too; report the
 /// interruption rather than the error it caused.
 fn interrupted_or(e: Failure) -> Failure {
-    if INTERRUPTED.load(Ordering::SeqCst) {
+    if crate::interrupt::flag().load(Ordering::SeqCst) {
         Failure::Interrupted
     } else {
         e
@@ -331,8 +358,9 @@ fn move_into_place(partial: &Path, output: &Path, force: bool) -> Result<(), Fai
 /// Audio comes from every `audio` node and from every `video` node that is
 /// not muted, has a volume above zero and whose file has an audio stream.
 /// Clip times are moved so the range starts at zero: clips entirely outside
-/// the range are dropped, and a clip that starts before the range has its
-/// source offset advanced by the part that is cut off.
+/// the range are dropped, and a clip that starts before the range is shaped
+/// whole and has the part before the range cut off (`skip`), so its fades
+/// sound as in the full render.
 fn plan_media(
     scene: &Scene,
     loader: &FsLoader,
@@ -347,7 +375,10 @@ fn plan_media(
     stack.reverse();
     while let Some(node) = stack.pop() {
         let (src, sound) = match &node.kind {
-            SKind::Group { children, .. } => {
+            // Sound plays once: copies of a repeat are only drawn again.
+            SKind::Group { children, .. }
+            | SKind::Repeat(fastframes_doc::SRepeat { children, .. })
+            | SKind::Stack(fastframes_doc::SStack { children, .. }) => {
                 stack.extend(children.iter().rev());
                 continue;
             }
@@ -393,16 +424,20 @@ fn plan_media(
         if end <= range_start || start >= range_end {
             continue;
         }
+        // A clip the range starts inside is shaped whole (its fades keep
+        // their place) and its first `cut` seconds are then dropped, so the
+        // range sounds exactly like that span of the full render.
         let cut = (range_start - start).max(0.0);
         clips.push(AudioClip {
             path: loader.resolve(src).map_err(Failure::Environment)?,
             start: (start - range_start).max(0.0),
-            duration: end - start - cut,
-            trim_in: trim_in.seconds() + cut * speed,
+            duration: end - start,
+            trim_in: trim_in.seconds(),
             speed,
             volume,
-            fade_in: (fade_in - cut).max(0.0),
+            fade_in,
             fade_out,
+            skip: cut,
         });
     }
     Ok(clips)
@@ -429,7 +464,16 @@ fn video_too_short(node: &SNode, src: &str, needed: f64, available: f64) -> Fail
 
 #[cfg(test)]
 mod tests {
-    use super::default_workers;
+    use super::{default_render_pages, default_workers};
+
+    #[test]
+    fn render_pages_default_to_two_per_worker_up_to_eight() {
+        assert_eq!(default_render_pages(1), 2);
+        assert_eq!(default_render_pages(2), 4);
+        assert_eq!(default_render_pages(4), 8);
+        assert_eq!(default_render_pages(5), 8);
+        assert_eq!(default_render_pages(8), 8);
+    }
 
     #[test]
     fn default_workers_are_half_the_cpus_from_one_to_eight() {

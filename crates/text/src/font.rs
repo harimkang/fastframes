@@ -93,6 +93,11 @@ impl FontDb {
             .map(|i| FontId(i as u32))
     }
 
+    /// The name a font was registered under. Panics on an id from another database.
+    pub fn name(&self, id: FontId) -> &str {
+        &self.entry(id).name
+    }
+
     /// Units per em of a registered font. Panics on an id from another database.
     pub fn units_per_em(&self, id: FontId) -> u16 {
         self.entry(id).metrics.units_per_em

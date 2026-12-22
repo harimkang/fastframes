@@ -36,6 +36,8 @@ pub enum Command {
     Hash(HashArgs),
     /// Render a document to an MP4 file (H.264, with AAC audio when there is sound)
     Render(RenderArgs),
+    /// Write a document that plays an HTML composition (a HyperFrames project)
+    ImportHtml(ImportHtmlArgs),
 }
 
 impl Command {
@@ -51,6 +53,7 @@ impl Command {
             Command::Schema(a) => a.json,
             Command::Hash(a) => a.json,
             Command::Render(a) => a.json,
+            Command::ImportHtml(a) => a.json,
         }
     }
 }
@@ -67,6 +70,21 @@ pub struct BindArgs {
     /// JSON object file of tokens, merged key by key over the job's
     #[arg(long, value_name = "FILE")]
     pub tokens: Option<PathBuf>,
+}
+
+/// How `html` layers are rendered.
+#[derive(Args, Debug, Clone, Default)]
+pub struct HtmlArgs {
+    /// The Chrome, Chromium or chrome-headless-shell to render html layers
+    /// with (default: FASTFRAMES_CHROME, then the usual install locations)
+    #[arg(long, value_name = "FILE")]
+    pub chrome_path: Option<PathBuf>,
+    /// Let html layers load from the network
+    #[arg(long)]
+    pub allow_network: bool,
+    /// Answer requests for URL with the local FILE (repeatable)
+    #[arg(long, value_name = "URL=FILE")]
+    pub map_url: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -88,6 +106,11 @@ pub struct CheckArgs {
     /// Apply the fixes diagnostics offer, write the document and check again
     #[arg(long)]
     pub fix: bool,
+    #[command(flatten)]
+    pub html: HtmlArgs,
+    /// Do not open html layers in Chrome (they are listed as skipped)
+    #[arg(long)]
+    pub skip_html: bool,
     /// Print one JSON document instead of text
     #[arg(long)]
     pub json: bool,
@@ -112,6 +135,19 @@ pub struct FrameArgs {
     /// Output PNG
     #[arg(short, long, value_name = "FILE")]
     pub output: PathBuf,
+    /// Capture html layers without the html frame cache
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Chrome tabs for html layers, 1 to 16 (default 1)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
+    pub html_pages: Option<u32>,
+    /// Chrome processes the tabs are split over, 1 to 4 (default 1): helps
+    /// when frames are large images (full-frame video, photos), costs about
+    /// 1 GB each
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=4))]
+    pub html_browsers: Option<u32>,
+    #[command(flatten)]
+    pub html: HtmlArgs,
     #[arg(long)]
     pub json: bool,
 }
@@ -138,6 +174,19 @@ pub struct SheetArgs {
     /// Cells per row
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub columns: u32,
+    /// Capture html layers without the html frame cache
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Chrome tabs for html layers, 1 to 16 (default 1)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
+    pub html_pages: Option<u32>,
+    /// Chrome processes the tabs are split over, 1 to 4 (default 1): helps
+    /// when frames are large images (full-frame video, photos), costs about
+    /// 1 GB each
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=4))]
+    pub html_browsers: Option<u32>,
+    #[command(flatten)]
+    pub html: HtmlArgs,
     #[arg(long)]
     pub json: bool,
 }
@@ -178,6 +227,9 @@ pub struct MeasureArgs {
     /// Extra space after each character, in pixels
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     pub letter_spacing: f32,
+    /// Keep characters as separate glyphs, like `ligatures: false` (--text only)
+    #[arg(long, requires = "text")]
+    pub no_ligatures: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -245,9 +297,22 @@ pub struct HashArgs {
     /// Half-open frame range `a..b` (either end may be omitted); default all
     #[arg(long, value_name = "A..B")]
     pub frames: Option<String>,
-    /// Render without the frame cache
+    /// Render without the frame cache (and the html frame cache)
     #[arg(long)]
     pub no_cache: bool,
+    /// Frames rendered in parallel (default 1); the hashes do not depend on it
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1024))]
+    pub workers: Option<u32>,
+    /// Chrome tabs for html layers, 1 to 16 (default: workers, at most 4)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
+    pub html_pages: Option<u32>,
+    /// Chrome processes the tabs are split over, 1 to 4 (default 1): helps
+    /// when frames are large images (full-frame video, photos), costs about
+    /// 1 GB each
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=4))]
+    pub html_browsers: Option<u32>,
+    #[command(flatten)]
+    pub html: HtmlArgs,
     #[arg(long)]
     pub json: bool,
 }
@@ -287,9 +352,19 @@ pub struct RenderArgs {
     /// x264 preset: slower presets give smaller files at the same quality
     #[arg(long, default_value = "fast", value_parser = PRESETS)]
     pub preset: String,
-    /// Render without the frame cache
+    /// Render without the frame cache (and the html frame cache)
     #[arg(long)]
     pub no_cache: bool,
+    /// Chrome tabs for html layers, 1 to 16 (default: two per worker, at most 8)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
+    pub html_pages: Option<u32>,
+    /// Chrome processes the tabs are split over, 1 to 4 (default 1): helps
+    /// when frames are large images (full-frame video, photos), costs about
+    /// 1 GB each
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=4))]
+    pub html_browsers: Option<u32>,
+    #[command(flatten)]
+    pub html: HtmlArgs,
     /// Also write the summary and timing statistics to this JSON file
     #[arg(long, value_name = "FILE")]
     pub stats_json: Option<PathBuf>,
@@ -303,6 +378,34 @@ pub struct RenderArgs {
     #[arg(long)]
     pub force: bool,
     /// Print one JSON summary instead of text, and no progress
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ImportHtmlArgs {
+    /// The composition: a directory with an `index.html`, or an HTML file
+    pub path: PathBuf,
+    /// The document to write (default: `composition.ff.json` next to the
+    /// HTML); it must be in the composition's directory or above it
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+    /// Frames per second of the document
+    #[arg(long, default_value_t = 30.0)]
+    pub fps: f64,
+    /// Length in seconds, when the root has no `data-duration` (or to
+    /// override it)
+    #[arg(long, value_name = "SECONDS")]
+    pub duration: Option<f64>,
+    /// Replace the output file if it exists
+    #[arg(long)]
+    pub force: bool,
+    /// Do not open the page in Chrome when checking the result
+    #[arg(long)]
+    pub skip_html: bool,
+    #[command(flatten)]
+    pub html: HtmlArgs,
+    /// Print one JSON document instead of text
     #[arg(long)]
     pub json: bool,
 }

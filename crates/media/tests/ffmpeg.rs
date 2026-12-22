@@ -1,5 +1,6 @@
 //! Integration tests against the real FFmpeg programs. Each test that needs
-//! them returns early with a note when they are not installed.
+//! them returns early with a note when they are not installed, or fails when
+//! `FASTFRAMES_REQUIRE_FFMPEG=1` (or `FASTFRAMES_REQUIRE_ALL=1`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,6 +41,12 @@ fn tools() -> Option<Tools> {
     match Tools::locate(None, None) {
         Ok(t) => Some(t),
         Err(e) => {
+            let required = ["FASTFRAMES_REQUIRE_FFMPEG", "FASTFRAMES_REQUIRE_ALL"]
+                .iter()
+                .any(|v| std::env::var_os(v).is_some_and(|v| v == "1"));
+            if required {
+                panic!("FFmpeg is required (FASTFRAMES_REQUIRE_FFMPEG=1 or FASTFRAMES_REQUIRE_ALL=1) but was not found: {e}");
+            }
             eprintln!("skipping: ffmpeg/ffprobe not available ({e})");
             None
         }
@@ -351,6 +358,7 @@ fn encodes_with_an_audio_clip() {
         volume: 0.8,
         fade_in: 0.1,
         fade_out: 0.1,
+        skip: 0.0,
     };
     let mut enc = Encoder::start(&t, &config(out.clone(), vec![clip])).unwrap();
     let frame = red_frames(64, 64);
@@ -833,6 +841,7 @@ fn audio_clip_without_an_audio_stream_is_a_clear_error() {
         volume: 1.0,
         fade_in: 0.0,
         fade_out: 0.0,
+        skip: 0.0,
     };
     let out = dir.path("out.mp4");
     let err = Encoder::start(&t, &config(out.clone(), vec![clip]))
@@ -853,6 +862,7 @@ fn audio_clip_without_an_audio_stream_is_a_clear_error() {
         volume: 1.0,
         fade_in: 0.0,
         fade_out: 0.0,
+        skip: 0.0,
     };
     let err = Encoder::start(&t, &config(out, vec![missing]))
         .err()
@@ -877,6 +887,7 @@ fn mixes_two_clips_with_speed_and_trim() {
         volume: 0.7,
         fade_in: 0.05,
         fade_out: 0.05,
+        skip: 0.0,
     };
     let out = dir.path("mix.mp4");
     let cfg = config(
@@ -966,6 +977,7 @@ fn awkward_relative_file_names_are_never_parsed_as_options() {
         volume: 1.0,
         fade_in: 0.0,
         fade_out: 0.0,
+        skip: 0.0,
     };
     let mut enc = Encoder::start(&t, &config(output.clone(), vec![clip])).unwrap();
     for _ in 0..30 {

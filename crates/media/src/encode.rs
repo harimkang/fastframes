@@ -109,6 +109,9 @@ fn validate(cfg: &EncodeConfig) -> Result<(), MediaError> {
         if !nonneg(c.start) || !nonneg(c.trim_in) || !nonneg(c.fade_in) || !nonneg(c.fade_out) {
             return fail("start, trim_in and the fades must be finite and not negative");
         }
+        if !(nonneg(c.skip) && c.skip < c.duration) {
+            return fail("skip must be finite, not negative and shorter than the clip");
+        }
         if !(c.volume.is_finite() && c.volume >= 0.0) {
             return fail("volume must be finite and not negative");
         }
@@ -420,6 +423,7 @@ mod tests {
             volume: 1.0,
             fade_in: 0.0,
             fade_out: 0.0,
+            skip: 0.0,
         }
     }
 

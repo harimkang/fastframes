@@ -6,8 +6,9 @@
 use fastframes_doc::{EaseDir, EaseFamily, Easing};
 
 /// Evaluates `e` at progress `t`. `t` is clamped to `0..=1` (NaN counts as
-/// 0); every curve returns exactly 0 at 0 and exactly 1 at 1. Curves such as
-/// `back` and underdamped springs may leave `0..=1` in between.
+/// 0). Every curve returns exactly 0 at the start and exactly 1 at the end;
+/// curves such as `back` and underdamped springs may leave `0..=1` in
+/// between.
 pub fn ease(e: &Easing, t: f32) -> f32 {
     if t.is_nan() || t <= 0.0 {
         return 0.0;
@@ -34,6 +35,37 @@ pub fn ease(e: &Easing, t: f32) -> f32 {
     } else {
         t as f32
     }
+}
+
+/// SplitMix32's output step: mixes `x` into a well-spread 32-bit value.
+fn splitmix32(x: u32) -> u32 {
+    let mut z = x.wrapping_add(0x9E37_79B9);
+    z = (z ^ (z >> 16)).wrapping_mul(0x85EB_CA6B);
+    z = (z ^ (z >> 13)).wrapping_mul(0xC2B2_AE35);
+    z ^ (z >> 16)
+}
+
+/// The gradient at lattice point `i`, in `-1..=1`.
+fn gradient(seed: u32, i: u32) -> f64 {
+    let h = splitmix32(seed ^ i.wrapping_mul(0x9E37_79B9));
+    (f64::from(h) / 4_294_967_296.0) * 2.0 - 1.0
+}
+
+/// One-dimensional gradient noise in `-1..=1`: 0 at every whole `x`,
+/// smooth in between, and the same for the same `seed` everywhere.
+pub fn wiggle_noise(seed: u32, x: f64) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let floor = libm::floor(x);
+    let u = x - floor;
+    // Lattice indices wrap modulo 2^32, so the noise repeats only that far
+    // apart.
+    let i = (floor as i64) as u32;
+    let (g0, g1) = (gradient(seed, i), gradient(seed, i.wrapping_add(1)));
+    let fade = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    let (a, b) = (g0 * u, g1 * (u - 1.0));
+    (2.0 * (a + (b - a) * fade)).clamp(-1.0, 1.0) as f32
 }
 
 /// Overshoot of the `back` curves.

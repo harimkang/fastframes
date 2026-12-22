@@ -107,18 +107,36 @@ fn missing_glyph_is_reported() {
     assert_eq!(
         err,
         TextError::MissingGlyph {
-            chars: vec!['\u{1F600}']
+            chars: vec!['\u{1F600}'],
+            unusable: vec![],
         }
     );
 }
 
 #[test]
-fn right_to_left_script_is_unsupported() {
+fn right_to_left_and_complex_scripts_are_shaped() {
+    let fonts_dir = format!("{}/tests/fonts", env!("CARGO_MANIFEST_DIR"));
+    for (file, text) in [
+        ("NotoSansArabic-subset.ttf", "مرحبا"),
+        ("NotoSansThai-subset.ttf", "สวัสดี"),
+    ] {
+        let Ok(data) = std::fs::read(format!("{fonts_dir}/{file}")) else {
+            if std::env::var_os("FASTFRAMES_REQUIRE_ALL").is_some_and(|v| v == "1") {
+                panic!("{fonts_dir}/{file} is missing, and FASTFRAMES_REQUIRE_ALL=1 requires it");
+            }
+            println!("skipping right_to_left_and_complex_scripts_are_shaped: {file} not available (see crates/text/tests/fonts/README.md)");
+            continue;
+        };
+        let mut db = FontDb::new();
+        let id = db.add("script", Arc::new(data)).unwrap();
+        let l = layout(&db, text, &style(id, 40.0), None).unwrap();
+        assert!(!l.glyphs.is_empty());
+        assert_eq!(l.lines[0].rtl, text == "مرحبا");
+    }
+    // Without a font for them, the characters are missing rather than unsupported.
     let (db, id) = db();
     let err = layout(&db, "مرحبا", &style(id, 40.0), None).unwrap_err();
-    assert!(matches!(err, TextError::UnsupportedScript { .. }));
-    let err = layout(&db, "สวัสดี", &style(id, 40.0), None).unwrap_err();
-    assert!(matches!(err, TextError::UnsupportedScript { .. }));
+    assert!(matches!(err, TextError::MissingGlyph { .. }));
 }
 
 #[test]
@@ -207,7 +225,8 @@ fn fallback_font_is_used_per_cluster() {
     assert_eq!(
         err,
         TextError::MissingGlyph {
-            chars: vec!['\u{AC00}']
+            chars: vec!['\u{AC00}'],
+            unusable: vec![],
         }
     );
 }
@@ -228,7 +247,8 @@ fn emoji_zwj_sequence_is_missing_glyph() {
     assert_eq!(
         err,
         TextError::MissingGlyph {
-            chars: vec!['\u{1F468}', '\u{1F469}']
+            chars: vec!['\u{1F468}', '\u{1F469}'],
+            unusable: vec![],
         }
     );
 }

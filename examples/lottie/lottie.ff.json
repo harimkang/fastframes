@@ -1,0 +1,29 @@
+{
+  "format": "fastframes",
+  "version": 1,
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "background": "#101418"
+  },
+  "tracks": [
+    {
+      "id": "animation",
+      "clips": [
+        {
+          "id": "lottie",
+          "type": "html",
+          "src": "player/",
+          "dur": 3,
+          "box": {
+            "x": 40,
+            "y": 460,
+            "w": 1000,
+            "h": 1000
+          }
+        }
+      ]
+    }
+  ]
+}

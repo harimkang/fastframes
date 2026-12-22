@@ -6,8 +6,9 @@
 #   bench/run.sh <fastframes binary> [name=command-template ...]
 #
 # A command template is run through `sh -c` once per scene. Placeholders:
-#   {scene}   the scene name (shapes-9x16-5s, kinetic-16x9-4s, video-korean-9x16-6s)
-#   {assets}  the absolute path of bench/assets (fonts and the generated clip)
+#   {scene}   the scene name (shapes-9x16-5s, kinetic-16x9-4s, video-korean-9x16-6s,
+#             expressive-9x16-6s)
+#   {assets}  the absolute path of bench/assets (fonts, logo and the generated clip)
 #   {out}     the output file to write
 # Example:
 #   bench/run.sh target/release/fastframes \
@@ -15,7 +16,7 @@
 #
 # Environment:
 #   RUNS       timed runs per tool and scene (default 5), interleaved across tools
-#   SCENES     space-separated subset of scene names (default: all three)
+#   SCENES     space-separated subset of scene names (default: all four)
 #   FF_FLAGS   extra flags for `fastframes render` (for example `--workers 4`)
 #   OWN_RSS    1 (default) adds one sampled run per tool and scene that tracks
 #              the resident memory of the tool's own process, without FFmpeg
@@ -45,7 +46,7 @@ esac
 [ -x "$ff" ] || { echo "not an executable: $ff" >&2; exit 2; }
 
 RUNS=${RUNS:-5}
-SCENES=${SCENES:-"shapes-9x16-5s kinetic-16x9-4s video-korean-9x16-6s"}
+SCENES=${SCENES:-"shapes-9x16-5s kinetic-16x9-4s video-korean-9x16-6s expressive-9x16-6s"}
 FF_FLAGS=${FF_FLAGS:-}
 OWN_RSS=${OWN_RSS:-1}
 
@@ -57,6 +58,10 @@ mkdir -p "$work"
 # files inside their own directory.
 cp "$root/examples/short-9x16/fonts/Pretendard-Bold.otf" \
    "$root/examples/short-9x16/fonts/Pretendard-Regular.otf" "$assets/"
+# The expressive scene's Arabic and emoji fonts and its logo.
+cp "$root/crates/text/tests/fonts/NotoSansArabic-subset.ttf" \
+   "$root/examples/expressive-9x16/fonts/NotoColorEmoji-subset.ttf" \
+   "$root/examples/expressive-9x16/logo.svg" "$assets/"
 for s in $SCENES; do
     cp "$here/scenes/$s.ff.json" "$assets/"
 done
@@ -135,6 +140,7 @@ frames_of() {
         shapes-9x16-5s) echo 150 ;;
         kinetic-16x9-4s) echo 120 ;;
         video-korean-9x16-6s) echo 180 ;;
+        expressive-9x16-6s) echo 180 ;;
         *) echo 0 ;;
     esac
 }

@@ -4,6 +4,7 @@ use serde_json::json;
 
 use crate::args::HashArgs;
 use crate::cmd_frame::ensure_frames;
+use crate::html::{default_pages, HtmlOptions};
 use crate::load::{self, sha256_hex};
 use crate::output::{Failure, Outcome};
 use crate::pipeline::Pipeline;
@@ -24,24 +25,36 @@ pub fn run(args: &HashArgs) -> Result<Outcome, Failure> {
     };
     let frames: Vec<u64> = (from..to).collect();
 
-    let mut pipeline = Pipeline::new(renderer, &loaded.loader, 1, !args.no_cache)?;
+    let workers = args.workers.map_or(1, |n| n as usize);
+    let pages = args
+        .html_pages
+        .map_or(default_pages(workers), |n| n as usize);
+    let mut html = HtmlOptions::from_args(&args.html, pages, !args.no_cache)?;
+    html.browsers = args.html_browsers.unwrap_or(1) as usize;
+    let mut pipeline = Pipeline::new(renderer, &loaded.loader, workers, !args.no_cache, html)?;
     let mut hashes: Vec<(u64, String)> = Vec::with_capacity(frames.len());
-    pipeline.run(
+    let cancel = pipeline.html_cancel();
+    let run = pipeline.run(
         &frames,
-        None,
+        cancel,
         |frame, image| {
             hashes.push((frame, sha256_hex(&image.rgba)));
             Ok(())
         },
         |_| {},
-    )?;
+    );
+    let warnings = pipeline.html_warnings(args.json);
+    run?;
 
     let human: String = hashes.iter().map(|(f, h)| format!("{f} {h}\n")).collect();
     let list: Vec<_> = hashes
         .iter()
         .map(|(f, h)| json!({"frame": f, "sha256": h}))
         .collect();
-    Ok(Outcome::ok(json!({"ok": true, "frames": list}), human))
+    Ok(Outcome::ok(
+        json!({"ok": true, "frames": list, "warnings": warnings}),
+        human,
+    ))
 }
 
 /// `a..b`, `a..`, `..b` or `..` as a half-open range inside `0..total`;

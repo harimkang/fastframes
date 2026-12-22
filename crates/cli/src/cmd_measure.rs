@@ -1,7 +1,8 @@
 //! `fastframes measure`: text size with the document's fonts.
 
+use fastframes_doc::SText;
 use fastframes_doc::{Align, BreakMode, SKind, SNode, STextProps, Scene};
-use fastframes_text::{self as text, FontDb, TextStyle};
+use fastframes_text::{self as text, FontDb, ParaStyle, Run, RunStyle, TextStyle};
 use serde_json::json;
 
 use crate::args::{BreakArg, MeasureArgs};
@@ -36,7 +37,8 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
     let scene = load::structure(&loaded)?;
 
     let mut db = FontDb::new();
-    for (name, bytes) in load::read_fonts(&scene, &loaded.loader)? {
+    let fonts = load::read_fonts(&scene, &loaded.loader)?;
+    for (name, bytes) in fonts.iter().cloned() {
         db.add(&name, bytes).map_err(|e| {
             Failure::document_error(
                 "invalid_font",
@@ -47,7 +49,7 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
         })?;
     }
 
-    let (content, style, width) = match (&args.node, &args.text) {
+    let (content, runs, para, width) = match (&args.node, &args.text) {
         (Some(id), _) => {
             let node = find_node(&scene, id)
                 .ok_or_else(|| Failure::Usage(format!("the document has no node \"{id}\"")))?;
@@ -56,8 +58,16 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
                     "node \"{id}\" is not a text node; measure supports `text` nodes"
                 )));
             };
-            let style = style_of(&db, &t.props)?;
-            (t.text.clone(), style, node.common.boxx.w)
+            let (runs, para) = runs_of(&db, t)?;
+            let content: String = t.spans.iter().map(|s| s.text.as_str()).collect();
+            // In a stack the width comes from the laid-out stack: the one it
+            // stretches the text to, or none for text as wide as its text.
+            let width = if in_stack(&scene, id) {
+                fastframes_render::text_layout_width(&scene, &fonts, id)
+            } else {
+                node.common.boxx.w
+            };
+            (content, runs, para, width)
         }
         (None, Some(content)) => {
             let font = args.font.as_deref().unwrap_or_default();
@@ -84,14 +94,22 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
                     _ => text::BreakMode::Word,
                 },
             };
-            (content.clone(), style, args.width)
+            let (runs, para) = single(content, style, !args.no_ligatures);
+            (content.clone(), runs, para, args.width)
         }
         (None, None) => return Err(Failure::Usage("give --node or --text".to_string())),
     };
     // An explicit --width wins over the node's own box.
     let width = args.width.or(width);
 
-    let laid = text::layout(&db, &content, &style, width).map_err(|e| {
+    let runs: Vec<Run<'_>> = runs
+        .iter()
+        .map(|(t, style)| Run {
+            text: t,
+            style: style.clone(),
+        })
+        .collect();
+    let laid = text::layout_runs(&db, &runs, &para, width).map_err(|e| {
         Failure::document_error(
             "text_not_measurable",
             "",
@@ -123,21 +141,54 @@ pub fn run(args: &MeasureArgs) -> Result<Outcome, Failure> {
     ))
 }
 
-fn style_of(db: &FontDb, props: &STextProps) -> Result<TextStyle, Failure> {
-    let mut fonts = Vec::new();
-    for name in std::iter::once(&props.font).chain(&props.fallback) {
-        let id = db.id(name).ok_or_else(|| {
-            Failure::Usage(format!(
-                "the node uses font \"{name}\", which is not declared"
-            ))
-        })?;
-        fonts.push(id);
+type Runs = Vec<(String, RunStyle)>;
+
+/// One run of `content` in `style`.
+fn single(content: &str, style: TextStyle, ligatures: bool) -> (Runs, ParaStyle) {
+    let para = ParaStyle {
+        line_height: style.line_height,
+        align: style.align,
+        break_mode: style.break_mode,
+        direction: text::Direction::Auto,
+    };
+    let run = RunStyle {
+        fonts: style.fonts,
+        size: style.size,
+        letter_spacing: style.letter_spacing,
+        ligatures,
+    };
+    (vec![(content.to_string(), run)], para)
+}
+
+/// The runs (one per span) and paragraph style of a text node.
+fn runs_of(db: &FontDb, t: &SText) -> Result<(Runs, ParaStyle), Failure> {
+    let mut runs = Vec::new();
+    for span in &t.spans {
+        let mut fonts = Vec::new();
+        for name in &span.fonts {
+            let id = db.id(name).ok_or_else(|| {
+                Failure::Usage(format!(
+                    "the node uses font \"{name}\", which is not declared"
+                ))
+            })?;
+            fonts.push(id);
+        }
+        runs.push((
+            span.text.clone(),
+            RunStyle {
+                fonts,
+                size: span.size,
+                letter_spacing: span.letter_spacing,
+                ligatures: span.ligatures,
+            },
+        ));
     }
-    Ok(TextStyle {
-        fonts,
-        size: props.size,
+    Ok((runs, para_of(&t.props)))
+}
+
+fn para_of(props: &STextProps) -> ParaStyle {
+    ParaStyle {
         line_height: props.line_height,
-        letter_spacing: props.letter_spacing,
         align: match props.align {
             Align::Left => text::Align::Left,
             Align::Center => text::Align::Center,
@@ -147,7 +198,34 @@ fn style_of(db: &FontDb, props: &STextProps) -> Result<TextStyle, Failure> {
             BreakMode::Word => text::BreakMode::Word,
             BreakMode::Char => text::BreakMode::Char,
         },
-    })
+        direction: match props.direction {
+            fastframes_doc::TextDirection::Auto => text::Direction::Auto,
+            fastframes_doc::TextDirection::Ltr => text::Direction::Ltr,
+            fastframes_doc::TextDirection::Rtl => text::Direction::Rtl,
+        },
+    }
+}
+
+/// Whether the node `id` is a child of a `stack`.
+fn in_stack(scene: &Scene, id: &str) -> bool {
+    fn walk(nodes: &[SNode], id: &str, stacked: bool) -> bool {
+        nodes.iter().any(|n| {
+            (n.id == id && stacked)
+                || match &n.kind {
+                    SKind::Stack(st) => {
+                        walk(&st.children, id, true)
+                            || n.common
+                                .mask
+                                .as_ref()
+                                .is_some_and(|m| walk(&m.nodes, id, false))
+                    }
+                    _ => n
+                        .sub_nodes()
+                        .any(|sub| walk(std::slice::from_ref(sub), id, false)),
+                }
+        })
+    }
+    scene.tracks.iter().any(|t| walk(&t.nodes, id, false))
 }
 
 fn find_node<'a>(scene: &'a Scene, id: &str) -> Option<&'a SNode> {
@@ -156,8 +234,8 @@ fn find_node<'a>(scene: &'a Scene, id: &str) -> Option<&'a SNode> {
             if n.id == id {
                 return Some(n);
             }
-            if let SKind::Group { children, .. } = &n.kind {
-                if let Some(found) = walk(children, id) {
+            for sub in n.sub_nodes() {
+                if let Some(found) = walk(std::slice::from_ref(sub), id) {
                     return Some(found);
                 }
             }

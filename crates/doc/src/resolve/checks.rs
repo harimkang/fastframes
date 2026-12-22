@@ -1,9 +1,13 @@
 //! Whole-scene semantic checks: unique ids, children inside parents, clips
-//! on a track and their transitions.
+//! on a track and their transitions; and which common fields a node type may
+//! carry.
 
 use std::collections::BTreeMap;
 
+use serde_json::json;
+
 use crate::diag::{Diagnostic, Target};
+use crate::model::Node;
 use crate::schema::error;
 use crate::time::{Fps, Ticks};
 
@@ -196,5 +200,81 @@ pub(crate) fn check_timing(
                 ));
             }
         }
+    }
+}
+
+/// Whether the node type can carry a `backdrop`: it needs an outline.
+pub(crate) fn has_outline(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Rect(_) | Node::Ellipse(_) | Node::Path(_) | Node::Stack(_)
+    )
+}
+
+/// Common fields that only mean something on some node types: `effects`,
+/// `blend`, `backdrop`, `mask` and `motion` mean nothing on `audio`
+/// (`field_not_applicable`),
+/// and `backdrop` needs a shape (`backdrop_needs_shape`). Returns whether the
+/// node's effect fields may be lowered.
+pub(crate) fn check_visual_fields(e: &Entry, diags: &mut Vec<Diagnostic>) -> bool {
+    let c = e.common();
+    if matches!(e.node, Node::Audio(_)) {
+        let present = [
+            ("effects", c.effects.is_some()),
+            ("blend", c.blend.is_some()),
+            ("backdrop", c.backdrop.is_some()),
+            ("mask", c.mask.is_some()),
+            ("motion", c.motion.is_some()),
+        ];
+        for (field, _) in present.iter().filter(|(_, p)| *p) {
+            let mut d = e.error(
+                "field_not_applicable",
+                &format!("/{field}"),
+                format!(
+                    "`{field}` has no effect on audio node \"{}\", which draws nothing",
+                    e.id
+                ),
+                format!("Remove `{field}` from \"{}\".", e.id),
+            );
+            if !e.from_component {
+                d.fix = Some(vec![
+                    json!({"op": "set", "id": e.id, "path": field, "value": null}),
+                ]);
+            }
+            diags.push(d);
+        }
+        return false;
+    }
+    if c.backdrop.is_some() && !has_outline(&e.node) {
+        diags.push(e.error(
+            "backdrop_needs_shape",
+            "/backdrop",
+            format!(
+                "`backdrop` on \"{}\" needs an outline to blur under, but it is a {}; only rect, ellipse, path and stack nodes take a backdrop",
+                e.id,
+                node_type(&e.node)
+            ),
+            "Put the backdrop on a rect, ellipse, path or stack drawn behind this node, or remove it.",
+        ));
+    }
+    true
+}
+
+pub(crate) fn node_type(node: &Node) -> &'static str {
+    match node {
+        Node::Rect(_) => "rect",
+        Node::Ellipse(_) => "ellipse",
+        Node::Path(_) => "path",
+        Node::Text(_) => "text",
+        Node::Captions(_) => "captions",
+        Node::Image(_) => "image",
+        Node::Video(_) => "video",
+        Node::Audio(_) => "audio",
+        Node::Html(_) => "html",
+        Node::Group(_) => "group",
+        Node::Repeat(_) => "repeat",
+        Node::Stack(_) => "stack",
+        Node::Component(_) => "component",
+        Node::External(_) => "external",
     }
 }

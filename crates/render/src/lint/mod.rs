@@ -137,6 +137,7 @@ pub fn lint(renderer: &Renderer, options: &LintOptions) -> Report {
     }
     cx.aggs = (0..cx.infos.len()).map(|_| Agg::default()).collect();
     cx.run();
+    cx.check_html_sizes();
     cx.finish()
 }
 
@@ -155,10 +156,21 @@ struct Info<'a> {
     settles_at: Option<i64>,
 }
 
+/// Text reaching outside the canvas at one sampled frame.
+struct OffText {
+    /// Its bounds at that frame.
+    bounds: [f32; 4],
+    /// The farthest a wiggle can carry it, in canvas pixels.
+    reach: f32,
+    /// Whether only a wiggle carries it out: the bounds themselves are
+    /// within 2 px of the canvas.
+    only_peaks: bool,
+}
+
 /// What the probes of one text-like node found, over all its sampled frames.
 #[derive(Default)]
 struct Agg {
-    off: Option<Worst<[f32; 4]>>,
+    off: Option<Worst<OffText>>,
     small: Option<Worst<f32>>,
     contrast: Option<Worst<f64>>,
     skip: Option<String>,
@@ -188,20 +200,34 @@ struct Cx<'a> {
 /// The boxes of one frame with an index by node id.
 struct FrameView<'b> {
     boxes: &'b [NodeBox],
-    index: BTreeMap<&'b str, usize>,
+    /// Node id -> its boxes in paint order: one, or one per copy for a node
+    /// inside a repeat (whose box ids carry `#<copy>` suffixes).
+    index: BTreeMap<&'b str, Vec<usize>>,
 }
 
 impl<'b> FrameView<'b> {
     fn new(boxes: &'b [NodeBox]) -> Self {
-        FrameView {
-            boxes,
-            index: boxes
-                .iter()
-                .enumerate()
-                .map(|(i, b)| (b.id.as_str(), i))
-                .collect(),
+        let mut index: BTreeMap<&'b str, Vec<usize>> = BTreeMap::new();
+        for (i, b) in boxes.iter().enumerate() {
+            index.entry(base_id(&b.id)).or_default().push(i);
         }
+        FrameView { boxes, index }
     }
+
+    /// The boxes of node `id` at this frame, one per copy.
+    fn boxes_of(&self, id: &str) -> &[usize] {
+        self.index.get(id).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The node id of a box id: without the `#<copy>` suffixes of repeat copies.
+fn base_id(id: &str) -> &str {
+    id.split('#').next().unwrap_or(id)
+}
+
+/// The copy indices of a box id, outermost repeat first.
+fn copy_path(id: &str) -> impl Iterator<Item = &str> {
+    id.split('#').skip(1)
 }
 
 /// The worst probe seen so far; `score` larger is worse, ties keep the first.
@@ -239,7 +265,10 @@ impl<'a> Cx<'a> {
             windows: windows.to_vec(),
             settles_at,
         });
-        if let SKind::Group { children, .. } = &node.kind {
+        if let SKind::Group { children, .. }
+        | SKind::Repeat(fastframes_doc::SRepeat { children, .. })
+        | SKind::Stack(fastframes_doc::SStack { children, .. }) = &node.kind
+        {
             let mut inner = ancestors.to_vec();
             inner.push(node);
             for child in children {
@@ -422,7 +451,10 @@ fn kind_label(node: &SNode) -> &'static str {
         SKind::Image { .. } => "Image",
         SKind::Video(_) => "Video",
         SKind::Audio(_) => "Audio",
+        SKind::Html(_) => "HTML layer",
         SKind::Group { .. } => "Group",
+        SKind::Repeat(_) => "Repeat",
+        SKind::Stack(_) => "Stack",
         SKind::External { .. } => "External node",
     }
 }
