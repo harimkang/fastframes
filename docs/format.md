@@ -1666,7 +1666,12 @@ start), fastframes then:
 3. pauses every CSS and Web Animation of the document that runs on time
    and sets it to `t` (`auto` or `animations`); scroll- and view-driven
    animations (`animation-timeline: scroll()` or `view()`) follow the
-   page's scrolling, which its own seek sets, and are left alone;
+   page's scrolling, which its own seek sets, and are left alone. Between
+   frames animations do not run: the page's document timeline stands still
+   from the moment its tab opens, so an animation shorter than the wait
+   before the first frame is still there to seek, and a page that waits for
+   an animation to end (in `window.__ff.ready`, say) waits until the load
+   limit;
 4. places every `<video>` and `<audio>` at `t - data-start` (plus
    `data-media-start`, if present), or at `t` when it has no `data-start`;
    a `loop` element wraps around its duration, and an `autoplay` element is

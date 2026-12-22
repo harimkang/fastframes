@@ -35,6 +35,11 @@ pub(crate) fn scripts_digest() -> String {
 /// `Network.enable` parameters: no response bodies are kept for DevTools
 /// (nothing reads them), which would otherwise hold on to every picture a
 /// page loads, decoded video pictures included, up to Chrome's buffer limit.
+/// `Animation.setPlaybackRate` parameters that stop the document timeline.
+fn stopped_animations() -> Value {
+    json!({"playbackRate": 0})
+}
+
 fn network_enable() -> Value {
     json!({"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
 }
@@ -545,6 +550,16 @@ impl Page {
         page.cmd("Page.enable", json!({}), deadline, "open")?;
         page.cmd("Runtime.enable", json!({}), deadline, "open")?;
         page.cmd("Log.enable", json!({}), deadline, "open")?;
+        // Animations do not run on their own (the document timeline stands
+        // still); each frame sets their time. Otherwise one shorter than the
+        // wait before the first seek ended and, without a fill, was no longer
+        // among the page's animations to seek.
+        page.cmd(
+            "Animation.setPlaybackRate",
+            stopped_animations(),
+            deadline,
+            "open",
+        )?;
         // WebSockets bypass request interception; their creation is reported
         // through the Network domain.
         page.cmd("Network.enable", network_enable(), deadline, "open")?;
@@ -1372,6 +1387,7 @@ fn attach_child(conn: &Connection, session: &str, child: &str, info: &Value, ctx
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
             ("Log.enable", json!({})),
+            ("Animation.setPlaybackRate", stopped_animations()),
             ("Runtime.addBinding", json!({"name": REPORT_BINDING})),
             ("Fetch.enable", json!({"patterns": [{"urlPattern": "*"}]})),
             (

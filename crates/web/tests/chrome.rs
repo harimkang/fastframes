@@ -2291,3 +2291,43 @@ window.__ff.seek = () => {{
         }
     }
 }
+
+/// A CSS animation that would have ended before the first seek (the page
+/// waited longer than its duration, as tabs do on a busy machine) still
+/// follows the frame time: animations do not run on their own.
+#[test]
+fn an_animation_shorter_than_the_wait_before_the_first_seek_is_sought() {
+    let Some(chrome) = common::chrome_or_skip(
+        "an_animation_shorter_than_the_wait_before_the_first_seek_is_sought",
+    ) else {
+        return;
+    };
+    let t = TempDir::new("chrome-short-anim");
+    common::write(
+        &t.path().join("short.html"),
+        br#"<!doctype html><html><head><style>html,body{margin:0;background:transparent}
+@keyframes col { from { background: rgb(255,0,0); } to { background: rgb(0,0,255); } }
+#b { width: 20px; height: 10px; animation: col 0.4s linear; }
+</style></head><body><div id=b></div></body></html>"#,
+    );
+    let browser = launch(&chrome, 1.0);
+    let server = ProjectServer::start(t.path()).unwrap();
+    let mut page = browser
+        .open(&spec("short.html", [20, 10]), &server)
+        .unwrap();
+    page.wait_ready().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    for (t, want) in [
+        (0.0, [255, 0, 0, 255]),
+        (0.2, [128, 0, 128, 255]),
+        (0.0, [255, 0, 0, 255]),
+    ] {
+        let img = Image::decode(&page.capture(t).unwrap());
+        let got = img.at(10, 5);
+        let close = got
+            .iter()
+            .zip(want)
+            .all(|(a, b): (&u8, u8)| (i32::from(*a) - i32::from(b)).abs() <= 2);
+        assert!(close, "t {t}: {got:?}, want {want:?}");
+    }
+}
