@@ -338,14 +338,8 @@ const PROFILE_WAIT: Duration = Duration::from_secs(10);
 fn wait_group_gone(pgid: u32, limit: Duration) {
     let started = Instant::now();
     while started.elapsed() < limit {
-        let alive = std::process::Command::new("kill")
-            .arg("-0")
-            .arg(format!("-{pgid}"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let alive = i32::try_from(pgid)
+            .is_ok_and(|g| nix::sys::signal::killpg(nix::unistd::Pid::from_raw(g), None).is_ok());
         if !alive {
             return;
         }
@@ -373,13 +367,15 @@ fn remove_profile(dir: &Path, limit: Duration) {
 
 #[cfg(unix)]
 fn kill_group(pgid: u32) {
-    let _ = std::process::Command::new("kill")
-        .arg("-KILL")
-        .arg(format!("-{pgid}"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    // Group 0 or 1 would be this process's own group or every process.
+    if let Ok(g) = i32::try_from(pgid) {
+        if g > 1 {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(g),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -643,6 +639,35 @@ fn launch_impl(cfg: &ChromeConfig) -> Result<Browser, WebError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Killing the browser's process group reaches that group only (procps
+    /// 4.0.2's `kill -KILL -<pgid>`, on Debian 12, also signalled every
+    /// process of the user).
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_group_leaves_other_processes_alone() {
+        use std::os::unix::process::CommandExt;
+        let mut grouped = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        kill_group(grouped.id());
+        let status = grouped.wait().unwrap();
+        assert!(!status.success(), "{status:?}");
+        std::thread::sleep(Duration::from_millis(200));
+        let left = other.try_wait().unwrap();
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(
+            left.is_none(),
+            "a process outside the group was killed: {left:?}"
+        );
+    }
 
     fn cfg(allow_network: bool) -> ChromeConfig {
         ChromeConfig {
