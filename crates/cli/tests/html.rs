@@ -3443,8 +3443,24 @@ fn html_video_without_ffmpeg_is_sought_and_cached_apart() {
         "--chrome-path",
         wrapper,
     ];
-    let no_ffmpeg = p.dir.join("empty-path");
+    // A PATH with every program but FFmpeg's: on Linux the browser is often
+    // started through a shell script that needs the usual tools.
+    let no_ffmpeg = p.dir.join("no-ffmpeg-path");
     std::fs::create_dir_all(&no_ffmpeg).unwrap();
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let lower = name.to_string_lossy().to_lowercase();
+            if lower.starts_with("ffmpeg") || lower.starts_with("ffprobe") {
+                continue;
+            }
+            // The first directory that has a name wins, as in PATH.
+            let _ = std::os::unix::fs::symlink(entry.path(), no_ffmpeg.join(&name));
+        }
+    }
     let without = |p: &Project| p.run_env(&args, &[("PATH", no_ffmpeg.to_str().unwrap())]);
 
     let o = p.run(&args);
