@@ -37,8 +37,8 @@ page from the project, seeked and captured at every frame: canvas and WebGL
 drawings, chart libraries, Lottie players, CSS and GSAP animation. `fastframes
 import-html` turns a HyperFrames composition into a document with such a
 layer; [docs/hyperframes.md](docs/hyperframes.md) says what carries over.
-This path needs Chrome, Chromium or chrome-headless-shell, does not work on
-Windows, has no network access unless allowed, and is much slower than
+This path needs Chrome, Chromium or chrome-headless-shell (`fastframes
+browser install` downloads one), does not work on Windows, has no network access unless allowed, and is much slower than
 native drawing (see [Performance](#performance)); its frames are cached on
 disk between runs. Documents without `html` layers never start or look for
 Chrome.
@@ -121,6 +121,7 @@ diagnostics) is described in [docs/format.md](docs/format.md).
 | `fastframes edit <doc> --cmd <json>` | Applies typed edit commands; `--plan` previews them. |
 | `fastframes schema [document\|component\|job\|edit]` | Prints a JSON Schema. |
 | `fastframes hash <doc>` | Prints a SHA-256 of every frame's pixels. |
+| `fastframes browser install` | Downloads chrome-headless-shell for `html` layers into `~/.cache/fastframes`; `browser path` prints the browser in use. |
 | `fastframes import-html <dir>` | Writes a document that plays an HTML composition, such as a HyperFrames project, in an `html` layer; see [docs/hyperframes.md](docs/hyperframes.md). |
 
 Every command takes `--json`. Exit codes, flags and output formats are in

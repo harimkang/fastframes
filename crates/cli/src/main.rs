@@ -8,6 +8,7 @@
 
 mod args;
 mod assets;
+mod cmd_browser;
 mod cmd_check;
 mod cmd_edit;
 mod cmd_frame;
@@ -92,6 +93,7 @@ fn run(command: Command) -> Result<Outcome, Failure> {
         Command::Hash(a) => cmd_hash::run(&a),
         Command::Render(a) => cmd_render::run(&a),
         Command::ImportHtml(a) => cmd_import_html::run(&a),
+        Command::Browser(a) => cmd_browser::run(&a),
     }
 }
 

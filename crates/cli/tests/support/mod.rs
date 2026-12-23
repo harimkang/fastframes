@@ -21,7 +21,7 @@ pub fn chrome_or_skip(test: &str) -> Option<PathBuf> {
             }
             println!(
                 "skipping {test}: Chrome not available (install one or set FASTFRAMES_CHROME; \
-                 npx @puppeteer/browsers install chrome-headless-shell@stable)"
+                 fastframes browser install)"
             );
             None
         }

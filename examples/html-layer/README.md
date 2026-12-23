@@ -20,8 +20,8 @@ workers and with or without the frame cache. Opened in an ordinary browser
 
 ## Run it
 
-HTML layers need Chrome, Chromium or chrome-headless-shell (`npx
-@puppeteer/browsers install chrome-headless-shell@stable`). The titles use
+HTML layers need Chrome, Chromium or chrome-headless-shell (`fastframes browser
+install` downloads one). The titles use
 the Pretendard font of the other example, which is not committed twice: copy
 it first. From the repository root, after `cargo build --release`:
 

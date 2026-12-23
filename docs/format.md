@@ -1898,8 +1898,8 @@ whenever no render is running; it is rebuilt as needed.
 
 ### Requirements and determinism
 
-HTML layers need Chrome, Chromium or chrome-headless-shell (`npx
-@puppeteer/browsers install chrome-headless-shell@stable` installs one);
+HTML layers need Chrome, Chromium or chrome-headless-shell (`fastframes
+browser install` installs one);
 `--chrome-path` and `FASTFRAMES_CHROME` choose it. Otherwise a
 chrome-headless-shell is preferred over a full Chrome when both are found,
 since it starts faster (see [cli.md](cli.md) for the search order). Without one, `check`
