@@ -71,7 +71,7 @@ pub use server::{file_state, ProjectServer, ABSENT, UNREADABLE};
 pub use video::{ClipInfo, VideoFrames, VideoMode};
 
 /// The command that installs a Chrome fastframes can use.
-pub const INSTALL_HINT: &str = "npx @puppeteer/browsers install chrome-headless-shell@stable";
+pub const INSTALL_HINT: &str = "fastframes browser install";
 
 /// Everything that can go wrong while driving Chrome.
 #[derive(Debug)]

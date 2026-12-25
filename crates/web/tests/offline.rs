@@ -134,6 +134,23 @@ fn a_headless_shell_comes_before_a_full_chrome() {
         "the Puppeteer cache's shell over full Chromes"
     );
 
+    // The one `fastframes browser install` put in fastframes' own cache
+    // comes before Puppeteer's, newest version first.
+    let own = |v: &str| {
+        home.join(format!(
+            ".cache/fastframes/chrome-headless-shell/mac-arm64-{v}/\
+             chrome-headless-shell-mac-arm64/chrome-headless-shell"
+        ))
+    };
+    fake_exe(&own("139.0.7258.66"));
+    assert_eq!(find(), own("139.0.7258.66"), "fastframes' own cache");
+    fake_exe(&own("139.0.7258.154"));
+    assert_eq!(find(), own("139.0.7258.154"), "the newest installed");
+    assert_eq!(
+        fastframes_web::discover::shell_below(own("139.0.7258.154").ancestors().nth(2).unwrap()),
+        Some(own("139.0.7258.154"))
+    );
+
     fake_exe(&bin.join("chrome-headless-shell"));
     assert_eq!(
         find(),
@@ -206,7 +223,7 @@ fn not_found_lists_every_location_tried() {
             );
             assert!(tried.len() >= 5, "{tried:?}");
             let msg = WebError::ChromeNotFound { tried }.to_string();
-            assert!(msg.contains("chrome-headless-shell@stable"), "{msg}");
+            assert!(msg.contains("fastframes browser install"), "{msg}");
         }
         other => panic!("unexpected {other:?}"),
     }

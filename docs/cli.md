@@ -2,7 +2,8 @@
 
 `fastframes` checks, inspects and edits scene documents and renders them,
 frame by frame or to an MP4 file, without a browser (except for the pages of
-`html` nodes), and imports HTML compositions (`import-html`).
+`html` nodes), imports HTML compositions (`import-html`) and installs the
+browser those pages are drawn with (`browser install`).
 
 ```
 fastframes <command> [arguments] [--json]
@@ -60,8 +61,10 @@ without them ignore the flags and never look for Chrome.
 
 Without `--chrome-path`, the program is searched for in this order: the
 environment variable `FASTFRAMES_CHROME`; then a chrome-headless-shell,
-`chrome-headless-shell` on `PATH` and then in the Puppeteer cache
-(`~/.cache/puppeteer/chrome-headless-shell`, newest version first); then a
+`chrome-headless-shell` on `PATH`, then the one [`fastframes browser
+install`](#browser) put in `~/.cache/fastframes/chrome-headless-shell` and
+then the Puppeteer cache (`~/.cache/puppeteer/chrome-headless-shell`), each
+newest version first; then a
 full Chrome: on macOS `Google Chrome.app` and `Chromium.app` in
 `/Applications` and `~/Applications`, `PATH` (`google-chrome-stable`,
 `google-chrome`, `chromium`, `chromium-browser`), and the Puppeteer cache's
@@ -73,7 +76,7 @@ frames of each browser apart. A path given with
 `--chrome-path` or `FASTFRAMES_CHROME` that does not exist is used as is
 (no search), so it fails. When none is found, the rendering commands exit
 with code 3 and list every place they looked, with the install command
-`npx @puppeteer/browsers install chrome-headless-shell@stable`.
+`fastframes browser install`.
 Chrome is only started when a frame is not in the html frame cache.
 
 **Output.** Without `--json` the output is for people. Diagnostics read
@@ -649,6 +652,60 @@ note: the page loads 1 file(s) from the network, which html layers refuse by def
     --map-url 'https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js=bench/hyperframes/shapes-9x16-5s/vendor/gsap.min.js'
 ...
 ```
+
+## browser
+
+```
+fastframes browser install [--browser-version <version>] [--archive <file.zip>] [--force] [--json]
+fastframes browser path [--chrome-path <file>] [--json]
+```
+
+`browser install` downloads chrome-headless-shell, the browser made for
+drawing pages without a window, and unpacks it into
+`~/.cache/fastframes/chrome-headless-shell/<platform>-<version>`. The
+rendering commands then use it without any flag (see the search order
+under [Conventions](#conventions)); it starts faster than a desktop Chrome
+and renders html layers faster. It is about 200 MB on disk. Nothing else on
+the machine is changed, and removing that directory uninstalls it.
+
+The download comes from Chrome for Testing, Google's builds of Chrome for
+automation: the current Stable version, read from its version list
+(`googlechromelabs.github.io/chrome-for-testing`), or the one named with
+`--browser-version`; the file itself is fetched from
+`storage.googleapis.com/chrome-for-testing-public` over HTTPS and nowhere
+else. fastframes runs the system's `curl` to download and `unzip` to
+unpack, so both must be on `PATH` (exit 3 otherwise). After unpacking, the
+program is started once (`--version`); when it does not start, nothing is
+installed (exit 3). On Linux it needs the system libraries Chrome needs.
+
+| Flag | Meaning |
+| --- | --- |
+| `--browser-version <version>` | Install this Chrome version (four numbers, such as `140.0.7339.82`) instead of the current Stable one. |
+| `--archive <file.zip>` | Install from a chrome-headless-shell zip that is already on disk, without any download; `--browser-version` must say which version it is. For machines without network access. |
+| `--force` | Install again when that version is already there (otherwise the command only says so). |
+
+Builds exist for macOS (arm64 and x64) and Linux x64. On Linux arm64 the
+command fails with exit 3: install Chromium from the distribution and pass
+`--chrome-path` or set `FASTFRAMES_CHROME`. Several versions can be
+installed side by side; the newest is used. A different browser version
+may draw text slightly differently, so the html frame cache keeps each
+version's frames apart.
+
+```
+$ fastframes browser install
+Downloading chrome-headless-shell 159.0.8154.112 (mac-arm64)
+Installed chrome-headless-shell 159.0.8154.112
+/Users/me/.cache/fastframes/chrome-headless-shell/mac-arm64-159.0.8154.112/chrome-headless-shell-mac-arm64/chrome-headless-shell
+```
+
+With `--json` the result is `{"ok": true, "installed", "version",
+"platform", "path"}`; `installed` is false when the version was already
+there.
+
+`browser path` prints the browser the rendering commands would use, found
+in the order given under [Conventions](#conventions), or the reason none
+is usable (exit 3). `--chrome-path` checks one program instead of
+searching. With `--json`: `{"ok": true, "path"}`.
 
 ## Environment
 

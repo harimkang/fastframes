@@ -29,8 +29,8 @@ saying which file is missing.
 
 ## Run it
 
-HTML layers need Chrome, Chromium or chrome-headless-shell (`npx
-@puppeteer/browsers install chrome-headless-shell@stable`). From the
+HTML layers need Chrome, Chromium or chrome-headless-shell (`fastframes browser
+install` downloads one). From the
 repository root, after `cargo build --release`:
 
 ```sh

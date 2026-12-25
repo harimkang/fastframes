@@ -191,7 +191,7 @@ fn chrome_or_skip(test: &str) -> Option<ChromeSlot> {
             }
             println!(
                 "skipping {test}: Chrome not available (install one or set FASTFRAMES_CHROME; \
-                 npx @puppeteer/browsers install chrome-headless-shell@stable)"
+                 fastframes browser install)"
             );
             None
         }
@@ -374,7 +374,7 @@ fn rendering_without_chrome_is_an_environment_error() {
     assert_eq!(code(&o), 3, "{}", stderr(&o));
     let err = stderr(&o);
     assert!(err.contains("--chrome-path"), "{err}");
-    assert!(err.contains("chrome-headless-shell"), "{err}");
+    assert!(err.contains("fastframes browser install"), "{err}");
     // A document without html nodes never looks for Chrome.
     let plain = json!({
         "format": "fastframes", "version": 1,
@@ -409,7 +409,7 @@ fn render_without_chrome_exits_3_and_writes_nothing() {
     assert_eq!(code(&o), 3, "{}", stderr(&o));
     let err = stderr(&o);
     assert!(err.contains("--chrome-path"), "{err}");
-    assert!(err.contains("chrome-headless-shell"), "{err}");
+    assert!(err.contains("fastframes browser install"), "{err}");
     assert!(!p.path("out.mp4").exists());
     let leftovers: Vec<_> = std::fs::read_dir(&p.dir)
         .unwrap()

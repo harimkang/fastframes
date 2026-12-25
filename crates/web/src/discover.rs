@@ -1,9 +1,10 @@
 //! Locating a Chrome binary.
 //!
 //! Order: an explicit path, env `FASTFRAMES_CHROME`, then a
-//! chrome-headless-shell (on `PATH`, then in the Puppeteer cache, highest
-//! version first), which starts faster than a full Chrome and draws the same
-//! pages, then a full Chrome: the macOS application bundles (system then
+//! chrome-headless-shell (on `PATH`, then the one `fastframes browser
+//! install` put in fastframes' own cache, then in the Puppeteer cache, each
+//! highest version first), which starts faster than a full Chrome and draws
+//! the same pages, then a full Chrome: the macOS application bundles (system then
 //! per-user), the `PATH` names, the Puppeteer cache's `chrome`. An explicit
 //! or env path that does not exist is an error with no fallback, so a typo
 //! never silently picks another browser.
@@ -14,6 +15,20 @@ use std::path::{Path, PathBuf};
 
 /// The headless shell's program name, looked up in `PATH` first.
 pub const SHELL_NAME: &str = "chrome-headless-shell";
+
+/// Where `fastframes browser install` keeps headless shells, below the
+/// home directory: one `<platform>-<version>` directory each.
+pub const OWN_CACHE: &str = ".cache/fastframes/chrome-headless-shell";
+
+/// The directory `fastframes browser install` keeps headless shells in.
+pub fn own_cache_dir(home: &Path) -> PathBuf {
+    home.join(OWN_CACHE)
+}
+
+/// The headless shell inside one installed version directory, if any.
+pub fn shell_below(version_dir: &Path) -> Option<PathBuf> {
+    find_exe_below(version_dir, 4).filter(|p| p.file_name() == Some(OsStr::new(SHELL_NAME)))
+}
 
 /// Full Chrome program names looked up in `PATH`, in order.
 pub const PATH_NAMES: [&str; 4] = [
@@ -90,18 +105,23 @@ pub fn find_chrome_in(
             .collect(),
         _ => Vec::new(),
     };
-    let puppeteer = |kind: &str, tried: &mut Vec<PathBuf>| -> Option<PathBuf> {
-        let kind_dir = home?.join(".cache/puppeteer").join(kind);
+    let newest_in = |kind_dir: PathBuf, tried: &mut Vec<PathBuf>| -> Option<PathBuf> {
         tried.push(kind_dir.clone());
         versions_desc(&kind_dir)
             .into_iter()
             .find_map(|v| find_exe_below(&v, 4))
+    };
+    let puppeteer = |kind: &str, tried: &mut Vec<PathBuf>| -> Option<PathBuf> {
+        newest_in(home?.join(".cache/puppeteer").join(kind), tried)
     };
     // A headless shell first.
     for dir in &path_dirs {
         if let Some(p) = check(dir.join(SHELL_NAME), &mut tried) {
             return Ok(p);
         }
+    }
+    if let Some(p) = home.and_then(|h| newest_in(own_cache_dir(h), &mut tried)) {
+        return Ok(p);
     }
     if let Some(p) = puppeteer("chrome-headless-shell", &mut tried) {
         return Ok(p);

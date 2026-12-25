@@ -38,6 +38,8 @@ pub enum Command {
     Render(RenderArgs),
     /// Write a document that plays an HTML composition (a HyperFrames project)
     ImportHtml(ImportHtmlArgs),
+    /// Install or locate the browser html layers are drawn with
+    Browser(BrowserArgs),
 }
 
 impl Command {
@@ -54,6 +56,10 @@ impl Command {
             Command::Hash(a) => a.json,
             Command::Render(a) => a.json,
             Command::ImportHtml(a) => a.json,
+            Command::Browser(a) => match &a.action {
+                BrowserAction::Install(a) => a.json,
+                BrowserAction::Path(a) => a.json,
+            },
         }
     }
 }
@@ -406,6 +412,50 @@ pub struct ImportHtmlArgs {
     #[command(flatten)]
     pub html: HtmlArgs,
     /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct BrowserArgs {
+    #[command(subcommand)]
+    pub action: BrowserAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BrowserAction {
+    /// Download chrome-headless-shell (Chrome for Testing) into
+    /// ~/.cache/fastframes, where the rendering commands find it
+    Install(BrowserInstallArgs),
+    /// Print the browser html layers would be drawn with
+    Path(BrowserPathArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct BrowserInstallArgs {
+    /// The Chrome version to install, such as 140.0.7339.82 (default: the
+    /// current Stable version)
+    #[arg(long, value_name = "VERSION")]
+    pub browser_version: Option<String>,
+    /// Install from this already downloaded chrome-headless-shell zip
+    /// instead of downloading; needs --browser-version
+    #[arg(long, value_name = "FILE")]
+    pub archive: Option<PathBuf>,
+    /// Install again when this version is already there
+    #[arg(long)]
+    pub force: bool,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct BrowserPathArgs {
+    /// Check this Chrome, Chromium or chrome-headless-shell instead of
+    /// searching
+    #[arg(long, value_name = "FILE")]
+    pub chrome_path: Option<PathBuf>,
+    /// Print the result as JSON
     #[arg(long)]
     pub json: bool,
 }
