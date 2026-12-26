@@ -124,8 +124,13 @@ pub(crate) fn filter_graph(clips: &[AudioClip], first_input: usize, duration: f6
         parts.push(format!("[a0]{pad}[aout]"));
     } else {
         let inputs: String = (0..clips.len()).map(|i| format!("[a{i}]")).collect();
+        // The mix is restamped before the pad. When an input ends, amix can
+        // (depending on when it learns of the end; seen with FFmpeg 9.1) emit
+        // the rest of its frames with no timestamp, and the silence apad adds
+        // after such a stream is dropped: the track ends where the last clip
+        // does instead of lasting the timeline.
         parts.push(format!(
-            "{inputs}amix=inputs={}:normalize=0:duration=longest,{pad}[aout]",
+            "{inputs}amix=inputs={}:normalize=0:duration=longest,{RESTAMP},{pad}[aout]",
             clips.len()
         ));
     }
@@ -184,9 +189,12 @@ afade=t=out:st=1.8:d=0.2,adelay=1500:all=1,asetpts=N/SR/TB[a0];[a0]apad=whole_du
     fn several_clips_are_mixed_without_normalization() {
         let g = filter_graph(&[clip(), clip()], 1, 5.0);
         assert!(g.contains("[1:a]") && g.contains("[2:a]"), "{g}");
+        // The mix is restamped before the pad: amix can emit frames with no
+        // timestamp, and padding after those is lost.
         assert!(
             g.ends_with(
-                "[a0][a1]amix=inputs=2:normalize=0:duration=longest,apad=whole_dur=5[aout]"
+                "[a0][a1]amix=inputs=2:normalize=0:duration=longest,\
+asetpts=N/SR/TB,apad=whole_dur=5[aout]"
             ),
             "{g}"
         );
