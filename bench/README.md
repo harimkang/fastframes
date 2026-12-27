@@ -256,8 +256,10 @@ it varied by up to about 30 MB between runs.
   threading or lookahead, which changes speed and the encoded stream.
 - **Binary size.** 7,571,952 bytes (7.2 MiB; macOS arm64, stripped) at
   commit `e27ecb2`, with the SVG rasterizer and the html layer client; it
-  was 4.9 MB at commit `e33de08`, before them. The test suite at that
-  commit: 1,225 tests pass, 7 are ignored (macOS, with Chrome and GSAP).
+  was 4.9 MB at commit `e33de08`, before them. At commit `bcebb7b`, which
+  adds `fastframes browser install`, it is 7,621,600 bytes (7.3 MiB). The
+  test suite at that commit: 1,236 tests pass, 7 are ignored (macOS, with
+  Chrome, GSAP and FFmpeg 9.1).
 - **Workers:** frames held in memory grow with the number of workers (two
   batches of `workers` frames rendered and two decoded, 8 MB each at
   1080x1920), while more than about five workers did not make these scenes
